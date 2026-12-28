@@ -10,7 +10,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::{Digest, RunId, TaskId, Timestamp};
+use yunta_domain::meter::Meter;
 use yunta_domain::session_model::StandInView;
+use yunta_domain::spend::Used;
 
 /// The reader's own questions about one run, with their answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -22,8 +24,12 @@ pub struct SideChat {
     pub exchanges: Vec<SideChatExchange>,
     /// Up to three questions worth asking where the run is, none already asked at this moment.
     pub suggestions: Vec<String>,
-    /// What the whole chat cost.
-    pub spent: SideChatSpent,
+    /// What the whole chat used. The run counts none of it.
+    pub spent: Used,
+    /// What the reader's chats used today, of every run, against what a day of them may use.
+    /// Absent when nothing limits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<Meter>,
     /// Why it takes no question at the moment, with its fix. Exchanges stay readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<SideChatRefusal>,
@@ -32,13 +38,16 @@ pub struct SideChat {
     pub mark: String,
 }
 
-/// What a side chat cost its person. Never counted in what a run spends.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SideChatSpent {
-    pub weighted_tokens: u64,
-    /// Absent when nobody knows the price of the model that answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
+impl SideChat {
+    /// The same for who may not see prices. The engine words `unavailable` for its reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            spent: self.spent.without_prices(),
+            day: self.day.map(Meter::without_prices),
+            ..self
+        }
+    }
 }
 
 /// Why a side chat takes no question.

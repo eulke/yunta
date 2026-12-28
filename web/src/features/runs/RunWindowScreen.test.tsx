@@ -8,6 +8,7 @@
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../../components/usageCases";
 import type { RouteStop, SubscriptionEvent, ThreadEntry } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import {
@@ -340,6 +341,48 @@ describe("what an address opens", () => {
     await app.user.click(within(evidence() as HTMLElement).getByRole("button", { name: "Close" }));
     await settle();
     expect(app.router.state.location.search).toEqual({});
+  });
+
+  it("is the form that raises the limit, once, for who may raise it", async () => {
+    const app = await open("spending", { at: `${RUN_ADDRESS}?raise=limit` });
+    expect(document.activeElement).toBe(confirmation());
+    const asked = app.daemon.next(({ method }) => method === "run.grant_preview");
+    await act(async () => asked.answer(named(SCRIPT.previews, "of_the_cost")));
+    await settle();
+    expect(screen.getByRole("radiogroup", { name: "Amount to add" })).toBeTruthy();
+    // The address forgets it, so a reload shows the run and not the form again.
+    expect(app.router.state.location.search).toEqual({});
+    await app.user.keyboard("{Escape}");
+    expect(confirmation()).toBeNull();
+  });
+
+  it("is the run alone for who may not raise its limit", async () => {
+    const app = await open("spending", {
+      at: `${RUN_ADDRESS}?raise=limit`,
+      daemon: new RunDaemon("spending", "viewer"),
+    });
+    expect(confirmation()).toBeNull();
+    expect(button(/^Used \$22\.31 of \$25/)).toBeTruthy();
+    expect(app.router.state.location.search).toEqual({});
+  });
+});
+
+describe("what the run uses", () => {
+  it("has a name that starts with the words of its meter, for who says them to press it", async () => {
+    const daemon = new RunDaemon("spending");
+    daemon.at.run.usage.meter = meterOf("mixed");
+    await open("spending", { daemon });
+    const meter = document.getElementById("run-usage-button") as HTMLElement;
+    expect(meter.querySelector(".usage-amounts")?.textContent).toBe("$16.75 + 2.10M tokens");
+    expect(meter.getAttribute("aria-label")).toBe(
+      "Used $16.75 + 2.10M tokens, $16.75 and 2.10M tokens with no price",
+    );
+  });
+
+  it("shows how an amount is written to who may not see the one it proposes", async () => {
+    await open("cost_reached_with_no_prices");
+    const amount = screen.getByRole("textbox", { name: "Amount to add" }) as HTMLInputElement;
+    expect([amount.value, amount.placeholder]).toEqual(["", "$5"]);
   });
 });
 

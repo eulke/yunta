@@ -981,12 +981,13 @@ nodes:
 
     /// `yunta decide <run> grant` on a cap decision says what the engine granted, in the sentence
     /// `yunta grant` answers with: the proposal when no amount is given, the typed amount as the
-    /// engine read it otherwise.
+    /// engine read it otherwise. `yunta grant <run> --preview` says that proposal before, of the
+    /// limit the run waits at and with no `--cap`.
     ///
-    /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/method_views/core.rs`
+    /// Reached by: `crates/domain/src/resolution.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/method_views/core.rs`, `crates/render/src/run_window/confirming.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deciding_grant_says_what_the_engine_granted() {
-        use yunta_domain::event::CapKind;
+        use yunta_domain::event::{CapKind, LimitStop};
         use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
         use yunta_providers::port::SessionFailureCause;
         use yunta_testkit::agent_double::{
@@ -1003,11 +1004,11 @@ nodes:
         engine.set_provider_factory(ProtocolTestProvider::factory(
             ProtocolTestMode::RefusedBy {
                 provider: "claude".into(),
-                cause: SessionFailureCause::CapExceeded {
-                    cap: CapKind::WallTime,
-                    used: 1_800_400,
-                    limit: 1_800_000,
-                },
+                cause: SessionFailureCause::CapExceeded(LimitStop::at(
+                    CapKind::WallTime,
+                    1_800_400,
+                    1_800_000,
+                )),
             },
             TestProviderTrace::new(),
         ));
@@ -1036,6 +1037,10 @@ nodes:
         let run = started["id"].as_str().unwrap().to_string();
 
         for (args, granted) in [
+            (
+                vec!["grant", run.as_str(), "--preview"],
+                "You can grant 7m 30s.",
+            ),
             (
                 vec!["decide", run.as_str(), "grant"],
                 "Granted draft 7m 30s more of wall time",
@@ -1185,14 +1190,21 @@ nodes:
         let unknown = String::from_utf8_lossy(&unknown.stderr);
         assert!(
             unknown.contains(
-                "expected one of tokens, session_tokens, wall_time, visits, memory, processes, disk"
+                "expected one of cost, tokens, session_cost, session_tokens, wall_time, visits, memory, processes, disk"
             ),
             "a refused cap names the canonical caps: {unknown}"
         );
 
         let help = run_bin_async(&sock, &proj, &["grant", "--help"], &envs).await;
         let help = String::from_utf8_lossy(&help.stdout);
-        for example in ["`20000`", "`10m`", "`512MiB`", "wall_time"] {
+        for example in [
+            "`$7`",
+            "`10M`",
+            "`600,000`",
+            "`1h 30m`",
+            "`512MiB`",
+            "wall_time",
+        ] {
             assert!(help.contains(example), "help shows {example}: {help}");
         }
         assert!(
@@ -1535,6 +1547,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1786,6 +1799,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1925,6 +1939,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -1986,6 +2001,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: Default::default(),
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -2059,16 +2075,16 @@ nodes:
                 }
             });
 
-            // Wait until LiveRegion renders initial progress (`node=wait-step` / `tokens`) before SIGINT.
+            // Wait until LiveRegion says the step the run works on before SIGINT.
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut seen = String::new();
-            while Instant::now() < deadline && !seen.contains("tokens") {
+            while Instant::now() < deadline && !seen.contains("  wait-step") {
                 if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
                     seen.push_str(&String::from_utf8_lossy(&chunk));
                 }
             }
             assert!(
-                seen.contains("tokens"),
+                seen.contains("  wait-step"),
                 "expected LiveRegion progress output before SIGINT: {seen:?}"
             );
 

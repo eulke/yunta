@@ -133,7 +133,7 @@ pub(super) async fn handle_workspace_mention(
 
     let delivered = if let Some(ref api) = state.api {
         match api
-            .post_ephemeral(place.channel(), user, place.thread(), &reply_text)
+            .post_ephemeral(place.channel(), user, place.thread(), &reply_text, &[])
             .await
         {
             Ok(_) => true,

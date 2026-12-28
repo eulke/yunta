@@ -1,0 +1,25 @@
+== 100 columns, before it goes on
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mNeeds you^[[0m  ^[[0;90mThe run waits for your answer^[[0m    ^[[0;1m$15.60^[[0;90m of $25^[[0m ^[[0;94m███▓▓▓▓▓▓▓^[[0;2m░░░░░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;94m› Cap the retry delay at one minute^[[0m
+   ^[[0;94mAttempt 64 overflows today.^[[0m
+
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                                ^[[0;90m▾^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mbuilder · Opus 5.6 · High^[[0m                                                             ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+
+
+
+^[[0;90m┌ ^[[0;33m◆ ^[[0;1;33mLet overflow write src/clock.rs?^[[0;90m ──────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m   It needs the clock of the tests.                                                               ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;33m! The rest of the plan may not fit in the limit^[[0m                                                  ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   $9.40 left. At the average so far, the task that did not start may use about $11.20.           ^[[0;90m│^[[0m
+^[[0;90m│^[[0m   ^[[0;94m███████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓╌╌╌╌╌╌╌╌╌╌╌╌╌╌^[[0m┃^[[0;94m╌╌^[[0m                                                       ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mAdd a note to your answer…^[[0m                                                                       ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mAnswer overflow ▾^[[0m                                                  ^[[0;94m2^[[0m  Keep it out   ^[[0;94m1^[[0m ^[[0;1;97;44m Allow it ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys

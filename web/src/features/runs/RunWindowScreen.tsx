@@ -1,4 +1,4 @@
-import { useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   type PointerEvent,
   type RefObject,
@@ -27,6 +27,7 @@ import { OpenRows, type RunScreen, RunScreenContext } from "./runScreen";
 import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
 import { entryId, Thread } from "./thread/Thread";
+import { USAGE_BUTTON } from "./UsageCard";
 import { useEvidence, useMarkOpened } from "./useEvidence";
 import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
 import { useRunKeys } from "./useRunKeys";
@@ -48,17 +49,20 @@ export function RunWindowScreen({
   runs,
   decision,
   search,
+  raisesLimit,
 }: {
   live: LiveRun;
   runs: LiveRuns;
   decision: string | null;
   search: EvidenceSearch;
+  raisesLimit: boolean;
 }) {
   const { model } = live;
   useEffect(() => void fetchCodeReader(), []);
   useOnScreen(live);
   useKeyboardInset();
   useDecisionOfTheAddress(live, decision);
+  useLimitOfTheAddress(live, raisesLimit);
   const chatIsOpen = useSideChatAsLeft(live, runs);
   const evidence = useEvidence(live, decision, search);
   useMarkOpened(live, evidence.open);
@@ -76,7 +80,6 @@ export function RunWindowScreen({
     if (left) comeBackTo(left, scroll);
   }, [live, left, scroll]);
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const { leads, pickHere } = useWaysOut(live, runs);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);
@@ -103,7 +106,9 @@ export function RunWindowScreen({
       live,
       open: (next, chosen = null) => {
         const from = document.activeElement;
-        if (!from?.closest(".run-side")) opener.current = from;
+        // A card closes with what is in it, and its button is still there.
+        if (from?.closest(".picker")) opener.current = document.getElementById(USAGE_BUTTON);
+        else if (!from?.closest(".run-side")) opener.current = from;
         if (matches(ONE_AT_A_TIME)) closeChat();
         flushSync(() => show(next, chosen));
         focusOn(document.getElementById(CLOSE_EVIDENCE));
@@ -148,6 +153,7 @@ export function RunWindowScreen({
     };
   }, [live, model, scroll, show, choose, hide, closeChat, history]);
 
+  const { leads, pickHere } = useWaysOut(screen, runs);
   const foot = useRef<HTMLElement>(null);
   useRunKeys({ live, screen, evidence: evidence.open, closeEvidence, closeChat });
 
@@ -201,6 +207,25 @@ function useDecisionOfTheAddress(live: LiveRun, decision: string | null): void {
   useLayoutEffect(() => {
     if (decision) live.act({ kind: "go_to", decision });
   }, [live, decision]);
+}
+
+/**
+ * An address that raises the limit of the run opens its form for who may, and says so no more: a
+ * reload or a way back does not open it again.
+ */
+function useLimitOfTheAddress(live: LiveRun, raises: boolean): void {
+  const navigate = useNavigate();
+  useLayoutEffect(() => {
+    if (!raises) return;
+    live.act({ kind: "usage", act: "raise_the_limit" });
+    void navigate({
+      to: ".",
+      search: ({ raise: _, ...rest }: Record<string, unknown>) => rest,
+      replace: true,
+      resetScroll: false,
+      state: true,
+    } as never);
+  }, [live, raises, navigate]);
 }
 
 /**

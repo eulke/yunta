@@ -702,7 +702,7 @@ async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its
         failed(1, "Retry step, you chose it").to_vec(),
         failed(2, "Retry step, you chose it").to_vec(),
         failed(3, "Retry step, you chose it").to_vec(),
-        vec!["report reached a limit. How should the run go on? | 3 visits, at its limit of 3. | open".to_owned()],
+        vec!["report reached its limit. How should the run go on? | 3 visits, at its limit of 3. | open".to_owned()],
     ]
     .concat();
     assert_eq!(lines(&at_its_limit), expected);
@@ -1094,7 +1094,7 @@ async fn a_stopped_run_takes_the_answer_it_waited_for() {
     );
     let resume = RunResumeParams {
         run_id: run.clone(),
-        grant_tokens: None,
+        grant: None,
         runner_override: None,
         model: None,
     };
@@ -1126,7 +1126,7 @@ async fn a_run_that_stops_and_goes_on_says_who_did_it() {
     at.cast.let_go("change");
     let resume = RunResumeParams {
         run_id: run.clone(),
-        grant_tokens: None,
+        grant: None,
         runner_override: None,
         model: None,
     };
@@ -1283,7 +1283,7 @@ async fn a_run_resumed_after_its_worker_was_lost_goes_to_another_worker() {
 
     let resume = RunResumeParams {
         run_id: run.clone(),
-        grant_tokens: None,
+        grant: None,
         runner_override: None,
         model: None,
     };

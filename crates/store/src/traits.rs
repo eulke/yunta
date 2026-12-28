@@ -35,7 +35,7 @@ pub(crate) fn check_worker_usage(
         } => {
             if metrics.is_some()
                 || events.iter().any(|e| match &e.body {
-                    EventBody::RunCreated { config, .. } => config.limits.strict_token_budget,
+                    EventBody::RunCreated { config, .. } => config.limits.strict_budget,
                     EventBody::TurnStarted { session: id, .. }
                     | EventBody::TurnFinished { session: id, .. } => id == session,
                     _ => false,

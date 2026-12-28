@@ -113,7 +113,7 @@ async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
         at.cast.let_go("answer");
         let resume = RunResumeParams {
             run_id: run.clone(),
-            grant_tokens: None,
+            grant: None,
             runner_override,
             model,
         };

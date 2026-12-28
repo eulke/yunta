@@ -9,12 +9,15 @@
 //! - `machine`: [`machine::read_machine_settings`], what this machine's managed settings impose on a CLI, and the issue an undeclared base URL among them raises.
 //! - `activity`: Redaction, text boundaries and bounded input and result previews for live tools.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
+//! - `question`: Asking a CLI something it answers without a turn, under the launch of a session.
+//! - `quota`: What a CLI says is left of a person's plan, in its sessions and when [`quota::read_quota`] asks it.
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.
 //! - `claude`: Persistent Claude Code `stream-json` control protocol driver.
 //! - `codex`: Persistent Codex `app-server --stdio` JSON-RPC driver.
 //! - `codex_config`: Pure Codex `config.toml` allowlist projection and the login store a person's config names.
 //! - `acp`: Persistent ACP JSON-RPC 2.0 driver (Antigravity and compatible agents) with zero `fs`/`terminal` client capabilities.
 //! - `probe`: The commands `provider.probe` runs: the CLI started inside the sandbox, its handshake, its offline login status, and a managed credential helper whose output is never kept.
+//! - `tally`: What the requests of one turn add up to, by the model that answered each.
 //! - `transport`: Shared bounded stdio NDJSON transport, typed JSON-RPC 2.0 client, stderr tail capture, and watchdog wiring.
 
 pub mod acp;
@@ -29,7 +32,10 @@ pub mod machine;
 pub mod model_list;
 pub mod port;
 pub mod probe;
+mod question;
+pub mod quota;
 pub mod skills;
+mod tally;
 mod transport;
 
 use crate::acp::AcpDriver;

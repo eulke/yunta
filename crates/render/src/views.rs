@@ -5,38 +5,54 @@
 //! wording and workflow topology from this module so output never drifts across
 //! surfaces.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{
-    Block, Document, EdgeKind, EdgeRole, GraphDirection, GraphEdge, GraphGroup, GraphLane,
-    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, RichText, TableRow, TextRun,
+    Bars, BarsPart, BarsRow, Block, Document, EdgeKind, EdgeRole, GraphDirection, GraphEdge,
+    GraphGroup, GraphLane, GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, RichText,
+    TableRow, TextRun, WrapMode,
 };
-use surco_tokens::Tone;
-use yunta_domain::document::{DocumentKind, Receipt};
+use surco_tokens::{Tone, TypeRole};
+use yunta_domain::config::provider_name;
+use yunta_domain::document::{DocumentKind, PendingUsage, Receipt};
 use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunFollows, RunOutcome,
     RunStatus, StopReason,
 };
+use yunta_domain::fold::{fold, RunState};
+use yunta_domain::grant::{grouped, Notation};
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
-use yunta_domain::model::{at_effort, name_of, ExactModel, Model, ModelFamily};
+use yunta_domain::meter::Meter;
+use yunta_domain::model::{at_effort, name_of, same_model, ExactModel, Model, ModelFamily};
 use yunta_domain::relay::{conversations, Conversation};
+use yunta_domain::spend::{
+    tokens_reading, Billing, CostSource, Measure, Spend, SpendLimit, Usd, Used,
+};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::usage::{amount_alone, LimitOrigin, LimitRoom, StatsView, UsageView};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionFallback, ExecutionRunner,
-    ExecutionStep, LaunchIssueView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
-    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderModelsView,
-    ProviderStatusView, RunTargetView, RunView, RunnerModelView, SessionView, StatsView,
+    DaemonNoticeTone, DaemonStatusView, DecisionView, Distinct, ExecutionFallback, ExecutionPlan,
+    ExecutionRunner, ExecutionStep, LaunchIssueView, MigrationApplyResult, MigrationDomain,
+    MigrationPlanView, MigrationRisk, MigrationSeverity, PackSummary, PreflightReport,
+    ProviderModelsView, ProviderStatusView, RunTargetView, RunView, RunnerModelView, SessionView,
     VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
     WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
-    cell_code, cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code,
-    list_block, note, problem_callout, prose, ribbon_doc, section, section_toned, table_block,
-    titled_doc,
+    cell_code, cell_plain, cell_strong, cell_toned, col_left, col_right, hint, kv, kv_block,
+    kv_code, list_block, note, problem_callout, prose, ribbon_doc, section, section_toned,
+    table_block, titled_doc,
+};
+use crate::method_views::usage::{
+    amount_cell, amount_of, amounts_heading, cost_in_words, models_bars, models_table, moment,
+    named_meter, prices_are_hidden, source_word, steps_bars, together, window_in_words,
 };
 use crate::method_views::workflow_place_label;
-use crate::plan::warning_line;
+use crate::plan::{brief_line, warning_line};
+use crate::usage;
+use crate::words::{counted, listed};
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -212,10 +228,136 @@ fn append_target_facts(
     }
 }
 
-/// Renders a single [`RunView`] as a status page with header badges, facts,
-/// node route table, open decisions, and delivery verdicts.
+/// Renders how `run` goes for a chat, where a person asks in passing: what they asked for, what it
+/// does, and what it used of its limit. `asks` is the decision it waits for, when the caller has
+/// it. Not [`render_run_status`], which says everything.
+#[must_use]
+pub fn render_run_in_brief(run: &RunView, asks: Option<&DecisionView>) -> Document {
+    let request = run.request.as_deref().unwrap_or(&run.workflow);
+    let mut doc = Document::new().with(prose(brief_line(request)));
+    match asks {
+        Some(decision) if run.status == RunStatus::Waiting => {
+            let asks = decision.question.as_str();
+            // A question can open with a title, on a line of its own.
+            let (title, rest) = asks.split_once('\n').unwrap_or((asks, ""));
+            let says = [title, rest].into_iter().filter(|it| !it.trim().is_empty());
+            doc = says.fold(doc, |doc, it| doc.with(prose(brief_line(it))));
+        }
+        Some(_) | None => doc = doc.with(prose(what_it_does(run))),
+    }
+    let ended_badly = matches!(run.status, RunStatus::Waiting | RunStatus::Stopped);
+    if let Some(failure) = failure_summary(run, None).filter(|_| ended_badly && asks.is_none()) {
+        doc = doc.with(note(format!("Last failure: {failure}")));
+    }
+    if let Some(meter) = &run.usage.meter {
+        doc = doc.with(Block::Meter(usage::surco_meter("", meter)));
+    }
+    doc
+}
+
+/// What `run` does, in a few words: `Working on implement, 7 agents`, `Waiting for an answer about
+/// plan`, `The run reached its limit`.
+#[must_use]
+pub fn what_it_does(run: &RunView) -> String {
+    match run.status {
+        RunStatus::Running => {
+            let steps = steps_at_work(run);
+            let agents = run.sessions.iter().filter(|s| s.active && !s.parked);
+            match (steps.is_empty(), agents.count()) {
+                (true, _) => "Working".to_owned(),
+                (false, 0 | 1) => format!("Working on {}", listed(&steps)),
+                (false, agents) => format!("Working on {}, {agents} agents", listed(&steps)),
+            }
+        }
+        RunStatus::Waiting => match run.decisions.iter().find(|held| held.open) {
+            Some(held) => checks_failed(&held.node, held.about_the_checks)
+                .unwrap_or_else(|| format!("Waiting for an answer about {}", held.node)),
+            None => "Waiting".to_owned(),
+        },
+        RunStatus::Stopped => match (&run.limit_reached, &run.stop_reason) {
+            (Some(limit), _) => &limit.title,
+            (None, Some(StopReason::Person)) => "Stopped by a person",
+            (None, Some(StopReason::Cap { .. } | StopReason::ProjectLimit(_))) => {
+                "Stopped at a limit"
+            }
+            (None, Some(StopReason::ProviderLimit { .. })) => "Stopped at a limit of the provider",
+            (None, Some(StopReason::EngineFault { .. })) => "Stopped by an engine fault",
+            (None, None) => "Stopped",
+        }
+        .to_owned(),
+        RunStatus::Finished => match run.outcome {
+            Some(RunOutcome::NoChanges) => "Finished without changes",
+            Some(RunOutcome::Delivered) | None => "Finished",
+        }
+        .to_owned(),
+        RunStatus::Closed => "Closed".to_owned(),
+    }
+}
+
+/// The steps `run` works on now, in the order of its workflow.
+#[must_use]
+pub fn steps_at_work(run: &RunView) -> Vec<String> {
+    let running = run.route.nodes.iter().filter(|n| n.status == "running");
+    running.map(|node| node.path.to_string()).collect()
+}
+
+/// Renders how `run` goes in one line, for a command that follows it: which run it is, its
+/// workflow, the steps it works on, and what it used of its limit.
+#[must_use]
+pub fn render_run_progress(run: &RunView) -> Document {
+    let mut says = vec![run.id.short_id().to_owned(), run.workflow.clone()];
+    let steps = steps_at_work(run);
+    if !steps.is_empty() {
+        says.push(listed(&steps));
+    }
+    let says = says.join("  ");
+    let line = match &run.usage.meter {
+        Some(meter) => Block::Meter(surco_core::Meter {
+            note: None,
+            ..usage::surco_meter(says, meter)
+        }),
+        None => prose(says),
+    };
+    Document::new().with(line)
+}
+
+/// Renders what `run` used: the meter of its limit, and a line for each model.
+#[must_use]
+pub fn render_run_usage(run: &RunView) -> Document {
+    let meter = run.usage.meter.as_ref();
+    let meter = meter.map(|meter| Block::Meter(named_meter(meter)));
+    let blocks = meter.into_iter().chain(models_table(&run.usage.models));
+    blocks.fold(Document::new(), Document::with)
+}
+
+/// What `run` cost as one sentence, for a line with no bar: `$26.45, Claude Code $16.75 and
+/// Antigravity $9.69`. With prices hidden, its share of its limit, or its tokens. `None` when it
+/// used nothing.
+#[must_use]
+pub fn what_it_cost(run: &RunView) -> Option<String> {
+    let meter = run.usage.meter.as_ref()?;
+    if prices_are_hidden(meter) {
+        Some(meter.amount.clone())
+    } else {
+        run.usage.cost_in_words()
+    }
+}
+
+/// Renders a single [`RunView`] as a status page with header badges, what it used and by which
+/// models, facts, node route table, open decisions, and delivery verdicts.
 #[must_use]
 pub fn render_run_status(run: &RunView) -> Document {
+    run_status(run, false)
+}
+
+/// [`render_run_status`] with what each session and each step used
+/// (`yunta status --full`).
+#[must_use]
+pub fn render_run_status_in_full(run: &RunView) -> Document {
+    run_status(run, true)
+}
+
+fn run_status(run: &RunView, in_full: bool) -> Document {
     let status_tone = run_status_tone(run.status);
     let done_nodes = run
         .route
@@ -234,36 +376,19 @@ pub fn render_run_status(run: &RunView) -> Document {
     if let Some(req) = &run.request {
         doc = doc.with(prose(req));
     }
+    doc.blocks.extend(render_run_usage(run).blocks);
 
-    let (live, reserved) = run.pending_tokens();
     let mut facts = vec![
         kv_code("id", run.id.as_str()),
         kv_code("base", &run.base_sha),
         kv_code("head", &run.head_commit),
         kv("revision", run.revision.to_string()),
         kv(
-            "in progress",
-            format!("{live} reported, {reserved} reserved"),
-        ),
-        kv(
-            "available",
-            run.available_tokens()
-                .map_or_else(|| "unlimited".to_string(), |n| n.to_string()),
-        ),
-        kv(
             "tasks",
             format!(
                 "{}/{} passed",
                 run.tasks.iter().filter(|t| t.status == "passed").count(),
                 run.tasks.len()
-            ),
-        ),
-        kv(
-            "tokens",
-            format!(
-                "{} weighted ({:.0}% cache hit)",
-                run.usage.weighted_tokens,
-                run.usage.cache_hit_rate * 100.0
             ),
         ),
     ];
@@ -292,7 +417,12 @@ pub fn render_run_status(run: &RunView) -> Document {
     if let Some(detail) = checks.or_else(|| failure_summary(run, None)) {
         facts.push(kv("last failure", detail));
     }
-    if let Some(reason) = &run.stop_reason {
+    if let Some(limit) = &run.limit_reached {
+        facts.push(kv("stopped", limit.in_a_line()));
+        if let LimitRoom::NextPeriod { starts_at } = &limit.room {
+            facts.push(kv("starts again", moment(*starts_at)));
+        }
+    } else if let Some(reason) = &run.stop_reason {
         facts.push(kv("stopped", stop_reason_label(reason)));
     }
     if let Some(outcome) = &run.outcome {
@@ -330,27 +460,31 @@ pub fn render_run_status(run: &RunView) -> Document {
             } else {
                 "closed"
             };
-            let weighted = measured().map(|a| a.tokens.weighted_tokens);
-            let weighted = weighted.fold(0_u64, u64::saturating_add);
-            Some(TableRow::new(vec![
+            let mut cells = vec![
                 cell_strong(conversation_label(conversation)),
                 cell_plain(conversation.figure().to_string()),
-                cell_plain(weighted.to_string()),
-                cell_plain(status),
-            ]))
+            ];
+            if in_full {
+                let used = together(measured().filter_map(|a| a.meter.as_ref()));
+                cells.push(used.as_ref().map(amount_cell).unwrap_or_default());
+            }
+            cells.push(cell_plain(status));
+            Some(TableRow::new(cells))
         })
         .collect();
+    let amounts = amounts_heading(&run.usage.meter);
     if !conversations.is_empty() {
-        let table = table_block(
-            vec![
-                col_left("Task or role"),
-                col_left("Model"),
-                col_right("Weighted"),
-                col_left("State"),
-            ],
-            conversations,
-        );
+        let mut columns = vec![col_left("Task or role"), col_left("Model")];
+        if in_full {
+            columns.push(col_right(amounts));
+        }
+        columns.push(col_left("State"));
+        let table = table_block(columns, conversations);
         doc = doc.with(section("Sessions", vec![table]));
+    }
+    if let Some(steps) = steps_bars(&run.usage.steps).filter(|_| in_full) {
+        let title = format!("{amounts} by step");
+        doc = doc.with(section(title, vec![Block::Bars(steps)]));
     }
     if !run.route.nodes.is_empty() {
         let rows: Vec<TableRow> = run
@@ -544,6 +678,8 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     let mut finalized = Vec::new();
 
     let show_target = runs.iter().any(|run| run.target.is_some());
+    let meters = || runs.iter().filter_map(|run| run.usage.meter.as_ref());
+    let amounts = meters().next().map(|_| amounts_heading(meters()));
     for run in ordered_runs(runs) {
         let full = run.id.as_str();
         let short = run.id.short_id();
@@ -582,14 +718,15 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
                 .or_else(|| run.project.clone());
             cells.push(cell_plain(label.as_deref().unwrap_or("unknown")));
         }
-        cells.extend([
-            cell_plain(
-                run.request
-                    .as_deref()
-                    .unwrap_or_else(|| run_status_label(run.status)),
-            ),
-            cell_toned(Tone::Muted, format!("rev {}", run.revision)),
-        ]);
+        cells.push(cell_plain(
+            run.request
+                .as_deref()
+                .unwrap_or_else(|| run_status_label(run.status)),
+        ));
+        if amounts.is_some() {
+            let used = run.usage.meter.as_ref();
+            cells.push(used.map(amount_cell).unwrap_or_default());
+        }
         let row = TableRow::new(cells);
         match run.status {
             RunStatus::Waiting if decisions_read_only(run) => read_only.push(row),
@@ -613,7 +750,8 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
             if show_target {
                 columns.push(col_left("Target"));
             }
-            columns.extend([col_left("Summary"), col_right("Rev")]);
+            columns.push(col_left("Summary"));
+            columns.extend(amounts.map(col_right));
             doc = doc.with(section_toned(tone, label, vec![table_block(columns, rows)]));
         }
     }
@@ -1157,9 +1295,46 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             "Only part of the workflow is visible. Review the remaining steps before launch.",
         ));
     }
-    doc.with(note(
-        "Available credits are unknown. Check the provider account before launch.",
+    if let Some(limit) = limit_line(plan) {
+        doc = doc.with(kv_block(vec![kv("limit", limit)]));
+    }
+    for low in &plan.low_quotas {
+        let window = &low.window;
+        let line = format!(
+            "{}, {}: {}",
+            low.provider_name,
+            window.name,
+            window_in_words(window)
+        );
+        doc = doc.with(note(warning_line(&line)));
+    }
+    doc.with(hint(
+        "",
+        "yunta provider plans",
+        " says what is left of each plan.",
     ))
+}
+
+/// What the run may use, and who said so: `$25, set by the workflow`. `None` when nobody limits
+/// it and nobody took a limit away.
+fn limit_line(plan: &ExecutionPlan) -> Option<String> {
+    let said = plan.limit_from.iter().map(|(measure, origin)| {
+        let limit = match (measure, plan.limit.of(*measure)) {
+            (Measure::Cost, None) => "no limit of cost".to_owned(),
+            (Measure::Tokens, None) => "no limit of tokens".to_owned(),
+            (Measure::Cost, Some(limit)) => measure.write(limit),
+            (Measure::Tokens, Some(limit)) => format!("{} tokens", measure.write(limit)),
+        };
+        let by = match origin {
+            LimitOrigin::Workflow => "set by the workflow",
+            LimitOrigin::Configuration => "set by the configuration",
+            LimitOrigin::Person => "set for this run",
+            LimitOrigin::Organization => "set by the organization",
+        };
+        format!("{limit}, {by}")
+    });
+    let said: Vec<String> = said.collect();
+    (!said.is_empty()).then(|| said.join(" · "))
 }
 
 fn starts_with(runner: &ExecutionRunner) -> String {
@@ -1251,16 +1426,24 @@ fn with_warnings(doc: Document, warnings: &[String]) -> Document {
 /// Renders a run receipt for CLI display or compact summaries.
 #[must_use]
 pub fn render_receipt(receipt: &Receipt) -> Document {
-    let total_input = receipt
-        .tokens
-        .uncached_input
-        .saturating_add(receipt.tokens.cache_write)
-        .saturating_add(receipt.tokens.cache_read);
-    let cache_hit_pct = if total_input == 0 {
-        0.0
-    } else {
-        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
-    };
+    receipt_usage(receipt)
+        .into_iter()
+        .fold(titled_doc("Run receipt"), Document::with)
+        .with(receipt_facts(receipt))
+}
+
+/// Renders a run receipt for the comment of a run that ended, which tells its cost as the body of
+/// its pull request does.
+#[must_use]
+pub fn render_receipt_comment(receipt: &Receipt) -> Document {
+    let doc = titled_doc("Run receipt").with(receipt_facts(receipt));
+    cost_section(receipt, None)
+        .into_iter()
+        .fold(doc, Document::with)
+}
+
+/// What a receipt says of its run besides what it used.
+fn receipt_facts(receipt: &Receipt) -> Block {
     let mut rows = vec![
         kv_code("run", receipt.run.as_str()),
         kv("through seq", receipt.through.get().to_string()),
@@ -1279,32 +1462,13 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         }
     }
     rows.extend(models.into_iter().map(|model| kv("model", model)));
-    rows.extend([
-        kv(
-            "tokens",
-            format!(
-                "{} in / {} out ({} cached, {} weighted)",
-                receipt.tokens.uncached_input,
-                receipt.tokens.output,
-                receipt.tokens.cache_read,
-                receipt.tokens.weighted_tokens
-            ),
-        ),
-        kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
-    ]);
     if let Some(target) = &receipt.target {
         append_target_facts(&mut rows, target, Some(receipt.delivered_commit.is_some()));
     }
     for (start, pending) in &receipt.pending_usage {
-        let observed = pending
-            .reported
-            .map_or_else(|| "unknown".to_owned(), |u| u.weighted_tokens.to_string());
         rows.push(kv(
             format!("unsettled turn {start}"),
-            format!(
-                "{observed} reported, {} reserved",
-                pending.reserved_weighted
-            ),
+            unsettled_in_words(pending),
         ));
     }
     if !receipt.accepted_without_evidence.is_empty() {
@@ -1320,7 +1484,132 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
             format!("{} ({}, {} docs)", sha, pin.kind, pin.doc_count),
         ));
     }
-    titled_doc("Run receipt").with(kv_block(rows))
+    kv_block(rows)
+}
+
+/// What a receipt says a run used, with whole numbers: what it cost, the tokens, the cost and the
+/// origin of the price of each model, and what the cache read again.
+fn receipt_usage(receipt: &Receipt) -> Vec<Block> {
+    let Some(total) = receipt_meter(receipt) else {
+        return Vec::new();
+    };
+    let known = receipt.known_use();
+    let used = known.used();
+    let tokens = known.tokens();
+    let priced = !used.has_no_price();
+    let mut facts = vec![if priced {
+        let sep = if used.unpriced_tokens > 0 { "," } else { "" };
+        kv("cost", format!("{}{sep} at API prices", total.reader))
+    } else {
+        kv("tokens", grouped(used.tokens))
+    }];
+    if tokens.cache_read > 0 {
+        let read = format!("{} tokens read again", grouped(tokens.cache_read));
+        facts.push(kv(
+            "cache",
+            match cost_of_the_cache(&known) {
+                Some(cost) => format!("{read}, for {}", cost.reading()),
+                None => read,
+            },
+        ));
+    }
+    let mut columns = vec![col_left("Model"), col_right("Tokens")];
+    if priced {
+        columns.extend([col_right("Cost"), col_left("Price")]);
+    }
+    let rows = receipt_models(receipt).into_iter().map(|model| {
+        let mut cells = vec![
+            cell_strong(&model.name),
+            cell_plain(grouped(model.used.tokens)),
+        ];
+        if priced {
+            let sources = model.sources.into_iter().filter_map(source_word);
+            let sources: Vec<_> = sources.map(str::to_owned).collect();
+            cells.extend([
+                cell_plain(cost_in_words(model.used)),
+                cell_toned(Tone::Muted, listed(&sources)),
+            ]);
+        }
+        TableRow::new(cells)
+    });
+    vec![kv_block(facts), table_block(columns, rows.collect())]
+}
+
+/// What the run used, as far as its turns said.
+fn receipt_meter(receipt: &Receipt) -> Option<Meter> {
+    amount_alone(receipt.known_use().used(), receipt.used_at_least())
+}
+
+/// What the tokens read from the cache cost. `None` when nobody publishes the rate of some of
+/// them, since the rest would read as all.
+fn cost_of_the_cache(spent: &Spend) -> Option<Usd> {
+    spent
+        .iter()
+        .filter(|entry| entry.tokens.cache_read > 0)
+        .map(|entry| entry.by_kind().map(|kinds| kinds.cache_read))
+        .try_fold(Usd::ZERO, |sum, cost| Some(sum.saturating_add(cost?)))
+}
+
+/// What one model of a receipt used, whatever its prices were along the run.
+struct ReceiptModel {
+    name: String,
+    used: Used,
+    sources: BTreeSet<CostSource>,
+}
+
+/// The models of `receipt`, the one that cost most first. A receipt keeps the ID of each and not
+/// who offers it, so its sessions say what to call it.
+fn receipt_models(receipt: &Receipt) -> Vec<ReceiptModel> {
+    let mut models: Vec<ReceiptModel> = Vec::new();
+    for entry in &receipt.known_use() {
+        let name = receipt_model_name(receipt, entry.model.as_deref());
+        let source = entry.cost.source();
+        match models.iter_mut().find(|model| model.name == name) {
+            Some(model) => {
+                model.used = model.used.plus(entry.used());
+                model.sources.insert(source);
+            }
+            None => models.push(ReceiptModel {
+                name,
+                used: entry.used(),
+                sources: BTreeSet::from([source]),
+            }),
+        }
+    }
+    models.sort_by_key(|model| Reverse((model.used.cost, model.used.tokens)));
+    models
+}
+
+/// `Fable 5.2, Claude Code`. A model no session was asked to run is one of the only provider
+/// there was, and else has its ID alone.
+fn receipt_model_name(receipt: &Receipt, id: Option<&str>) -> String {
+    let asked = receipt.sessions.iter().find(|session| {
+        id.is_some_and(|id| same_model(session.cli, &session.model, id) == Some(true))
+    });
+    let mut providers = receipt.sessions.iter().map(|session| &session.provider);
+    let first = providers.next();
+    let only = receipt
+        .sessions
+        .first()
+        .filter(|_| providers.all(|provider| Some(provider) == first));
+    let Some(session) = asked.or(only) else {
+        return id.unwrap_or("Unknown model").to_owned();
+    };
+    let name = match (id, asked) {
+        (_, Some(asked)) => asked.model_name.clone(),
+        (Some(id), None) => name_of(session.cli, id),
+        (None, None) => session.model_name.clone(),
+    };
+    format!("{name}, {}", provider_name(&session.provider, session.cli))
+}
+
+/// `used at least $5.56, and never said what it used in all`. What it set aside is not here: the
+/// run ended, so it is no part of what it used.
+fn unsettled_in_words(pending: &PendingUsage) -> String {
+    match amount_alone(pending.reported.used(), true) {
+        Some(known) => format!("used {}, and never said what it used in all", known.reader),
+        None => "never said what it used".to_owned(),
+    }
 }
 
 /// Renders a full pull-request delivery receipt [`Document`] from a canonical [`Receipt`] and
@@ -1626,32 +1915,95 @@ pub fn render_receipt_pr_document(
         doc = doc.with(section("Sessions", vec![table_block(cols, rows)]));
     }
 
-    let total_input = receipt
-        .tokens
-        .uncached_input
-        .saturating_add(receipt.tokens.cache_write)
-        .saturating_add(receipt.tokens.cache_read);
-    let cache_hit_pct = if total_input == 0 {
-        0.0
-    } else {
-        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
-    };
-    doc = doc.with(section(
-        "Usage & Cache Efficiency",
-        vec![kv_block(vec![
-            kv(
-                "weighted tokens",
-                receipt.tokens.weighted_tokens.to_string(),
-            ),
-            kv("uncached input", receipt.tokens.uncached_input.to_string()),
-            kv("cache write", receipt.tokens.cache_write.to_string()),
-            kv("cache read", receipt.tokens.cache_read.to_string()),
-            kv("output", receipt.tokens.output.to_string()),
-            kv("KV cache hit rate", format!("{cache_hit_pct:.1}%")),
-        ])],
-    ));
+    cost_section(receipt, who_paid(events))
+        .into_iter()
+        .fold(doc, Document::with)
+}
 
-    doc
+/// Who pays for the run of `events`, when all its turns that used something say the same.
+fn who_paid(events: &[Event]) -> Option<Billing> {
+    let state = events.iter().fold(RunState::default(), fold);
+    UsageView::of(&state, &BTreeMap::new(), SpendLimit::NONE).billing
+}
+
+/// Cells of a bar as long as the whole cost: the row it is in also holds a model, its tokens and
+/// its cost, and a forge shows a comment in a narrow column.
+const SHARE_CELLS: u16 = 12;
+
+/// What a run cost for whoever reads its pull request: the total, who pays, and the share of each
+/// model. Each figure stands in words before its bar, which not every reader draws.
+fn cost_section(receipt: &Receipt, billing: Option<Billing>) -> Option<Block> {
+    let total = receipt_meter(receipt)?;
+    let used = receipt.known_use().used();
+    let sessions = counted(receipt.sessions.len(), "session", "sessions");
+    let priced = !used.has_no_price();
+    let (title, says) = if priced {
+        let title = format!("Cost: {}", total.reader);
+        (title, paid_in_words(billing, &sessions))
+    } else {
+        ("Usage".to_owned(), format!("{}, {sessions}.", total.amount))
+    };
+    // What costs nothing is shared out by its tokens.
+    let (measure, share) = if used.cost.is_zero() {
+        (Measure::Tokens, "Share of the tokens")
+    } else {
+        (Measure::Cost, "Share of the cost")
+    };
+    let mut columns = vec![col_left("Model"), col_right("Tokens")];
+    if priced {
+        columns.push(col_right("Cost"));
+    }
+    columns.push(col_left(share));
+    let rows = receipt_models(receipt).into_iter().map(|model| {
+        let tokens = tokens_reading(model.used.tokens);
+        let share = share_cell(model.used.of(measure), used.of(measure));
+        let mut cells = vec![cell_plain(model.name), cell_plain(tokens)];
+        if priced {
+            cells.push(cell_plain(cost_in_words(model.used)));
+        }
+        cells.push(share);
+        TableRow::new(cells)
+    });
+    let table = table_block(columns, rows.collect());
+    Some(section(title, vec![prose(says), table]))
+}
+
+/// `At API prices, 28 sessions.`
+fn paid_in_words(billing: Option<Billing>, sessions: &str) -> String {
+    let who = usage::paid_by(billing);
+    match billing {
+        Some(Billing::ApiKey) | None => format!("{who}, {sessions}."),
+        // Its words have a comma, and the sessions after another one read as part of a list.
+        Some(Billing::Plan) => format!("{who}. {sessions}."),
+    }
+}
+
+/// How much `part` is of `whole`, as a bar and in percent: `████████ 63%`. Empty for nothing.
+fn share_cell(part: u64, whole: u64) -> RichText {
+    let bar = Bars::new(whole).row(BarsRow::new("", "").part(BarsPart::new(part)));
+    let cells = bar.rows.iter().flat_map(|row| bar.cells(row, SHARE_CELLS));
+    let cells: String = cells.map(|(mark, _)| mark.unicode).collect();
+    match share_of(part, whole) {
+        Some(share) => RichText::new()
+            .push_code(cells)
+            .push_plain(format!(" {share}")),
+        None => RichText::new(),
+    }
+}
+
+/// `63%`. `None` for a part that is nothing.
+fn share_of(part: u64, whole: u64) -> Option<String> {
+    /// A share is written in hundredths of the whole.
+    const PERCENT: u128 = 100;
+    if part == 0 {
+        return None;
+    }
+    let whole = u128::from(whole);
+    let percent = (u128::from(part) * PERCENT + whole / 2).checked_div(whole)?;
+    Some(match percent {
+        0 => "under 1%".to_owned(),
+        percent => format!("{percent}%"),
+    })
 }
 
 /// Renders a receipt verification report (`yunta verify`).
@@ -1685,23 +2037,28 @@ pub fn render_verify(report: &VerifyReport) -> Document {
     doc
 }
 
-/// Renders aggregated token and wall-clock statistics (`yunta stats`).
+/// Renders what the runs of a project used in all (`yunta stats`): the total, and a bar for each
+/// model.
 #[must_use]
 pub fn render_stats(stats: &StatsView) -> Document {
-    titled_doc("Run statistics").with(kv_block(vec![
-        kv("runs", stats.runs.to_string()),
-        kv("sessions", stats.sessions.to_string()),
-        kv("uncached input", stats.tokens.uncached_input.to_string()),
-        kv("cache write", stats.tokens.cache_write.to_string()),
-        kv("cache read", stats.tokens.cache_read.to_string()),
-        kv("output", stats.tokens.output.to_string()),
-        kv("weighted tokens", stats.weighted_tokens.to_string()),
-        kv(
-            "cache hit rate",
-            format!("{:.1}%", stats.cache_hit_rate * 100.0),
-        ),
-        kv("wall clock", format!("{} ms", stats.wall_ms)),
-    ]))
+    let runs = counted(stats.runs, "run", "runs");
+    let sessions = counted(stats.sessions, "session", "sessions");
+    let doc = Document::new();
+    let Some(meter) = &stats.meter else {
+        return doc.with(prose(format!("No usage recorded in {runs}, {sessions}.")));
+    };
+    let total = amount_of(meter).push_plain(format!(" in {runs}, {sessions}"));
+    let doc = doc.with(Block::Paragraph {
+        role: TypeRole::Body,
+        wrap: WrapMode::Wrap,
+        content: total,
+    });
+    let doc = match models_bars(&stats.models) {
+        Some(bars) => doc.with(Block::Bars(bars)),
+        None => doc,
+    };
+    let took = Notation::Duration.write(stats.wall_ms);
+    doc.with(note(format!("Wall clock: {took}")))
 }
 
 /// Renders local daemon health and confinement probe status (`yunta daemon status`).
@@ -2161,7 +2518,7 @@ pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
         DecisionKind::Contest => "contest",
         DecisionKind::JudgeChange => "judge change",
         DecisionKind::Failure => "failure",
-        DecisionKind::Cap => "cap",
+        DecisionKind::Cap => "limit",
         DecisionKind::Reopen => "reopen",
     }
 }
@@ -2171,7 +2528,8 @@ pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
 pub const fn stop_reason_label(reason: &StopReason) -> &'static str {
     match reason {
         StopReason::Person => "person",
-        StopReason::Cap { .. } => "cap",
+        StopReason::Cap { .. } => "limit",
+        StopReason::ProjectLimit(_) => "limit of the project",
         StopReason::ProviderLimit { .. } => "provider limit",
         StopReason::EngineFault { .. } => "engine fault",
     }
@@ -2346,6 +2704,7 @@ mod tests {
             stopped_on: None,
             status: RunStatus::Running,
             stop_reason: None,
+            limit_reached: None,
             outcome: None,
             request: Some("Ship feature".into()),
             base_sha: "abc1234".into(),
@@ -2356,12 +2715,7 @@ mod tests {
             decisions: Vec::new(),
             findings: Vec::new(),
             sessions: Vec::new(),
-            usage: yunta_protocol::views::UsageView {
-                tokens: yunta_domain::document::TokenTotals::default(),
-                weighted_tokens: 0,
-                cap: 0,
-                cache_hit_rate: 0.0,
-            },
+            usage: yunta_protocol::usage::UsageView::default(),
             trees: Vec::new(),
             delivery: Vec::new(),
             pull_request: None,

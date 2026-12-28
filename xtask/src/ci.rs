@@ -266,6 +266,12 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
+                name: "built-in price list is as its command writes it",
+                run: "cargo xtask prices --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
                 name: "smell counts have not risen",
                 run: "cargo xtask smells --check",
                 env: &[],

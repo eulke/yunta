@@ -19,7 +19,7 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    RunFollows, RunStatus, StopReason,
+    LimitStop, RunFollows, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -44,8 +44,10 @@ use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, R
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
+use yunta_domain::spend::{ChosenLimit, Prices, Spend, SpendLimit, Usd, Used, WrittenLimit};
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_environments::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -61,16 +63,16 @@ use yunta_protocol::methods::{
     KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
     LearningProposalsResult, LearningSignalsParams, LearningSignalsResult, LearningTriggerParams,
     LearningTriggerResult, MetricsExportResult, MetricsFlakyResult, PartNote, PreflightMode,
-    RunDeleteParams, RunDeleteResult, RunGrantParams, RunGrantResult, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, RunResumeResult, RunStartParams, RunVoiceParams,
-    SessionMessageParams, WorkspacePreviewParams,
+    RunDeleteParams, RunDeleteResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    RunResumeResult, RunStartParams, RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::thread::RunPlan;
+use yunta_protocol::usage::{LimitOrigin, PlanFitView};
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind,
-    PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView,
-    RemediationAction, RunOutline, RunView, RunnerChangeView, RunnerModelView, StatsView,
-    VerifyReport, VoiceMessage, WorkflowInputView, WrittenAmount,
+    DecisionView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView, RemediationAction,
+    RunOutline, RunView, RunnerChangeView, RunnerModelView, VerifyReport, VoiceMessage,
+    WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_sandbox::env::SecretRedactor;
@@ -84,6 +86,7 @@ use yunta_workspace::git::WorkspaceError;
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorktreeManager;
 
+use crate::exec_loop::budget::{run_limit, LiveSpends, NO_EXACT_LIMIT};
 use crate::exec_loop::prompt::ResolvedRunner;
 use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
@@ -91,20 +94,22 @@ use crate::exec_loop::{
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::follow::{self, FollowedRun, NoStartPoint};
+use crate::grants::{granted_on_resume, OfferedGrant};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
 use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
-    launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
-    MODELS_NOT_LISTED,
+    launches_judged, runner_warnings, unpriced_warnings, what_stops, Asked, Problem, Providers,
+    StartModels, MODELS_NOT_LISTED,
 };
-use crate::model_views::{rule_in_words, SessionModels};
+use crate::model_views::rule_in_words;
 use crate::notes::AnswerDraft;
 use crate::packs::PackManager;
+use crate::prices::{ListAddress, ListClient, PriceFeed, Pricing};
 use crate::projection::{
-    compute_stats, decision_diff_files, load_questions_document_for_decision, project_run_plan,
-    project_run_view, verify_run_receipt,
+    decision_diff_files, load_questions_document_for_decision, project_run_plan,
+    project_run_view_spending, verify_run_receipt, Spending,
 };
 use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
@@ -153,8 +158,19 @@ pub struct GatewayTokenRequest<'a> {
     pub project: &'a str,
     /// Who started the run.
     pub actor: &'a str,
-    pub max_tokens: u64,
+    /// What the run may use in tokens, all its sessions together: the gateway counts what the run
+    /// used through it against this. `None` when the run has no limit in tokens.
+    pub max_tokens: Option<u64>,
     pub ttl_ms: i64,
+}
+
+/// What a run used and may use in tokens, for the gateway to hold a token of it against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveGatewayUsage {
+    /// Every token its log knows of.
+    pub used: u64,
+    /// Its limit at this moment, with every grant. `None` when it has none.
+    pub limit: Option<u64>,
 }
 
 /// Optional gateway session hook minting a short-lived run token and gateway endpoint for a
@@ -190,6 +206,12 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str, path_var: &str)
     let url = res?;
     let trimmed = url.stdout.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// A figure of a chart, from millionths of a dollar. Not an amount to add up: a float rounds.
+#[allow(clippy::cast_precision_loss)]
+fn in_dollars(cost: Usd) -> f64 {
+    cost.micros() as f64 / 1e6
 }
 
 fn empty_append() -> ProtocolError {
@@ -268,16 +290,6 @@ pub(crate) struct LiveDrift {
     pub(crate) frozen: Vec<String>,
     /// The layer whose file defines the changed runners now, when one layer does.
     pub(crate) defined_in: Option<ConfigScope>,
-}
-
-/// What the organization's ceiling leaves for a grant of one cap to one run. Read when a cap
-/// decision is shown and again when it resolves, never stored: a grant or a new policy changes
-/// it.
-struct OrgGrantRoom {
-    /// The organization's ceiling, in the cap's base unit.
-    ceiling: u64,
-    /// The most a grant may add before the run's cap passes `ceiling`.
-    room: u64,
 }
 
 /// Pre-validated configuration bundle carried from RPC dispatch into work-item ingestion
@@ -1601,10 +1613,14 @@ fn expr_value_to_json(val: &yunta_domain::expr::ExprValue) -> Option<serde_json:
     }
 }
 
-/// Callback invoked by the engine to record per-turn weighted tokens (`delta > 0`) and/or
-/// verify daily/monthly organization spend ceilings (`delta == 0`) for a project, with optional resolved model.
-pub type SpendHook =
-    Arc<dyn Fn(&str, u64, Option<&str>) -> Result<(), ProtocolError> + Send + Sync>;
+/// Records what one turn of a project used, with its cost as the log keeps it. Called once for
+/// each turn, when it ends.
+pub type SpendHook = Arc<dyn Fn(&str, Used) -> Result<(), ProtocolError> + Send + Sync>;
+
+/// The organization's limit for a day or a month that a project reached, if it reached one. Asked
+/// before each turn. Not what a run may use: a run has its own limit, which a grant raises.
+pub type SpendLimitHook =
+    Arc<dyn Fn(&str) -> Result<Option<ProjectLimit>, ProtocolError> + Send + Sync>;
 
 /// Summary of stale worktrees and unreferenced blobs reclaimed (or dry-run matched) by [`Engine::gc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1810,6 +1826,8 @@ pub struct Engine {
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
+    spend_limit_hook: Arc<Mutex<Option<SpendLimitHook>>>,
+    price_feed: Arc<Mutex<PriceFeed>>,
     workspace: WorktreeManager,
     workflows: WorkflowStore,
     packs: PackManager,
@@ -1837,6 +1855,7 @@ pub struct Engine {
     provider_factory: Arc<Mutex<ProviderFactory>>,
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) model_lists: Arc<crate::model_lists::ModelLists>,
+    pub(crate) quotas: Arc<crate::quotas::Quotas>,
     run_drivers: RunDrivers,
     pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
     host_paths: HostPaths,
@@ -2016,6 +2035,7 @@ impl Engine {
         let default_forge_factory: Arc<dyn ForgeFactory> =
             Arc::new(StaticForgeFactory::new(Arc::clone(&forge)));
         let model_lists = Arc::new(crate::model_lists::ModelLists::open(&data_dir));
+        let quotas = crate::quotas::open(&data_dir);
 
         Ok(Self {
             project_root,
@@ -2036,6 +2056,10 @@ impl Engine {
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
             spend_hook: Arc::new(Mutex::new(None)),
+            spend_limit_hook: Arc::new(Mutex::new(None)),
+            price_feed: Arc::new(Mutex::new(PriceFeed::fixed(
+                crate::prices::built_in().prices,
+            ))),
             workspace,
             workflows,
             packs,
@@ -2062,6 +2086,7 @@ impl Engine {
             provider_factory: Arc::new(Mutex::new(default_provider_factory())),
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_lists,
+            quotas,
             run_drivers: Arc::default(),
             budgets: Arc::default(),
             host_paths,
@@ -2144,6 +2169,8 @@ impl Engine {
             ingest_permits: Arc::clone(&self.ingest_permits),
             ingest_queue: Arc::clone(&self.ingest_queue),
             spend_hook: Arc::clone(&self.spend_hook),
+            spend_limit_hook: Arc::clone(&self.spend_limit_hook),
+            price_feed: Arc::clone(&self.price_feed),
             workspace,
             workflows,
             packs,
@@ -2170,6 +2197,7 @@ impl Engine {
             provider_factory: Arc::clone(&self.provider_factory),
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_lists: Arc::clone(&self.model_lists),
+            quotas: Arc::clone(&self.quotas),
             run_drivers: Arc::clone(&self.run_drivers),
             budgets: Arc::clone(&self.budgets),
             host_paths: self.host_paths.clone(),
@@ -2247,11 +2275,66 @@ impl Engine {
         }
     }
 
-    /// Registers a spend accounting and ceiling enforcement hook evaluated around each provider turn.
+    /// Registers what records the spend of each turn against its project.
     pub fn set_spend_hook(&self, hook: SpendHook) {
         if let Ok(mut guard) = self.spend_hook.lock() {
             *guard = Some(hook);
         }
+    }
+
+    /// Registers what says whether a project may start another turn today and this month.
+    pub fn set_spend_limit_hook(&self, hook: SpendLimitHook) {
+        if let Ok(mut guard) = self.spend_limit_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Gives this engine, and every peer built from it, the prices one daemon keeps. Until then
+    /// the list inside the binary prices everything and nothing asks the network.
+    pub fn set_price_feed(&self, feed: PriceFeed) {
+        if let Ok(mut guard) = self.price_feed.lock() {
+            *guard = feed;
+        }
+    }
+
+    /// Gives this engine, and every peer built from it, the prices kept in its data directory.
+    /// `lists` brings newer ones once somebody runs [`PriceFeed::keep_fresh`].
+    pub fn open_price_feed(&self, lists: Arc<dyn ListClient>) {
+        let source = &self.load_config_arc().host.prices.source;
+        let (address, clock) = (ListAddress::of(source), Arc::clone(&self.clock));
+        self.set_price_feed(PriceFeed::open(&self.data_dir, address, lists, clock));
+    }
+
+    /// The prices this engine shares with every engine of its daemon.
+    #[must_use]
+    pub fn price_feed(&self) -> PriceFeed {
+        (self.price_feed.lock())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Asks for the prices, from here on, where the configuration says. Whatever is priced does it
+    /// too, so this is for who changes the configuration and does not wait for a turn to end.
+    pub fn follow_price_source(&self) {
+        self.pricing();
+    }
+
+    /// The prices of now: the daemon's list under the ones this project's configuration sets.
+    pub(crate) fn pricing(&self) -> Pricing {
+        Pricing::of(self.price_feed(), &self.load_config_arc().host.prices)
+    }
+
+    /// What the organization lets any run use, read live so a new policy holds over the runs
+    /// under way.
+    pub(crate) fn limit_for_any_run(&self) -> SpendLimit {
+        (self.active_policy()).map_or(SpendLimit::NONE, |policy| policy.per_run)
+    }
+
+    /// Whether the organization lets people see what things cost, read live. They do with no
+    /// policy.
+    #[must_use]
+    pub fn prices(&self) -> Prices {
+        (self.active_policy()).map_or(Prices::Shown, |policy| policy.prices())
     }
 
     /// Registers a presentation-layer PR receipt Markdown renderer supplied by the composition root.
@@ -2322,37 +2405,39 @@ impl Engine {
         fallback.to_string()
     }
 
-    /// Checks whether organization spend ceilings currently block starting another turn for `run_id`.
-    pub(crate) fn check_turn_spend_ceiling(
+    /// The limit of a day or of a month that the project of `run_id` reached, so no turn of it may
+    /// start.
+    pub(crate) fn project_limit_reached(
         &self,
         run_id: &RunId,
         fallback_project: &str,
-    ) -> Result<(), ProtocolError> {
-        let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
-        if let Some(f) = hook {
-            let project_id = self.resolve_spend_project(run_id, fallback_project);
-            f(&project_id, 0, None)?;
-        }
-        Ok(())
+    ) -> Result<Option<ProjectLimit>, ProtocolError> {
+        let hook = self.spend_limit_hook.lock().ok().and_then(|g| g.clone());
+        let Some(reached) = hook else {
+            return Ok(None);
+        };
+        reached(&self.resolve_spend_project(run_id, fallback_project))
     }
 
-    /// Records realized weighted token usage for one completed provider turn on `run_id`.
-    pub(crate) fn record_turn_spend(
-        &self,
-        run_id: &RunId,
-        fallback_project: &str,
-        weighted_tokens: u64,
-        model: Option<&str>,
-    ) {
-        if weighted_tokens == 0 {
+    /// Records what one turn of `run_id` used against its project. Called once for each turn that
+    /// used something.
+    pub(crate) fn record_turn_spend(&self, run_id: &RunId, fallback_project: &str, used: Used) {
+        if used.is_zero() {
             return;
         }
         let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
-        if let Some(f) = hook {
+        if let Some(record) = hook {
             let project_id = self.resolve_spend_project(run_id, fallback_project);
-            // best-effort: record completed turn spend against durable UTC daily/monthly totals.
-            let _ = f(&project_id, weighted_tokens, model);
+            // best-effort: the run's log keeps the spend whether or not the project's total does.
+            let _ = record(&project_id, used);
         }
+    }
+
+    /// What the turns under way of each run used so far, in this process. None of it is in what
+    /// the spend hook was told, which is what ended turns used.
+    #[must_use]
+    pub fn used_by_open_turns(&self) -> Vec<(RunId, Used)> {
+        self.budgets.open()
     }
 
     /// Registers a hook returning live daemon-level secrets (gateway API keys, webhook secrets,
@@ -2847,7 +2932,8 @@ impl Engine {
     /// Appends the failure of `node`'s `visit` for a login account its session replaced, also
     /// once graceful shutdown began: the restarted daemon then finds the node failed and opens
     /// its failure decision instead of resuming work on the swapped login. Every other automated
-    /// write stops at the shutdown gate, and only a [`LoginChange`] reaches this one.
+    /// write stops at the shutdown gate, but for the end of a turn
+    /// ([`Self::append_turn_of_a_stopping_daemon`]).
     pub(crate) fn append_login_change(
         &self,
         run_id: &RunId,
@@ -2981,6 +3067,23 @@ impl Engine {
             ));
         }
         self.persist_next_batch(run_id, vec![(actor, body)])?
+            .pop()
+            .ok_or_else(empty_append)?;
+        handoff();
+        self.emit_run_event(run_id);
+        Ok(())
+    }
+
+    /// Appends the end of a turn the shutdown of the daemon cut, with what it used: the provider
+    /// charges for it, and the turn that resumes the conversation starts counting after it.
+    /// `handoff` is as in [`Self::append_next_event_with_handoff`].
+    pub(crate) fn append_turn_of_a_stopping_daemon(
+        &self,
+        run_id: &RunId,
+        turn_finished: EventBody,
+        handoff: impl FnOnce(),
+    ) -> Result<(), ProtocolError> {
+        self.persist_next_batch(run_id, vec![(Actor::engine(), turn_finished)])?
             .pop()
             .ok_or_else(empty_append)?;
         handoff();
@@ -3687,6 +3790,7 @@ impl Engine {
     ) {
         use prometheus_client::metrics::counter::Counter;
         use prometheus_client::metrics::gauge::Gauge;
+        use std::sync::atomic::AtomicU64;
 
         if let Some(ref f) = summary.flow {
             let runs = Counter::<u64>::default();
@@ -3776,36 +3880,52 @@ impl Engine {
             );
         }
         if let Some(ref e) = summary.economics {
-            let tokens = Counter::<u64>::default();
-            tokens.inc_by(e.total_weighted_tokens);
+            let cost = Counter::<f64, AtomicU64>::default();
+            cost.inc_by(in_dollars(e.cost));
             registry.register(
-                "yunta_factory_weighted_tokens",
-                "Cumulative weighted tokens consumed across factory runs",
+                "yunta_factory_cost_usd",
+                "Cost of the tokens that have a price, in US dollars, across factory runs",
+                cost,
+            );
+
+            let avg_cost = Gauge::<f64, AtomicU64>::default();
+            avg_cost.set(in_dollars(e.avg_cost_per_run));
+            registry.register(
+                "yunta_factory_avg_cost_per_run_usd",
+                "Average cost of a run, in US dollars",
+                avg_cost,
+            );
+
+            let tokens = Counter::<u64>::default();
+            tokens.inc_by(e.tokens);
+            registry.register(
+                "yunta_factory_tokens",
+                "Every token used across factory runs, with a price or not",
                 tokens,
             );
 
+            let unpriced = Counter::<u64>::default();
+            unpriced.inc_by(e.unpriced_tokens);
+            registry.register(
+                "yunta_factory_unpriced_tokens",
+                "Tokens of models that have no price, which the cost leaves out",
+                unpriced,
+            );
+
+            let input = Counter::<u64>::default();
+            input.inc_by(e.input_tokens);
+            registry.register(
+                "yunta_factory_input_tokens",
+                "Tokens sent to the models across factory runs, those read from the cache included",
+                input,
+            );
+
             let cache_read = Counter::<u64>::default();
-            cache_read.inc_by(e.total_cache_read_tokens);
+            cache_read.inc_by(e.cache_read_tokens);
             registry.register(
                 "yunta_factory_cache_read_tokens",
-                "Cumulative prompt cache read tokens across factory runs",
+                "Input tokens read from the prompt cache across factory runs",
                 cache_read,
-            );
-
-            let avg_tokens = Gauge::<i64>::default();
-            avg_tokens.set(i64::try_from(e.avg_weighted_tokens_per_run).unwrap_or(i64::MAX));
-            registry.register(
-                "yunta_factory_avg_weighted_tokens_per_run",
-                "Average weighted tokens consumed per workflow run",
-                avg_tokens,
-            );
-
-            let cost_cents = Counter::<u64>::default();
-            cost_cents.inc_by(e.estimated_cost_cents);
-            registry.register(
-                "yunta_factory_estimated_cost_cents",
-                "Estimated cumulative compute spend in USD cents",
-                cost_cents,
             );
         }
     }
@@ -5213,6 +5333,7 @@ impl Engine {
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
         }
+        freeze_limit(&mut cfg, &wf, &ChosenLimit::default());
         let no_overrides = BTreeMap::new();
         let reach = Reach {
             workflows: &self.workflows,
@@ -5618,7 +5739,7 @@ impl Engine {
         let policy = self.active_policy();
         yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
             if let Some(policy) = &policy {
-                apply_policy_to_config(resolved, policy);
+                show_policy_in_config(resolved, policy);
                 let ceiling = policy.adoption_max_level;
                 resolved.run.adoption_level =
                     Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
@@ -5658,7 +5779,7 @@ impl Engine {
     fn config_with_policy(&self, cfg_arc: Arc<Config>) -> Arc<Config> {
         if let Some(pol) = self.active_policy() {
             let mut clamped = (*cfg_arc).clone();
-            apply_policy_to_config(&mut clamped, &pol);
+            show_policy_in_config(&mut clamped, &pol);
             Arc::new(clamped)
         } else {
             cfg_arc
@@ -6660,6 +6781,21 @@ impl Engine {
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
                 warnings.extend(runner_warnings(launched(), &cfg, &providers));
+                let person = req.limit.read().unwrap_or_else(|refusals| {
+                    issues.extend(refusals.into_iter().map(PreflightIssue::from));
+                    ChosenLimit::default()
+                });
+                let organization = policy.map_or(SpendLimit::NONE, |policy| policy.per_run);
+                let (limit, limit_from) =
+                    LimitOrigin::settle(run_cfg.run.limits.run, wf.limit, &person, organization);
+                let of_sessions = launchable_wfs
+                    .iter()
+                    .flat_map(|workflow| workflow.nodes.values())
+                    .map(yunta_domain::workflow::Node::session_limit)
+                    .fold(run_cfg.run.limits.session, SpendLimit::tighter);
+                if limit.tighter(of_sessions).cost.is_some() {
+                    warnings.extend(unpriced_warnings(launched(), &providers, &self.pricing()));
+                }
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
                 let request = crate::execution::Request {
                     config: &cfg,
@@ -6669,7 +6805,12 @@ impl Engine {
                     ran_out: &|id| (self.quota_notices).recent(&self.project_root, id, self.now()),
                     remote: is_remote,
                 };
-                execution = crate::execution::plan(launchable, &request, &check);
+                execution = yunta_protocol::views::ExecutionPlan {
+                    limit,
+                    limit_from,
+                    ..crate::execution::plan(launchable, &request, &check)
+                };
+                execution.low_quotas = self.low_quotas(&execution, &cfg.host);
                 let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6677,27 +6818,19 @@ impl Engine {
                 });
 
                 if workflow_uses_providers
-                    && cfg.run.limits.strict_token_budget
-                    && (cfg.run.limits.weighted_tokens_per_run > 0
-                        || cfg.run.limits.weighted_tokens_per_session > 0
-                        || wf.nodes.values().any(|n| match &n.kind {
-                            NodeKind::Agent(a) => a.max_weighted_tokens.is_some_and(|v| v > 0),
-                            NodeKind::Tasks(t) => t.max_weighted_tokens.is_some_and(|v| v > 0),
-                            _ => false,
-                        }))
+                    && cfg.run.limits.strict_budget
+                    && !limit.tighter(of_sessions).is_none()
                 {
                     // Every session of the run fails with these words, so none may start.
                     issues.push(PreflightIssue {
                         kind: PreflightIssueKind::ConfigInvalid {
                             scope: "effective".to_string(),
-                            path: "limits.strict_token_budget".to_string(),
+                            path: "limits.strict_budget".to_string(),
                             line: None,
                             column: None,
                         },
-                        message:
-                            "Strict weighted token limits require an enforceable provider ceiling"
-                                .to_string(),
-                        fix: "turn off `limits.strict_token_budget` or remove every weighted token limit; no provider enforces a hard token ceiling"
+                        message: NO_EXACT_LIMIT.to_string(),
+                        fix: "turn off `limits.strict_budget`, or remove every limit of cost and tokens"
                             .to_string(),
                         remediation: None,
                     });
@@ -7417,7 +7550,7 @@ impl Engine {
         let reach = self.reach_of_a_request(req, &cfg.run, allow_person);
         let reachable = reach.from(wf.clone(), Some(&req.workflow), None);
         let StartModels {
-            config: run_cfg,
+            config: mut run_cfg,
             models,
             problems,
             ..
@@ -7431,6 +7564,14 @@ impl Engine {
         if let Some(problem) = problems.first() {
             return Err(problem.refusal());
         }
+        let limit = req.limit.read().map_err(|refusals| {
+            let said = refusals.into_iter().map(PreflightIssue::from);
+            let said: Vec<_> = said
+                .map(|issue| format!("{}; {}", issue.message, issue.fix))
+                .collect();
+            ProtocolError::invalid("limit_invalid", said.join(". "))
+        })?;
+        freeze_limit(&mut run_cfg, &wf, &limit);
         let sessions = reachable.sessions(&run_cfg, &models);
         validate_start_gateways(&sessions, &run_cfg, &models, &req.runners)
             .map_err(|refusal| gateway_issue_to_protocol_error(refusal.issue))?;
@@ -8330,17 +8471,17 @@ impl Engine {
                     } => {
                         let dec_id = self.next_decision_id();
                         let decision_kind =
-                            if matches!(failure, yunta_domain::event::Failure::Cap { .. }) {
+                            if matches!(failure, yunta_domain::event::Failure::Cap(_)) {
                                 DecisionKind::Cap
                             } else {
                                 DecisionKind::Failure
                             };
                         if matches!(
                             failure,
-                            yunta_domain::event::Failure::Cap {
+                            yunta_domain::event::Failure::Cap(LimitStop {
                                 cap: CapKind::Visits,
                                 ..
-                            }
+                            })
                         ) {
                             let visit = state.nodes.get(&node).map_or(1, |n| n.visits.max(1));
                             self.append_next_event(
@@ -8956,6 +9097,7 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
             &AnswerDraft::default(),
+            Prices::Shown,
         )?;
         let diff_files = decision_diff_files(decision_id, events, self.blobs.as_ref());
         let finding_ids: Vec<&str> = shown.findings.iter().map(|f| f.id.as_str()).collect();
@@ -9431,20 +9573,27 @@ impl Engine {
             _ => None,
         };
 
-        let cap_grant_spec = if open_dec.kind == DecisionKind::Cap
-            && params.option.as_str() == "grant"
-        {
-            let offered = self.offered_grant(&params.run_id, &state, &events, &open_dec.node)?;
-            let grant = match written(params.text.as_deref()) {
-                Some(text) => {
-                    self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
-                }
-                None => offered,
+        let cap_grant_spec =
+            if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
+                let offered = self
+                    .offered_grant(
+                        &params.run_id,
+                        &state,
+                        &events,
+                        &LiveSpends::new(),
+                        &open_dec.node,
+                    )?
+                    .proposal;
+                let grant = match written(params.text.as_deref()) {
+                    Some(text) => {
+                        self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
+                    }
+                    None => offered,
+                };
+                Some((grant.cap, grant.amount, grant.node))
+            } else {
+                None
             };
-            Some((grant.cap, grant.amount, grant.node))
-        } else {
-            None
-        };
         // What the answer changes of what the run launches. `rebind` applies what the
         // configuration says now, computed again here: the person may have edited the file since
         // the decision was shown.
@@ -9605,9 +9754,9 @@ impl Engine {
                     .find_map(|ev| match &ev.body {
                         EventBody::NodeFailed {
                             node,
-                            failure: yunta_domain::event::Failure::Cap { cap, .. },
+                            failure: yunta_domain::event::Failure::Cap(stop),
                             ..
-                        } if node == &open_dec.node => Some(*cap),
+                        } if node == &open_dec.node => Some(stop.cap),
                         _ => None,
                     })
                     .unwrap_or(CapKind::Tokens);
@@ -9835,11 +9984,12 @@ impl Engine {
     }
 
     /// What the answer to `decision` applied to `run`, as screens read it. Read from the log, so
-    /// an answer sent again reads what the first one applied.
+    /// an answer sent again reads what the first one applied. Worded for who sees `prices`.
     pub fn decision_applied(
         &self,
         run: &RunId,
         decision: &DecisionId,
+        prices: Prices,
     ) -> Result<AppliedAnswer, ProtocolError> {
         let events = self.events_for_run(run)?;
         let applied = yunta_domain::resolution::applied(&events, decision);
@@ -9857,7 +10007,8 @@ impl Engine {
             })
             .collect();
         let granted = applied.grant.map(|grant| {
-            yunta_domain::grant::granted(grant.scope.cap, grant.amount, grant.scope.node.as_ref())
+            let (cap, node) = (grant.scope.cap, grant.scope.node.as_ref());
+            yunta_domain::grant::granted(cap, grant.amount, node, prices)
         });
         Ok(AppliedAnswer {
             rebound,
@@ -10295,7 +10446,7 @@ impl Engine {
     /// Records what `decide` makes of the run as it stands, nothing when it makes nothing of it,
     /// and gives back what else `decide` answers. The delivery that brings it goes with it, and so
     /// does one of the `places` there are for active runs, when it can set the run going.
-    fn record_checked<T>(
+    pub(crate) fn record_checked<T>(
         &self,
         run_id: &RunId,
         delivery_key: Option<&str>,
@@ -10844,7 +10995,12 @@ impl Engine {
     ) -> LiveDrift {
         let allow_person = !state.remote_caller;
         let now = match self.config_a_start_freezes(allow_person, remote_reader) {
-            Ok(now) => now,
+            Ok(mut now) => {
+                // The run froze this limit from its workflow and its person too, so it can differ
+                // from a configuration nobody changed.
+                now.config.run.limits.run = state.config.limits.run;
+                now
+            }
             Err(refusal) => {
                 return LiveDrift {
                     change: BTreeMap::new(),
@@ -11065,7 +11221,7 @@ impl Engine {
     /// run that already goes on takes a plain resume without a trace: sent twice, or sent by two
     /// people at once, it counts once. It refuses a resume that would also raise a limit, which
     /// would count again each time it is sent, or that would change who works, while they work.
-    /// The organization's ceiling is judged before that refusal, which says to grant the tokens
+    /// The organization's limit is judged before that refusal, which says to grant the run more
     /// instead.
     pub(crate) fn sets_going(
         &self,
@@ -11074,8 +11230,9 @@ impl Engine {
         state: &RunState,
     ) -> Result<bool, ProtocolError> {
         let run_id = &params.run_id;
-        if let Some(amount) = params.grant_tokens {
-            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
+        let granted = granted_on_resume(params)?;
+        if let Some((cap, amount)) = granted {
+            self.check_grant(run_id, state, events, cap, amount, None)?;
         }
         if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
             return Ok(true);
@@ -11085,7 +11242,7 @@ impl Engine {
         if !at_work && yunta_domain::cluster::waits_for_a_worker(events) {
             return Ok(true);
         }
-        let raises_a_limit = params.grant_tokens.is_some();
+        let raises_a_limit = granted.is_some();
         let changes_who_works = params.runner_override.is_some() || params.model.is_some();
         let sets_going = !at_work
             && match state.status {
@@ -11112,78 +11269,6 @@ impl Engine {
         drivers
             .get(run_id)
             .is_some_and(|driver| driver.strong_count() > 0)
-    }
-
-    /// Whether `amount` of `cap`, in its base unit, may be granted to `node` of `run_id`, or to
-    /// the whole run when `node` is absent: the scope suits the cap, the node is the run's, the
-    /// run holds a limit of the cap there for the grant to raise, and the amount fits the room
-    /// the organization's ceiling leaves. `run.grant`, `run.resume` and a cap decision's `grant`
-    /// all apply this one rule, over the run's `events` and the `state` they fold to.
-    fn check_grant(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        cap: CapKind,
-        amount: u64,
-        node: Option<&NodePath>,
-    ) -> Result<(), ProtocolError> {
-        if let Some(node) = node {
-            if cap.belongs_to_run() {
-                return Err(ProtocolError::refused(
-                    "grant_scope",
-                    format!(
-                        "`{cap}` is the run's budget and no node's; grant `session_tokens` to `{node}` to raise what its sessions may spend, or grant `{cap}` with no node"
-                    ),
-                ));
-            }
-        }
-        let workflow = match node {
-            Some(node) => Some(
-                self.workflow_for_node_path(run_id, events, node)
-                    .filter(|workflow| workflow.nodes.contains_key(&node.leaf()))
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "unknown_node",
-                            format!(
-                                "run `{run_id}` has no node `{node}`; name a node of its workflow"
-                            ),
-                        )
-                    })?,
-            ),
-            None => self.workflow_for_run(run_id),
-        };
-        let raised = workflow.iter().flat_map(|workflow| {
-            workflow
-                .nodes
-                .iter()
-                .filter(|(id, _)| node.is_none_or(|node| **id == node.leaf()))
-                .map(|(_, def)| def)
-        });
-        if !cap.limited(&state.config.limits, raised) {
-            let at = node.map(|node| format!(" at `{node}`")).unwrap_or_default();
-            return Err(ProtocolError::refused(
-                "grant_no_limit",
-                format!(
-                    "run `{run_id}` has no `{cap}` limit{at}, so a grant has nothing to raise; a grant adds to a limit and never sets one"
-                ),
-            ));
-        }
-        if let Some(org) = self.org_grant_room(state, cap) {
-            if amount > org.room {
-                return Err(ProtocolError::refused(
-                    "policy_max_tokens_per_run",
-                    format!(
-                        "token grant would raise run cap to {}, exceeding organization ceiling {}",
-                        yunta_domain::grant::grouped(
-                            state.effective_token_cap().saturating_add(amount)
-                        ),
-                        yunta_domain::grant::grouped(org.ceiling)
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 
     fn steering_target(
@@ -11491,7 +11576,7 @@ impl Engine {
                 return Ok(Default::default());
             }
             let said = (given.model.clone(), given.warnings.clone());
-            let batch = given.resumes(params).into_iter();
+            let batch = given.resumes(params)?.into_iter();
             Ok((batch.map(|body| (actor.clone(), body)).collect(), said))
         });
         let (model, warnings) = recorded?;
@@ -11499,34 +11584,6 @@ impl Engine {
             run: self.get_run(&params.run_id)?,
             model,
             warnings,
-        })
-    }
-
-    /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
-    pub fn grant_run(
-        &self,
-        params: &RunGrantParams,
-        asked: impl Into<AskedBy>,
-    ) -> Result<RunGrantResult, ProtocolError> {
-        let AskedBy {
-            actor,
-            delivery_key,
-        } = asked.into();
-        let amount = amount_to_grant(params)?;
-        let node = params.node.as_ref();
-        let key = delivery_key.as_deref();
-        self.record_checked(&params.run_id, key, None, |events, state| {
-            self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
-            let granted = EventBody::GrantRecorded {
-                cap: params.cap,
-                amount,
-                node: params.node.clone(),
-            };
-            Ok((vec![(actor.clone(), granted)], ()))
-        })?;
-        Ok(RunGrantResult {
-            run: self.get_run(&params.run_id)?,
-            granted: yunta_domain::grant::granted(params.cap, amount, node),
         })
     }
 
@@ -11561,109 +11618,6 @@ impl Engine {
             Ok((vec![(actor.clone(), linked)], ()))
         })?;
         self.get_run(run_id)
-    }
-
-    /// What the organization's ceiling leaves for a grant of `cap` to the run of `state`, or
-    /// `None` for a cap the organization does not bound. It bounds the run's tokens alone. A run
-    /// with no token cap of its own is held at the ceiling already, so a grant has no room.
-    fn org_grant_room(&self, state: &RunState, cap: CapKind) -> Option<OrgGrantRoom> {
-        if cap != CapKind::Tokens {
-            return None;
-        }
-        let ceiling = self
-            .active_policy()?
-            .max_tokens_per_run
-            .filter(|n| *n > 0)?;
-        let run_cap = state.effective_token_cap();
-        let room = if run_cap == 0 {
-            0
-        } else {
-            ceiling.saturating_sub(run_cap)
-        };
-        Some(OrgGrantRoom { ceiling, room })
-    }
-
-    /// The grant a cap decision on `node` of `run_id` offers now: the proposal of the cap that
-    /// stopped `node`, at most the room the organization's ceiling leaves, once it passes
-    /// `check_grant`. A decision's view and `decision.resolve` both read it when they run, so a
-    /// grant with no amount applies what the view shows. Refused, with the reason `grant` is
-    /// withheld, when no cap stopped `node`, when the ceiling leaves no room, and when
-    /// `check_grant` refuses the proposal.
-    fn offered_grant(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        node: &NodePath,
-    ) -> Result<GrantProposal, ProtocolError> {
-        let mut proposal = events
-            .iter()
-            .rev()
-            .find_map(|ev| match &ev.body {
-                EventBody::NodeFailed {
-                    node: failed,
-                    failure: yunta_domain::event::Failure::Cap { cap, used, allowed },
-                    ..
-                } if failed == node => Some(GrantProposal::for_cap(*cap, *used, *allowed, node)),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                ProtocolError::refused(
-                    "grant_without_cap",
-                    format!(
-                        "no cap stopped `{node}`, so there is nothing to grant; choose another option"
-                    ),
-                )
-            })?;
-        if let Some(org) = self.org_grant_room(state, proposal.cap) {
-            if org.room == 0 {
-                return Err(ProtocolError::refused(
-                    "option_not_offered",
-                    format!(
-                        "the organization caps a run at {} weighted tokens and the run is at that ceiling, so a grant changes nothing",
-                        yunta_domain::grant::grouped(org.ceiling)
-                    ),
-                ));
-            }
-            proposal.amount = proposal.amount.min(org.room);
-        }
-        self.check_grant(
-            run_id,
-            state,
-            events,
-            proposal.cap,
-            proposal.amount,
-            proposal.node.as_ref(),
-        )?;
-        Ok(proposal)
-    }
-
-    /// `offered` with the amount a person wrote in `text`. Refused where the answer that carries
-    /// it would be.
-    fn grant_as_written(
-        &self,
-        run_id: &RunId,
-        state: &RunState,
-        events: &[Event],
-        offered: &GrantProposal,
-        text: &str,
-    ) -> Result<GrantProposal, ProtocolError> {
-        let notation = offered.cap.notation();
-        let amount = notation.parse(text).map_err(|refusal| {
-            ProtocolError::invalid(
-                "grant_amount",
-                format!(
-                    "{refusal}, or none to grant the proposed {}",
-                    notation.reading(offered.amount)
-                ),
-            )
-        })?;
-        let node = offered.node.as_ref();
-        self.check_grant(run_id, state, events, offered.cap, amount, node)?;
-        Ok(GrantProposal {
-            amount,
-            ..offered.clone()
-        })
     }
 
     /// Whether the merge queue judged `sha`, a commit of the pull request `number` of `run_id`. It
@@ -12413,8 +12367,27 @@ impl Engine {
             .flatten();
         let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
         let req = self.request_of(run_id, &events);
-        let mut view =
-            project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
+        let session_limit = |node: &NodePath| {
+            let called;
+            let workflow = if node.parent().is_none() {
+                wf
+            } else {
+                called = self.workflow_for_node_path(run_id, &events, node);
+                called.as_ref()
+            };
+            let step = workflow.and_then(|workflow| workflow.nodes.get(&node.leaf()));
+            step.map_or(
+                SpendLimit::NONE,
+                yunta_domain::workflow::Node::session_limit,
+            )
+        };
+        let spending = Spending {
+            live: &live,
+            organization: self.limit_for_any_run(),
+            session_limit: &session_limit,
+        };
+        let read = |digest: &Digest| self.recent_blob(digest);
+        let mut view = project_run_view_spending(run_id, &events, wf, req, &read, &spending);
         self.ended_pull_requests.show_in(&mut view);
         if let Some(follows) = &view.follows {
             if self
@@ -12443,8 +12416,6 @@ impl Engine {
                     step.status = "stopped".to_string();
                 }
             }
-            view.usage.cap =
-                crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
         }
         if view.status == RunStatus::Stopped {
             let state = events.iter().fold(RunState::default(), fold);
@@ -12460,13 +12431,6 @@ impl Engine {
                     distinct(&workflow.nodes.get(&session.node.leaf())?.kind)
                 });
             }
-            if let Some(a) = &mut session.accounting {
-                if let Some(reported) = live.get(&session.id) {
-                    let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
-                    a.in_flight_weighted = *reported;
-                    a.reserved_weighted = held.saturating_sub(*reported);
-                }
-            }
         }
         Ok(view)
     }
@@ -12478,33 +12442,30 @@ impl Engine {
         self.run_counts.snapshot()
     }
 
-    /// Returns the observed raw token floor and liveness at one log revision.
-    /// A waiting run can have sibling turns in flight. Storage failure cannot
-    /// authorize an empty budget.
-    pub fn live_gateway_usage(&self, run_id: &str) -> Result<Option<u64>, ProtocolError> {
+    /// What the gateway holds a token of the run against. `None` for a run that is not under way:
+    /// a waiting one can have turns in flight. Storage failure cannot authorize an empty budget.
+    pub fn live_gateway_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<LiveGatewayUsage>, ProtocolError> {
         let Ok(parsed) = RunId::parse(run_id) else {
             return Ok(None);
         };
         // A question about a run spends under an id of its own, which no run has.
         if self.is_side_ledger(&parsed)? {
-            return Ok(Some(0));
+            return Ok(Some(LiveGatewayUsage::default()));
         }
         let state = self.fold_run_state(&parsed)?;
         if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
             return Ok(None);
         }
-        let mut t = state.tokens;
-        // Gateway quotas count raw observed tokens. A final receipt removes the
-        // partial observation in the same fold that adds its settled counters.
-        for reported in state.partial_usage.values() {
-            t.add_assign(*reported);
-        }
-        Ok(Some(
-            t.uncached_input
-                .saturating_add(t.cache_write)
-                .saturating_add(t.cache_read)
-                .saturating_add(t.output),
-        ))
+        // The end of a turn takes its partial observation away in the same fold that counts it.
+        let open = state.partial_usage.values().map(Spend::used);
+        let used = open.fold(state.spent().used(), Used::plus);
+        Ok(Some(LiveGatewayUsage {
+            used: used.tokens,
+            limit: run_limit(self, &state).tokens,
+        }))
     }
 
     /// Lists the runs in the store as [`RunView`] snapshots, without those whose own log does not
@@ -12553,7 +12514,8 @@ impl Engine {
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        self.get_decision_for_reader(run_id, decision_id, &AnswerDraft::default(), false)
+        let draft = AnswerDraft::default();
+        self.get_decision_for_reader(run_id, decision_id, &draft, false, Prices::Shown)
     }
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
@@ -12562,15 +12524,16 @@ impl Engine {
     /// reader, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
     /// as a remote reader may read it. What an open decision offers that the configuration or the
     /// organization decides is read now: the runner `rebind` applies, and the grant a cap decision
-    /// proposes.
+    /// proposes. Its sentences are worded for who sees `prices`.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
         draft: &AnswerDraft,
         remote: bool,
+        prices: Prices,
     ) -> Result<DecisionView, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
+        let (events, live) = self.budgets.snapshot(self, run_id)?;
         let state = events.iter().fold(RunState::default(), fold);
         let answered = AnswerDraft::default();
         let draft = if state.open_decisions.contains_key(decision_id) {
@@ -12595,6 +12558,7 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
             draft,
+            prices,
         )?;
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let failure = view.kind == DecisionKind::Failure;
@@ -12610,15 +12574,45 @@ impl Engine {
                 show_live_drift(&mut view, &host, &state, drift);
             }
             if grant {
-                let offered = self.offered_grant(run_id, &state, &events, &view.node);
+                let offered = self.offered_grant(run_id, &state, &events, &live, &view.node);
                 let text = written(draft.text.as_deref());
                 let written = offered.as_ref().ok().zip(text).map(|(offered, text)| {
-                    self.grant_as_written(run_id, &state, &events, offered, text)
+                    self.grant_as_written(run_id, &state, &events, &offered.proposal, text)
                 });
-                show_offered_grant(&mut view, offered, written);
+                show_offered_grant(&mut view, offered, written, prices);
             }
         }
+        view.may_not_fit = self.may_not_fit(&view, &state, &live);
         Ok(view)
+    }
+
+    /// Why the tasks an answer to `view` lets start may not fit in what the run has left. `None`
+    /// for a decision that starts none.
+    fn may_not_fit(
+        &self,
+        view: &DecisionView,
+        state: &RunState,
+        live: &LiveSpends,
+    ) -> Option<PlanFitView> {
+        let plan = view.plan.as_ref().filter(|_| view.open)?;
+        let builds: Vec<&NodePath> = match view.kind {
+            DecisionKind::Gate | DecisionKind::Reopen => {
+                let entries = view.menu.iter();
+                let starts_it = entries.filter(|entry| entry.next_task_count.is_some());
+                starts_it.flat_map(|entry| &entry.next_nodes).collect()
+            }
+            // It holds a task of the step, and the rest of its plan waits.
+            DecisionKind::Scope | DecisionKind::Contest => vec![&view.node],
+            DecisionKind::Questions
+            | DecisionKind::Failure
+            | DecisionKind::Cap
+            | DecisionKind::JudgeChange => Vec::new(),
+        };
+        let organization = self.limit_for_any_run();
+        let mut fits = builds
+            .into_iter()
+            .map(|node| PlanFitView::of(state, live, organization, node, plan));
+        fits.find_map(|fit| fit)
     }
 
     /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
@@ -12668,40 +12662,6 @@ impl Engine {
             .unwrap_or_default()
             .into_iter()
             .collect()
-    }
-
-    /// Returns aggregate [`StatsView`] across all runs (or filtered to one run/workflow).
-    pub fn stats(
-        &self,
-        run_id: Option<&RunId>,
-        workflow: Option<&str>,
-    ) -> Result<StatsView, ProtocolError> {
-        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
-            return Err(ProtocolError::refused(
-                "feature_disabled",
-                "organization metrics are disabled by policy",
-            ));
-        }
-        let runs: Vec<RunView> = if let Some(id) = run_id {
-            vec![self.get_run(id)?]
-        } else {
-            self.list_runs()?
-                .into_iter()
-                .filter(|r| workflow.is_none_or(|w| r.workflow == w))
-                .collect()
-        };
-        Ok(compute_stats(&runs))
-    }
-
-    /// Computes aggregate [`StatsView`] over an already-authorized slice of runs.
-    pub fn stats_for_runs(&self, runs: &[RunView]) -> Result<StatsView, ProtocolError> {
-        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
-            return Err(ProtocolError::refused(
-                "feature_disabled",
-                "organization metrics are disabled by policy",
-            ));
-        }
-        Ok(compute_stats(runs))
     }
 
     /// Runs workspace and blob garbage collection keeping worktrees for live runs
@@ -15474,6 +15434,7 @@ impl Engine {
                 ask_always: false,
                 runners: BTreeMap::new(),
                 models: Vec::new(),
+                limit: WrittenLimit::default(),
                 base: Some(diff_base),
                 with_changes: false,
                 // Each round makes a run of its own, and the item's revision says which counts.
@@ -16631,13 +16592,9 @@ impl Engine {
                 .iter()
                 .any(|ev| matches!(ev.body, EventBody::TurnFinished { .. }));
             if has_turn_finished {
-                let mut models = SessionModels::default();
                 let mut fallback_project = "default".to_string();
                 let recorded = self.events_for_run(&params.run_id).unwrap_or_default();
-                // A batch can hold turns of two models, so each one goes to the model that ran
-                // when it ended.
                 for ev in &recorded {
-                    models.read(&ev.body);
                     match &ev.body {
                         EventBody::RunCreated { spend_project, .. } => {
                             if let Some(proj) = spend_project
@@ -16648,15 +16605,11 @@ impl Engine {
                                 fallback_project = proj.to_string();
                             }
                         }
-                        EventBody::TurnFinished { session, usage, .. }
+                        EventBody::TurnFinished { spent, .. }
                             if committed.iter().any(|new| new.seq == ev.seq) =>
                         {
-                            self.record_turn_spend(
-                                &params.run_id,
-                                &fallback_project,
-                                usage.weighted_tokens,
-                                models.of(session).map(|model| model.now().id.as_str()),
-                            );
+                            let used = spent.used();
+                            self.record_turn_spend(&params.run_id, &fallback_project, used);
                         }
                         _ => {}
                     }
@@ -19373,13 +19326,22 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
             cfg.run.permissions.paths_deny.push(denied.clone());
         }
     }
-    if let Some(cap) = policy.max_tokens_per_run.filter(|&c| c > 0) {
-        cfg.run.limits.weighted_tokens_per_run = if cfg.run.limits.weighted_tokens_per_run == 0 {
-            cap
-        } else {
-            cfg.run.limits.weighted_tokens_per_run.min(cap)
-        };
-    }
+}
+
+/// [`apply_policy_to_config`] for a person who reads what holds for their runs, with what the
+/// organization lets one use. No run freezes that part: it is read live, so a new policy holds over
+/// the runs under way too.
+fn show_policy_in_config(cfg: &mut Config, policy: &OrgPolicy) {
+    apply_policy_to_config(cfg, policy);
+    cfg.run.limits.run = cfg.run.limits.run.tighter(policy.per_run);
+}
+
+/// Freezes in `cfg` what a run of `workflow` may use, as [`LimitOrigin::settle`] decides it with
+/// what the `person` chose for this run. The organization's limit stays out: it holds live.
+fn freeze_limit(cfg: &mut Config, workflow: &Workflow, person: &ChosenLimit) {
+    let configured = cfg.run.limits.run;
+    let (limit, _) = LimitOrigin::settle(configured, workflow.limit, person, SpendLimit::NONE);
+    cfg.run.limits.run = limit;
 }
 
 /// Built-ins and named profiles share one effective identity across status and discovery.
@@ -19467,13 +19429,6 @@ impl Written {
             Self::Overtaken => None,
         }
     }
-}
-
-/// What `params` grants in the cap's base unit, read from the text a person wrote in the cap's
-/// notation.
-fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
-    (params.cap.notation().parse(&params.amount))
-        .map_err(|refusal| ProtocolError::invalid("grant_amount", refusal.to_string()))
 }
 
 /// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.
@@ -20007,42 +19962,32 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
 }
 
 /// The text a person wrote, when they wrote some.
-fn written(text: Option<&str>) -> Option<&str> {
+pub(crate) fn written(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 /// Puts the grant a cap decision offers now into its view: the amount and the words of `grant`,
 /// with what the amount a person wrote would do, or, when the grant would be refused, why it is
-/// withheld.
+/// withheld. Worded for who sees `prices`.
 fn show_offered_grant(
     view: &mut DecisionView,
-    offered: Result<GrantProposal, ProtocolError>,
+    offered: Result<OfferedGrant, ProtocolError>,
     written: Option<Result<GrantProposal, ProtocolError>>,
+    prices: Prices,
 ) {
     let kind = view.kind;
-    let label = |grant: &GrantProposal| option_name(kind, &grant.label());
     let mut menu = view.menu.iter_mut();
     let Some(entry) = menu.find(|entry| entry.option.as_str() == "grant") else {
         return;
     };
-    match &offered {
-        Ok(proposal) => {
-            entry.label = label(proposal);
-            entry.grant = Some(GrantProposalView {
-                written: written.map(|grant| match grant {
-                    Ok(grant) => WrittenAmount::Grants {
-                        label: label(&grant),
-                    },
-                    Err(refusal) => WrittenAmount::Refused {
-                        reason: refusal.fix,
-                    },
-                }),
-                ..GrantProposalView::from(proposal)
-            });
+    match offered {
+        Ok(offered) => {
+            entry.label = option_name(kind, &offered.proposal.label(prices));
+            entry.grant = Some(offered.view(written, prices));
         }
         Err(refusal) => {
             entry.offered = false;
-            entry.not_offered_reason = Some(refusal.fix.clone());
+            entry.not_offered_reason = Some(refusal.for_prices(prices).fix);
         }
     }
 }
@@ -20718,7 +20663,7 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
     }
 }
 
-fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+pub(crate) fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     store_error_to_protocol(err)
 }
 

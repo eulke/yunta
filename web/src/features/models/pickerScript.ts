@@ -13,9 +13,9 @@ import type {
   LaunchIssueView,
   Model,
   ModelPick,
-  ModelRefresh,
   ProviderModelsView,
   ProviderStatusView,
+  Refresh,
   StoppedSessionView,
 } from "../../protocol/generated";
 import { providerName } from "./model";
@@ -96,7 +96,7 @@ export type PersonStep =
 /** The lists a case answers itself. */
 export type ListsStep =
   | { step: "models_listed"; changes?: Record<string, ListChange> }
-  | { step: "models_asked"; refresh: ModelRefresh };
+  | { step: "models_asked"; refresh: Refresh };
 
 /** What an open picker shows, wherever it is. */
 export type ShownStep =

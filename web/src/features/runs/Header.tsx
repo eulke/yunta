@@ -6,6 +6,7 @@ import { RouteRail } from "../../components/RouteRail";
 import { copyText } from "../../lib/ui-helpers";
 import { useRunScreen } from "./runScreen";
 import { type MenuAct, RESUME_FROM_CHECKPOINT, type Standing } from "./runWindow";
+import { HeaderMeter } from "./UsageCard";
 import { useClock, useWindow } from "./useLiveRun";
 
 const TONES: Record<Standing, string> = {
@@ -55,6 +56,7 @@ export function Header({
           <>
             <div className="run-meta">
               <Status standing={header.standing} calm={header.calm} />
+              {header.meter ? <HeaderMeter meter={header.meter} now={now} /> : null}
               <button
                 type="button"
                 className="run-link run-opens-record"

@@ -154,6 +154,7 @@ nodes:
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -355,6 +356,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1291,6 +1293,7 @@ nodes:
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1385,6 +1388,7 @@ nodes:
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1450,6 +1454,7 @@ nodes:
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1476,6 +1481,7 @@ nodes:
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2026,6 +2032,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
                 with_changes: false,
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
         )
         .await
@@ -2356,6 +2363,7 @@ nodes:
                     with_changes: false,
                     idempotency_key: None,
                     project: None,
+                    limit: Default::default(),
                 },
                 Actor::person("alice", Surface::Cli),
             )

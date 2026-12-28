@@ -33,10 +33,10 @@ import type {
   ConfigRunnerChoice,
   KnownCli,
   Model,
-  ModelRefresh,
   ModelRule,
   ProviderModelsView,
   ProviderStatusView,
+  Refresh,
 } from "../../protocol/generated";
 import {
   defaultOf,
@@ -177,7 +177,7 @@ export interface RunnersReaction {
   /** For the draft of the layer, in order. */
   readonly edits: ReadonlyArray<ConfigEdit>;
   /** The `provider.models` to send. */
-  readonly ask: ModelRefresh | null;
+  readonly ask: Refresh | null;
 }
 
 /** One line of the table. */
@@ -383,20 +383,17 @@ export class RunnerSettings {
   }
 
   /** The runners come on screen. Gives the `provider.models` to send. */
-  shown(): ModelRefresh | null {
+  shown(): Refresh | null {
     return this.lists.opened();
   }
 
   /** The lists that answer the `provider.models` sent with `refresh`. Gives the next one to send. */
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     return this.lists.listed(refresh, lists);
   }
 
   /** The `provider.models` sent with `refresh` got an error. The screen keeps what it has. */
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.lists.unanswered(refresh);
   }
 

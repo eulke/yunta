@@ -146,10 +146,9 @@ impl Commander {
             return Err(error);
         }
         // Whatever kept the words from the item, it is no refusal of the command.
-        posted.map(|()| answer).map_err(|error| ProtocolError {
-            code: ErrorCode::Unavailable,
-            ..error
-        })
+        posted
+            .map(|()| answer)
+            .map_err(|error| error.with_code(ErrorCode::Unavailable))
     }
 
     /// What they are told of the work of `item`, a reference, that `answer` leaves without a new

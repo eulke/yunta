@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::config::Config;
-use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody};
+use yunta_domain::event::{DecisionKind, Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
 use yunta_domain::model::{
@@ -46,6 +46,7 @@ use crate::engine::{
     Engine,
 };
 use crate::execution::by_its_list;
+use crate::grants::granted_on_resume;
 use crate::launch_check::LaunchCheck;
 use crate::model_picks::{launches_judged, read, runner_warnings, what_stops, Asked, Providers};
 use crate::model_views::{
@@ -72,10 +73,11 @@ pub(crate) struct ToGoOn {
 }
 
 impl ToGoOn {
-    /// What the resume `params` asks for writes, which gives this to the run.
-    pub(crate) fn resumes(self, params: &RunResumeParams) -> Vec<EventBody> {
-        let granted = params.grant_tokens.map(|amount| EventBody::GrantRecorded {
-            cap: CapKind::Tokens,
+    /// What the resume `params` asks for writes, which gives this to the run. Refused when what it
+    /// grants is no amount.
+    pub(crate) fn resumes(self, params: &RunResumeParams) -> Result<Vec<EventBody>, ProtocolError> {
+        let granted = granted_on_resume(params)?.map(|(cap, amount)| EventBody::GrantRecorded {
+            cap,
             amount,
             node: None,
         });
@@ -86,7 +88,7 @@ impl ToGoOn {
         };
         let picked = params.model.as_ref().map(|asked| self.recorded(asked));
         let picked = picked.into_iter().flatten();
-        granted.into_iter().chain(picked).chain([resumed]).collect()
+        Ok(granted.into_iter().chain(picked).chain([resumed]).collect())
     }
 
     /// The picks as the log keeps them, for the request that `asked` for them.
@@ -116,8 +118,8 @@ pub(crate) struct RepeatedResume<'e> {
 }
 
 /// Splits the `events` of a run before the resume that ends them, which `params` may ask for again.
-/// `None` when it cannot be that one, because it names another runner, or because it brings more
-/// tokens, which would count again.
+/// `None` when it cannot be that one, because it names another runner, or because it raises a
+/// limit, which would count again.
 fn at_the_last_resume<'e>(
     params: &RunResumeParams,
     events: &'e [Event],
@@ -132,8 +134,7 @@ fn at_the_last_resume<'e>(
     let model = params.model.as_ref();
     let is_its_pick = |event: &&Event| matches!(&event.body, EventBody::ModelPicked { asked, .. } if Some(asked) == model);
     let picks = before.iter().rev().take_while(is_its_pick).count();
-    let may_be_the_same =
-        *runner_override == params.runner_override && params.grant_tokens.is_none();
+    let may_be_the_same = *runner_override == params.runner_override && params.grant.is_none();
     may_be_the_same.then(|| events.split_at(before.len().saturating_sub(picks)))
 }
 
@@ -149,7 +150,7 @@ impl Engine {
         let state = before.iter().fold(RunState::default(), fold);
         let given = self.checked_resume(params, before, &state).ok()?;
         let (model, warnings) = (given.model.clone(), given.warnings.clone());
-        let again = given.resumes(params);
+        let again = given.resumes(params).ok()?;
         let is_the_same = written.iter().map(|event| &event.body).eq(&again);
         is_the_same.then_some(RepeatedResume {
             events: before,

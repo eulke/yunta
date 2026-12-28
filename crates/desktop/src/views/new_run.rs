@@ -10,8 +10,10 @@
 //! window moves its focus once per count, while it paints the screen, so a window that shows
 //! something else keeps its own.
 //!
-//! `page` paints what stays on the page, `pickers` what opens over it.
+//! `page` paints what stays on the page, `pickers` what opens over it, and `limit` what a run may
+//! use, in both.
 
+mod limit;
 mod page;
 mod pickers;
 
@@ -23,6 +25,7 @@ use gpui::{
     div, prelude::*, Bounds, Context, Entity, FocusHandle, Focusable, Pixels, Point, Render,
     ScrollHandle, SharedString, Subscription, Window,
 };
+use yunta_domain::spend::Measure;
 use yunta_protocol::views::RemediationAction;
 use yunta_render::model_picker::ModelRef;
 use yunta_render::new_run::{
@@ -95,6 +98,10 @@ struct ShownText {
     lines: bool,
     /// Whether it is an option, which a picker holds instead of the box.
     option: bool,
+    /// What stands under it, which who hears it hears with it.
+    said: Option<String>,
+    /// Whether `said` is what is wrong with it.
+    wrong: bool,
     least: f32,
 }
 
@@ -160,6 +167,7 @@ impl Picker {
             Self::Pill(PillKind::Workflow) => "new-run-pill-workflow",
             Self::Pill(PillKind::Model) => "new-run-pill-model",
             Self::Pill(PillKind::Decisions) => "new-run-pill-decisions",
+            Self::Pill(PillKind::Limit) => "new-run-pill-limit",
             Self::Pill(PillKind::Options) => "new-run-pill-options",
         }
     }
@@ -180,6 +188,8 @@ impl ShownText {
                 text: view.text,
                 lines,
                 option,
+                wrong: view.words.is_some(),
+                said: view.words,
                 least: if option { OPTION_LEAST_HEIGHT } else { LINE },
             })
         };
@@ -193,12 +203,30 @@ impl ShownText {
                 text: text.text,
                 lines: true,
                 option: false,
+                wrong: text.words.is_some(),
+                said: text.words,
                 least: if alone { LEAST_HEIGHT } else { LINE },
             }),
         };
         let fields = run.fields().into_iter().map(|view| of_input(view, false));
         let options = run.options().into_iter().map(|view| of_input(view, true));
-        fields.chain([text]).chain(options).flatten().collect()
+        let limits = run.limit_picker().map(|limit| limit.fields);
+        let limits = limits.into_iter().flatten().map(|view| {
+            Some(Self {
+                field: Field::Limit(view.measure),
+                label: view.label.to_string(),
+                placeholder: view.placeholder.to_string(),
+                text: view.text,
+                lines: false,
+                option: true,
+                wrong: view.words.is_some(),
+                said: view.words.or(view.set_by),
+                least: OPTION_LEAST_HEIGHT,
+            })
+        });
+        (fields.chain([text]).chain(options).chain(limits))
+            .flatten()
+            .collect()
     }
 }
 
@@ -207,6 +235,8 @@ fn control_of(field: &Field) -> SharedString {
     match field {
         Field::Text => "new-run-text".into(),
         Field::Input(name) => format!("new-run-field-{name}").into(),
+        Field::Limit(Measure::Cost) => "new-run-limit-cost".into(),
+        Field::Limit(Measure::Tokens) => "new-run-limit-tokens".into(),
     }
 }
 
@@ -329,12 +359,13 @@ impl NewRunView {
                 .position(|held| held.field == text.field && held.lines == text.lines);
             let field = match at {
                 Some(at) => held.swap_remove(at),
-                None => Self::text_field(&text, theme, cx),
+                None => Self::text_field(&text, theme, window, cx),
             };
             field.input.update(cx, |input, cx| {
                 input.set_theme(theme);
                 input.set_form_label(&text.label, cx);
                 input.set_disabled(still, Some(text.placeholder));
+                input.set_said(text.said, text.wrong);
                 if text.lines {
                     input.set_growing(text.least, MOST_HEIGHT);
                 }
@@ -347,28 +378,42 @@ impl NewRunView {
         }
     }
 
-    fn text_field(text: &ShownText, theme: DesktopTheme, cx: &mut Context<Self>) -> TextField {
+    fn text_field(
+        text: &ShownText,
+        theme: DesktopTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> TextField {
         let input = cx.new(|cx| {
             let input = TextInput::new(text.placeholder.clone(), text.lines, theme, cx)
                 .into_form_field(&text.label)
                 .with_submit_on_enter(false);
-            if text.option {
-                input
-            } else {
-                input.plain(LETTER, LINE)
+            match text.field {
+                // Whoever opens an amount writes another one, and does not add digits to it.
+                Field::Limit(_) => input.with_text_selected_on_focus(),
+                _ if text.option => input,
+                _ => input.plain(LETTER, LINE),
             }
         });
         let field = text.field.clone();
-        let events = cx.subscribe(&input, move |view, _, event, cx| match event {
-            TextInputEvent::Changed(text) => {
-                let (field, text) = (field.clone(), text.clone());
-                view.act(Action::Type { field, text }, cx);
-            }
-            TextInputEvent::Left(_) | TextInputEvent::Submitted(_) => {
-                view.act(Action::LeaveField, cx);
-            }
-            TextInputEvent::Cancelled => {}
-        });
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            move |view, _, event, window, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    let (field, text) = (field.clone(), text.clone());
+                    view.act(Action::Type { field, text }, cx);
+                }
+                TextInputEvent::Submitted(_) if matches!(field, Field::Limit(_)) => {
+                    view.act(Action::LeaveField, cx);
+                    view.close_picker(window, cx);
+                }
+                TextInputEvent::Left(_) | TextInputEvent::Submitted(_) => {
+                    view.act(Action::LeaveField, cx);
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        );
         TextField {
             field: text.field.clone(),
             lines: text.lines,
@@ -401,6 +446,12 @@ impl NewRunView {
             Focus::Field(field) if options.contains(&field) => {
                 let at = StartsAt::Control(control_of(&field));
                 self.open_at(Picker::Pill(PillKind::Options), at);
+                return;
+            }
+            Focus::Field(field @ Field::Limit(_)) => {
+                let at = StartsAt::Control(control_of(&field));
+                self.open_at(Picker::Pill(PillKind::Limit), at);
+                self.act(Action::OpenLimit, cx);
                 return;
             }
             Focus::Field(field) => {
@@ -451,9 +502,13 @@ impl NewRunView {
         }
         self.search.update(cx, TextInput::clear);
         self.open_at(picker, StartsAt::Usual);
-        if picker == Picker::Pill(PillKind::Model) {
-            self.models.open();
-            self.act(Action::Models(ModelsAction::Open), cx);
+        match picker {
+            Picker::Pill(PillKind::Model) => {
+                self.models.open();
+                self.act(Action::Models(ModelsAction::Open), cx);
+            }
+            Picker::Pill(PillKind::Limit) => self.act(Action::OpenLimit, cx),
+            Picker::Project | Picker::StartFrom | Picker::Pill(_) => {}
         }
         cx.notify();
     }

@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
+use yunta_domain::event::CapKind;
 use yunta_domain::id::RunId;
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
@@ -27,16 +28,18 @@ use yunta_protocol::methods::{
     KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
-    ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult,
-    ResumeSubmission, Role, RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams,
-    RunPreflightParams, RunPruneParams, RunPruneResult, RunResumeParams, RunResumeResult,
-    RunStartParams, RunStartResult, RunSyncParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
+    ProviderModelsParams, ProviderPricesParams, ProviderProbeParams, ProviderProbeResult,
+    ProviderQuotasParams, Refresh, ResumeSubmission, Role, RunDeleteParams, RunGrantParams,
+    RunGrantPreviewParams, RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams,
+    RunPruneResult, RunResumeParams, RunResumeResult, RunStartParams, RunStartResult,
+    RunSyncParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult, WorkflowUsageParams,
 };
 use yunta_protocol::rpc::RpcNotification;
+use yunta_protocol::usage::{ProviderPricesView, ProviderQuotasView, WorkflowUsageView};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, ExpectedRevision,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, ExpectedRevision, GrantProposalView,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
     PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
     ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
@@ -124,6 +127,11 @@ pub enum Effect {
         question: Question,
         params: Box<RunPreflightParams>,
     },
+    /// Reads what the last runs of a workflow used.
+    ReadWorkflowUsage {
+        screen: NewRunId,
+        params: WorkflowUsageParams,
+    },
     PreviewProjectInit {
         project: Option<String>,
     },
@@ -138,7 +146,15 @@ pub enum Effect {
     },
     /// Reads the models of every provider.
     GetProviderModels {
-        refresh: ModelRefresh,
+        refresh: Refresh,
+    },
+    /// Reads what is left of each plan.
+    GetProviderQuotas {
+        refresh: Refresh,
+    },
+    /// Reads what each model costs.
+    GetProviderPrices {
+        refresh: Refresh,
     },
     /// Proves how one provider would launch on the daemon's machine. With `turn` its CLI also
     /// takes one, which spends tokens.
@@ -156,9 +172,14 @@ pub enum Effect {
     ResumeRun {
         run_id: RunId,
     },
+    /// Reads what the daemon proposes to grant the run of its limit `cap`.
+    PreviewGrant {
+        run_id: RunId,
+        cap: CapKind,
+    },
     GrantRun {
         run_id: RunId,
-        cap: yunta_domain::event::CapKind,
+        cap: CapKind,
         /// In the cap's notation, as a person writes it; the engine reads it.
         amount: String,
     },
@@ -258,14 +279,18 @@ impl Effect {
             Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
             Self::Run { call, .. } => call.method(),
             Self::RunPreflight { .. } => Method::RunPreflight,
+            Self::ReadWorkflowUsage { .. } => Method::WorkflowUsage,
             Self::PreviewProjectInit { .. } | Self::InitProject { .. } => Method::ProjectInit,
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
             Self::GetProviderModels { .. } => Method::ProviderModels,
+            Self::GetProviderQuotas { .. } => Method::ProviderQuotas,
+            Self::GetProviderPrices { .. } => Method::ProviderPrices,
             Self::ProbeProvider { .. } => Method::ProviderProbe,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
             Self::ResumeRun { .. } => Method::RunResume,
+            Self::PreviewGrant { .. } => Method::RunGrantPreview,
             Self::GrantRun { .. } => Method::RunGrant,
             Self::CloseRun { .. } => Method::RunClose,
             Self::DeleteRun { .. } => Method::RunDelete,
@@ -351,6 +376,7 @@ impl Effect {
                 return_after_commit: true,
             }),
             Self::RunPreflight { params, .. } => to_json(params),
+            Self::ReadWorkflowUsage { params, .. } => to_json(params),
             Self::PreviewProjectInit { project } => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
@@ -374,6 +400,14 @@ impl Effect {
             Self::GetProviderModels { refresh } => {
                 to_json(ProviderModelsParams { refresh: *refresh })
             }
+            Self::GetProviderQuotas { refresh } => to_json(ProviderQuotasParams {
+                project: None,
+                refresh: *refresh,
+            }),
+            Self::GetProviderPrices { refresh } => to_json(ProviderPricesParams {
+                project: None,
+                refresh: *refresh,
+            }),
             Self::ProbeProvider { provider, turn } => to_json(ProviderProbeParams {
                 provider: provider.clone(),
                 project: None,
@@ -384,11 +418,17 @@ impl Effect {
             Self::ResumeRun { run_id } => to_json(ResumeSubmission {
                 resume: RunResumeParams {
                     run_id: run_id.clone(),
-                    grant_tokens: None,
+                    grant: None,
                     runner_override: None,
                     model: None,
                 },
                 return_after_commit: true,
+            }),
+            Self::PreviewGrant { run_id, cap } => to_json(RunGrantPreviewParams {
+                run_id: run_id.clone(),
+                cap: *cap,
+                node: None,
+                text: None,
             }),
             Self::GrantRun {
                 run_id,
@@ -565,6 +605,18 @@ impl Effect {
                     },
                 )
             }
+            Self::ReadWorkflowUsage { screen, params } => {
+                let read = |answer| News::WorkflowUsageRead {
+                    screen: screen.clone(),
+                    workflow: params.workflow.clone(),
+                    answer,
+                };
+                decode_or_map::<WorkflowUsageView>(
+                    val,
+                    |usage| read(Ok(usage)),
+                    |error| read(Err(error)),
+                )
+            }
             Self::PreviewProjectInit { project } => decode_or_map::<ProjectInitView>(
                 val,
                 |view| News::ProjectInitPreviewed {
@@ -610,6 +662,20 @@ impl Effect {
                     error,
                 },
             ),
+            Self::GetProviderQuotas { refresh } => {
+                let read = |answer| News::ProviderQuotasRead {
+                    refresh: *refresh,
+                    answer,
+                };
+                decode_or_map(val, |quotas| read(Ok(quotas)), |error| read(Err(error)))
+            }
+            Self::GetProviderPrices { refresh } => {
+                let read = |answer| News::ProviderPricesRead {
+                    refresh: *refresh,
+                    answer,
+                };
+                decode_or_map(val, |prices| read(Ok(prices)), |error| read(Err(error)))
+            }
             Self::ProbeProvider { provider, .. } => {
                 let provider = provider.clone();
                 let failed = provider.clone();
@@ -641,6 +707,17 @@ impl Effect {
                 decode_or_err::<RunView>(val, News::RunUpdated)
             }
             Self::ResumeRun { .. } => decode_or_err::<RunResumeResult>(val, News::RunResumed),
+            Self::PreviewGrant { run_id, .. } => {
+                let previewed = |answer| News::GrantPreviewed {
+                    run_id: run_id.clone(),
+                    answer,
+                };
+                decode_or_map::<GrantProposalView>(
+                    val,
+                    |proposal| previewed(Ok(Box::new(proposal))),
+                    |error| previewed(Err(error)),
+                )
+            }
             Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
@@ -845,6 +922,12 @@ pub enum News {
         screen: NewRunId,
         error: ProtocolError,
     },
+    /// The answer to an [`Effect::ReadWorkflowUsage`] about `workflow`.
+    WorkflowUsageRead {
+        screen: NewRunId,
+        workflow: String,
+        answer: Result<WorkflowUsageView, ProtocolError>,
+    },
     ProjectInitPreviewed {
         project: Option<String>,
         view: ProjectInitView,
@@ -863,12 +946,22 @@ pub enum News {
     MigrationFailed(ProtocolError),
     /// The answer to the [`Effect::GetProviderModels`] with the same `refresh`.
     ProviderModelsLoaded {
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Vec<ProviderModelsView>,
     },
     ProviderModelsFailed {
-        refresh: ModelRefresh,
+        refresh: Refresh,
         error: ProtocolError,
+    },
+    /// The answer to the [`Effect::GetProviderQuotas`] with the same `refresh`.
+    ProviderQuotasRead {
+        refresh: Refresh,
+        answer: Result<ProviderQuotasView, ProtocolError>,
+    },
+    /// The answer to the [`Effect::GetProviderPrices`] with the same `refresh`.
+    ProviderPricesRead {
+        refresh: Refresh,
+        answer: Result<ProviderPricesView, ProtocolError>,
     },
     ProviderProbed {
         provider: String,
@@ -914,6 +1007,11 @@ pub enum News {
     RunUpdated(RunView),
     /// A resume recorded, with what the run goes on with.
     RunResumed(RunResumeResult),
+    /// The answer to the [`Effect::PreviewGrant`] of `run_id`.
+    GrantPreviewed {
+        run_id: RunId,
+        answer: Result<Box<GrantProposalView>, ProtocolError>,
+    },
     /// A grant recorded, with the engine's sentence for what it raised.
     RunGranted(RunGrantResult),
     RunDeleted(RunId),
@@ -1107,6 +1205,8 @@ pub struct TextEditBuffer {
     column: Option<usize>,
     /// The first row on screen when not all of them fit.
     top: usize,
+    /// Whether the whole text is selected: what is written next takes its place.
+    selected: bool,
 }
 
 impl TextEditBuffer {
@@ -1152,6 +1252,18 @@ impl TextEditBuffer {
     /// Clears the buffer completely.
     pub fn clear(&mut self) {
         self.set("");
+    }
+
+    /// Selects the whole text, until a key writes over it, deletes it or moves the cursor.
+    pub fn select_all(&mut self) {
+        self.place(self.text.len());
+        self.selected = !self.is_empty();
+    }
+
+    /// Whether the whole text is selected.
+    #[must_use]
+    pub const fn is_selected(&self) -> bool {
+        self.selected
     }
 
     /// Applies one key of a text editor and says whether it was one. `wrap` is the width the
@@ -1240,12 +1352,18 @@ impl TextEditBuffer {
     }
 
     fn insert(&mut self, clean: &str) {
+        if self.selected {
+            self.clear();
+        }
         self.text.insert_str(self.cursor, clean);
         self.place(self.cursor + clean.len());
     }
 
     /// Deletes one extended UAX #29 grapheme cluster before the cursor.
     pub fn backspace(&mut self) {
+        if self.selected {
+            return self.clear();
+        }
         let end = self.cursor;
         self.move_left();
         self.text.drain(self.cursor..end);
@@ -1253,6 +1371,9 @@ impl TextEditBuffer {
 
     /// Deletes the grapheme cluster after the cursor.
     pub fn delete_next(&mut self) {
+        if self.selected {
+            return self.clear();
+        }
         let start = self.cursor;
         self.move_right();
         self.text.drain(start..self.cursor);
@@ -1262,6 +1383,9 @@ impl TextEditBuffer {
     /// Deletes the line the cursor is in. An empty line goes with its break, so pressing the key
     /// again goes on with the line above.
     pub fn delete_line(&mut self) {
+        if self.selected {
+            return self.clear();
+        }
         let (start, end) = self.line();
         let start = if start == end {
             start.saturating_sub(1)
@@ -1418,6 +1542,7 @@ impl TextEditBuffer {
     fn place(&mut self, cursor: usize) {
         self.cursor = cursor;
         self.column = None;
+        self.selected = false;
     }
 
     /// Returns `(before_cursor, after_cursor)` slices for rendering a visual caret.
@@ -1612,6 +1737,29 @@ mod tests {
     }
 
     #[test]
+    fn what_is_written_over_a_selected_text_takes_its_place() {
+        let after = |edit: &dyn Fn(&mut TextEditBuffer)| {
+            let mut buf = TextEditBuffer::from_text("$25");
+            buf.select_all();
+            edit(&mut buf);
+            assert!(!buf.is_selected(), "a key ends it");
+            with_cursor(&buf)
+        };
+        let key =
+            |code| move |buf: &mut TextEditBuffer| assert!(buf.press(KeyEvent::plain(code), None));
+        assert_eq!(after(&key(KeyCode::Char('4'))), "4|");
+        assert_eq!(after(&|buf| buf.insert_paste("$40")), "$40|");
+        assert_eq!(after(&key(KeyCode::Backspace)), "|");
+        assert_eq!(after(&key(KeyCode::Delete)), "|");
+        assert_eq!(after(&|buf| assert!(control(buf, None, 'u'))), "|");
+        assert_eq!(after(&key(KeyCode::End)), "$25|", "a move keeps the text");
+        assert_eq!(after(&key(KeyCode::Home)), "|$25");
+        let mut nothing = TextEditBuffer::new();
+        nothing.select_all();
+        assert!(!nothing.is_selected(), "there is nothing to write over");
+    }
+
+    #[test]
     fn a_paste_keeps_its_line_breaks_and_drops_what_a_terminal_would_run() {
         let mut buf = TextEditBuffer::from_text("Fix:");
         buf.insert_lines("\r\none\r\x1b[31mtwo\x07\n  three");
@@ -1663,7 +1811,13 @@ mod tests {
                 expected_revisions: BTreeMap::new(),
             },
             Effect::GetProviderModels {
-                refresh: ModelRefresh::Now,
+                refresh: Refresh::Now,
+            },
+            Effect::GetProviderQuotas {
+                refresh: Refresh::WhenOld,
+            },
+            Effect::GetProviderPrices {
+                refresh: Refresh::Now,
             },
             Effect::ProbeProvider {
                 provider: "codex".into(),

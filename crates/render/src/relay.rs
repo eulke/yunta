@@ -686,9 +686,8 @@ mod tests {
             "accounting": {
                 "task": of["task"],
                 "review_role": of["review_role"],
-                "tokens": yunta_domain::document::TokenTotals::default(),
+                "tokens": yunta_domain::spend::TokenTotals::default(),
                 "turns": 0,
-                "in_flight_weighted": 0,
                 "prompt_bytes": 0,
                 "tool_calls": 0,
                 "tool_errors": 0,

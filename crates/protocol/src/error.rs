@@ -6,6 +6,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use yunta_domain::spend::Prices;
+
+use crate::views::PreflightReport;
 
 /// Closed set of daemon-to-client error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -78,6 +81,11 @@ pub struct ProtocolError {
     #[serde(default)]
     pub data: Box<serde_json::Value>,
     pub fix: String,
+    /// `fix` for who may not see prices, when `fix` holds an amount of dollars. It stays in the
+    /// daemon: [`Self::without_prices`] puts it in the place of `fix` before the error leaves.
+    #[serde(skip)]
+    #[schemars(skip)]
+    fix_without_prices: Option<Box<str>>,
 }
 
 impl ProtocolError {
@@ -88,12 +96,60 @@ impl ProtocolError {
             rule: rule.map(String::from),
             data: Box::new(serde_json::Value::Null),
             fix: fix.into(),
+            fix_without_prices: None,
+        }
+    }
+
+    /// Says `fix` to who may not see prices, in the place of one that holds an amount of dollars.
+    #[must_use]
+    pub fn or_without_prices(mut self, fix: impl Into<Box<str>>) -> Self {
+        self.fix_without_prices = Some(fix.into());
+        self
+    }
+
+    /// The same for who may not see prices. The report a start is refused with keeps no price
+    /// either.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        if let Some(fix) = self.fix_without_prices.take() {
+            self.fix = fix.into();
+        }
+        match PreflightReport::of_refusal(&self) {
+            Some(report) => {
+                let report = serde_json::to_value(report.without_prices());
+                self.with_data(report.unwrap_or_default())
+            }
+            None => self,
+        }
+    }
+
+    /// The same as `prices` lets its reader see it.
+    #[must_use]
+    pub fn for_prices(self, prices: Prices) -> Self {
+        match prices {
+            Prices::Shown => self,
+            Prices::Hidden => self.without_prices(),
         }
     }
 
     /// Attaches typed diagnostic data to this error.
     pub fn with_data(mut self, data: serde_json::Value) -> Self {
         self.data = Box::new(data);
+        self
+    }
+
+    /// The same error under another code.
+    #[must_use]
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// The same error with `fix` for everybody, in the place of all it said.
+    #[must_use]
+    pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = fix.into();
+        self.fix_without_prices = None;
         self
     }
 

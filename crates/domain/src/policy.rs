@@ -9,22 +9,26 @@
 //! An empty allowlist sets no limit, so two layers that share nothing cannot meet in an empty
 //! list. They meet in one entry that no name matches.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use yunta_provider_catalog::KnownCli;
 
 use crate::config::provider_name;
 use crate::id::ProviderId;
 use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
-use crate::metrics::ActorAttributionCeiling;
+use crate::limit_keys::LimitKeys;
+use crate::metrics::{ActorAttributionCeiling, MetricsGroup};
 use crate::model::{is_of_family, is_written_as, says_default, Model};
 use crate::network::LOCALHOST;
+use crate::spend::{Prices, SpendLimit, Usd};
 
 /// The one entry of an allowlist that allows nothing. No provider, model, publisher or registry
 /// has a name with a parenthesis.
@@ -99,15 +103,15 @@ pub struct OrgPolicy {
     /// Gate ids whose `ask` floor is raised to `always`.
     #[serde(default)]
     pub ask_floor: Vec<String>,
-    /// Maximum cost-weighted tokens permitted per run.
-    #[serde(default)]
-    pub max_tokens_per_run: Option<u64>,
-    /// Daily currency spend ceiling in USD cents per project.
-    #[serde(default)]
-    pub daily_spend_ceiling_cents: Option<u64>,
-    /// Monthly currency spend ceiling in USD cents per project.
-    #[serde(default)]
-    pub monthly_spend_ceiling_cents: Option<u64>,
+    /// What one run may use, at most: `max_cost_per_run`, `max_tokens_per_run`.
+    #[serde(flatten, with = "BesideOthers::<PerRun>")]
+    pub per_run: SpendLimit,
+    /// What a project may use in a day of UTC: `max_cost_per_day`, `max_tokens_per_day`.
+    #[serde(flatten, with = "BesideOthers::<PerDay>")]
+    pub per_day: SpendLimit,
+    /// What a project may use in a month of UTC: `max_cost_per_month`, `max_tokens_per_month`.
+    #[serde(flatten, with = "BesideOthers::<PerMonth>")]
+    pub per_month: SpendLimit,
     /// Maximum RPC requests per actor per minute.
     #[serde(default)]
     pub rate_limit_per_minute: Option<u32>,
@@ -180,6 +184,65 @@ pub struct OrgPolicy {
     pub allow_personal_private_gateways: bool,
 }
 
+/// A limit of the policy, which its file writes as two keys beside the others.
+struct BesideOthers<K>(PhantomData<K>);
+
+/// Which limit of the policy it is.
+trait PolicyLimit {
+    const KEYS: LimitKeys;
+    /// The key of its cost in a policy signed before, in cents.
+    const IN_CENTS: Option<&'static str> = None;
+}
+
+enum PerRun {}
+enum PerDay {}
+enum PerMonth {}
+
+impl PolicyLimit for PerRun {
+    const KEYS: LimitKeys = LimitKeys::POLICY_RUN;
+}
+
+impl PolicyLimit for PerDay {
+    const KEYS: LimitKeys = LimitKeys::POLICY_DAY;
+    const IN_CENTS: Option<&'static str> = Some("daily_spend_ceiling_cents");
+}
+
+impl PolicyLimit for PerMonth {
+    const KEYS: LimitKeys = LimitKeys::POLICY_MONTH;
+    const IN_CENTS: Option<&'static str> = Some("monthly_spend_ceiling_cents");
+}
+
+impl<K: PolicyLimit> BesideOthers<K> {
+    fn serialize<S: Serializer>(limit: &SpendLimit, policy: S) -> Result<S::Ok, S::Error> {
+        K::KEYS.serialize(limit, policy)
+    }
+
+    fn deserialize<'de, D: Deserializer<'de>>(policy: D) -> Result<SpendLimit, D::Error> {
+        K::KEYS.deserialize(K::IN_CENTS, policy)
+    }
+}
+
+impl<K: PolicyLimit> JsonSchema for BesideOthers<K> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        K::KEYS.cost.into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut written = Schema::default();
+        let properties = serde_json::json!({
+            (K::KEYS.cost): generator.subschema_for::<Option<Usd>>(),
+            (K::KEYS.tokens): generator.subschema_for::<Option<u64>>(),
+        });
+        written.insert("type".to_owned(), "object".into());
+        written.insert("properties".to_owned(), properties);
+        written
+    }
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -210,9 +273,9 @@ impl Default for OrgPolicy {
             execution: ExecutionMode::Local,
             no_self_approval: false,
             ask_floor: Vec::new(),
-            max_tokens_per_run: None,
-            daily_spend_ceiling_cents: None,
-            monthly_spend_ceiling_cents: None,
+            per_run: SpendLimit::NONE,
+            per_day: SpendLimit::NONE,
+            per_month: SpendLimit::NONE,
             rate_limit_per_minute: None,
             redaction_patterns: Vec::new(),
             sandbox_external_forbid: false,
@@ -262,15 +325,9 @@ impl OrgPolicy {
             execution: self.execution.max(lower.execution),
             no_self_approval: self.no_self_approval || lower.no_self_approval,
             ask_floor: union_lists(&self.ask_floor, &lower.ask_floor),
-            max_tokens_per_run: min_opt_u64(self.max_tokens_per_run, lower.max_tokens_per_run),
-            daily_spend_ceiling_cents: min_opt_u64(
-                self.daily_spend_ceiling_cents,
-                lower.daily_spend_ceiling_cents,
-            ),
-            monthly_spend_ceiling_cents: min_opt_u64(
-                self.monthly_spend_ceiling_cents,
-                lower.monthly_spend_ceiling_cents,
-            ),
+            per_run: self.per_run.tighter(lower.per_run),
+            per_day: self.per_day.tighter(lower.per_day),
+            per_month: self.per_month.tighter(lower.per_month),
             rate_limit_per_minute: min_opt_u32(
                 self.rate_limit_per_minute,
                 lower.rate_limit_per_minute,
@@ -322,6 +379,29 @@ impl OrgPolicy {
             immutable_run_retention: self.immutable_run_retention || lower.immutable_run_retention,
             allow_personal_private_gateways: self.allow_personal_private_gateways
                 && lower.allow_personal_private_gateways,
+        }
+    }
+
+    /// Whether people see what things cost. An organization that keeps the economics of its
+    /// metrics from them keeps every other price too.
+    #[must_use]
+    pub fn prices(&self) -> Prices {
+        let economics = MetricsGroup::Economics.as_str();
+        if self.metrics_groups_deny.iter().any(|it| it == economics) {
+            Prices::Hidden
+        } else {
+            Prices::Shown
+        }
+    }
+
+    /// The same for who may not see prices: without its limits in dollars.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            per_run: self.per_run.without_prices(),
+            per_day: self.per_day.without_prices(),
+            per_month: self.per_month.without_prices(),
+            ..self
         }
     }
 
@@ -570,6 +650,28 @@ pub struct SignedPolicyBundle {
     pub signed_payload_json: Option<String>,
 }
 
+impl SignedPolicyBundle {
+    /// Reads a bundle as a store keeps it. One from before the signed text was kept beside it was
+    /// signed over the canonical form of this same JSON, with the keys that a policy had then.
+    pub fn from_stored(json: &str) -> Result<Self, serde_json::Error> {
+        let mut bundle: Self = serde_json::from_str(json)?;
+        if bundle.signed_payload_json.is_none() {
+            #[derive(Deserialize)]
+            struct AsSigned {
+                policy: serde_json::Value,
+            }
+            let AsSigned { policy } = serde_json::from_str(json)?;
+            bundle.signed_payload_json = Some(canonical_bundle_payload(
+                &policy,
+                bundle.issued_at_ms,
+                bundle.expires_at_ms,
+                &bundle.key_id,
+            ));
+        }
+        Ok(bundle)
+    }
+}
+
 /// Failure when verifying a [`SignedPolicyBundle`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PolicyVerifyError {
@@ -674,7 +776,7 @@ impl PolicyKeyPair {
         expires_at_ms: i64,
     ) -> SignedPolicyBundle {
         let canonical =
-            canonical_bundle_payload_string(&policy, issued_at_ms, expires_at_ms, &self.key_id);
+            canonical_bundle_payload(&policy, issued_at_ms, expires_at_ms, &self.key_id);
         let signature_hex = self.sign_hex(canonical.as_bytes());
         SignedPolicyBundle {
             policy,
@@ -696,47 +798,27 @@ pub fn verify_policy_bundle(
     public_key_bytes: &[u8; 32],
     now_ms: i64,
 ) -> Result<(), PolicyVerifyError> {
-    if let Some(raw) = bundle.signed_payload_json.as_deref() {
-        if !verify_ed25519_hex(raw.as_bytes(), &bundle.signature_hex, public_key_bytes)? {
-            return Err(PolicyVerifyError::InvalidSignature);
-        }
-        let parsed: CanonicalPolicyEnvelopeOwned =
-            serde_json::from_str(raw).map_err(|_| PolicyVerifyError::InvalidSignature)?;
-        if parsed.domain != POLICY_BUNDLE_DOMAIN
-            || parsed.key_id != bundle.key_id
-            || parsed.issued_at_ms != bundle.issued_at_ms
-            || parsed.expires_at_ms != bundle.expires_at_ms
-            || parsed.policy != bundle.policy
-        {
-            return Err(PolicyVerifyError::InvalidSignature);
-        }
-    } else {
-        let payload = canonical_bundle_payload(
+    let signed = match &bundle.signed_payload_json {
+        Some(signed) => Cow::Borrowed(signed.as_str()),
+        None => Cow::Owned(canonical_bundle_payload(
             &bundle.policy,
             bundle.issued_at_ms,
             bundle.expires_at_ms,
             &bundle.key_id,
-        );
-        let verified = verify_ed25519_hex(&payload, &bundle.signature_hex, public_key_bytes)?;
-        if !verified {
-            let compat_ok = if bundle.policy.learning_writable_allow.is_empty() {
-                canonical_bundle_payload_with_empty_learning_allow(
-                    &bundle.policy,
-                    bundle.issued_at_ms,
-                    bundle.expires_at_ms,
-                    &bundle.key_id,
-                )
-                .is_some_and(|alt| {
-                    verify_ed25519_hex(&alt, &bundle.signature_hex, public_key_bytes)
-                        .unwrap_or(false)
-                })
-            } else {
-                false
-            };
-            if !compat_ok {
-                return Err(PolicyVerifyError::InvalidSignature);
-            }
-        }
+        )),
+    };
+    if !verify_ed25519_hex(signed.as_bytes(), &bundle.signature_hex, public_key_bytes)? {
+        return Err(PolicyVerifyError::InvalidSignature);
+    }
+    let parsed: CanonicalPolicyEnvelopeOwned =
+        serde_json::from_str(&signed).map_err(|_| PolicyVerifyError::InvalidSignature)?;
+    if parsed.domain != POLICY_BUNDLE_DOMAIN
+        || parsed.key_id != bundle.key_id
+        || parsed.issued_at_ms != bundle.issued_at_ms
+        || parsed.expires_at_ms != bundle.expires_at_ms
+        || parsed.policy != bundle.policy
+    {
+        return Err(PolicyVerifyError::InvalidSignature);
     }
     if bundle.issued_at_ms >= bundle.expires_at_ms {
         return Err(PolicyVerifyError::InvalidWindow {
@@ -787,19 +869,20 @@ struct CanonicalPolicyEnvelopeOwned {
     policy: OrgPolicy,
 }
 
-fn canonical_bundle_payload_string(
-    policy: &OrgPolicy,
+/// The text that the signature of `policy` covers.
+fn canonical_bundle_payload(
+    policy: &impl Serialize,
     issued_at_ms: i64,
     expires_at_ms: i64,
     key_id: &str,
 ) -> String {
     #[derive(Serialize)]
-    struct CanonicalPolicyEnvelope<'a> {
+    struct CanonicalPolicyEnvelope<'a, P> {
         domain: &'static str,
         key_id: &'a str,
         issued_at_ms: i64,
         expires_at_ms: i64,
-        policy: &'a OrgPolicy,
+        policy: &'a P,
     }
     let env = CanonicalPolicyEnvelope {
         domain: POLICY_BUNDLE_DOMAIN,
@@ -809,37 +892,6 @@ fn canonical_bundle_payload_string(
         policy,
     };
     serde_json_canonicalizer::to_string(&env).unwrap_or_default()
-}
-
-fn canonical_bundle_payload(
-    policy: &OrgPolicy,
-    issued_at_ms: i64,
-    expires_at_ms: i64,
-    key_id: &str,
-) -> Vec<u8> {
-    canonical_bundle_payload_string(policy, issued_at_ms, expires_at_ms, key_id).into_bytes()
-}
-
-fn canonical_bundle_payload_with_empty_learning_allow(
-    policy: &OrgPolicy,
-    issued_at_ms: i64,
-    expires_at_ms: i64,
-    key_id: &str,
-) -> Option<Vec<u8>> {
-    let mut policy_val = serde_json::to_value(policy).ok()?;
-    let obj = policy_val.as_object_mut()?;
-    obj.insert(
-        "learning_writable_allow".to_string(),
-        serde_json::Value::Array(Vec::new()),
-    );
-    let env = serde_json::json!({
-        "domain": POLICY_BUNDLE_DOMAIN,
-        "key_id": key_id,
-        "issued_at_ms": issued_at_ms,
-        "expires_at_ms": expires_at_ms,
-        "policy": policy_val,
-    });
-    serde_json_canonicalizer::to_vec(&env).ok()
 }
 
 /// The entries both lists write, word for word, which allow no more than either of them.
@@ -870,14 +922,6 @@ fn union_lists(a: &[String], b: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
 fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
@@ -890,6 +934,57 @@ fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 mod tests {
     use super::*;
 
+    fn dollars(cost: &str) -> SpendLimit {
+        SpendLimit {
+            cost: Some(Usd::parse(cost).unwrap()),
+            tokens: None,
+        }
+    }
+
+    fn tokens(tokens: u64) -> SpendLimit {
+        SpendLimit {
+            cost: None,
+            tokens: Some(tokens),
+        }
+    }
+
+    /// The keys of a limit sit beside the others in the file and in its schema, and a limit that
+    /// is not set writes none.
+    #[test]
+    fn a_policy_writes_each_limit_as_two_of_its_own_keys() {
+        let policy = OrgPolicy {
+            no_self_approval: true,
+            per_run: SpendLimit {
+                tokens: Some(40_000_000),
+                ..dollars("$25")
+            },
+            per_month: dollars("$900.50"),
+            ..OrgPolicy::default()
+        };
+        let written = serde_json::to_value(&policy).unwrap();
+        assert_eq!(written["no_self_approval"], true);
+        assert_eq!(written["max_cost_per_run"], "25");
+        assert_eq!(written["max_tokens_per_run"], 40_000_000);
+        assert_eq!(written["max_cost_per_month"], "900.5");
+        for absent in ["max_cost_per_day", "max_tokens_per_month", "per_run"] {
+            assert!(written.get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(
+            serde_json::from_value::<OrgPolicy>(written).unwrap(),
+            policy
+        );
+
+        let schema = schemars::schema_for!(OrgPolicy);
+        let schema = schema.as_value();
+        for period in ["run", "day", "month"] {
+            for measure in ["cost", "tokens"] {
+                let key = format!("max_{measure}_per_{period}");
+                assert!(schema["properties"].get(&key).is_some(), "{key}: {schema}");
+            }
+        }
+        assert!(schema["properties"].get("no_self_approval").is_some());
+    }
+
     #[test]
     fn ceilings_never_grow_when_clamping_lower_layer() {
         let org = OrgPolicy {
@@ -899,8 +994,8 @@ mod tests {
             network_hosts_deny: vec!["evil.invalid".into()],
             execution: ExecutionMode::RemoteOnly,
             no_self_approval: true,
-            max_tokens_per_run: Some(100_000),
-            daily_spend_ceiling_cents: Some(5_000),
+            per_run: tokens(100_000),
+            per_day: dollars("$50"),
             rate_limit_per_minute: Some(60),
             sandbox_external_forbid: true,
             metrics_allowed: false,
@@ -916,8 +1011,12 @@ mod tests {
             network_hosts_deny: vec!["other.invalid".into()],
             execution: ExecutionMode::Local,
             no_self_approval: false,
-            max_tokens_per_run: Some(999_999),
-            daily_spend_ceiling_cents: Some(50_000),
+            per_run: SpendLimit {
+                tokens: Some(999_999),
+                ..dollars("$25")
+            },
+            per_day: dollars("$500"),
+            per_month: dollars("$900"),
             rate_limit_per_minute: Some(600),
             sandbox_external_forbid: false,
             metrics_allowed: true,
@@ -932,8 +1031,15 @@ mod tests {
         assert_eq!(clamped.network_hosts_deny.len(), 2);
         assert_eq!(clamped.execution, ExecutionMode::RemoteOnly);
         assert!(clamped.no_self_approval);
-        assert_eq!(clamped.max_tokens_per_run, Some(100_000));
-        assert_eq!(clamped.daily_spend_ceiling_cents, Some(5_000));
+        assert_eq!(
+            clamped.per_run,
+            SpendLimit {
+                tokens: Some(100_000),
+                ..dollars("$25")
+            }
+        );
+        assert_eq!(clamped.per_day, dollars("$50"));
+        assert_eq!(clamped.per_month, dollars("$900"));
         assert_eq!(clamped.rate_limit_per_minute, Some(60));
         assert!(clamped.sandbox_external_forbid);
         assert!(!clamped.metrics_allowed);
@@ -997,62 +1103,66 @@ mod tests {
             ..OrgPolicy::default()
         };
 
-        // 1. Pre-existing persisted bundle omitting `learning_writable_allow` and `signed_payload_json`.
-        let mut policy_without_learning = serde_json::to_value(&policy).unwrap();
-        policy_without_learning
-            .as_object_mut()
-            .unwrap()
-            .remove("learning_writable_allow");
-        let env_without_learning = serde_json::json!({
-            "domain": POLICY_BUNDLE_DOMAIN,
-            "key_id": "org-k1",
-            "issued_at_ms": 1_000,
-            "expires_at_ms": 5_000,
-            "policy": policy_without_learning,
-        });
-        let raw_without = serde_json_canonicalizer::to_vec(&env_without_learning).unwrap();
-        let sig_without = kp.sign_hex(&raw_without);
-        let bundle_without: SignedPolicyBundle = serde_json::from_value(serde_json::json!({
-            "policy": policy_without_learning,
-            "issued_at_ms": 1_000,
-            "expires_at_ms": 5_000,
-            "key_id": "org-k1",
-            "signature_hex": sig_without,
-        }))
-        .unwrap();
-        assert!(bundle_without.signed_payload_json.is_none());
-        assert!(verify_policy_bundle(&bundle_without, &pk, 2_000).is_ok());
+        // 1. Bundles stored without the text that was signed, with the keys of their day.
+        let of_its_day = |key: &str, value: serde_json::Value| {
+            let mut policy = serde_json::to_value(&policy).unwrap();
+            policy[key] = value;
+            policy
+        };
+        for (policy, per_day) in [
+            (serde_json::to_value(&policy).unwrap(), None),
+            (
+                of_its_day("learning_writable_allow", serde_json::json!([])),
+                None,
+            ),
+            (
+                of_its_day("max_tokens_per_run", serde_json::Value::Null),
+                None,
+            ),
+            (
+                of_its_day("daily_spend_ceiling_cents", serde_json::json!(5_000)),
+                Some(Usd::from_micros(50_000_000)),
+            ),
+        ] {
+            let signed = serde_json_canonicalizer::to_vec(&serde_json::json!({
+                "domain": POLICY_BUNDLE_DOMAIN,
+                "key_id": "org-k1",
+                "issued_at_ms": 1_000,
+                "expires_at_ms": 5_000,
+                "policy": policy,
+            }))
+            .unwrap();
+            let mut stored = serde_json::json!({
+                "policy": policy,
+                "issued_at_ms": 1_000,
+                "expires_at_ms": 5_000,
+                "key_id": "org-k1",
+                "signature_hex": kp.sign_hex(&signed),
+            });
+            let read = |stored: &serde_json::Value| {
+                SignedPolicyBundle::from_stored(&stored.to_string()).unwrap()
+            };
+            let bundle = read(&stored);
+            assert!(
+                verify_policy_bundle(&bundle, &pk, 2_000).is_ok(),
+                "{stored}"
+            );
+            assert_eq!(bundle.policy.models_allow, ["claude-sonnet-4-6"]);
+            assert_eq!(bundle.policy.per_day.cost, per_day);
 
-        // 2. Persisted bundle explicitly including `"learning_writable_allow":[]` without `signed_payload_json`.
-        let mut policy_with_empty_learning = serde_json::to_value(&policy).unwrap();
-        policy_with_empty_learning
-            .as_object_mut()
-            .unwrap()
-            .insert("learning_writable_allow".into(), serde_json::json!([]));
-        let env_with_empty = serde_json::json!({
-            "domain": POLICY_BUNDLE_DOMAIN,
-            "key_id": "org-k1",
-            "issued_at_ms": 1_000,
-            "expires_at_ms": 5_000,
-            "policy": policy_with_empty_learning,
-        });
-        let raw_with_empty = serde_json_canonicalizer::to_vec(&env_with_empty).unwrap();
-        let sig_with_empty = kp.sign_hex(&raw_with_empty);
-        let bundle_with_empty: SignedPolicyBundle = serde_json::from_value(serde_json::json!({
-            "policy": policy_with_empty_learning,
-            "issued_at_ms": 1_000,
-            "expires_at_ms": 5_000,
-            "key_id": "org-k1",
-            "signature_hex": sig_with_empty,
-        }))
-        .unwrap();
-        assert!(bundle_with_empty.signed_payload_json.is_none());
-        assert!(verify_policy_bundle(&bundle_with_empty, &pk, 2_000).is_ok());
+            stored["policy"]["no_self_approval"] = serde_json::json!(true);
+            assert_eq!(
+                verify_policy_bundle(&read(&stored), &pk, 2_000),
+                Err(PolicyVerifyError::InvalidSignature)
+            );
+        }
 
-        // 3. Bundle carrying `signed_payload_json` omitting additional #[serde(default)] fields verifies,
+        // 2. Bundle carrying `signed_payload_json` omitting additional #[serde(default)] fields verifies,
         //    while tampered outer fields or malformed `signed_payload_json` fail with `InvalidSignature`.
+        //    An empty key that a policy does not have is one of what was signed, and sets nothing.
         let mut minimal_policy_obj = serde_json::json!({
-            "models_allow": ["claude-sonnet-4-6"]
+            "models_allow": ["claude-sonnet-4-6"],
+            "daily_spend_ceiling_cents": null
         });
         let minimal_env = serde_json::json!({
             "domain": POLICY_BUNDLE_DOMAIN,

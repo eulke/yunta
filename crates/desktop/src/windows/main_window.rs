@@ -2049,11 +2049,14 @@ impl MainWindow {
         let s = self.store.read(cx);
         let t = s.theme;
         let target = s.inbox.notice.clone()?;
-        let kind = match target {
-            crate::inbox::InboxTarget::Decision(..) => "Decision waiting",
-            crate::inbox::InboxTarget::Run(_) => "Run stopped",
+        let (sign, title) = match s.limit_reached(&target) {
+            Some(limit) => (Icon::Octagon, limit.title.as_str()),
+            None => match target {
+                crate::inbox::InboxTarget::Decision(..) => (Icon::Waiting, "Decision waiting"),
+                crate::inbox::InboxTarget::Run(_) => (Icon::Waiting, "Run stopped"),
+            },
         };
-        let says = format!("{kind} · r/{}", target.run().short_id());
+        let says = format!("{title} · r/{}", target.run().short_id());
         let button = |id: &'static str| {
             div()
                 .id(id)
@@ -2084,7 +2087,7 @@ impl MainWindow {
             .child(
                 button("review-inbox-notice")
                     .gap(t.scaled(7.))
-                    .child(Icon::Waiting.draw(&t, 14., t.tone_warning_fg()))
+                    .child(sign.draw(&t, 14., t.tone_warning_fg()))
                     .child(says)
                     .child(div().text_color(t.tone_accent_fg()).child("Open"))
                     .on_click(cx.listener(move |this, _, window, cx| {

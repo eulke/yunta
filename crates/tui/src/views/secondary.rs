@@ -12,10 +12,13 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::knowledge::KnowledgeSourceKind;
 use yunta_domain::learning::LearningProposalStatus;
+use yunta_domain::spend::{write_tokens, Billing, CostSource, Rate};
 use yunta_protocol::methods::{ProbeRowTone, ProbeStepState, ProviderProbeResult};
+use yunta_protocol::usage::ModelPriceView;
 use yunta_protocol::views::{
     DaemonNoticeTone, ModelListSource, ProviderModelsView, ProviderStatusView, RunnerModelView,
 };
+use yunta_render::usage::PRICES_HIDDEN;
 use yunta_render::views::{by_family, default_model_words, runner_model_words};
 use yunta_render::words::time_ago;
 
@@ -23,8 +26,10 @@ use crate::editor::format_diagnostic_snippet;
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{HealthMetricRow, KnowledgeTab, ProviderProbe, TuiApp};
 use crate::theme::TuiTheme;
+use crate::views::popup::flow;
 use crate::views::runs::compute_cursor_span;
 use crate::views::text_box::wrapped;
+use crate::views::usage::{self, Cell};
 use crate::views::{render_cockpit_header, render_status_bar};
 
 /// Number of vertical amplitude levels per Braille column (dots 7, 3, 2, 1 on left; 8, 6, 5, 4 on right).
@@ -1022,7 +1027,7 @@ pub(crate) fn render_providers(
         status_area,
         "NORMAL",
         "Providers",
-        "j/k provider | J/K scroll | r look for new models | p probe | T test turn | : palette | ? keys",
+        "j/k provider | J/K scroll | r look for changes | p probe | T test turn | : palette | ? keys",
         theme,
     );
 }
@@ -1263,6 +1268,7 @@ fn render_provider_detail(
         )));
     }
 
+    lines.extend(provider_plan_lines(app, id, inner_w, theme));
     lines.push(Line::default());
     lines.extend(provider_probe_lines(
         app.provider_probes.get(id),
@@ -1272,6 +1278,7 @@ fn render_provider_detail(
     lines.push(Line::default());
 
     lines.extend(provider_model_lines(app, id, inner_w, theme));
+    lines.extend(provider_price_lines(app, id, inner_w, theme));
     if let Some(runners) = status.map(|status| &status.runner_models) {
         lines.extend(provider_runner_lines(runners, inner_w, theme));
     }
@@ -1400,6 +1407,199 @@ fn provider_model_lines(
         }
     }
     lines
+}
+
+/// Who the turns of `provider` are billed to, and what is left of each window of the plan.
+fn provider_plan_lines(
+    app: &TuiApp,
+    provider: &str,
+    width: usize,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let quotas = app.quotas.read.iter().flat_map(|read| &read.providers);
+    let quota = quotas
+        .into_iter()
+        .find(|it| it.provider.as_str() == provider);
+    if let Some(quota) = quota {
+        let billed = match quota.billing {
+            Some(Billing::Plan) => Some("Signed in with a plan"),
+            Some(Billing::ApiKey) => Some("Billed to your API key"),
+            None => None,
+        };
+        lines.extend(billed.map(|says| Line::styled(says, theme.body())));
+        let windows = quota.windows.iter().map(|window| {
+            usage::window_of_a_plan(
+                window.name.clone(),
+                window.used_percent,
+                window.level(),
+                window.resets_at,
+                app.now,
+                theme,
+            )
+        });
+        lines.extend(usage::in_columns(windows.collect(), width, theme));
+        let silent = (quota.windows.is_empty() && quota.billing == Some(Billing::Plan))
+            .then_some("It does not say how much is used.");
+        if let Some(says) = quota.note.as_deref().or(silent) {
+            let rows = wrapped(&theme.words(says), width).into_iter();
+            lines.extend(rows.map(|row| Line::styled(row, theme.muted())));
+        }
+    }
+    if let Some(error) = &app.quotas.error {
+        let says = format!("Can't read what is left of the plans: {error}");
+        let ink = theme.tone(Tone::Warning);
+        lines.extend(
+            wrapped(&says, width)
+                .into_iter()
+                .map(|row| Line::styled(row, ink)),
+        );
+    }
+    if !lines.is_empty() {
+        lines.insert(0, Line::default());
+    }
+    lines
+}
+
+/// What the models of `provider` cost, and who says so.
+fn provider_price_lines(
+    app: &TuiApp,
+    provider: &str,
+    width: usize,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let say = |lines: &mut Vec<Line<'static>>, words: &str, ink| {
+        let rows = wrapped(&theme.words(words), width);
+        lines.extend(rows.into_iter().map(|row| Line::styled(row, ink)));
+    };
+    if let Some(error) = &app.prices.error {
+        let ink = theme.tone(Tone::Warning);
+        lines.push(Line::default());
+        say(&mut lines, &format!("Can't read the prices: {error}"), ink);
+    }
+    let Some(prices) = &app.prices.read else {
+        return lines;
+    };
+    let of_it = prices.models.iter();
+    let models: Vec<_> = of_it
+        .filter(|it| it.provider.as_str() == provider)
+        .collect();
+    if models.is_empty() {
+        return lines;
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled("Prices", theme.primary()),
+        Span::styled(" per million tokens", theme.muted()),
+    ]));
+    let named = |model: &ModelPriceView| {
+        let source = match model.source {
+            CostSource::Reported => format!("Reported by {}", model.provider_name),
+            CostSource::Yours => "Your price".to_owned(),
+            CostSource::Published => "Published price".to_owned(),
+            CostSource::Unpriced => "No price".to_owned(),
+        };
+        let ink = match model.source {
+            CostSource::Unpriced => theme.tone(Tone::Warning),
+            CostSource::Reported | CostSource::Yours | CostSource::Published => theme.muted(),
+        };
+        let name = match model.over_context {
+            Some(tokens) => format!("{}, over {}", model.model_name, write_tokens(tokens)),
+            None => model.model_name.clone(),
+        };
+        vec![Cell::words(name, theme.body()), Cell::words(source, ink)]
+    };
+    let rates: Vec<_> = models
+        .iter()
+        .map(|model| model.rate.as_ref().map(rate_in_words))
+        .collect();
+    let columns = rate_columns(rates.iter().flatten(), width);
+    let names = usage::in_columns(models.iter().map(|it| named(it)).collect(), width, theme);
+    for (name, rate) in names.into_iter().zip(rates) {
+        lines.push(name);
+        let Some(rate) = rate else {
+            continue;
+        };
+        let amounts = rate.into_iter().zip(columns).map(|(words, cells)| {
+            let words = pad_to_width(&words, cells.max(display_width(&words)), theme.ellipsis());
+            (vec![Span::styled(words, theme.muted())], false)
+        });
+        let room = width.saturating_sub(usage::GAP);
+        for mut row in flow(amounts, usage::GAP, room).lines {
+            row.spans.insert(0, Span::raw(" ".repeat(usage::GAP)));
+            lines.push(row);
+        }
+    }
+    let ink = theme.muted();
+    if prices.hidden {
+        say(&mut lines, PRICES_HIDDEN, ink);
+    }
+    if models.iter().any(|it| it.source == CostSource::Unpriced) {
+        say(&mut lines, "p in your own Settings sets a price.", ink);
+    }
+    let from = match prices.updated_at {
+        Some(at) => format!("Published prices, updated {}", time_ago(at, app.now)),
+        None => "Published prices, as they come with Yunta".to_owned(),
+    };
+    let more = if prices.updates {
+        " · r looks for newer ones"
+    } else {
+        ". The configuration turned updates off."
+    };
+    say(&mut lines, &format!("{from}{more}"), ink);
+    if let Some(problem) = &prices.problem {
+        let ink = theme.tone(Tone::Warning);
+        say(
+            &mut lines,
+            &format!("The last update failed: {problem}"),
+            ink,
+        );
+    }
+    lines
+}
+
+/// What a million tokens of each kind cost, in the order a request pays them. A cache write has
+/// two prices when it is dearer to keep it an hour.
+fn rate_in_words(rate: &Rate) -> [String; RATES] {
+    let price = |price| rate.in_words(price).unwrap_or_else(|| "none".to_owned());
+    let (short, long) = (rate.cache_write, rate.cache_write_1h);
+    let write = if short == long {
+        price(short)
+    } else {
+        format!("{} or {}", price(short), price(long))
+    };
+    [
+        format!("New input {}", price(rate.input)),
+        format!("Cache read {}", price(rate.cache_read)),
+        format!("Cache write {write}"),
+        format!("Output {}", price(rate.output)),
+    ]
+}
+
+/// The prices of a model: its new input, what it reads of the cache and writes to it, and its
+/// output.
+const RATES: usize = 4;
+
+/// The cells of each price of `rates`, or none where a line of them does not fit in `width`.
+fn rate_columns<'a>(
+    rates: impl IntoIterator<Item = &'a [String; RATES]>,
+    width: usize,
+) -> [usize; RATES] {
+    let mut columns = [0; RATES];
+    for rate in rates {
+        for (cells, words) in columns.iter_mut().zip(rate) {
+            *cells = display_width(words).max(*cells);
+        }
+    }
+    let taken = columns
+        .iter()
+        .map(|cells| usage::GAP + cells)
+        .sum::<usize>();
+    if taken > width {
+        return [0; RATES];
+    }
+    columns
 }
 
 /// What the runners of a provider say about their models, and what each is today.

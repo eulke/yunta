@@ -990,6 +990,11 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 call: call.clone(),
                 answer: Err(err),
             },
+            (Effect::ReadWorkflowUsage { screen, params }, _) => News::WorkflowUsageRead {
+                screen: screen.clone(),
+                workflow: params.workflow.clone(),
+                answer: Err(err),
+            },
             (Effect::PreviewProjectInit { project }, _) => News::ProjectInitFailed {
                 project: project.clone(),
                 dry_run: true,
@@ -1006,6 +1011,14 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::GetProviderModels { refresh }, _) => News::ProviderModelsFailed {
                 refresh: *refresh,
                 error: err,
+            },
+            (Effect::GetProviderQuotas { refresh }, _) => News::ProviderQuotasRead {
+                refresh: *refresh,
+                answer: Err(err),
+            },
+            (Effect::GetProviderPrices { refresh }, _) => News::ProviderPricesRead {
+                refresh: *refresh,
+                answer: Err(err),
             },
             (Effect::ProbeProvider { provider, .. }, _) => News::ProviderProbeFailed {
                 provider: provider.clone(),
@@ -1031,6 +1044,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                     error: err,
                 }
             }
+            (Effect::PreviewGrant { run_id, .. }, _) => News::GrantPreviewed {
+                run_id: run_id.clone(),
+                answer: Err(err),
+            },
             (
                 Effect::StopRun { run_id }
                 | Effect::ResumeRun { run_id }

@@ -23,6 +23,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::ingestion::facts_in;
 use yunta_domain::launch::LaunchIssue;
+use yunta_domain::meter::Meter;
 use yunta_domain::naming::{
     BranchNamingConfig, NamingContext, WorkspaceNamingConfig, WorkspaceVarSpec,
     WorktreeNamingConfig,
@@ -30,11 +31,13 @@ use yunta_domain::naming::{
 use yunta_domain::network::NetworkSpec;
 use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
+use yunta_domain::spend::Prices;
 use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::usage::amount_alone;
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
@@ -1816,10 +1819,15 @@ pub async fn execute_open_pull_request(
     let fresh_events = engine.events_for_run(run_id)?;
     let (pr_receipt, receipt_obj) =
         build_and_store_receipt(engine, run_id, root_state, &fresh_events, true)?;
+    // The body leaves for the forge, where anybody who opens the pull request reads it.
+    let receipt_read = match engine.prices() {
+        Prices::Shown => receipt_obj,
+        Prices::Hidden => receipt_obj.without_prices(),
+    };
     let body = engine
-        .render_receipt_pr_body(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+        .render_receipt_pr_body(&receipt_read, &pr_receipt, &wf_name, &fresh_events)
         .unwrap_or_else(|| {
-            render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+            render_receipt_markdown(&receipt_read, &pr_receipt, &wf_name, &fresh_events)
         });
 
     let forge = engine.forge_arc();
@@ -2222,12 +2230,13 @@ fn render_receipt_markdown(
     if !receipt.pending_usage.is_empty() {
         out.push_str("### Unsettled provider usage\n\n");
         for (start, pending) in &receipt.pending_usage {
-            let observed = pending
-                .reported
-                .map_or_else(|| "unknown".to_owned(), |u| u.weighted_tokens.to_string());
+            let used = amount_alone(pending.reported.used(), true);
             out.push_str(&format!(
-                "- Turn {start} has {observed} reported and {} reserved weighted tokens.\n",
-                pending.reserved_weighted
+                "- Turn {start} did not say what it used in all. {}\n",
+                used.map_or_else(
+                    || "Nothing is known of it.".to_owned(),
+                    |used| format!("It used {}.", used.reader)
+                )
             ));
         }
     }
@@ -2424,24 +2433,28 @@ fn render_receipt_markdown(
             ));
         }
     }
-    let total_input = receipt
-        .tokens
-        .uncached_input
-        .saturating_add(receipt.tokens.cache_write)
-        .saturating_add(receipt.tokens.cache_read);
-    let cache_hit_pct = if total_input == 0 {
-        0.0
-    } else {
-        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
+    out.push_str(&cost_section(receipt));
+    out
+}
+
+/// What the run cost by model, for the body of its pull request: its tokens when nothing has a
+/// price, or its readers may not see any.
+fn cost_section(receipt: &Receipt) -> String {
+    let known = receipt.known_use();
+    let used = known.used();
+    let Some(total) = amount_alone(used, receipt.used_at_least()) else {
+        return String::new();
     };
-    out.push_str(&format!(
-        "\n### Usage\n- Weighted tokens: {} (uncached: {}, cache_write: {}, cache_read: {}, output: {})\n- KV cache hit rate: {cache_hit_pct:.1}%\n",
-        receipt.tokens.weighted_tokens,
-        receipt.tokens.uncached_input,
-        receipt.tokens.cache_write,
-        receipt.tokens.cache_read,
-        receipt.tokens.output,
-    ));
+    let priced = !used.has_no_price();
+    let says = |meter: Meter| if priced { meter.reader } else { meter.amount };
+    let title = if priced { "Cost" } else { "Usage" };
+    let mut out = format!("\n### {title}\n\n{}\n\n", says(total));
+    for of_model in known.iter() {
+        let model = of_model.model.as_deref().unwrap_or("unknown model");
+        if let Some(meter) = amount_alone(of_model.used(), false) {
+            out.push_str(&format!("- `{model}`: {}\n", says(meter)));
+        }
+    }
     out
 }
 
@@ -2703,7 +2716,8 @@ fn build_and_store_receipt(
         delivered_commit: delivered.then(|| state.head_commit.clone()),
         accepted_without_evidence,
         sessions,
-        tokens: state.tokens,
+        spent: state.spent(),
+        at_least: state.sessions.values().any(|session| session.at_least),
         pending_usage: state.pending_usage(),
         cited_objects: cited_set.into_iter().collect(),
         knowledge_pins,

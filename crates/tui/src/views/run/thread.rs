@@ -30,16 +30,17 @@ use yunta_render::run_window::evidence::{
 use yunta_render::run_window::{
     checks_say, decision_says, failure_says, files_say, followed_says, follows_say, lines_changed,
     message_says, moved_says, opened_says, outcome_rows, plan_says, span, LineTone, MessageState,
-    QuestionControl, QuestionRow, QuestionsCard, Said, TalkLine, Ticket, TonedLine, ToolGroup,
-    ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK,
+    QuestionControl, QuestionRow, QuestionsCard, Said, StepAmount, TalkLine, Ticket, TonedLine,
+    ToolGroup, ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK,
 };
 use yunta_render::voice::CallStatus;
 
 use super::super::figure::{explained, Inks};
 use super::super::text_box::written_text;
+use super::super::usage;
 use super::pen::{after, behind, flow, indented, pressing, rows, Pen, RowInk, SIDES_GAP};
 use crate::geometry::{display_width, keep_end};
-use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, Stop};
+use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, StepColumns, Stop};
 use crate::state::run::{Fold, RunScreen};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
@@ -58,11 +59,20 @@ const NUMBERED: usize = 3;
 /// The cells of the names of what an outcome says: the longest is `Pull request`.
 const OUTCOME_NAMES: usize = 14;
 
+/// The width from which what an agent used stands beside its limit. In less than this the name of
+/// the step needs the cells.
+const AMOUNT_AGAINST_FROM: usize = 60;
+
 /// The rows a written answer takes at most: more than that is a note for the box.
 const ANSWER_ROWS: usize = 3;
 
 pub(super) fn tell(screen: &RunScreen, memo: &mut Memo, pen: Pen<'_>) -> Roll {
-    let telling = Telling { screen, pen };
+    let columns = StepColumns::of(screen, pen);
+    let telling = Telling {
+        screen,
+        pen,
+        columns,
+    };
     let mut roll = Roll::default();
     let why = why_there_is_none(screen);
     if !why.is_empty() {
@@ -118,7 +128,11 @@ pub(super) fn talk(
     working: bool,
 ) -> Vec<Arc<Piece>> {
     let mut pieces = Vec::new();
-    let telling = Telling { screen, pen };
+    let telling = Telling {
+        screen,
+        pen,
+        columns: StepColumns::default(),
+    };
     telling.talk("evidence", row, session, working, memo, &mut pieces);
     pieces
 }
@@ -130,6 +144,51 @@ fn space(id: PieceId) -> Arc<Piece> {
 struct Telling<'a> {
     screen: &'a RunScreen,
     pen: Pen<'a>,
+    columns: StepColumns,
+}
+
+/// What an agent at work used of a limit of its own, or what the step cost.
+fn step_amount(screen: &RunScreen, entry: &ThreadEntry, pen: Pen<'_>) -> Vec<Span<'static>> {
+    let theme = pen.theme;
+    match screen.window.step_amount(&entry.body) {
+        None => Vec::new(),
+        Some(StepAmount::Cost(cost)) => vec![Span::styled(pen.clean(cost), theme.muted())],
+        Some(StepAmount::OfItsLimit(meter)) if pen.cells < AMOUNT_AGAINST_FROM => {
+            usage::figure(meter, theme)
+        }
+        Some(StepAmount::OfItsLimit(meter)) => usage::amount(meter, theme),
+    }
+}
+
+/// How long a step took, or has been at work.
+fn step_took(screen: &RunScreen, entry: &ThreadEntry) -> Option<String> {
+    let ThreadEntryBody::Step {
+        state, ended_at, ..
+    } = &entry.body
+    else {
+        return None;
+    };
+    let until = match (ended_at, state) {
+        (Some(ended), _) => *ended,
+        (None, StepState::Working) => screen.now,
+        (None, _) => return None,
+    };
+    let took = until.as_millis() - entry.at.as_millis();
+    u64::try_from(took).ok().map(span)
+}
+
+impl StepColumns {
+    /// The columns every step of the run lines up in.
+    fn of(screen: &RunScreen, pen: Pen<'_>) -> Self {
+        let mut columns = Self::default();
+        for entry in screen.entries() {
+            let amount = step_amount(screen, entry, pen);
+            columns.amount = columns.amount.max(usage::cells(&amount));
+            let took = step_took(screen, entry).unwrap_or_default();
+            columns.time = columns.time.max(display_width(&took));
+        }
+        columns
+    }
 }
 
 impl Telling<'_> {
@@ -190,7 +249,7 @@ impl Telling<'_> {
                     vec![Arc::new(self.step_line(entry, false))]
                 } else {
                     let paint = || vec![self.step_line(entry, false)];
-                    memo.entry(entry, How::Still, paint).to_vec()
+                    memo.entry(entry, How::Step(self.columns), paint).to_vec()
                 }
             }
             ThreadEntryBody::Plan { choices, .. } => {
@@ -334,7 +393,8 @@ impl Telling<'_> {
 
     // The work.
 
-    /// The one line of a step: how it goes, its name, what came of it and how long it took.
+    /// The one line of a step: how it goes, its name, what came of it, what it cost and how long
+    /// it took.
     fn step_line(&self, entry: &ThreadEntry, open: bool) -> Piece {
         let theme = self.pen.theme;
         let mut rows = Vec::new();
@@ -343,7 +403,6 @@ impl Telling<'_> {
             by,
             state,
             summary,
-            ended_at,
             model_changed,
             ..
         } = &entry.body
@@ -363,23 +422,37 @@ impl Telling<'_> {
                 )
                 .gap(1)
                 .all(self.pen.line(says, theme.muted()));
-            let took = match (ended_at, state) {
-                (Some(ended), _) => Some(ended.as_millis() - entry.at.as_millis()),
-                (None, StepState::Working) => {
-                    Some(self.screen.now.as_millis() - entry.at.as_millis())
-                }
-                (None, _) => None,
-            };
             let mut right = self.pen.row();
             // Where the row says who works in it, it says both models.
             if *model_changed && !open && !summary.is_empty() {
                 right = right.say(theme.relay_glyph(), theme.muted()).gap(1);
             }
-            let right = right.then(self.time(took));
+            let right = right.then(self.amount_and_time(entry));
             let right = right.say(self.fold_sign(open), theme.muted());
             rows.push(self.pen.between(left, right));
         }
         Piece::new(PieceId::Entry(entry.id.clone()), rows).counted()
+    }
+
+    /// What a step cost and how long it took, each under those of the other steps.
+    fn amount_and_time(&self, entry: &ThreadEntry) -> RowInk {
+        let theme = self.pen.theme;
+        let amount = step_amount(self.screen, entry, self.pen);
+        let took = step_took(self.screen, entry).unwrap_or_default();
+        let StepColumns {
+            amount: amounts,
+            time: times,
+        } = self.columns;
+        let mut row = self.pen.row();
+        if !amount.is_empty() {
+            let before = amounts.saturating_sub(usage::cells(&amount));
+            row = row.gap(before).all(amount).gap(SIDES_GAP);
+        }
+        if row.used > 0 || !took.is_empty() {
+            let before = times.saturating_sub(display_width(&took));
+            row = row.gap(before).say(took, theme.muted()).gap(1);
+        }
+        row
     }
 
     fn time(&self, took: Option<i64>) -> RowInk {

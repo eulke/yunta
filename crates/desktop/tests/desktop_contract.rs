@@ -446,6 +446,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
                                         about_the_checks: false,
+                                        limit_reached: None,
                                         resolved_option: None,
                                         note_count: 0,
                                         expires_at: None,
@@ -758,7 +759,9 @@ async fn gpui_canvas_and_every_factory_view_render_and_enforce_contracts(cx: &mu
 
     // 4. Verify NoopNotificationService succeeds cleanly without side effects.
     assert!(yunta_desktop::NoopNotificationService
-        .notify_case(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
+        .notify_case(&store.read_with(&main_cx, |s, _| {
+            s.alert(&yunta_desktop::inbox::InboxTarget::Run(run_id.clone()))
+        }))
         .is_ok());
 }
 
@@ -856,6 +859,7 @@ async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
                 kind: DecisionKind::Questions,
                 open: answer.is_none(),
                 about_the_checks: false,
+                limit_reached: None,
                 resolved_option: answer.map(|answer| OptionId::parse(answer).unwrap()),
                 note_count: 0,
                 expires_at: None,
@@ -2781,6 +2785,7 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                     })
                     .unwrap()),
                     Method::PolicyStatus => Ok(serde_json::to_value(PolicyStatusView {
+                        prices_hidden: false,
                         active: true,
                         policy: yunta_domain::policy::OrgPolicy::default(),
                         key_id: Some("org-key-1".to_string()),
@@ -2788,6 +2793,8 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
                         expires_at_ms: None,
                         bundle: None,
                         gateway_enabled: false,
+                        today: None,
+                        this_month: None,
                     })
                     .unwrap()),
                     Method::RunList | Method::WorkflowList | Method::ProjectList => {
@@ -6190,7 +6197,7 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     click(&mut ui, "settings-reset-defaults.ask");
     assert!(!editor(&ui).draft_source.contains("always"));
     click(&mut ui, "settings-section-Limits");
-    click(&mut ui, "settings-edit-limits.weighted_tokens_per_run");
+    click(&mut ui, "settings-edit-limits.cost_per_run");
     ui.simulate_input("invalid");
     ui.run_until_parked();
     click(&mut ui, "settings-apply");
@@ -7346,9 +7353,9 @@ mod new_run_script {
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
-        DecisionResolveParams, DecisionSubmission, ModelRefresh, PreflightMode,
-        ProviderModelsParams, Role, RunPreflightParams, RunRequest, RunResumeParams,
-        RunStartParams, RunStartResult, SessionMessageParams,
+        DecisionResolveParams, DecisionSubmission, PreflightMode, ProviderModelsParams, Refresh,
+        Role, RunPreflightParams, RunRequest, RunResumeParams, RunStartParams, RunStartResult,
+        SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
@@ -7357,8 +7364,9 @@ mod new_run_script {
     };
     use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
-        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownModelPill, ShownModels, ShownPill,
-        ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, REQUEST_FIELD,
+        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownModelPill, ShownModels, ShownOnLine,
+        ShownPastRuns, ShownPill, ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step,
+        Verdict, COST_LIMIT_FIELD, REQUEST_FIELD, TOKEN_LIMIT_FIELD,
     };
 
     use super::*;
@@ -7431,9 +7439,9 @@ mod new_run_script {
         lists: Lists,
         /// Whether a step answers each `provider.models`.
         lists_by_step: bool,
-        listings: Mutex<Asked<ModelRefresh>>,
+        listings: Mutex<Asked<Refresh>>,
         /// The `provider.models` no step took yet, oldest first, when steps answer them.
-        models_asked: Mutex<VecDeque<ModelRefresh>>,
+        models_asked: Mutex<VecDeque<Refresh>>,
         /// What `provider.status` answers.
         statuses: Mutex<Vec<ProviderStatusView>>,
         /// What `decision.get` answers, in place of a gate.
@@ -7760,6 +7768,14 @@ mod new_run_script {
                         drop(self.listing.lock().await);
                         listed(json!(self.script.summaries()))
                     }
+                    Method::WorkflowUsage => {
+                        let asked = params["workflow"].as_str().unwrap_or_default();
+                        let used = self.script.workflow(asked);
+                        let used = used.and_then(|workflow| workflow.usage.as_ref());
+                        used.map(|usage| json!(usage)).ok_or_else(|| {
+                            ProtocolError::new(ErrorCode::NotFound, None, "nobody can say it")
+                        })
+                    }
                     Method::WorkspaceList => Ok(json!(WorkspaceListResult {
                         items: self.workspaces.lock().unwrap().clone(),
                         can_manage: true,
@@ -7910,6 +7926,17 @@ mod new_run_script {
 
     fn same<T: PartialEq + Debug>(seen: &T, stated: &T, what: &str) {
         assert_eq!(seen, stated, "{what}");
+    }
+
+    const LIMIT: &str = "new-run-pill-limit";
+
+    /// The control of an amount of the limit and what its text is called, when `field` is one.
+    fn of_the_limit(field: &str) -> Option<(&'static str, &'static str)> {
+        match field {
+            COST_LIMIT_FIELD => Some(("new-run-limit-cost", "Cost")),
+            TOKEN_LIMIT_FIELD => Some(("new-run-limit-tokens", "Tokens")),
+            _ => None,
+        }
     }
 
     impl Desk {
@@ -8178,9 +8205,11 @@ mod new_run_script {
             inputs.find(|input| input.name == name && !input.is_request)
         }
 
-        /// Opens the picker that holds `field`, when it is an option.
+        /// Opens the picker that holds `field`, when it is an option or an amount of the limit.
         fn reach(&mut self, field: &str) {
-            if (self.input(field)).is_some_and(|input| !input.needs_value()) {
+            if of_the_limit(field).is_some() {
+                self.open_picker(LIMIT);
+            } else if (self.input(field)).is_some_and(|input| !input.needs_value()) {
                 self.open_picker("new-run-pill-options");
             }
         }
@@ -8188,6 +8217,11 @@ mod new_run_script {
         /// The control that holds `field`.
         fn field(&mut self, field: &str) -> Painted {
             self.reach(field);
+            if let Some((_, label)) = of_the_limit(field) {
+                let mut painted = self.painted().into_iter();
+                let amount = painted.find(|at| at.is_text() && at.label == label);
+                return amount.unwrap_or_else(|| panic!("`{field}` is not painted"));
+            }
             let id = format!("new-run-field-{field}");
             let inputs = self.workflow().listed.inputs;
             let declared = |label: &str| {
@@ -8213,16 +8247,22 @@ mod new_run_script {
 
         fn write(&mut self, field: &str, text: &str) {
             let held = ScriptDaemon::awaits(&self.daemon.starts);
+            let opens = of_the_limit(field).is_some() && !self.at(LIMIT).open;
             self.reach(field);
             if field == REQUEST_FIELD && self.bounds("new-run-offer").is_some() {
                 self.click("new-run-offer");
             }
-            self.click(&match field {
-                REQUEST_FIELD => "new-run-text".to_string(),
-                field => format!("new-run-field-{field}"),
-            });
-            self.press(&primary("a"));
-            self.press("backspace");
+            // A limit that opens on an amount has it selected, so the first key takes its place.
+            let writes_over = opens && !text.is_empty() && self.field(field).focused;
+            if !writes_over {
+                self.click(&match (field, of_the_limit(field)) {
+                    (REQUEST_FIELD, _) => "new-run-text".to_string(),
+                    (_, Some((control, _))) => control.to_string(),
+                    (field, None) => format!("new-run-field-{field}"),
+                });
+                self.press(&primary("a"));
+                self.press("backspace");
+            }
             if !text.is_empty() {
                 self.cx.simulate_input(text);
                 self.settle();
@@ -8387,6 +8427,34 @@ mod new_run_script {
             self.numbered("new-run-way-")
         }
 
+        /// The last runs of the workflow on their line: what it reads, and each run and the limit
+        /// at a place in proportion to its amount.
+        fn past_runs_show(&mut self, past: &ShownPastRuns) {
+            same(&self.at("past-runs").label, &past.reader, "the past runs");
+            let line = self.bounds("past-runs").expect("the line has a place");
+            let runs = past.runs.iter().enumerate();
+            let runs = runs.map(|(nth, run)| (format!("past-run-{nth}"), run));
+            let limit = past.limit.iter().map(|at| ("past-limit".to_string(), at));
+            let placed = runs.chain(limit).map(|(selector, amount)| {
+                let mark = self.bounds(&selector);
+                let mark = mark.unwrap_or_else(|| panic!("`{selector}` is not on the line"));
+                (f32::from(mark.center().x - line.left()), amount)
+            });
+            let placed: Vec<(f32, &ShownOnLine)> = placed.collect();
+            let last = placed.iter().max_by_key(|(_, amount)| amount.at);
+            let (end, largest) = last.expect("a run is on the line");
+            same(&largest.at, &past.of, "what the line stands for");
+            assert!(*end <= f32::from(line.size.width), "it fits in the line");
+            for (place, amount) in &placed {
+                let off = place - end * amount.at as f32 / largest.at as f32;
+                assert!(off.abs() <= 1., "`{}` is {off} pixels off", amount.says);
+            }
+            let more = format!("past-run-{}", past.runs.len());
+            assert!(self.bounds(&more).is_none(), "a run nobody stated");
+            let limit = self.bounds("past-limit").is_some();
+            same(&limit, &past.limit.is_some(), "the mark of the limit");
+        }
+
         // What the daemon does.
 
         /// Answers the `run.preflight` sent `back` before the newest one with `verdict`.
@@ -8411,7 +8479,7 @@ mod new_run_script {
         }
 
         /// The oldest `provider.models` no step took yet asks with `refresh`.
-        fn models_were_asked(&self, refresh: ModelRefresh) {
+        fn models_were_asked(&self, refresh: Refresh) {
             let asked = self.daemon.models_asked.lock().unwrap().pop_front();
             same(&asked, &Some(refresh), "the next provider.models");
         }
@@ -8608,6 +8676,9 @@ mod new_run_script {
                     self.click(row);
                     assert!(self.at(row).on, "the pick shows at once");
                 }
+                Step::OpenLimit {} => {
+                    self.open_picker(LIMIT);
+                }
                 Step::StartFrom { branch } => {
                     if self.open_picker("new-run-from") {
                         self.click(&format!("new-run-branch-{branch}"));
@@ -8691,11 +8762,12 @@ mod new_run_script {
                 }
                 Step::FieldSays { field, words } => {
                     self.reach(field);
-                    let at = match field.as_str() {
-                        REQUEST_FIELD => "text",
-                        field => field,
+                    let at = match (field.as_str(), of_the_limit(field)) {
+                        (REQUEST_FIELD, _) => "new-run-words-text".to_string(),
+                        (_, Some((control, _))) => format!("{control}-words"),
+                        (field, None) => format!("new-run-words-{field}"),
                     };
-                    let said = self.find(&format!("new-run-words-{at}"));
+                    let said = self.find(&at);
                     let said = said.map(|at| at.says().to_string());
                     let words = words.as_deref().map(painted_words);
                     same(&said, &words, "the words at the field");
@@ -8728,9 +8800,12 @@ mod new_run_script {
                     let shown = shown.filter(|at| !at.id.ends_with("-reads"));
                     let shown: Vec<ShownPill> = shown
                         .map(|pill| {
-                            let (name, label) = pill.label.split_once(": ").unwrap();
+                            let named = pill.label.split_once(": ");
+                            // A limit that is not known yet reads as what it is and no more.
+                            let (name, label) = named.unwrap_or((&pill.label, &pill.label));
                             let label = match pill.id.as_str() {
                                 "new-run-pill-model" => self.model_pill().label,
+                                LIMIT => self.at("new-run-pill-limit-reads").says().to_string(),
                                 _ => label.to_string(),
                             };
                             ShownPill {
@@ -8744,6 +8819,34 @@ mod new_run_script {
                 }
                 Step::ModelPillShows(pill) => {
                     same(&self.model_pill(), pill, "the model pill");
+                }
+                Step::LimitReads { spoken } => {
+                    same(&self.at(LIMIT).label, spoken, "the pill of the limit");
+                }
+                Step::LimitSetBy { cost, tokens } => {
+                    let said = [COST_LIMIT_FIELD, TOKEN_LIMIT_FIELD];
+                    let said = said.map(|field| {
+                        Some(self.field(field).description).filter(|says| !says.is_empty())
+                    });
+                    same(&said, &[cost.clone(), tokens.clone()], "who set it");
+                }
+                Step::PastRunsShow { past: None } => {
+                    same(&self.bounds("past-runs"), &None, "the past runs");
+                }
+                Step::PastRunsShow { past: Some(past) } => self.past_runs_show(past),
+                Step::LowPlansShow { plans, text } => {
+                    let shown = self.numbered("new-run-low-plan-");
+                    same(&shown.len(), &plans.len(), "the plans nearly used");
+                    for (at, plan) in shown.iter().zip(plans) {
+                        let when = at.says().strip_prefix(&plan.says);
+                        let when = when.unwrap_or_else(|| panic!("the plan says {at:?}"));
+                        let resets = plan.resets_at.is_some();
+                        same(&when.starts_with(" It resets "), &resets, "when it resets");
+                        assert!(resets || when.is_empty(), "{when}");
+                    }
+                    let means = self.find("new-run-low-plans-mean");
+                    let means = means.map(|at| at.says().to_string());
+                    same(&means, text, "what it means for the run");
                 }
                 Step::ModelsAsked { refresh } => self.models_were_asked(*refresh),
                 Step::ModelsOpen { open } => {
@@ -9429,7 +9532,7 @@ mod new_run_script {
         desk.press("shift-tab");
         assert_eq!(desk.focused().id, "new-run-project");
         let mut order = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..11 {
             desk.press("tab");
             order.push(desk.focused().id);
         }
@@ -9441,6 +9544,7 @@ mod new_run_script {
                 "new-run-pill-workflow",
                 "new-run-pill-model",
                 "new-run-pill-decisions",
+                "new-run-pill-limit",
                 "new-run-start",
                 "new-run-recent-0",
                 "new-run-recent-1",
@@ -10076,6 +10180,7 @@ mod new_run_script {
             node: NodePath::parse("review").unwrap(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 0,
             resolved_option: None,
             expires_at: None,

@@ -69,7 +69,12 @@ export async function startLocalDaemon(opts: {
   logPath: string;
   extraPathDir?: string;
 }): Promise<{ handle: DaemonHandle; status: Record<string, unknown> }> {
-  fs.mkdirSync(opts.homeDir, { recursive: true });
+  // Unless this says no, the daemon asks the network for the public price list.
+  const ownConfig = path.join(opts.homeDir, ".yunta/config.yaml");
+  if (!fs.existsSync(ownConfig)) {
+    fs.mkdirSync(path.dirname(ownConfig), { recursive: true });
+    fs.writeFileSync(ownConfig, "prices: { source: off }\n");
+  }
   const logFd = fs.openSync(opts.logPath, "w");
   const child = spawn(YUNTA_BIN, ["daemon", "start", "--socket", opts.sockPath], {
     cwd: opts.repoDir,

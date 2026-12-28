@@ -12,10 +12,14 @@ import { draftsOf } from "../new-run/drafts";
 import { TEXT } from "../new-run/newRun";
 import type { LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
+import type { RunScreen } from "./runScreen";
 import type { MenuAct, Opens } from "./runWindow";
 
-/** Where the window leads: another run, New run with what the person wrote, the list, the editor. */
-export function useWaysOut(live: LiveRun, runs: LiveRuns) {
+/**
+ * Where the window leads: another run, New run with what the person wrote, the list, the editor,
+ * the record beside its thread.
+ */
+export function useWaysOut({ live, open }: RunScreen, runs: LiveRuns) {
   const navigate = useNavigate();
   const queries = useQueryClient();
   const actor = useInitialize().data?.actor_id;
@@ -33,6 +37,9 @@ export function useWaysOut(live: LiveRun, runs: LiveRuns) {
           params: { runId: opens.run },
           viewTransition: !isMotionReduced(),
         });
+        return;
+      case "usage":
+        open({ kind: "record", section: "usage" });
         return;
       case "new_run": {
         const { run } = live.model;

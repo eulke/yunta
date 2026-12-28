@@ -7,27 +7,38 @@
 //! the grant applies.
 //!
 //! An amount has two shapes. Events store it, and enforcement reads it, in the cap's base unit,
-//! the one `CapKind` names (weighted tokens, milliseconds, bytes, a count). A person writes and
-//! reads it in the cap's `Notation`, the one the configuration takes for the same limit
-//! (`80000`, `30m`, `2GiB`), so whoever wrote `session_wall: 30m` never reads or types
-//! milliseconds. The engine parses a person's text here, with the cap, and every screen forwards
-//! the text and shows the words written here. The alternative, base units on the wire with each
-//! screen converting, puts a unit rule in every painter and lets them disagree.
+//! the one `CapKind` names (millionths of a dollar, tokens, milliseconds, bytes, a count). A
+//! person writes and reads it in the cap's `Notation`, the one the configuration takes for the
+//! same limit (`$25`, `40M`, `30m`, `2GiB`), so whoever wrote `session_wall: 30m` never reads or
+//! types milliseconds. The engine parses a person's text here, with the cap, and every screen
+//! forwards the text and shows the words written here. The alternative, base units on the wire
+//! with each screen converting, puts a unit rule in every painter and lets them disagree.
+//!
+//! What was used beside its limit reads as the meter of the same run says it (`meter`), so a stop
+//! and the bar above it never show two figures.
 //!
 //! The proposal of a cap decision lives here so the scheduler that opens the decision, the view
 //! that shows it and `decision.resolve` that applies it agree on one amount and one scope, and
 //! every screen reads the same sentence. The alternative, a label each painter derives from the
-//! option id, cannot know the amount or the scope.
+//! option id, cannot know the amount or the scope. A person who raises a limit that stopped nothing
+//! is offered the same amounts ([`GrantProposal::ahead`]). A proposal of dollars or tokens is a round
+//! amount, and [`GrantProposal::choices`] has the ones a person can tap instead of it.
+//!
+//! Words that can hold dollars take a [`Prices`]: who may not see prices reads how far past its
+//! limit something is, and no amount.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::LimitsConfig;
-use crate::event::CapKind;
+use crate::event::{CapKind, LimitStop};
 use crate::id::{
     ByteSize, DurationSpec, IdError, NodePath, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE,
 };
+use crate::meter::{beside_limit, Metered};
+use crate::spend::{parse_tokens, share, tokens_reading, write_tokens, Measure, Prices, Usd};
 use crate::workflow::{Node, NodeKind};
 
 /// Milliseconds in a second: wall time is stored in milliseconds and written in whole seconds.
@@ -38,6 +49,10 @@ const KIB: u64 = 1_024;
 const MIB: u64 = KIB * KIB;
 /// Bytes in a gibibyte, the largest unit a size is written in.
 const GIB: u64 = MIB * KIB;
+/// Millionths in ten cents, from where a proposal says no smaller part of a dollar.
+const TEN_CENTS: u64 = 10 * Usd::CENT.micros();
+/// Millionths in a dollar, from where a proposal says whole ones.
+const DOLLAR: u64 = 10 * TEN_CENTS;
 
 /// What one grant raises: a cap for the whole run, or that cap at one node. Not a cap name: the
 /// same cap granted to two nodes is two scopes.
@@ -53,7 +68,9 @@ impl CapKind {
     #[must_use]
     pub const fn notation(self) -> Notation {
         match self {
-            Self::Tokens | Self::SessionTokens | Self::Visits | Self::Processes => Notation::Count,
+            Self::Cost | Self::SessionCost => Notation::Money,
+            Self::Tokens | Self::SessionTokens => Notation::Tokens,
+            Self::Visits | Self::Processes => Notation::Count,
             Self::WallTime => Notation::Duration,
             Self::Memory | Self::Disk => Notation::Size,
         }
@@ -62,11 +79,10 @@ impl CapKind {
     /// Whether anything limits this cap where a grant of it applies: at `nodes`, the nodes the
     /// grant raises (the node it names, or the nodes of the run's workflow for a grant to the
     /// whole run), under the run's frozen `limits`. A grant adds to a limit, so where nothing
-    /// limits the cap a grant has nothing to raise, and a grant of the run's tokens would turn an
-    /// unlimited budget into a capped one. Each limit says "none" its own way: a token budget of
-    /// zero, a size unset or zero, a count or duration unset, a node with no `timeout` or no
-    /// `max_weighted_tokens`. The visit cap always holds. A `call` node counts as limiting a
-    /// cap its called nodes may hold, because those nodes are known only once the call runs.
+    /// limits the cap a grant has nothing to raise, and a grant of the run's tokens would put a
+    /// limit on a run that has none. The visit cap always holds, and a disk ceiling of zero is
+    /// none. A `call` node counts as limiting a cap its called nodes may hold, because those nodes
+    /// are known only once the call runs.
     #[must_use]
     pub fn limited<'a>(
         self,
@@ -79,25 +95,20 @@ impl CapKind {
                 .any(|node| matches!(node.kind, NodeKind::Call(_)) || holds(node))
         };
         match self {
-            Self::Tokens => limits.weighted_tokens_per_run > 0,
+            Self::Cost => limits.run.cost.is_some(),
+            Self::Tokens => limits.run.tokens.is_some(),
+            Self::SessionCost => {
+                limits.session.cost.is_some()
+                    || at_a_node(|node| node.session_limit().cost.is_some())
+            }
+            Self::SessionTokens => {
+                limits.session.tokens.is_some()
+                    || at_a_node(|node| node.session_limit().tokens.is_some())
+            }
             Self::Visits => true,
             Self::Memory => limits.session_memory.is_some(),
             Self::Processes => limits.session_processes.is_some(),
             Self::Disk => limits.disk.is_some_and(|disk| disk.0 > 0),
-            Self::SessionTokens => {
-                limits.weighted_tokens_per_session > 0
-                    || at_a_node(|node| {
-                        let own = match &node.kind {
-                            NodeKind::Agent(agent) => agent.max_weighted_tokens,
-                            NodeKind::Tasks(tasks) => tasks.max_weighted_tokens,
-                            NodeKind::Command(_)
-                            | NodeKind::Gate(_)
-                            | NodeKind::Call(_)
-                            | NodeKind::PullRequest(_) => None,
-                        };
-                        own.is_some_and(|tokens| tokens > 0)
-                    })
-            }
             Self::WallTime => {
                 limits.session_wall.is_some() || at_a_node(|node| node.common.timeout.is_some())
             }
@@ -108,8 +119,10 @@ impl CapKind {
     #[must_use]
     pub const fn noun(self) -> &'static str {
         match self {
-            Self::Tokens => "weighted tokens",
-            Self::SessionTokens => "weighted tokens in one session",
+            Self::Cost => "cost",
+            Self::Tokens => "tokens",
+            Self::SessionCost => "cost of one session",
+            Self::SessionTokens => "tokens in one session",
             Self::WallTime => "wall time",
             Self::Visits => "step visits",
             Self::Memory => "memory",
@@ -119,10 +132,10 @@ impl CapKind {
     }
 
     /// What `amount` of this cap is, after its number: `visits`, `of wall time`, `on disk`. One
-    /// of what is counted is singular.
-    #[must_use]
-    pub const fn unit(self, amount: u64) -> &'static str {
-        match (self, amount) {
+    /// of what is counted is singular, and dollars say it before their number.
+    const fn unit(self, amount: u64) -> Option<&'static str> {
+        Some(match (self, amount) {
+            (Self::Cost | Self::SessionCost, _) => return None,
             (Self::Tokens | Self::SessionTokens, 1) => "token",
             (Self::Tokens | Self::SessionTokens, _) => "tokens",
             (Self::WallTime, _) => "of wall time",
@@ -132,7 +145,13 @@ impl CapKind {
             (Self::Processes, 1) => "process",
             (Self::Processes, _) => "processes",
             (Self::Disk, _) => "on disk",
-        }
+        })
+    }
+
+    /// Whether `prices` keeps its amounts from who reads.
+    #[must_use]
+    pub fn is_hidden(self, prices: Prices) -> bool {
+        prices == Prices::Hidden && self.measure() == Some(Measure::Cost)
     }
 }
 
@@ -141,6 +160,10 @@ impl CapKind {
 /// `512MiB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notation {
+    /// Dollars, as `Usd` reads them: `$25`, `0.50`. The base unit is a millionth of one.
+    Money,
+    /// Tokens, bare or with a unit: `600,000`, `40M`. The base unit is one token.
+    Tokens,
     /// A whole number, bare or grouped in threes as it reads: `20000`, `20,000`. The base unit
     /// is the count itself.
     Count,
@@ -159,6 +182,12 @@ impl Notation {
         let text = text.trim();
         let refused = |reason: fn(String, Self) -> AmountRefusal| reason(text.to_string(), self);
         let amount = match self {
+            Self::Money => Usd::parse(text)
+                .map_err(|err| refused(AmountRefusal::from_id_error(&err)))?
+                .micros(),
+            Self::Tokens => {
+                parse_tokens(text).map_err(|err| refused(AmountRefusal::from_id_error(&err)))?
+            }
             Self::Count => count_digits(text)
                 .ok_or_else(|| refused(AmountRefusal::not_in_notation))?
                 .parse::<u64>()
@@ -178,37 +207,51 @@ impl Notation {
         Ok(amount)
     }
 
-    /// `amount`, in the base unit, as this notation writes it: `20000`, `7m 30s`, `512MiB`. A
-    /// duration is written in whole seconds with the largest units first, rounded up; a size in
-    /// the largest of `GiB`, `MiB` and `KiB` that holds it exactly, else as bytes. `parse` reads
-    /// the text back to the same amount whenever the amount is above zero and a duration is
-    /// whole seconds.
+    /// `amount`, in the base unit, as this notation writes it: `$7`, `10M`, `20000`, `7m 30s`,
+    /// `512MiB`. A duration is written in whole seconds with the largest units first, rounded up;
+    /// a size in the largest of `GiB`, `MiB` and `KiB` that holds it exactly, else as bytes.
+    /// `parse` reads the text back to the same amount whenever the amount is above zero and a
+    /// duration is whole seconds.
     #[must_use]
     pub fn write(self, amount: u64) -> String {
         match self {
+            Self::Money => Usd::from_micros(amount).write(),
+            Self::Tokens => write_tokens(amount),
             Self::Count => amount.to_string(),
             Self::Duration => write_duration(amount.div_ceil(MILLIS_PER_SECOND)),
             Self::Size => write_size(amount),
         }
     }
 
-    /// `amount` as a person reads it: as `write` gives it, with a count's digits grouped in
-    /// threes (`20,000`). `parse` reads this form back too, so an amount a screen shows can be
-    /// typed as shown.
+    /// `amount`, of a limit or of a grant, as a person reads it: as `write` gives it, with a
+    /// count's digits grouped in threes (`20,000`). `parse` reads this form back too, so an amount
+    /// a screen shows can be typed as shown.
     #[must_use]
-    pub fn reading(self, amount: u64) -> String {
+    pub fn whole(self, amount: u64) -> String {
         match self {
             Self::Count => grouped(amount),
-            Self::Duration | Self::Size => self.write(amount),
+            Self::Money | Self::Tokens | Self::Duration | Self::Size => self.write(amount),
         }
     }
 
-    /// The step a measured amount and a proposal round up to before they are written, so a stop
-    /// over its cap reads over it and a proposal's text is exact: one second, one MiB, one.
+    /// `amount`, of what was used, as a person reads it: dollars and tokens are rounded (`$3.95`,
+    /// `8.68M`), and the rest reads as [`Notation::whole`] gives it.
+    #[must_use]
+    pub fn reading(self, amount: u64) -> String {
+        match self {
+            Self::Money => Usd::from_micros(amount).reading(),
+            Self::Tokens => tokens_reading(amount),
+            Self::Count | Self::Duration | Self::Size => self.whole(amount),
+        }
+    }
+
+    /// The step a measured amount rounds up to before it is written, so a stop over its cap reads
+    /// over it: one second, one MiB, one. Dollars and tokens round as they are read instead, to
+    /// the figure a meter shows.
     #[must_use]
     pub const fn grain(self) -> u64 {
         match self {
-            Self::Count => 1,
+            Self::Money | Self::Tokens | Self::Count => 1,
             Self::Duration => MILLIS_PER_SECOND,
             Self::Size => MIB,
         }
@@ -224,6 +267,8 @@ impl Notation {
     /// The notation as a person asks for it, with an example: `give a duration such as 10m`.
     const fn ask(self) -> &'static str {
         match self {
+            Self::Money => "give an amount such as $5",
+            Self::Tokens => "give tokens such as 10M",
             Self::Count => "give a whole number",
             Self::Duration => "give a duration such as 10m",
             Self::Size => "give a size such as 512MiB",
@@ -233,6 +278,8 @@ impl Notation {
     /// What a text of this notation is: `a duration`.
     const fn what(self) -> &'static str {
         match self {
+            Self::Money => "an amount of dollars",
+            Self::Tokens => "a count of tokens",
             Self::Count => "a whole number",
             Self::Duration => "a duration",
             Self::Size => "a size",
@@ -299,7 +346,7 @@ impl std::error::Error for AmountRefusal {}
 
 /// The digits of a count as a person writes one: bare (`20000`), or grouped in threes the way
 /// [`grouped`] writes it (`20,000`). `None` for any other text, a misplaced comma included.
-fn count_digits(text: &str) -> Option<String> {
+pub(crate) fn count_digits(text: &str) -> Option<String> {
     let mut groups = text.split(',');
     let first = groups.next()?;
     let rest: Vec<&str> = groups.collect();
@@ -342,109 +389,401 @@ fn write_size(bytes: u64) -> String {
         )
 }
 
-/// The grant a cap decision offers, and applies when the person names no amount.
+/// When a grant is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantMoment {
+    /// By the decision about what the cap stopped. `wanted` and `kept` are the ones of its
+    /// [`LimitStop`].
+    AtStop { wanted: Option<u64>, kept: u64 },
+    /// To a person who raises a limit that stopped nothing.
+    Ahead,
+}
+
+/// The grant a cap decision offers, and applies when the person names no amount, or the one a
+/// person is offered who raises a limit before it stops anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantProposal {
     pub cap: CapKind,
-    /// In the cap's base unit, a whole number of its notation's grains.
+    /// In the cap's base unit, a round amount or a whole number of its notation's grains.
     pub amount: u64,
-    /// The node whose cap rises; absent for a cap that is the run's alone.
+    /// The node whose cap rises; absent for a grant to the whole run.
     pub node: Option<NodePath>,
+    /// What is used of the cap, and its limit.
+    pub used: u64,
+    pub allowed: u64,
+    pub moment: GrantMoment,
 }
 
 impl GrantProposal {
-    /// For `node`, which reached `allowed` of `cap` with `used`: a quarter of the cap, at least
-    /// what the node went over by and at least one grain, rounded up to whole grains so its
-    /// notation is exact.
+    /// For `node`, which `stop` stopped: a quarter of the limit, and at least what lets the run go
+    /// on, rounded up to an amount a person would say.
     #[must_use]
-    pub fn for_cap(cap: CapKind, used: u64, allowed: u64, node: &NodePath) -> Self {
-        let notation = cap.notation();
-        let wanted = (allowed / 4)
-            .max(used.saturating_sub(allowed))
-            .max(notation.grain());
+    pub fn for_cap(stop: &LimitStop, node: &NodePath) -> Self {
+        let LimitStop {
+            cap,
+            used,
+            allowed,
+            kept,
+            wanted,
+        } = *stop;
         Self {
             cap,
-            amount: notation.round_up(wanted),
+            amount: 0,
             node: (!cap.belongs_to_run()).then(|| node.clone()),
+            used,
+            allowed,
+            moment: GrantMoment::AtStop { wanted, kept },
         }
+        .proposed()
+    }
+
+    /// For `node`, or for the whole run, whose limit of `allowed` stopped nothing yet: a quarter
+    /// of the cap, as [`Self::for_cap`] does.
+    #[must_use]
+    pub fn ahead(cap: CapKind, used: u64, allowed: u64, node: Option<NodePath>) -> Self {
+        Self {
+            cap,
+            amount: 0,
+            node: node.filter(|_| !cap.belongs_to_run()),
+            used,
+            allowed,
+            moment: GrantMoment::Ahead,
+        }
+        .proposed()
+    }
+
+    fn proposed(self) -> Self {
+        let enough = (self.allowed / 4).max(self.needed());
+        let amount = match self.cap.measure() {
+            Some(measure) => round_amount(measure, enough),
+            None => self.cap.notation().round_up(enough),
+        };
+        Self { amount, ..self }
+    }
+
+    /// What the run keeps of the limit for the steps after its tasks, when this lets a task go on.
+    #[must_use]
+    pub const fn kept(&self) -> u64 {
+        match self.moment {
+            GrantMoment::AtStop { kept, .. } => kept,
+            GrantMoment::Ahead => 0,
+        }
+    }
+
+    /// How far past the limit what it stopped would be with `more`.
+    fn past_with(&self, more: u64) -> u64 {
+        let taken = self.used.saturating_add(self.kept());
+        taken.saturating_add(more).saturating_sub(self.allowed)
+    }
+
+    /// The least that lets the run go on: what it went over by, with room for the turn that could
+    /// not start, or for a first bit of one where nobody said how much it needs.
+    fn needed(&self) -> u64 {
+        let least = match (self.cap.measure(), self.moment) {
+            (Some(_), GrantMoment::AtStop { wanted, .. }) => wanted.unwrap_or(1),
+            (Some(_), GrantMoment::Ahead) => 1,
+            (None, _) => 0,
+        };
+        self.past_with(least).max(1)
+    }
+
+    /// The amounts a person can tap: this one and its neighbors on the ladder of round amounts,
+    /// one below and two above, the smallest first. What was used past the limit comes out of an
+    /// amount first: one that leaves less than half of itself brings the person back at once, and is
+    /// not worth a tap. None is over `most`, what an organization leaves to grant. Empty for a cap
+    /// that counts neither dollars nor tokens.
+    #[must_use]
+    pub fn choices(&self, most: Option<u64>) -> Vec<u64> {
+        let Some(measure) = self.cap.measure() else {
+            return Vec::new();
+        };
+        let least = self.needed().max(self.past_with(0).saturating_mul(2));
+        let below = ladder(measure)
+            .take_while(|step| *step < self.amount)
+            .last()
+            .filter(|step| *step >= least);
+        let above = ladder(measure)
+            .skip_while(|step| *step <= self.amount)
+            .take(2);
+        below
+            .into_iter()
+            .chain([self.amount])
+            .chain(above)
+            .filter(|amount| most.is_none_or(|most| *amount <= most))
+            .collect()
     }
 
     /// The option's words, which say what it gives: `Grant 1 more visit`, `Grant 7m 30s more`. The
     /// step that stopped is the one the decision is about, so a limit of the whole run alone says
-    /// whose it is: `Grant the run 20,000 more tokens`.
+    /// whose it is: `Grant the run $7 more`. With no decision around it, it always does: `Grant
+    /// sort $0.20 more`, `Grant each session $2 more`.
     #[must_use]
-    pub fn label(&self) -> String {
-        let whose = if self.node.is_some() { "" } else { "the run " };
-        let amount = self.cap.notation().reading(self.amount);
+    pub fn label(&self, prices: Prices) -> String {
+        let whose = match (self.moment, &self.node) {
+            (GrantMoment::AtStop { .. }, Some(_)) => String::new(),
+            (GrantMoment::AtStop { .. } | GrantMoment::Ahead, node) => {
+                format!("{} ", whom(self.cap, node.as_ref()))
+            }
+        };
+        if self.cap.is_hidden(prices) {
+            return match share(self.amount, self.allowed, 100) {
+                Some(percent) => format!("Grant {whose}{percent}% more"),
+                None => format!("Grant {whose}more"),
+            };
+        }
+        let amount = self.cap.notation().whole(self.amount);
         // `7m 30s` says what it is an amount of, and a bare number does not.
-        match self.cap.notation() {
-            Notation::Count => {
-                let unit = self.cap.unit(self.amount);
+        match (self.cap.notation(), self.cap.unit(self.amount)) {
+            (Notation::Count | Notation::Tokens, Some(unit)) => {
                 format!("Grant {whose}{amount} more {unit}")
             }
-            Notation::Duration | Notation::Size => format!("Grant {whose}{amount} more"),
+            _ => format!("Grant {whose}{amount} more"),
+        }
+    }
+
+    /// The limit it leaves, and how much of it is left to what goes on: `New limit $32, $5.55
+    /// left`, and `New limit $15, $0.40 left for the tasks` when the run keeps a part for the steps
+    /// after them. `metered` is what the run or the session has used of the limit up to now, with
+    /// that part among what is set aside, and only a cap of what agents use has one. A session that
+    /// ended says no more than the limit: the next one of its step has all of it.
+    #[must_use]
+    pub fn new_limit(&self, metered: Option<&Metered>) -> String {
+        let raised = self
+            .cap
+            .measure()
+            .zip(metered)
+            .and_then(|(measure, metered)| {
+                let raised = metered.raised(measure, self.amount);
+                let left = raised.left(measure).filter(|_| !raised.ended);
+                Some((raised.limit.of(measure)?, left))
+            });
+        let (limit, left) =
+            raised.unwrap_or_else(|| (self.allowed.saturating_add(self.amount), None));
+        let limit = format!("New limit {}", self.cap.notation().whole(limit));
+        match left {
+            Some(left) if self.kept() > 0 => format!("{limit}, {left} for the tasks"),
+            Some(left) => format!("{limit}, {left}"),
+            None => limit,
         }
     }
 }
 
-/// What stopped `node` at a cap, as every screen reads it:
-/// `sort stopped: 30m 1s of wall time, over its limit of 30m`.
-#[must_use]
-pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> String {
-    format!("{node} stopped: {}", at_cap(cap, used, allowed))
+/// `amount` rounded up to one a person would say: whole dollars from a dollar on, tens of cents
+/// from ten cents on, else whole cents; tokens in two leading figures.
+fn round_amount(measure: Measure, amount: u64) -> u64 {
+    let step = match measure {
+        Measure::Cost if amount >= DOLLAR => DOLLAR,
+        Measure::Cost if amount >= TEN_CENTS => TEN_CENTS,
+        Measure::Cost => Usd::CENT.micros(),
+        Measure::Tokens => 10_u64.pow(amount.checked_ilog10().unwrap_or(0).saturating_sub(1)),
+    };
+    amount.div_ceil(step).saturating_mul(step)
 }
 
-/// `3 visits, at its limit of 3`. The measured amount rounds up to the cap's grain, so a step over
-/// its limit reads over it.
+/// The round amounts of `measure` from the smallest one a person says: 1, 2.5 and 5 times each
+/// power of ten, in whole cents and in whole tokens.
+fn ladder(measure: Measure) -> impl Iterator<Item = u64> {
+    let first = match measure {
+        Measure::Cost => Usd::CENT.micros(),
+        Measure::Tokens => 1,
+    };
+    std::iter::successors(Some(first), |power| power.checked_mul(10)).flat_map(move |power| {
+        let half = power.checked_mul(5);
+        let quarter =
+            half.filter(|half| (half / 2).is_multiple_of(first) && half.is_multiple_of(2));
+        [Some(power), quarter.map(|half| half / 2), half]
+            .into_iter()
+            .flatten()
+    })
+}
+
+/// Who reached a limit, as a decision about it is called: `The run reached its limit`,
+/// `sort reached its limit`.
 #[must_use]
-pub fn at_cap(cap: CapKind, used: u64, allowed: u64) -> String {
-    let notation = cap.notation();
-    let relation = if used > allowed { "over" } else { "at" };
-    let whose = if cap.belongs_to_run() {
-        "the run's"
+pub fn who_reached(cap: CapKind, step: &str) -> String {
+    let who = if cap.belongs_to_run() {
+        "The run"
     } else {
-        "its"
+        step
+    };
+    format!("{who} reached its limit")
+}
+
+/// What a decision about a limit asks: `The run reached its limit. How should it go on?`,
+/// `sort reached its limit. How should the run go on?`.
+#[must_use]
+pub fn cap_question(cap: CapKind, step: &str) -> String {
+    let goes_on = if cap.belongs_to_run() {
+        "it"
+    } else {
+        "the run"
+    };
+    format!("{}. How should {goes_on} go on?", who_reached(cap, step))
+}
+
+/// What stopped `node` at a cap, in one line. A limit of what agents use says who reached it:
+/// `The run reached its limit: $26.45, over the run's limit of $25`. The others say what stopped:
+/// `sort stopped: 30m 1s of wall time, over its limit of 30m`.
+#[must_use]
+pub fn cap_stop(node: &NodePath, stop: &LimitStop, prices: Prices) -> String {
+    let at = at_cap(stop, prices);
+    match stop.cap.measure() {
+        Some(_) => format!("{}: {at}", who_reached(stop.cap, node.as_str())),
+        None => format!("{node} stopped: {at}"),
+    }
+}
+
+/// How far something got: `3 visits, at its limit of 3`, `$26.45, over the run's limit of $25`. A
+/// measured amount rounds up to the cap's grain, so a step over its limit reads over it. Under the
+/// limit it says what did not fit: `$22.31 used of the run's $25, and the next session sets aside
+/// $5`, `$10.60 used of the run's $12, which keeps $4 for the steps after the tasks`. One whose
+/// limit a grant raised since is under it too: `$26.45 used of the run's $32`.
+#[must_use]
+pub fn at_cap(stop: &LimitStop, prices: Prices) -> String {
+    let LimitStop {
+        cap, used, allowed, ..
+    } = *stop;
+    if let Some(measure) = cap.measure() {
+        if cap.is_hidden(prices) {
+            return at_hidden_limit(stop);
+        }
+        return at_spend_limit(stop, measure);
+    }
+    let notation = cap.notation();
+    let relation = match used.cmp(&allowed) {
+        Ordering::Less => "under",
+        Ordering::Equal => "at",
+        Ordering::Greater => "over",
     };
     let used = notation.round_up(used);
-    // What the run weighs of them, which is no count of a provider's.
-    let weighted = if matches!(cap, CapKind::Tokens | CapKind::SessionTokens) {
-        "weighted "
-    } else {
-        ""
-    };
+    let unit = cap
+        .unit(used)
+        .map(|unit| format!(" {unit}"))
+        .unwrap_or_default();
     format!(
-        "{} {weighted}{}, {relation} {whose} limit of {}",
-        notation.reading(used),
-        cap.unit(used),
-        notation.reading(allowed)
+        "{}{unit}, {relation} its limit of {}",
+        notation.whole(used),
+        notation.whole(allowed)
     )
+}
+
+fn at_spend_limit(stop: &LimitStop, measure: Measure) -> String {
+    let LimitStop {
+        cap,
+        used,
+        allowed,
+        kept,
+        wanted,
+    } = *stop;
+    let limit = measure.write(allowed);
+    let (shown, relation) = against_limit(measure, used, allowed);
+    if used < allowed {
+        let mut says = if cap.belongs_to_run() {
+            format!("{shown} used of the run's {limit}")
+        } else {
+            format!("{shown} used of the {limit} one session may use")
+        };
+        if kept > 0 {
+            says += &format!(
+                ", which keeps {} for the steps after the tasks",
+                measure.write(kept)
+            );
+        }
+        if let Some(wanted) = wanted {
+            says += &format!(
+                ", and the next session sets aside {}",
+                measure.write(wanted)
+            );
+        }
+        return says;
+    }
+    if cap.belongs_to_run() {
+        format!("{shown}, {relation} the run's limit of {limit}")
+    } else {
+        format!("{shown}, {relation} its limit of {limit} for one session")
+    }
+}
+
+/// What was used as it reads beside its limit, and where it stands against it: `$26.45` and
+/// `over`, `39.9M tokens` and `under`.
+pub(crate) fn against_limit(measure: Measure, used: u64, allowed: u64) -> (String, &'static str) {
+    let shown = beside_limit(measure, used, allowed);
+    let shown = match measure {
+        Measure::Cost => shown,
+        Measure::Tokens => format!("{shown} tokens"),
+    };
+    let relation = if used < allowed {
+        "under"
+    } else if used == allowed {
+        "at"
+    } else if measure.reading(used) == measure.reading(allowed) {
+        // Both figures of the sentence are one, so the words have to tell them apart.
+        "just over"
+    } else {
+        "over"
+    };
+    (shown, relation)
+}
+
+/// [`at_spend_limit`] for who may not see prices: how much of the limit is used, and no amount.
+fn at_hidden_limit(stop: &LimitStop) -> String {
+    let LimitStop {
+        cap,
+        used,
+        allowed,
+        kept,
+        wanted,
+    } = *stop;
+    let whose = if cap.belongs_to_run() {
+        "the run's limit"
+    } else {
+        "its limit for one session"
+    };
+    let mut says = match share(used, allowed, 100) {
+        Some(percent) => format!("{percent}% of {whose}"),
+        None => format!("over {whose}"),
+    };
+    if used < allowed && kept > 0 {
+        says += ", which keeps a part for the steps after the tasks";
+    }
+    if used < allowed && wanted.is_some() {
+        says += ", and the next session sets aside more than what is left";
+    }
+    says
 }
 
 /// What a recorded grant raised, as a person reads it once it is granted: `Granted sort 1 more
-/// visit`, `Granted the run 20,000 more tokens`.
+/// visit`, `Granted the run $7 more`.
 #[must_use]
-pub fn granted(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    format!("Granted {}", raised(cap, amount, node))
+pub fn granted(cap: CapKind, amount: u64, node: Option<&NodePath>, prices: Prices) -> String {
+    format!("Granted {}", raised(cap, amount, node, prices))
 }
 
-/// What a grant a screen offers outside a decision raises, in the words `granted` answers it
-/// with: `Grant the run 500,000 more tokens`. Not a cap decision's option: that one is
-/// [`GrantProposal::label`], which leaves out the step that stopped.
-#[must_use]
-pub fn offer(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    format!("Grant {}", raised(cap, amount, node))
+/// Whom a grant is for: `sort`, `the run`. A limit of one session raised with no step named is
+/// that of every session of the run: `each session`.
+fn whom(cap: CapKind, node: Option<&NodePath>) -> String {
+    match node {
+        Some(node) => node.to_string(),
+        None if matches!(cap, CapKind::SessionCost | CapKind::SessionTokens) => {
+            "each session".to_string()
+        }
+        None => "the run".to_string(),
+    }
 }
 
 /// Whom a grant is for and what it gives, after the verb of the sentence that says it: `sort 7m
-/// 30s more of wall time`.
+/// 30s more of wall time`, `each session $2 more`.
 #[must_use]
-pub fn raised(cap: CapKind, amount: u64, node: Option<&NodePath>) -> String {
-    let whose = node.map_or_else(|| "the run".to_string(), ToString::to_string);
-    format!(
-        "{whose} {} more {}",
-        cap.notation().reading(amount),
-        cap.unit(amount)
-    )
+pub fn raised(cap: CapKind, amount: u64, node: Option<&NodePath>, prices: Prices) -> String {
+    let whose = whom(cap, node);
+    if cap.is_hidden(prices) {
+        return format!("{whose} more");
+    }
+    let unit = cap
+        .unit(amount)
+        .map(|unit| format!(" {unit}"))
+        .unwrap_or_default();
+    format!("{whose} {} more{unit}", cap.notation().whole(amount))
 }
 
 /// `n` with a comma between groups of three digits, as screens write a count: `82,063`.
@@ -464,6 +803,11 @@ pub fn grouped(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spend::SpendLimit;
+
+    fn dollars(text: &str) -> u64 {
+        Usd::parse(text).unwrap().micros()
+    }
 
     /// Every cap reads its stop and its proposal in the notation the configuration takes for
     /// its limit, with a measured amount rounded up to the cap's grain, and the text a screen
@@ -473,20 +817,36 @@ mod tests {
         let sort = NodePath::parse("sort").unwrap();
         let cases = [
             (
+                CapKind::Cost,
+                dollars("26.445347"),
+                dollars("25"),
+                "The run reached its limit: $26.45, over the run's limit of $25",
+                "Grant the run $7 more",
+                "$7",
+            ),
+            (
                 CapKind::Tokens,
-                82_063,
-                80_000,
-                "sort stopped: 82,063 weighted tokens, over the run's limit of 80,000",
-                "Grant the run 20,000 more tokens",
-                "20000",
+                41_234_567,
+                40_000_000,
+                "The run reached its limit: 41.2M tokens, over the run's limit of 40M",
+                "Grant the run 10M more tokens",
+                "10M",
+            ),
+            (
+                CapKind::SessionCost,
+                dollars("0.5167"),
+                dollars("0.50"),
+                "sort reached its limit: $0.52, over its limit of $0.50 for one session",
+                "Grant $0.20 more",
+                "$0.20",
             ),
             (
                 CapKind::SessionTokens,
-                82_063,
-                80_000,
-                "sort stopped: 82,063 weighted tokens, over its limit of 80,000",
-                "Grant 20,000 more tokens",
-                "20000",
+                620_000,
+                600_000,
+                "sort reached its limit: 620K tokens, over its limit of 600K for one session",
+                "Grant 150K more tokens",
+                "150K",
             ),
             (
                 CapKind::WallTime,
@@ -531,13 +891,164 @@ mod tests {
         ];
         assert_eq!(cases.map(|case| case.0), CapKind::ALL);
         for (cap, used, allowed, stop, label, written) in cases {
-            assert_eq!(cap_stop(&sort, cap, used, allowed), stop);
-            let proposal = GrantProposal::for_cap(cap, used, allowed, &sort);
-            assert_eq!(proposal.label(), label);
+            let stopped = LimitStop::at(cap, used, allowed);
+            assert_eq!(cap_stop(&sort, &stopped, Prices::Shown), stop);
+            let proposal = GrantProposal::for_cap(&stopped, &sort);
+            assert_eq!(proposal.label(Prices::Shown), label);
             let notation = cap.notation();
             assert_eq!(notation.write(proposal.amount), written);
             assert_eq!(notation.parse(written), Ok(proposal.amount), "{cap}");
         }
+    }
+
+    /// The question of a decision about a limit names who reached it.
+    #[test]
+    fn a_decision_asks_about_who_reached_the_limit() {
+        for (cap, question) in [
+            (
+                CapKind::Cost,
+                "The run reached its limit. How should it go on?",
+            ),
+            (
+                CapKind::Tokens,
+                "The run reached its limit. How should it go on?",
+            ),
+            (
+                CapKind::SessionCost,
+                "sort reached its limit. How should the run go on?",
+            ),
+            (
+                CapKind::Visits,
+                "sort reached its limit. How should the run go on?",
+            ),
+        ] {
+            assert_eq!(cap_question(cap, "sort"), question, "{cap}");
+        }
+    }
+
+    /// The figures of a stop are the ones the meter shows: what is under the limit never reads as
+    /// the limit, and what is over it by less than a person reads says so in words.
+    #[test]
+    fn a_stop_at_a_limit_of_what_agents_use_says_its_figures() {
+        let at = |cap, used, allowed, wanted| {
+            let stop = LimitStop::at(cap, used, allowed);
+            at_cap(&LimitStop { wanted, ..stop }, Prices::Shown)
+        };
+        let of_25 = |used: &str, wanted: Option<&str>| {
+            let wanted = wanted.map(dollars);
+            at(CapKind::Cost, dollars(used), dollars("25"), wanted)
+        };
+        assert_eq!(
+            of_25("22.314", Some("5")),
+            "$22.31 used of the run's $25, and the next session sets aside $5"
+        );
+        assert_eq!(of_25("24.996", None), "$24.99 used of the run's $25");
+        assert_eq!(of_25("25", None), "$25.00, at the run's limit of $25");
+        assert_eq!(
+            of_25("25.001", Some("5")),
+            "$25.00, just over the run's limit of $25"
+        );
+        assert_eq!(
+            at(CapKind::Tokens, 38_200_000, 40_000_000, Some(5_000_000)),
+            "38.2M tokens used of the run's 40M, and the next session sets aside 5M"
+        );
+        assert_eq!(
+            at(CapKind::Tokens, 40_000_100, 40_000_000, None),
+            "40.0M tokens, just over the run's limit of 40M"
+        );
+        assert_eq!(
+            at(CapKind::SessionTokens, 550_000, 600_000, None),
+            "550K tokens used of the 600K one session may use"
+        );
+    }
+
+    /// A task stops before the run's whole limit when the run keeps a part of it, so its stop says
+    /// both, and what lets the task go on covers the part that is kept.
+    #[test]
+    fn a_task_stopped_by_what_the_run_keeps_reads_the_whole_limit_and_is_offered_enough() {
+        let sort = NodePath::parse("sort").unwrap();
+        let of_12 = |used: &str, wanted: Option<&str>| LimitStop {
+            kept: dollars("4"),
+            wanted: wanted.map(dollars),
+            ..LimitStop::at(CapKind::Cost, dollars(used), dollars("12"))
+        };
+        let stopped = of_12("10.60", None);
+        assert_eq!(
+            at_cap(&stopped, Prices::Shown),
+            "$10.60 used of the run's $12, which keeps $4 for the steps after the tasks"
+        );
+        assert_eq!(
+            at_cap(&of_12("7.20", Some("1")), Prices::Shown),
+            "$7.20 used of the run's $12, which keeps $4 for the steps after the tasks, and the \
+             next session sets aside $1"
+        );
+        assert_eq!(
+            at_cap(&of_12("12.30", None), Prices::Shown),
+            "$12.30, over the run's limit of $12"
+        );
+        assert_eq!(
+            at_cap(&stopped, Prices::Hidden),
+            "88% of the run's limit, which keeps a part for the steps after the tasks"
+        );
+
+        let grant = GrantProposal::for_cap(&stopped, &sort);
+        let choices = [dollars("3"), dollars("5"), dollars("10")];
+        assert_eq!(
+            (grant.amount, grant.choices(None)),
+            (choices[0], choices.to_vec())
+        );
+        let metered = Metered {
+            spent: SpendLimit::only(Measure::Cost, dollars("10.60")).as_used(),
+            reserved: SpendLimit::only(Measure::Cost, dollars("4")).as_used(),
+            limit: SpendLimit::only(Measure::Cost, dollars("12")),
+            ..Metered::default()
+        };
+        assert_eq!(
+            grant.new_limit(Some(&metered)),
+            "New limit $15, $0.40 left for the tasks"
+        );
+        for amount in choices {
+            let raised = LimitStop {
+                allowed: stopped.allowed + amount,
+                ..stopped
+            };
+            assert!(raised.has_room(), "{amount} stops the task again");
+        }
+        assert!(!stopped.has_room());
+    }
+
+    #[test]
+    fn who_may_not_see_prices_reads_a_stop_and_a_grant_with_no_dollars() {
+        let sort = NodePath::parse("sort").unwrap();
+        let (used, allowed) = (dollars("26.445347"), dollars("25"));
+        let stop = |cap, used, wanted| {
+            let stop = LimitStop::at(cap, used, allowed);
+            cap_stop(&sort, &LimitStop { wanted, ..stop }, Prices::Hidden)
+        };
+        assert_eq!(
+            stop(CapKind::Cost, used, None),
+            "The run reached its limit: 105% of the run's limit"
+        );
+        assert_eq!(
+            stop(CapKind::SessionCost, used, None),
+            "sort reached its limit: 105% of its limit for one session"
+        );
+        assert_eq!(
+            stop(CapKind::Cost, dollars("22.31"), Some(dollars("5"))),
+            "The run reached its limit: 89% of the run's limit, and the next session sets aside \
+             more than what is left"
+        );
+        let proposal = GrantProposal::for_cap(&LimitStop::at(CapKind::Cost, used, allowed), &sort);
+        assert_eq!(proposal.label(Prices::Hidden), "Grant the run 28% more");
+        assert_eq!(
+            granted(CapKind::Cost, dollars("7"), None, Prices::Hidden),
+            "Granted the run more"
+        );
+        // Tokens are no price, so they stay.
+        assert_eq!(
+            granted(CapKind::Tokens, 10_000_000, None, Prices::Hidden),
+            "Granted the run 10M more tokens"
+        );
     }
 
     /// A proposal covers a quarter of the cap or the whole overrun, at the scope its cap takes,
@@ -545,26 +1056,166 @@ mod tests {
     #[test]
     fn a_proposal_covers_a_quarter_or_the_overrun_in_whole_grains() {
         let sort = NodePath::parse("sort").unwrap();
-        let wall = GrantProposal::for_cap(CapKind::WallTime, 13_300, 10_000, &sort);
-        assert_eq!((wall.amount, wall.label()), (4_000, "Grant 4s more".into()));
-        let memory = GrantProposal::for_cap(CapKind::Memory, GIB + 300 * MIB + 5, GIB, &sort);
-        assert_eq!(memory.label(), "Grant 301MiB more");
+        let proposal =
+            |cap, used, allowed| GrantProposal::for_cap(&LimitStop::at(cap, used, allowed), &sort);
+        let wall = proposal(CapKind::WallTime, 13_300, 10_000);
         assert_eq!(
-            GrantProposal::for_cap(CapKind::Visits, 9, 4, &sort).amount,
-            5
+            (wall.amount, wall.label(Prices::Shown)),
+            (4_000, "Grant 4s more".into())
         );
+        let memory = proposal(CapKind::Memory, GIB + 300 * MIB + 5, GIB);
+        assert_eq!(memory.label(Prices::Shown), "Grant 301MiB more");
+        assert_eq!(proposal(CapKind::Visits, 9, 4).amount, 5);
+        assert_eq!(proposal(CapKind::Processes, 0, 0).amount, 1);
         assert_eq!(
-            GrantProposal::for_cap(CapKind::Processes, 0, 0, &sort).amount,
-            1
-        );
-        assert_eq!(
-            GrantProposal::for_cap(CapKind::Disk, 0, 0, &sort).label(),
+            proposal(CapKind::Disk, 0, 0).label(Prices::Shown),
             "Grant 1MiB more"
         );
+        for measure in Measure::ALL {
+            assert_eq!(proposal(CapKind::of_run(measure), 2, 1).node, None);
+            let of_a_session = proposal(CapKind::of_session(measure), 2, 1);
+            assert_eq!(of_a_session.node.as_ref(), Some(&sort));
+        }
+    }
+
+    /// Dollars and tokens are proposed in amounts a person would say, with the neighbors a person
+    /// can tap. The proposal always lets the turn that stopped go on.
+    #[test]
+    fn a_proposal_of_dollars_or_tokens_is_round_and_offers_its_neighbors() {
+        let sort = NodePath::parse("sort").unwrap();
+        /// The limit, what was used, what the next turn sets aside, the proposal, the choices.
+        type Stop<'a> = (&'a str, &'a str, Option<&'a str>, &'a str, &'a [&'a str]);
+        let costs: [Stop<'_>; 9] = [
+            ("25", "26.45", None, "$7", &["$5", "$7", "$10", "$25"]),
+            ("25", "22.31", Some("5"), "$7", &["$5", "$7", "$10", "$25"]),
+            // Two and a half would not cover what the next turn needs.
+            ("10", "9.50", Some("3.20"), "$3", &["$3", "$5", "$10"]),
+            (
+                "0.50",
+                "0.52",
+                None,
+                "$0.20",
+                &["$0.10", "$0.20", "$0.25", "$0.50"],
+            ),
+            ("0.10", "0.11", None, "$0.03", &["$0.03", "$0.05", "$0.10"]),
+            ("20", "20", None, "$5", &["$2.50", "$5", "$10", "$25"]),
+            ("4", "14", None, "$11", &["$11", "$25", "$50"]),
+            (
+                "1,500",
+                "1,500.20",
+                None,
+                "$375",
+                &["$250", "$375", "$500", "$1,000"],
+            ),
+            ("0", "0", None, "$0.01", &["$0.01", "$0.05", "$0.10"]),
+        ];
+        for (allowed, used, wanted, amount, choices) in costs {
+            let (allowed, used) = (dollars(allowed), dollars(used));
+            let wanted = wanted.map(dollars);
+            let stop = LimitStop::at(CapKind::Cost, used, allowed);
+            let proposal = GrantProposal::for_cap(&LimitStop { wanted, ..stop }, &sort);
+            let write = |amount: u64| Notation::Money.write(amount);
+            assert_eq!(write(proposal.amount), amount);
+            let offered: Vec<_> = proposal.choices(None).into_iter().map(write).collect();
+            assert_eq!(offered, choices, "{amount}");
+            let room = allowed + proposal.amount - used;
+            assert!(room >= wanted.unwrap_or(1), "{amount} leaves no room");
+        }
+
+        let tokens: [(u64, u64, &str, &[&str]); 5] = [
+            (40_000_000, 41_200_000, "10M", &["5M", "10M", "25M", "50M"]),
+            (600_000, 620_000, "150K", &["100K", "150K", "250K", "500K"]),
+            (4_321_000, 4_321_000, "1.1M", &["1M", "1.1M", "2.5M", "5M"]),
+            (8, 8, "2", &["1", "2", "5", "10"]),
+            // Of the 2.5K under it, 32 tokens would be left.
+            (20_000, 22_468, "5K", &["5K", "10K", "25K"]),
+        ];
+        for (allowed, used, amount, choices) in tokens {
+            let stop = LimitStop::at(CapKind::Tokens, used, allowed);
+            let proposal = GrantProposal::for_cap(&stop, &sort);
+            let write = |amount: u64| Notation::Tokens.write(amount);
+            assert_eq!(write(proposal.amount), amount);
+            let offered: Vec<_> = proposal.choices(None).into_iter().map(write).collect();
+            assert_eq!(offered, choices, "{amount}");
+        }
+    }
+
+    /// An organization's ceiling leaves out the amounts it would refuse, and a cap of time or of
+    /// visits has none to tap.
+    #[test]
+    fn no_choice_is_over_what_the_organization_leaves() {
+        let sort = NodePath::parse("sort").unwrap();
+        let (used, allowed) = (dollars("26.45"), dollars("25"));
+        let stop = LimitStop::at(CapKind::Cost, used, allowed);
+        let mut proposal = GrantProposal::for_cap(&stop, &sort);
+        let most = dollars("8");
+        assert_eq!(proposal.choices(Some(most)), [dollars("5"), dollars("7")]);
+        proposal.amount = dollars("6");
         assert_eq!(
-            GrantProposal::for_cap(CapKind::Tokens, 82_063, 80_000, &sort).node,
-            None
+            proposal.choices(Some(dollars("6"))),
+            [dollars("5"), dollars("6")]
         );
+        let visits = GrantProposal::for_cap(&LimitStop::at(CapKind::Visits, 12, 12), &sort);
+        assert!(visits.choices(None).is_empty());
+    }
+
+    #[test]
+    fn a_grant_says_the_limit_it_leaves() {
+        let sort = NodePath::parse("sort").unwrap();
+        let (used, allowed) = (dollars("26.45"), dollars("25"));
+        let grant = GrantProposal::for_cap(&LimitStop::at(CapKind::Cost, used, allowed), &sort);
+        let metered = Metered {
+            spent: SpendLimit::only(Measure::Cost, used).as_used(),
+            limit: SpendLimit::only(Measure::Cost, allowed),
+            ..Metered::default()
+        };
+        assert_eq!(grant.new_limit(Some(&metered)), "New limit $32, $5.55 left");
+        let little = GrantProposal {
+            amount: dollars("1"),
+            ..grant.clone()
+        };
+        assert_eq!(
+            little.new_limit(Some(&metered)),
+            "New limit $26, $0.45 over"
+        );
+        assert_eq!(grant.new_limit(None), "New limit $32");
+        let ended = Metered {
+            ended: true,
+            ..metered
+        };
+        assert_eq!(grant.new_limit(Some(&ended)), "New limit $32");
+        let half_an_hour = LimitStop::at(CapKind::WallTime, 1_800_400, 1_800_000);
+        let wall = GrantProposal::for_cap(&half_an_hour, &sort);
+        assert_eq!(wall.new_limit(Some(&metered)), "New limit 37m 30s");
+    }
+
+    /// A grant of a limit raises one that somebody set, and puts none where nobody did.
+    #[test]
+    fn a_cap_is_limited_where_somebody_set_its_limit() {
+        let workflow = crate::workflow::parse_workflow(
+            "version: 1\nnodes:\n  sort: {kind: agent, prompt: Sort, max_cost: $0.50}\n  \
+             check: {kind: command, script: \"true\"}\n",
+        )
+        .unwrap();
+        let nodes = || workflow.nodes.values();
+        let mut limits = LimitsConfig::default();
+        for (cap, limited) in [
+            (CapKind::Cost, false),
+            (CapKind::Tokens, false),
+            (CapKind::SessionCost, true),
+            (CapKind::SessionTokens, false),
+        ] {
+            assert_eq!(cap.limited(&limits, nodes()), limited, "{cap}");
+        }
+        limits.run.tokens = Some(40_000_000);
+        limits.session.tokens = Some(8_000_000);
+        for (cap, limited) in [
+            (CapKind::Cost, false),
+            (CapKind::Tokens, true),
+            (CapKind::SessionTokens, true),
+        ] {
+            assert_eq!(cap.limited(&limits, nodes()), limited, "{cap}");
+        }
     }
 
     /// A person's text reads in the cap's notation; a bare number of milliseconds is not a
@@ -572,7 +1223,10 @@ mod tests {
     #[test]
     fn a_grant_reads_the_notation_the_configuration_takes() {
         for (cap, text, amount) in [
+            (CapKind::Cost, "$7", 7_000_000),
+            (CapKind::SessionCost, " 0.25 ", 250_000),
             (CapKind::Tokens, " 20000 ", 20_000),
+            (CapKind::SessionTokens, "1.5M", 1_500_000),
             (CapKind::Visits, "20,000", 20_000),
             (CapKind::Tokens, "1,234,567", 1_234_567),
             (CapKind::WallTime, "10m", 600_000),
@@ -604,7 +1258,31 @@ mod tests {
                 "2000,000",
                 "`2000,000` is not a whole number; give a whole number",
             ),
-            (CapKind::Tokens, "", "no amount given; give a whole number"),
+            (
+                CapKind::Processes,
+                "",
+                "no amount given; give a whole number",
+            ),
+            (
+                CapKind::Tokens,
+                "",
+                "no amount given; give tokens such as 10M",
+            ),
+            (
+                CapKind::Tokens,
+                "$5",
+                "`$5` is not a count of tokens; give tokens such as 10M",
+            ),
+            (
+                CapKind::Cost,
+                "5M",
+                "`5M` is not an amount of dollars; give an amount such as $5",
+            ),
+            (
+                CapKind::Cost,
+                "$0",
+                "`$0` grants nothing; give an amount such as $5",
+            ),
             (
                 CapKind::WallTime,
                 "0s",
@@ -660,41 +1338,91 @@ mod tests {
         }
     }
 
-    /// What a recorded grant raised, and a grant offered before it is sent, read with their
-    /// unit words and their scope.
+    /// What a recorded grant raised reads with its unit words and its scope.
     #[test]
     fn a_recorded_grant_reads_with_its_unit_and_its_scope() {
         let sort = NodePath::parse("sort").unwrap();
+        let granted = |cap, amount, node| granted(cap, amount, node, Prices::Shown);
         assert_eq!(
             granted(CapKind::WallTime, 450_000, Some(&sort)),
             "Granted sort 7m 30s more of wall time"
         );
         assert_eq!(
-            granted(CapKind::Tokens, 20_000, None),
-            "Granted the run 20,000 more tokens"
+            granted(CapKind::Cost, dollars("7"), None),
+            "Granted the run $7 more"
         );
         assert_eq!(
-            offer(CapKind::Tokens, 500_000, None),
-            "Grant the run 500,000 more tokens"
+            granted(CapKind::SessionCost, dollars("0.20"), Some(&sort)),
+            "Granted sort $0.20 more"
         );
         assert_eq!(
-            offer(CapKind::Memory, 512 * MIB, Some(&sort)),
-            "Grant sort 512MiB more of memory"
+            granted(CapKind::SessionCost, dollars("2"), None),
+            "Granted each session $2 more"
         );
+        assert_eq!(
+            granted(CapKind::Memory, 512 * MIB, Some(&sort)),
+            "Granted sort 512MiB more of memory"
+        );
+    }
+
+    /// A limit that stopped nothing is raised by the same amounts as one that did, and with no
+    /// decision about a step around it, the grant says whom it is for.
+    #[test]
+    fn a_limit_raised_before_it_stops_anything_is_offered_the_same_amounts() {
+        let sort = Some(NodePath::parse("sort").unwrap());
+        let ahead = GrantProposal::ahead;
+        let run = ahead(CapKind::Cost, dollars("22.31"), dollars("25"), sort.clone());
+        assert_eq!(run.node, None, "the limit is the run's");
+        assert_eq!(run.label(Prices::Shown), "Grant the run $7 more");
+        assert_eq!(run.label(Prices::Hidden), "Grant the run 28% more");
+        let dollars_of = |cents: Vec<u64>| cents.into_iter().map(|it| it / DOLLAR);
+        assert!(dollars_of(run.choices(None)).eq([5, 7, 10, 25]));
+
+        for (cap, used, allowed, node, label) in [
+            (
+                CapKind::SessionCost,
+                0,
+                dollars("0.50"),
+                sort.clone(),
+                "Grant sort $0.20 more",
+            ),
+            (
+                CapKind::SessionCost,
+                0,
+                dollars("8"),
+                None,
+                "Grant each session $2 more",
+            ),
+            (
+                CapKind::Tokens,
+                8_680_000,
+                40_000_000,
+                None,
+                "Grant the run 10M more tokens",
+            ),
+            (CapKind::Visits, 1, 3, sort, "Grant sort 1 more visit"),
+        ] {
+            let proposal = ahead(cap, used, allowed, node);
+            assert_eq!(proposal.label(Prices::Shown), label);
+        }
     }
 
     #[test]
     fn one_visit_is_singular_wherever_it_is_said() {
         let sort = NodePath::parse("sort").unwrap();
-        let proposal = GrantProposal::for_cap(CapKind::Visits, 1, 1, &sort);
-        assert_eq!(proposal.label(), "Grant 1 more visit");
+        let stop = |visits| LimitStop::at(CapKind::Visits, visits, visits);
+        let proposal = GrantProposal::for_cap(&stop(1), &sort);
+        assert_eq!(proposal.label(Prices::Shown), "Grant 1 more visit");
         assert_eq!(
-            granted(CapKind::Visits, 1, Some(&sort)),
+            granted(CapKind::Visits, 1, Some(&sort), Prices::Shown),
             "Granted sort 1 more visit"
         );
-        assert_eq!(at_cap(CapKind::Visits, 1, 1), "1 visit, at its limit of 1");
         assert_eq!(
-            cap_stop(&sort, CapKind::Visits, 3, 3),
+            at_cap(&stop(1), Prices::Shown),
+            "1 visit, at its limit of 1"
+        );
+        assert_eq!(
+            cap_stop(&sort, &stop(3), Prices::Shown),
             "sort stopped: 3 visits, at its limit of 3"
         );
     }

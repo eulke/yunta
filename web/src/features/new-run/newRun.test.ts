@@ -10,8 +10,8 @@ import { describe, expect, it } from "vitest";
 import type { ProjectChoice } from "../../components/projectChoices";
 import type {
   ExecutionFallback,
-  ModelRefresh,
   PreflightReport,
+  Refresh,
   RunRequest,
   RunView,
 } from "../../protocol/generated";
@@ -27,6 +27,7 @@ import {
   shownDock,
   shownSection,
 } from "../models/pickerScript";
+import type { LimitPicker, OnLine } from "./limit";
 import {
   type Action,
   type Call,
@@ -49,6 +50,7 @@ import {
   wayOutLabel,
 } from "./newRun";
 import {
+  LIMIT_FIELDS,
   REQUEST_FIELD,
   refusalOf,
   reportOf,
@@ -58,10 +60,13 @@ import {
   type Step,
   scriptLists,
   scriptSummaries,
+  scriptUsage,
   type Verdict,
 } from "./newRunScript";
 
 function fieldCalled(name: string): Field {
+  const measure = LIMIT_FIELDS[name];
+  if (measure) return { kind: "limit", measure };
   return name === REQUEST_FIELD ? TEXT : { kind: "input", name };
 }
 
@@ -73,9 +78,9 @@ class Screen {
   /** Every `run.preflight`, oldest first. */
   readonly asked: { question: Question; run: RunRequest }[] = [];
   /** The `provider.models` no `models_asked` step took yet, oldest first. */
-  readonly modelsAsked: ModelRefresh[] = [];
+  readonly modelsAsked: Refresh[] = [];
   /** The newest one, until it is answered. */
-  private listing: ModelRefresh | null = null;
+  private listing: Refresh | null = null;
   starting: RunRequest | null = null;
   focus: Focus | null = null;
 
@@ -99,6 +104,13 @@ class Screen {
         } else {
           this.listModels();
         }
+        continue;
+      }
+      if (call.kind === "read_usage") {
+        const { workflow } = call.params;
+        const usage = scriptUsage(workflow);
+        if (usage) this.model.usageRead(workflow, usage);
+        else this.model.usageUnread(workflow);
         continue;
       }
       this.sent.push(call);
@@ -166,6 +178,9 @@ class Screen {
       case "back_to_defaults":
         expect(this.steps().backToDefaults, "it is offered").toBe(true);
         return this.models({ kind: "back_to_defaults" });
+      case "open_limit":
+        this.limit();
+        return this.act({ kind: "open_limit" });
       case "decide": {
         const row = this.model.decisionPicker().early.find((early) => early.gate === step.gate);
         expect(row?.off, "the picker offers the gate").toBe(false);
@@ -264,6 +279,33 @@ class Screen {
         const pill = this.model.pills().find((each) => each.kind === "model");
         const { label, marks, spoken, state } = pill ?? {};
         return expect(bare({ label, marks, spoken, state })).toEqual(bare(stated));
+      }
+      case "limit_reads": {
+        const pill = this.model.pills().find((each) => each.kind === "limit");
+        return expect(pill?.spoken).toBe(step.spoken);
+      }
+      case "limit_set_by": {
+        const setBy = this.limit().fields.map((field) => [field.measure, field.setBy]);
+        return expect(Object.fromEntries(setBy)).toEqual({
+          cost: step.cost ?? null,
+          tokens: step.tokens ?? null,
+        });
+      }
+      case "past_runs_show": {
+        const { past } = this.limit();
+        const onLine = ({ amount, says }: OnLine) => ({ at: amount, says });
+        const shown = past && {
+          ...past,
+          runs: past.runs.map(onLine),
+          limit: past.limit && onLine(past.limit),
+        };
+        return expect(shown).toEqual(step.past ? { limit: null, ...step.past } : null);
+      }
+      case "low_plans_show": {
+        const low = this.model.lowPlans(SCRIPT.now);
+        const plans = low?.plans.map(({ says, resetsAt }) => ({ says, resets_at: resetsAt }));
+        expect(bare({ plans })).toEqual(bare({ plans: step.plans }));
+        return expect(low?.text ?? null).toBe(step.text ?? null);
       }
       case "models_open":
         return expect(this.model.modelPicker(SCRIPT.now) !== null).toBe(step.open);
@@ -407,6 +449,14 @@ class Screen {
     expect(this.focus).toEqual({ kind: "field", field: fieldCalled(field) });
   }
 
+  limit(): LimitPicker {
+    const picker = this.model.limitPicker();
+    if (!picker) {
+      throw new Error("the model offers no limit");
+    }
+    return picker;
+  }
+
   input(name: string): FieldView {
     const painted = [...this.model.fields(), ...this.model.options()];
     const field = painted.find((candidate) => candidate.input === name);
@@ -418,6 +468,14 @@ class Screen {
 
   /** The text of a field and the words at it. */
   at(field: string): { text: string; words: string | null } {
+    const measure = LIMIT_FIELDS[field];
+    if (measure) {
+      const view = this.limit().fields.find((each) => each.measure === measure);
+      if (!view) {
+        throw new Error(`the limit has no field for ${measure}`);
+      }
+      return view;
+    }
     if (field !== REQUEST_FIELD) {
       return this.input(field);
     }
@@ -476,8 +534,8 @@ function correction(): NewRun {
 }
 
 /** The question or the start `reaction` asks for, if any. */
-function sentBy({ send }: Reaction): Exclude<Call, { kind: "list_models" }> | null {
-  return send.find((call) => call.kind !== "list_models") ?? null;
+function sentBy({ send }: Reaction): Extract<Call, { kind: "preflight" | "start" }> | null {
+  return send.find((call) => call.kind === "preflight" || call.kind === "start") ?? null;
 }
 
 function questionOf(reaction: Reaction): Extract<Call, { kind: "preflight" }> {

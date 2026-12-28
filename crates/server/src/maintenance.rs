@@ -24,6 +24,7 @@ use tokio_util::task::TaskTracker;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
+use yunta_engine::prices::ListClient;
 use yunta_engine::trust::DaemonCaBundle;
 use yunta_forge::port::{ForgeFactory, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -233,6 +234,9 @@ pub struct DaemonRuntimeConfig {
     /// The roots every HTTP client of the daemon trusts (knowledge search, webhooks and the
     /// built-in gateway's upstream), or why the daemon has none.
     pub ca_bundle: DaemonCaBundle,
+    /// What brings the prices that providers publish. With none, which is how a test starts a
+    /// daemon, it opens no connection for them and prices with the list it was built with.
+    pub price_lists: Option<Arc<dyn ListClient>>,
     pub gateway: Option<GatewayConfig>,
     pub webhook_cfg: WebhookWorkerConfig,
     pub schedule_poll: Duration,
@@ -250,6 +254,7 @@ impl Default for DaemonRuntimeConfig {
             storage_secrets: Vec::new(),
             oidc_verifier: None,
             ca_bundle: DaemonCaBundle::default(),
+            price_lists: None,
             gateway: None,
             webhook_cfg: WebhookWorkerConfig::default(),
             schedule_poll: Duration::from_secs(crate::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
@@ -293,6 +298,9 @@ pub fn configure_dispatcher(
         dispatcher.set_oidc_verifier(Arc::clone(verifier));
     }
     engine.rag().set_ca_bundle(cfg.ca_bundle.clone())?;
+    if let Some(ref lists) = cfg.price_lists {
+        engine.open_price_feed(Arc::clone(lists));
+    }
     if let Some(ref gw_cfg) = cfg.gateway {
         if !gw_cfg.provider_api_key.is_empty() {
             dispatcher.register_secret(gw_cfg.provider_api_key.clone());
@@ -1419,7 +1427,7 @@ impl DaemonService {
                                     )
                                     .ok()
                                 });
-                            return Err((err, refreshed));
+                            return Err((err, refreshed.map(Box::new)));
                         }
                     }
                     Ok(out)
@@ -1433,7 +1441,7 @@ impl DaemonService {
                         build_sqlite_migration_plan(&db_path, &data_dir, true, &insp, kp.as_ref())
                             .ok()
                     });
-                    Err((store_error_to_protocol(store_err), refreshed))
+                    Err((store_error_to_protocol(store_err), refreshed.map(Box::new)))
                 }
             }
         })
@@ -1450,7 +1458,7 @@ impl DaemonService {
             Ok(out) => out,
             Err((err, refreshed)) => {
                 if let Some(plan) = refreshed {
-                    maint.set_plan(plan);
+                    maint.set_plan(*plan);
                 }
                 return Err(err);
             }

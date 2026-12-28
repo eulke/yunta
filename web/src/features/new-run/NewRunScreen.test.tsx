@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // What the New run screen owes a person beyond its script: who may start and where, a run that
 // follows another, whose draft is whose, a start that ends after they left, the ways out and back,
-// the setup of a project, and the pickers under a hand and under a keyboard.
+// the setup of a project, the pickers under a hand and under a keyboard, and the limit of a run.
 //
 // Reached by: `web/src/protocol/queries.tsx`, `web/src/features/work/SetupReturn.tsx`.
 
@@ -14,7 +14,14 @@ import { YuntaRpcError } from "../../protocol/client";
 import type { InitializeResult, PreflightIssue, RunView } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { ADMIN, DaemonStub, renderApp } from "./newRunApp";
-import { refusalOf, reportOf, SCRIPT, scriptSummaries, type Verdict } from "./newRunScript";
+import {
+  refusalOf,
+  reportOf,
+  SCRIPT,
+  scriptSummaries,
+  scriptUsage,
+  type Verdict,
+} from "./newRunScript";
 
 const RUNNER: InitializeResult = { ...ADMIN, role: "runner" };
 const PROJECT = SCRIPT.project.name;
@@ -706,5 +713,77 @@ describe("under a hand and a keyboard", () => {
       expect(screen.getByRole("dialog").classList.contains("picker-sheet")).toBe(sheet);
       cleanup();
     }
+  });
+});
+
+describe("the limit of a run", () => {
+  const pill = () => screen.getByRole("button", { name: /^Limit: / });
+  const amount = (name: "Cost" | "Tokens") => screen.getByRole("textbox", { name });
+  const checked = (daemon: DaemonStub) => daemon.sentTo("run.preflight").at(-1)?.params;
+
+  it("is written by cost and by tokens, and goes with the start, with the keys alone", async () => {
+    const { daemon } = await open("/new");
+    await write("Round refunds");
+    pill().focus();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(amount("Cost"));
+    await user.keyboard("$15");
+    await user.tab();
+    expect(document.activeElement).toBe(amount("Tokens"));
+    await user.keyboard("40M{Enter}");
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(pill());
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    await settle();
+    expect(starts(daemon)).toEqual([
+      expect.objectContaining({ limit: { cost: "$15", tokens: "40M" } }),
+    ]);
+  });
+
+  // The field goes with its picker, and React hears nothing of a focus lost that way.
+  it.each([
+    [1440, "Escape", () => user.keyboard("{Escape}")],
+    [1440, "Enter", () => user.keyboard("{Enter}")],
+    [390, "Escape", () => user.keyboard("{Escape}")],
+    [390, "Done", () => user.click(screen.getByRole("button", { name: "Done" }))],
+  ])("checks the amount once when, %i pixels wide, %s closes it", async (width, _, close) => {
+    onScreenOf(width);
+    const { daemon } = await open("/new");
+    await user.click(pill());
+    expect(document.activeElement, "it opens on the first amount").toBe(amount("Cost"));
+    await user.keyboard("$15");
+    await close();
+    await settle();
+    expect(daemon.sentTo("run.preflight")).toHaveLength(2);
+    expect(checked(daemon)).toMatchObject({ limit: { cost: "$15" } });
+    await check(daemon, { limit: { cost: "15" }, limit_from: { cost: "person" } });
+    expect(pill().textContent).toBe("$15 limit");
+  });
+
+  it("has an option checked too when Escape closes the picker over it", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await user.click(screen.getByRole("button", { name: /^Options: / }));
+    await user.type(screen.getByRole("textbox", { name: "scope" }), "src/refunds");
+    await user.keyboard("{Escape}");
+    await settle();
+    expect(checked(daemon)).toMatchObject({ inputs: { scope: "src/refunds" } });
+  });
+
+  it("can be written while nothing says what the last runs used, and asks for it again", async () => {
+    let answer: () => unknown = () => {
+      throw new Error("the daemon is busy");
+    };
+    await open("/new", { answers: { "workflow.usage": () => answer() } });
+    await user.click(pill());
+    await settle();
+    expect(amount("Cost")).toBeTruthy();
+    expect(screen.queryByRole("figure")).toBeNull();
+    await user.keyboard("{Escape}");
+    await settle();
+    answer = () => scriptUsage("acme/build");
+    await user.click(pill());
+    await settle();
+    expect(screen.getByRole("figure").textContent).toContain("What the last 3 runs of acme/build");
   });
 });

@@ -11,12 +11,13 @@
 //! and [`roll`] keeps each column where the person put it. Nothing is written again until what it
 //! is written from moves, see [`Written`].
 //!
-//! [`header`], [`writing`], [`going_on`] and [`confirming`] paint what does not scroll. [`keys`]
-//! holds every key and the way Tab goes, which has to cross rows that are not painted.
+//! [`header`], [`usage`], [`writing`], [`going_on`] and [`confirming`] paint what does not scroll.
+//! [`keys`] holds every key and the way Tab goes, which has to cross rows that are not painted.
 //!
 //! The model asks for the focus with a count that grows, see [`Goal`]. The view moves its focus
 //! once per count, after the frame that paints what the focus goes to.
 
+mod amounts;
 mod choose;
 mod confirming;
 mod evidence;
@@ -33,6 +34,7 @@ mod roll;
 mod side_chat;
 mod text;
 mod thread;
+mod usage;
 mod writing;
 
 pub use keys::Key;
@@ -45,7 +47,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, list, prelude::*, AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity,
-    FocusHandle, FontWeight, Pixels, Render, Role, SharedString, Stateful, Task, Window,
+    FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, SharedString, Stateful, Task,
+    Window,
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
@@ -92,6 +95,10 @@ const CHAT_LEAST: f32 = 300.;
 
 /// An answer in a wider column is harder to read and takes room from the thread.
 const CHAT_MOST: f32 = 380.;
+
+/// Under this much width the meter of the run leaves no room beside it for what the run is doing,
+/// so both take a line under the buttons.
+const ONE_LINE_HEADER: f32 = 640.;
 
 /// Under this much width the talk of the window goes closer to its edges.
 const NARROW_TALK: f32 = 520.;
@@ -206,7 +213,6 @@ struct Written {
     split: bool,
     narrow: Narrowed,
     receipt: Option<ReceiptCheck>,
-    shows_prices: Option<bool>,
     copied: Option<String>,
 }
 
@@ -275,9 +281,13 @@ pub struct RunWindowView {
     box_height: Rc<Cell<Pixels>>,
     list: Option<OpenList>,
     rail: header::Rail,
+    /// Where the card of what the run used is read.
+    usage_scroll: ScrollHandle,
     models: ModelPanel,
     models_left: PanelLeft,
     signing: Option<Signing>,
+    /// The last amount somebody raised a limit by moved a bar.
+    grants_show_a_bar: bool,
     selection: Option<Selection>,
 
     marked: Option<(SharedString, Instant)>,
@@ -288,8 +298,6 @@ pub struct RunWindowView {
     turn: usize,
     /// A mark that turns was painted.
     turns: Cell<bool>,
-    /// The costs were asked for, whatever came of it.
-    asked_for_costs: bool,
     waits: Waits,
 }
 
@@ -366,9 +374,11 @@ impl RunWindowView {
             box_height: Rc::default(),
             list: None,
             rail: header::Rail::default(),
+            usage_scroll: ScrollHandle::new(),
             models: ModelPanel::new(theme, window, cx),
             models_left: PanelLeft::default(),
             signing: None,
+            grants_show_a_bar: true,
             selection: None,
             marked: None,
             arrived: BTreeMap::new(),
@@ -376,7 +386,6 @@ impl RunWindowView {
             copied: None,
             turn: 0,
             turns: Cell::new(false),
-            asked_for_costs: false,
             waits: Waits::default(),
         }
     }
@@ -446,6 +455,10 @@ impl RunWindowView {
                 self.act(action.clone(), cx);
             }
             Does::Turn { row, open } => self.turn_row(row, *open, cx),
+            Does::ShowTheRest { row, first } => {
+                self.turn_row(row, true, cx);
+                self.handle(first, cx).focus(window, cx);
+            }
             Does::Unfold { row, open, part } => {
                 self.turn_row(row, *open, cx);
                 if *open {
@@ -707,7 +720,6 @@ impl RunWindowView {
             split: s.diff_mode == DiffViewMode::Split && self.shares.evidence_width() >= SPLIT_FITS,
             narrow: self.narrow.clone(),
             receipt: run.and_then(|run| s.inbox.check(run)).cloned(),
-            shows_prices: record::shows_prices(s),
             copied: self.copied.as_ref().map(|(words, _)| words.clone()),
             evidence,
         };
@@ -1230,22 +1242,6 @@ impl RunWindowView {
             .child(kinds)
     }
 
-    /// The costs of a run come with the metrics of every run, which nobody reads before somebody
-    /// looks at them.
-    fn ask_for_the_costs(&mut self, cx: &mut Context<Self>) {
-        let looks = self.screen(cx).and_then(RunScreen::evidence)
-            == Some(&Evidence::Record(RecordSection::Usage));
-        let s = self.store.read(cx);
-        let knows = s.metrics_summary.is_some() || s.health_policy_off.is_some();
-        if !looks || knows || std::mem::replace(&mut self.asked_for_costs, true) {
-            return;
-        }
-        let connection = self.connection.clone();
-        cx.defer(move |cx| {
-            connection.update(cx, |connection, cx| connection.load_health_metrics(cx));
-        });
-    }
-
     fn part_of_a_text(&self, text: &SharedString, part: usize) -> Option<SharedString> {
         let sides = [Side::Thread, Side::Evidence, Side::Chat].into_iter();
         let mut parts = sides.map(|side| part_of_a_text(self.roll(side).rows(), text, part));
@@ -1411,7 +1407,6 @@ impl Render for RunWindowView {
         }
         self.follow(window, cx);
         self.keep_moving(window, cx);
-        self.ask_for_the_costs(cx);
 
         let gone = self.way_gone(&t, cx);
         let covers = self.shares.evidence == Lies::Over;

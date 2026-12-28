@@ -208,17 +208,13 @@
         {
           "accounting": {
             "uncertain": true,
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 0,
               "cache_write": 0,
               "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
+              "output": 0
             },
             "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
             "prompt_bytes": 0,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -239,16 +235,8 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 2000000,
-        "cache_hit_rate": 0.0
+        "models": [],
+        "steps": []
       },
       "trees": [
         {
@@ -601,17 +589,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -633,17 +636,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -669,16 +687,82 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 6400,
-          "cache_write": 0,
-          "cache_read": 42000,
-          "output": 1400,
-          "weighted_tokens": 17600
+        "meter": {
+          "spent": {
+            "cost": "0.062",
+            "tokens": 49800
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.06",
+          "reader": "$0.06"
         },
-        "weighted_tokens": 17600,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 2,
+            "tokens": {
+              "uncached_input": 6400,
+              "cache_write": 0,
+              "cache_read": 42000,
+              "output": 1400
+            },
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0256",
+              "cache_read": "0.0084",
+              "cache_write": "0",
+              "output": "0.028"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -722,6 +806,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -741,6 +826,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -1263,6 +1349,18 @@
     },
     "changes": null,
     "voice": {
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -1329,18 +1427,6 @@
           "turn": 1,
           "kind": "voice",
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
-        }
-      ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
         }
       ]
     }
@@ -1586,17 +1672,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -1618,17 +1719,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -1654,17 +1770,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "plan": 2378
             },
@@ -1689,17 +1820,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2245,
               "plan": 2577
@@ -1725,16 +1871,82 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 12800,
-          "cache_write": 0,
-          "cache_read": 84000,
-          "output": 2800,
-          "weighted_tokens": 35200
+        "meter": {
+          "spent": {
+            "cost": "0.124",
+            "tokens": 99600
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.12",
+          "reader": "$0.12"
         },
-        "weighted_tokens": 35200,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 4,
+            "tokens": {
+              "uncached_input": 12800,
+              "cache_write": 0,
+              "cache_read": 84000,
+              "output": 2800
+            },
+            "used": {
+              "cost": "0.124",
+              "tokens": 99600
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0512",
+              "cache_read": "0.0168",
+              "cache_write": "0",
+              "output": "0.056"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -1778,6 +1990,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -1797,6 +2010,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -1910,6 +2124,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096907000,
             "findings": []
           }
@@ -1929,6 +2144,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096917000,
             "findings": []
           }
@@ -2526,6 +2742,30 @@
     },
     "changes": null,
     "voice": {
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
+      "01KZDTMM80F3EYDSFX57R5FKKG": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096911000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -2594,18 +2834,6 @@
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
         }
       ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
       "01KZDTMM80VAK6TB3XVXT43PPM": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -2616,18 +2844,6 @@
           "turn": 1,
           "kind": "voice",
           "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
-        }
-      ],
-      "01KZDTMM80F3EYDSFX57R5FKKG": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096911000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
         }
       ]
     }
@@ -2877,17 +3093,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -2909,17 +3140,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -2945,17 +3191,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "plan": 2378
             },
@@ -2980,17 +3241,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2245,
               "plan": 2577
@@ -3016,18 +3292,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "cap",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 686,
               "plan": 1053
@@ -3054,18 +3345,14 @@
         {
           "accounting": {
             "uncertain": true,
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 0,
               "cache_write": 0,
               "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
+              "output": 0
             },
             "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
             "prompt_bytes": 0,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -3087,18 +3374,14 @@
         {
           "accounting": {
             "uncertain": true,
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 0,
               "cache_write": 0,
               "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
+              "output": 0
             },
             "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
             "prompt_bytes": 0,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -3119,16 +3402,93 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 16000,
-          "cache_write": 0,
-          "cache_read": 105000,
-          "output": 3500,
-          "weighted_tokens": 44000
+        "meter": {
+          "spent": {
+            "cost": "0.155",
+            "tokens": 124500
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.16",
+          "reader": "$0.16"
         },
-        "weighted_tokens": 44000,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 5,
+            "tokens": {
+              "uncached_input": 16000,
+              "cache_write": 0,
+              "cache_read": 105000,
+              "output": 3500
+            },
+            "used": {
+              "cost": "0.155",
+              "tokens": 124500
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.064",
+              "cache_read": "0.021",
+              "cache_write": "0",
+              "output": "0.07"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "implement",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -3172,6 +3532,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -3191,6 +3552,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -3304,6 +3666,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096907000,
             "findings": []
           }
@@ -3323,6 +3686,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096917000,
             "findings": []
           }
@@ -3701,6 +4065,97 @@
     },
     "changes": null,
     "voice": {
+      "01KZDTMM80138JWTVPS16HTQQC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096981000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786096985000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/caps_at_thirty_seconds.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786096989000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
+        }
+      ],
+      "01KZDTMM802WAP17VWEHP6VGGC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096998000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 2,
+          "first_seq": 2,
+          "at": 1786097002000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/attempt_64_stays_bounded.sh"
+          },
+          "kind": "tool_started",
+          "text": "Bash (started)"
+        }
+      ],
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
+      "01KZDTMM80F3EYDSFX57R5FKKG": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096911000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -3769,82 +4224,6 @@
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
         }
       ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80VAK6TB3XVXT43PPM": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096897000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
-        }
-      ],
-      "01KZDTMM80F3EYDSFX57R5FKKG": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096911000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80138JWTVPS16HTQQC": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786096981000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786096985000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/caps_at_thirty_seconds.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786096989000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
-        }
-      ],
       "01KZDTMM80PN6DMP7VQVM87DD8": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -3872,31 +4251,16 @@
           "text": "Bash (started)"
         }
       ],
-      "01KZDTMM802WAP17VWEHP6VGGC": [
+      "01KZDTMM80VAK6TB3XVXT43PPM": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 1,
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 2,
           "first_seq": 1,
-          "at": 1786096998000,
+          "at": 1786096897000,
           "turn": 1,
           "kind": "voice",
-          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 2,
-          "first_seq": 2,
-          "at": 1786097002000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/attempt_64_stays_bounded.sh"
-          },
-          "kind": "tool_started",
-          "text": "Bash (started)"
+          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
         }
       ]
     }
@@ -4169,17 +4533,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -4201,17 +4580,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -4237,17 +4631,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "plan": 2378
             },
@@ -4272,17 +4681,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2245,
               "plan": 2577
@@ -4308,18 +4732,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "cap",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 686,
               "plan": 1053
@@ -4345,18 +4784,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 415,
               "plan": 1739
@@ -4382,18 +4836,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 421,
               "plan": 1739
@@ -4421,17 +4890,32 @@
           "accounting": {
             "review_role": "reviewer",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -4459,17 +4943,32 @@
           "accounting": {
             "review_role": "reviewer-alt",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.0155",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.02",
+              "reader": "$0.02"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -4495,16 +4994,135 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 28800,
-          "cache_write": 0,
-          "cache_read": 189000,
-          "output": 6300,
-          "weighted_tokens": 79200
+        "meter": {
+          "spent": {
+            "cost": "0.2635",
+            "tokens": 224100
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.26",
+          "reader": "$0.26"
         },
-        "weighted_tokens": 79200,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 8,
+            "tokens": {
+              "uncached_input": 25600,
+              "cache_write": 0,
+              "cache_read": 168000,
+              "output": 5600
+            },
+            "used": {
+              "cost": "0.248",
+              "tokens": 199200
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.1024",
+              "cache_read": "0.0336",
+              "cache_write": "0",
+              "output": "0.112"
+            },
+            "sources": [
+              "published"
+            ]
+          },
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-sonnet-5-6",
+            "model_name": "Sonnet 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.0155",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0064",
+              "cache_read": "0.0021",
+              "cache_write": "0",
+              "output": "0.007"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "implement",
+            "used": {
+              "cost": "0.093",
+              "tokens": 74700
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "review",
+            "used": {
+              "cost": "0.0465",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -4557,6 +5175,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -4576,6 +5195,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -4689,6 +5309,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096907000,
             "findings": []
           }
@@ -4708,6 +5329,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096917000,
             "findings": []
           }
@@ -4828,6 +5450,7 @@
             "sessions": [
               "01KZDTMM80AE2584KV15J9KAA4"
             ],
+            "cost": "$0.03",
             "ended_at": 1786097052000,
             "findings": [
               {
@@ -4856,6 +5479,7 @@
             "sessions": [
               "01KZDTMM80Y6XWVJZTAFGAZ770"
             ],
+            "cost": "$0.02",
             "ended_at": 1786097052000,
             "findings": []
           }
@@ -5168,6 +5792,150 @@
     },
     "changes": null,
     "voice": {
+      "01KZDTMM80138JWTVPS16HTQQC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096981000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786096985000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/caps_at_thirty_seconds.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786096989000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
+        }
+      ],
+      "01KZDTMM802WAP17VWEHP6VGGC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096998000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097002000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/attempt_64_stays_bounded.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786097006000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 64 stays bounded."
+        }
+      ],
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
+      "01KZDTMM80AE2584KV15J9KAA4": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786097032000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am reading the whole change against the request and the plan."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097036000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "git diff --stat",
+            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 5,
+          "first_seq": 4,
+          "at": 1786097040000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+        }
+      ],
+      "01KZDTMM80F3EYDSFX57R5FKKG": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096911000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -5236,82 +6004,6 @@
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
         }
       ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80VAK6TB3XVXT43PPM": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096897000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
-        }
-      ],
-      "01KZDTMM80F3EYDSFX57R5FKKG": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096911000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80138JWTVPS16HTQQC": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786096981000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786096985000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/caps_at_thirty_seconds.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786096989000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
-        }
-      ],
       "01KZDTMM80PN6DMP7VQVM87DD8": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -5352,84 +6044,16 @@
           "text": "The guide says 30 seconds now."
         }
       ],
-      "01KZDTMM802WAP17VWEHP6VGGC": [
+      "01KZDTMM80VAK6TB3XVXT43PPM": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 1,
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 2,
           "first_seq": 1,
-          "at": 1786096998000,
+          "at": 1786096897000,
           "turn": 1,
           "kind": "voice",
-          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097002000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/attempt_64_stays_bounded.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786097006000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 64 stays bounded."
-        }
-      ],
-      "01KZDTMM80AE2584KV15J9KAA4": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786097032000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am reading the whole change against the request and the plan."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097036000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "git diff --stat",
-            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 5,
-          "first_seq": 4,
-          "at": 1786097040000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
         }
       ],
       "01KZDTMM80Y6XWVJZTAFGAZ770": [
@@ -5750,17 +6374,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -5782,17 +6421,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -5818,17 +6472,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "plan": 2378
             },
@@ -5853,17 +6522,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2245,
               "plan": 2577
@@ -5889,18 +6573,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "cap",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 686,
               "plan": 1053
@@ -5926,18 +6625,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 415,
               "plan": 1739
@@ -5963,18 +6677,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 421,
               "plan": 1739
@@ -6002,17 +6731,32 @@
           "accounting": {
             "review_role": "reviewer",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -6040,17 +6784,32 @@
           "accounting": {
             "review_role": "reviewer-alt",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.0155",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.02",
+              "reader": "$0.02"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -6076,16 +6835,135 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 28800,
-          "cache_write": 0,
-          "cache_read": 189000,
-          "output": 6300,
-          "weighted_tokens": 79200
+        "meter": {
+          "spent": {
+            "cost": "0.2635",
+            "tokens": 224100
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.26",
+          "reader": "$0.26"
         },
-        "weighted_tokens": 79200,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 8,
+            "tokens": {
+              "uncached_input": 25600,
+              "cache_write": 0,
+              "cache_read": 168000,
+              "output": 5600
+            },
+            "used": {
+              "cost": "0.248",
+              "tokens": 199200
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.1024",
+              "cache_read": "0.0336",
+              "cache_write": "0",
+              "output": "0.112"
+            },
+            "sources": [
+              "published"
+            ]
+          },
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-sonnet-5-6",
+            "model_name": "Sonnet 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.0155",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0064",
+              "cache_read": "0.0021",
+              "cache_write": "0",
+              "output": "0.007"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "implement",
+            "used": {
+              "cost": "0.093",
+              "tokens": 74700
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "review",
+            "used": {
+              "cost": "0.0465",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -6146,6 +7024,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -6165,6 +7044,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -6278,6 +7158,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096907000,
             "findings": []
           }
@@ -6297,6 +7178,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096917000,
             "findings": []
           }
@@ -6417,6 +7299,7 @@
             "sessions": [
               "01KZDTMM80AE2584KV15J9KAA4"
             ],
+            "cost": "$0.03",
             "ended_at": 1786097052000,
             "findings": [
               {
@@ -6445,6 +7328,7 @@
             "sessions": [
               "01KZDTMM80Y6XWVJZTAFGAZ770"
             ],
+            "cost": "$0.02",
             "ended_at": 1786097052000,
             "findings": []
           }
@@ -7334,6 +8218,150 @@
       ]
     },
     "voice": {
+      "01KZDTMM80138JWTVPS16HTQQC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096981000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786096985000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/caps_at_thirty_seconds.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786096989000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
+        }
+      ],
+      "01KZDTMM802WAP17VWEHP6VGGC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096998000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097002000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/attempt_64_stays_bounded.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786097006000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 64 stays bounded."
+        }
+      ],
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
+      "01KZDTMM80AE2584KV15J9KAA4": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786097032000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am reading the whole change against the request and the plan."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097036000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "git diff --stat",
+            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 5,
+          "first_seq": 4,
+          "at": 1786097040000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+        }
+      ],
+      "01KZDTMM80F3EYDSFX57R5FKKG": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096911000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -7402,82 +8430,6 @@
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
         }
       ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80VAK6TB3XVXT43PPM": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096897000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
-        }
-      ],
-      "01KZDTMM80F3EYDSFX57R5FKKG": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096911000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80138JWTVPS16HTQQC": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786096981000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786096985000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/caps_at_thirty_seconds.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786096989000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
-        }
-      ],
       "01KZDTMM80PN6DMP7VQVM87DD8": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -7518,84 +8470,16 @@
           "text": "The guide says 30 seconds now."
         }
       ],
-      "01KZDTMM802WAP17VWEHP6VGGC": [
+      "01KZDTMM80VAK6TB3XVXT43PPM": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 1,
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 2,
           "first_seq": 1,
-          "at": 1786096998000,
+          "at": 1786096897000,
           "turn": 1,
           "kind": "voice",
-          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097002000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/attempt_64_stays_bounded.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786097006000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 64 stays bounded."
-        }
-      ],
-      "01KZDTMM80AE2584KV15J9KAA4": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786097032000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am reading the whole change against the request and the plan."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097036000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "git diff --stat",
-            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 5,
-          "first_seq": 4,
-          "at": 1786097040000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
         }
       ],
       "01KZDTMM80Y6XWVJZTAFGAZ770": [
@@ -7917,17 +8801,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
@@ -7949,17 +8848,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2052,
               "plan": 2378
@@ -7985,17 +8899,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "plan": 2378
             },
@@ -8020,17 +8949,32 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2245,
               "plan": 2577
@@ -8056,18 +9000,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "cap",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 686,
               "plan": 1053
@@ -8093,18 +9052,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "overflow",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 415,
               "plan": 1739
@@ -8130,18 +9104,33 @@
         },
         {
           "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "assignment": 421,
               "plan": 1739
@@ -8169,17 +9158,32 @@
           "accounting": {
             "review_role": "reviewer",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -8207,17 +9211,32 @@
           "accounting": {
             "review_role": "reviewer-alt",
             "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.0155",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.02",
+              "reader": "$0.02"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_parts": {
               "context": 2096,
               "plan": 2577
@@ -8243,16 +9262,135 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 28800,
-          "cache_write": 0,
-          "cache_read": 189000,
-          "output": 6300,
-          "weighted_tokens": 79200
+        "meter": {
+          "spent": {
+            "cost": "0.2635",
+            "tokens": 224100
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.26",
+          "reader": "$0.26"
         },
-        "weighted_tokens": 79200,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 8,
+            "tokens": {
+              "uncached_input": 25600,
+              "cache_write": 0,
+              "cache_read": 168000,
+              "output": 5600
+            },
+            "used": {
+              "cost": "0.248",
+              "tokens": 199200
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.1024",
+              "cache_read": "0.0336",
+              "cache_write": "0",
+              "output": "0.112"
+            },
+            "sources": [
+              "published"
+            ]
+          },
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-sonnet-5-6",
+            "model_name": "Sonnet 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.0155",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0064",
+              "cache_read": "0.0021",
+              "cache_write": "0",
+              "output": "0.007"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "implement",
+            "used": {
+              "cost": "0.093",
+              "tokens": 74700
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "plan",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "spec",
+            "used": {
+              "cost": "0.062",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          },
+          {
+            "node": "review",
+            "used": {
+              "cost": "0.0465",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [],
       "delivery": [
@@ -8326,6 +9464,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096823000,
             "findings": []
           }
@@ -8345,6 +9484,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096833000,
             "findings": []
           }
@@ -8458,6 +9598,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096907000,
             "findings": []
           }
@@ -8477,6 +9618,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.03",
             "ended_at": 1786096917000,
             "findings": []
           }
@@ -8597,6 +9739,7 @@
             "sessions": [
               "01KZDTMM80AE2584KV15J9KAA4"
             ],
+            "cost": "$0.03",
             "ended_at": 1786097052000,
             "findings": [
               {
@@ -8625,6 +9768,7 @@
             "sessions": [
               "01KZDTMM80Y6XWVJZTAFGAZ770"
             ],
+            "cost": "$0.02",
             "ended_at": 1786097052000,
             "findings": []
           }
@@ -8785,6 +9929,7 @@
               "command_ms": 2400
             },
             "took_ms": 372000,
+            "cost": "$0.26",
             "decisions_by_reader": 4,
             "branch": "00000020",
             "pull_request": {
@@ -9246,6 +10391,150 @@
       ]
     },
     "voice": {
+      "01KZDTMM80138JWTVPS16HTQQC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096981000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786096985000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/caps_at_thirty_seconds.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786096989000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
+        }
+      ],
+      "01KZDTMM802WAP17VWEHP6VGGC": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096998000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097002000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "sh tests/attempt_64_stays_bounded.sh",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
+          "seq": 4,
+          "first_seq": 4,
+          "at": 1786097006000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Attempt 64 stays bounded."
+        }
+      ],
+      "01KZDTMM807HQF6WQYJKW2QSSR": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096827000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
+      "01KZDTMM80AE2584KV15J9KAA4": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786097032000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am reading the whole change against the request and the plan."
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097036000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "git diff --stat",
+            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        },
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
+          "seq": 5,
+          "first_seq": 4,
+          "at": 1786097040000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+        }
+      ],
+      "01KZDTMM80F3EYDSFX57R5FKKG": [
+        {
+          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
+          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1786096911000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
+        }
+      ],
       "01KZDTMM80KRVQKEBZ99Y1BWWW": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -9314,82 +10603,6 @@
           "text": "One constant in `src/retry.rs` covers every caller. I am writing the plan with three tasks, each with a proof that fails today.The plan has three tasks, and each one is proved by a test that fails today."
         }
       ],
-      "01KZDTMM807HQF6WQYJKW2QSSR": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096827000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80VAK6TB3XVXT43PPM": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096897000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
-        }
-      ],
-      "01KZDTMM80F3EYDSFX57R5FKKG": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
-          "seq": 2,
-          "first_seq": 1,
-          "at": 1786096911000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am writing one proof for each task, before anyone writes the change.All three proofs fail on today's code, as they should."
-        }
-      ],
-      "01KZDTMM80138JWTVPS16HTQQC": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786096981000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The delay grows without a limit. I am capping it with one constant and a product that saturates."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786096985000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/caps_at_thirty_seconds.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80138JWTVPS16HTQQC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786096989000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 9 now waits 30 seconds and the short waits did not move."
-        }
-      ],
       "01KZDTMM80PN6DMP7VQVM87DD8": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
@@ -9430,84 +10643,16 @@
           "text": "The guide says 30 seconds now."
         }
       ],
-      "01KZDTMM802WAP17VWEHP6VGGC": [
+      "01KZDTMM80VAK6TB3XVXT43PPM": [
         {
           "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 1,
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 2,
           "first_seq": 1,
-          "at": 1786096998000,
+          "at": 1786096897000,
           "turn": 1,
           "kind": "voice",
-          "text": "A shift by 64 has no result in 64 bits. `checked_shl` says so, and the largest number stands in for it."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097002000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "sh tests/attempt_64_stays_bounded.sh",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "seq": 4,
-          "first_seq": 4,
-          "at": 1786097006000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "Attempt 64 stays bounded."
-        }
-      ],
-      "01KZDTMM80AE2584KV15J9KAA4": [
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786097032000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "I am reading the whole change against the request and the plan."
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097036000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "git diff --stat",
-            "result": " 4 files changed, 21 insertions(+), 3 deletions(-)",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        },
-        {
-          "run_id": "01KZDTMM80HZSMF1BSKSECB43W",
-          "session_id": "01KZDTMM80AE2584KV15J9KAA4",
-          "seq": 5,
-          "first_seq": 4,
-          "at": 1786097040000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5.Nothing major. One small thing is in the findings."
+          "text": "Your note asks for a proof that short waits stay the same. I am adding it to the first task.The first task now proves that the short waits stay as they are."
         }
       ],
       "01KZDTMM80Y6XWVJZTAFGAZ770": [
@@ -9624,17 +10769,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 219,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -9656,16 +10816,71 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 3200,
-          "cache_write": 0,
-          "cache_read": 21000,
-          "output": 700,
-          "weighted_tokens": 8800
+        "meter": {
+          "spent": {
+            "cost": "0.031",
+            "tokens": 24900
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.03",
+          "reader": "$0.03"
         },
-        "weighted_tokens": 8800,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0128",
+              "cache_read": "0.0042",
+              "cache_write": "0",
+              "output": "0.014"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "brief",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -9709,6 +10924,7 @@
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
+            "cost": "$0.03",
             "findings": []
           }
         },
@@ -9896,17 +11112,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 260,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -9928,16 +11159,71 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 3200,
-          "cache_write": 0,
-          "cache_read": 21000,
-          "output": 700,
-          "weighted_tokens": 8800
+        "meter": {
+          "spent": {
+            "cost": "0.031",
+            "tokens": 24900
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.03",
+          "reader": "$0.03"
         },
-        "weighted_tokens": 8800,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0128",
+              "cache_read": "0.0042",
+              "cache_write": "0",
+              "output": "0.014"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "change",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -9981,6 +11267,7 @@
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
+            "cost": "$0.03",
             "findings": []
           }
         },
@@ -10141,6 +11428,16 @@
           "kind": "cap",
           "node": "report",
           "open": true,
+          "limit_reached": {
+            "title": "report reached its limit",
+            "says": "3 visits, at its limit of 3",
+            "room": {
+              "kind": "grant",
+              "cap": "visits",
+              "node": "report",
+              "given": false
+            }
+          },
           "note_count": 0
         }
       ],
@@ -10176,16 +11473,8 @@
       "findings": [],
       "sessions": [],
       "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 2000000,
-        "cache_hit_rate": 0.0
+        "models": [],
+        "steps": []
       },
       "trees": [
         {
@@ -10327,7 +11616,7 @@
             "decision": "01KZDTMM803ZK8Y2QK7JWRP87R",
             "decision_kind": "cap",
             "node": "report",
-            "question": "report reached a limit. How should the run go on?",
+            "question": "report reached its limit. How should the run go on?",
             "detail": "3 visits, at its limit of 3.",
             "state": {
               "kind": "open"
@@ -10368,7 +11657,9 @@
           "grant": {
             "cap": "visits",
             "amount": "1",
-            "node": "report"
+            "node": "report",
+            "used": 3,
+            "allowed": 3
           }
         },
         {
@@ -10484,17 +11775,32 @@
         {
           "accounting": {
             "review_role": "reviewer",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 176,
             "tool_calls": 1,
             "tool_errors": 0,
@@ -10517,17 +11823,32 @@
         {
           "accounting": {
             "review_role": "reviewer-alt",
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.0155",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.02",
+              "reader": "$0.02"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 176,
             "tool_calls": 1,
             "tool_errors": 0,
@@ -10549,16 +11870,102 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 6400,
-          "cache_write": 0,
-          "cache_read": 42000,
-          "output": 1400,
-          "weighted_tokens": 17600
+        "meter": {
+          "spent": {
+            "cost": "0.0465",
+            "tokens": 49800
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.05",
+          "reader": "$0.05"
         },
-        "weighted_tokens": 17600,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0128",
+              "cache_read": "0.0042",
+              "cache_write": "0",
+              "output": "0.014"
+            },
+            "sources": [
+              "published"
+            ]
+          },
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-sonnet-5-6",
+            "model_name": "Sonnet 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.0155",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0064",
+              "cache_read": "0.0021",
+              "cache_write": "0",
+              "output": "0.007"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "check",
+            "used": {
+              "cost": "0.0465",
+              "tokens": 49800
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -10602,6 +12009,7 @@
             "sessions": [
               "01KZDTMM80VAK6TB3XVXT43PPM"
             ],
+            "cost": "$0.03",
             "findings": []
           }
         },
@@ -10620,6 +12028,7 @@
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
+            "cost": "$0.02",
             "findings": []
           }
         },
@@ -10726,36 +12135,6 @@
     "plan": null,
     "changes": null,
     "voice": {
-      "01KZDTMM80VAK6TB3XVXT43PPM": [
-        {
-          "run_id": "01KZDTMM80BHAR4ZFHT6RVE21G",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 1,
-          "first_seq": 1,
-          "at": 1786096996000,
-          "turn": 1,
-          "kind": "voice",
-          "text": "The table needs to know who reads it."
-        },
-        {
-          "run_id": "01KZDTMM80BHAR4ZFHT6RVE21G",
-          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
-          "seq": 3,
-          "first_seq": 2,
-          "at": 1786097000000,
-          "turn": 1,
-          "tool_call": {
-            "id": 2,
-            "name": "Bash",
-            "command": "cat docs/webhooks.md",
-            "result": "",
-            "exit_code": 0,
-            "duration_ms": 2400
-          },
-          "kind": "tool_finished",
-          "text": "Bash (finished)"
-        }
-      ],
       "01KZDTMM80F3EYDSFX57R5FKKG": [
         {
           "run_id": "01KZDTMM80BHAR4ZFHT6RVE21G",
@@ -10778,6 +12157,36 @@
             "id": 2,
             "name": "Bash",
             "command": "grep -rn 'attempts' src docs",
+            "result": "",
+            "exit_code": 0,
+            "duration_ms": 2400
+          },
+          "kind": "tool_finished",
+          "text": "Bash (finished)"
+        }
+      ],
+      "01KZDTMM80VAK6TB3XVXT43PPM": [
+        {
+          "run_id": "01KZDTMM80BHAR4ZFHT6RVE21G",
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 1,
+          "first_seq": 1,
+          "at": 1786096996000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "The table needs to know who reads it."
+        },
+        {
+          "run_id": "01KZDTMM80BHAR4ZFHT6RVE21G",
+          "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
+          "seq": 3,
+          "first_seq": 2,
+          "at": 1786097000000,
+          "turn": 1,
+          "tool_call": {
+            "id": 2,
+            "name": "Bash",
+            "command": "cat docs/webhooks.md",
             "result": "",
             "exit_code": 0,
             "duration_ms": 2400
@@ -10855,17 +12264,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 265,
             "tool_calls": 1,
             "tool_errors": 0,
@@ -10887,16 +12311,71 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 3200,
-          "cache_write": 0,
-          "cache_read": 21000,
-          "output": 700,
-          "weighted_tokens": 8800
+        "meter": {
+          "spent": {
+            "cost": "0.031",
+            "tokens": 24900
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.03",
+          "reader": "$0.03"
         },
-        "weighted_tokens": 8800,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0128",
+              "cache_read": "0.0042",
+              "cache_write": "0",
+              "output": "0.014"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "change",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -10952,6 +12431,7 @@
             "sessions": [
               "01KZDTMM802WAP17VWEHP6VGGC"
             ],
+            "cost": "$0.03",
             "findings": []
           }
         },
@@ -11067,16 +12547,8 @@
       "findings": [],
       "sessions": [],
       "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 2000000,
-        "cache_hit_rate": 0.0
+        "models": [],
+        "steps": []
       },
       "trees": [],
       "delivery": [],
@@ -11219,17 +12691,32 @@
       "sessions": [
         {
           "accounting": {
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 3200,
               "cache_write": 0,
               "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
+              "output": 700
+            },
+            "meter": {
+              "spent": {
+                "cost": "0.031",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "reserved": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "limit": {},
+              "measure": "cost",
+              "level": "clear",
+              "amount": "$0.03",
+              "reader": "$0.03"
             },
             "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
             "prompt_bytes": 119,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -11251,16 +12738,71 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 3200,
-          "cache_write": 0,
-          "cache_read": 21000,
-          "output": 700,
-          "weighted_tokens": 8800
+        "meter": {
+          "spent": {
+            "cost": "0.031",
+            "tokens": 24900
+          },
+          "in_progress": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "reserved": {
+            "cost": "0",
+            "tokens": 0
+          },
+          "limit": {},
+          "measure": "cost",
+          "level": "clear",
+          "amount": "$0.03",
+          "reader": "$0.03"
         },
-        "weighted_tokens": 8800,
-        "cap": 2000000,
-        "cache_hit_rate": 0.8677685950413223
+        "models": [
+          {
+            "provider": "claude",
+            "provider_name": "Claude Code",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "sessions": 1,
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700
+            },
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "cost_by_kind": {
+              "input": "0.0128",
+              "cache_read": "0.0042",
+              "cache_write": "0",
+              "output": "0.014"
+            },
+            "sources": [
+              "published"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "node": "notes/read",
+            "used": {
+              "cost": "0.031",
+              "tokens": 24900
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            }
+          }
+        ]
       },
       "trees": [
         {
@@ -11320,6 +12862,7 @@
             "sessions": [
               "01KZDTMM80PN6DMP7VQVM87DD8"
             ],
+            "cost": "$0.03",
             "ended_at": 1786097119000,
             "findings": []
           }
@@ -11455,16 +12998,8 @@
       "findings": [],
       "sessions": [],
       "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 2000000,
-        "cache_hit_rate": 0.0
+        "models": [],
+        "steps": []
       },
       "trees": [],
       "delivery": [],
@@ -11598,17 +13133,13 @@
         {
           "accounting": {
             "uncertain": true,
-            "reconciled_turns": 0,
             "tokens": {
               "uncached_input": 0,
               "cache_write": 0,
               "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
+              "output": 0
             },
             "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
             "prompt_bytes": 0,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -11629,16 +13160,8 @@
         }
       ],
       "usage": {
-        "tokens": {
-          "uncached_input": 0,
-          "cache_write": 0,
-          "cache_read": 0,
-          "output": 0,
-          "weighted_tokens": 0
-        },
-        "weighted_tokens": 0,
-        "cap": 2000000,
-        "cache_hit_rate": 0.0
+        "models": [],
+        "steps": []
       },
       "trees": [
         {

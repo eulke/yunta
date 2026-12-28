@@ -5,6 +5,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::spend::Usd;
+
 /// Minimum observed failures within the window before a flaky test qualifies for quarantine.
 pub const FLAKY_QUARANTINE_MIN_FAILURES: u32 = 3;
 
@@ -91,14 +93,6 @@ pub struct HarnessHealthMetrics {
     pub engine_faults: u64,
 }
 
-/// Source of the aggregate cost estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CostBasis {
-    Recorded,
-    WeightedTokens,
-}
-
 /// Effective period after the organization applies retention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsWindow {
@@ -106,15 +100,20 @@ pub struct MetricsWindow {
     pub until_ms: Option<i64>,
 }
 
-/// Economics and token usage quadrant summary metrics.
+/// Economics quadrant summary metrics: what the runs of the period used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EconomicsMetrics {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_basis: Option<CostBasis>,
-    pub total_weighted_tokens: u64,
-    pub total_cache_read_tokens: u64,
-    pub avg_weighted_tokens_per_run: u64,
-    pub estimated_cost_cents: u64,
+    /// Of the tokens that have a price.
+    pub cost: Usd,
+    /// Every token, with a price or not.
+    pub tokens: u64,
+    /// The part of `tokens` nobody publishes a price for, which `cost` leaves out.
+    pub unpriced_tokens: u64,
+    /// Every token the models were sent, those read from the cache included.
+    pub input_tokens: u64,
+    /// The part of `input_tokens` that was read from the cache.
+    pub cache_read_tokens: u64,
+    pub avg_cost_per_run: Usd,
 }
 
 /// Four-quadrant organization metrics snapshot honoring `policy.metrics.groups.deny`.

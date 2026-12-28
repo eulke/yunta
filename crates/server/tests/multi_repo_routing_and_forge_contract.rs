@@ -678,6 +678,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
+                    limit: Default::default(),
                 })
                 .unwrap(),
             ),
@@ -991,6 +992,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     models: Vec::new(),
                     idempotency_key: Some("shared-idem-key".into()),
                     project: None,
+                    limit: Default::default(),
                 })
                 .unwrap(),
             ),
@@ -1021,6 +1023,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     models: Vec::new(),
                     idempotency_key: Some("shared-idem-key".into()),
                     project: None,
+                    limit: Default::default(),
                 })
                 .unwrap(),
             ),
@@ -1813,7 +1816,10 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     "policy.save",
                     json!(yunta_protocol::methods::PolicySaveParams {
                         policy: yunta_domain::policy::OrgPolicy {
-                            daily_spend_ceiling_cents: Some(100),
+                            per_day: yunta_domain::spend::SpendLimit {
+                                cost: yunta_domain::spend::Usd::from_dollars(1.0),
+                                tokens: Some(1_000_000),
+                            },
                             ..Default::default()
                         },
                         ttl_ms: Some(3_600_000),
@@ -1834,7 +1840,15 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             .as_millis() as i64;
         disp2
             .policy()
-            .record_spend_cents_for_project("default", 250, now_ms)
+            .record_spend(
+                "default",
+                &yunta_domain::spend::Used {
+                    cost: yunta_domain::spend::Usd::from_dollars(2.5).unwrap(),
+                    tokens: 2_500_000,
+                    unpriced_tokens: 0,
+                },
+                now_ms,
+            )
             .unwrap();
 
         let fresh_ctx = disp2
@@ -1865,7 +1879,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 .and_then(|v| v.get("ok"))
                 .and_then(Value::as_bool),
             Some(true),
-            "fresh repo preflight must not be blocked by `default` spend ceiling: {:?}",
+            "fresh repo preflight must not be blocked by the limit `default` reached: {:?}",
             preflight_res.result
         );
     }

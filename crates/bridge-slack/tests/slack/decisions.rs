@@ -13,9 +13,10 @@ use yunta_domain::document::Part;
 use yunta_domain::event::{Actor, CapKind, Event, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::spend::{SpendLimit, Usd};
 use yunta_protocol::methods::{
-    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, Role, RunGrantParams,
-    RunGrantResult, RunRequest, TokenCreateParams, TokenPurpose,
+    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, EventsSincePage,
+    Role, RunGrantParams, RunGrantResult, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
@@ -24,8 +25,8 @@ use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
 use crate::support::{
-    approves_from_a_bridge, commit_project, config, connect, follow, leads_to, link, open_server,
-    relay, thread_of, token, told_in_the_dialog, At, Slack, SlackApi,
+    approves_from_a_bridge, commit_project, config, connect, follow, hears_all, leads_to, link,
+    open_server, relay, thread_of, token, told_in_the_dialog, At, Slack, SlackApi,
 };
 
 const CONFIG: &str = "version: 1
@@ -55,6 +56,18 @@ nodes:
       - { id: revise, label: Revise, to: plan, max: 2 }
 "#;
 
+/// Two steps, whose first one leaves the run at its limit. An agent of the tests uses 220 tokens.
+const LIMITED_WF: &str = "version: 1
+description: Two steps with room for one
+max_tokens: 200
+defaults:
+  runner: builder
+  on_failure: { \"*\": ask }
+nodes:
+  first: { kind: agent, prompt: Plan the change., outputs: { tasks: tasks } }
+  second: { kind: agent, after: [first], prompt: Plan it again., outputs: { tasks: tasks } }
+";
+
 /// The only task of the plan, as a place to open.
 const TASK: &str = "task:implement-change";
 
@@ -62,13 +75,17 @@ const ALICE: At = At::channel("U_ALICE");
 const BOB: At = At::channel("U_BOB");
 const CAROL: At = At::channel("U_CAROL");
 
-/// A project with the workflow `review`, and a server on it.
+/// A project with the workflows `review`, `limited` and `unlimited`, which is `limited` with room for
+/// both steps, and a server on it.
 pub fn review_server() -> (TempDir, Arc<Dispatcher>) {
     let folder = TempDir::new().unwrap();
+    let unlimited = LIMITED_WF.replace("max_tokens: 200\n", "");
     let files = [
         ("README.md", "hello\n"),
         (".yunta/config.yaml", CONFIG),
         (".yunta/workflows/review.yaml", REVIEW_WF),
+        (".yunta/workflows/limited.yaml", LIMITED_WF),
+        (".yunta/workflows/unlimited.yaml", &unlimited),
     ];
     commit_project(&folder.path().join("app"), &files);
     let dispatcher = open_server(folder.path(), "app");
@@ -511,6 +528,184 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     review.remote.stop().await;
 }
 
+/// A run at its limit asks for room in Slack with a button for each amount, both in the card of its
+/// decision and in the reply to whoever asks how it goes. The dialog says what the amount somebody
+/// picked leaves, and once they confirm it the run goes on with it. A button that only opens a page
+/// asks the bridge for nothing.
+///
+/// Reached by: `crates/engine/src/limit_stops.rs`, `crates/render/src/plan.rs`, `crates/render/src/views.rs`, `crates/bridge/src/apply.rs`, `crates/bridge/src/links.rs`
+#[tokio::test]
+async fn a_run_at_its_limit_goes_on_with_the_amount_somebody_picks_in_slack() {
+    let review = Review::with(approves_from_a_bridge(), &[("U_BOB", "bob")]).await;
+    let slack = Slack::new();
+    let (api, client) = SlackApi::start().await;
+    let config = SlackBridgeConfig {
+        default_channel: Place::of_channel("T1/C1"),
+        ..config()
+    };
+    let bridge = review.bridge(&slack, &[ALICE, BOB], config, Some(client));
+    let bridge = bridge.await;
+    let types = async |trigger: &str, text: &str| {
+        let (status, answer) = slack.command(&bridge, BOB, trigger, text).await;
+        assert_eq!(status, 200, "{text}: {answer}");
+        answer
+    };
+    let started = types("trig-run", "run limited Ship from Slack").await;
+    let run: RunId = serde_json::from_value(started["run_ids"][0].clone()).unwrap();
+
+    let label = |button: &Value| button["text"]["text"].as_str().unwrap().to_owned();
+    let amounts_of = |message: &Value| -> Vec<Value> {
+        let grants = |button: &Value| label(button).starts_with("Grant ");
+        buttons_of(message).into_iter().filter(grants).collect()
+    };
+    let in_the_card = || {
+        let sent = api.public().into_iter();
+        sent.map(|it| amounts_of(&it)).find(|them| !them.is_empty())
+    };
+    until("the card of the limit", || in_the_card().is_some()).await;
+    let amounts = in_the_card().unwrap();
+    let labels: Vec<_> = amounts.iter().map(label).collect();
+    assert_eq!(labels, ["Grant 50", "Grant 100", "Grant 250"]);
+
+    let page = format!("http://{}/runs/{run}", review.address());
+    let says = types("trig-status", "status").await;
+    assert_eq!(
+        says["text"],
+        format!(
+            "Open run {page}\nShip from Slack\n\n\
+             The run reached its limit: 220 tokens, over the run's limit of 200\n\n\
+             220 of 200 tokens · <$0.01, 20 over"
+        )
+    );
+    assert_eq!(amounts_of(&says), amounts, "{says:#}");
+    let opens = buttons_of(&says).split_off(amounts.len());
+    let pages: Vec<_> = opens.iter().map(|it| (label(it), &it["url"])).collect();
+    let raises = json!(format!("{page}?raise=limit"));
+    assert_eq!(
+        pages,
+        [
+            ("Open run".to_owned(), &json!(page)),
+            ("Raise the limit".to_owned(), &raises),
+        ]
+    );
+    let named = types("trig-named", &format!("--run {run} status")).await;
+    assert_eq!(named, says);
+    let there = thread_of(0);
+    leads_to(&review.dispatcher, &run, &there).await;
+    let asked = slack.writes(&bridge, BOB.thread(&there), "Ev-status", "/yunta status");
+    assert_eq!(asked.await.0, 200);
+    until("the status in the thread", || {
+        !api.kept("chat.postEphemeral").is_empty()
+    })
+    .await;
+    assert_eq!(api.private()["blocks"], says["blocks"]);
+
+    let taps = async |button: &Value, at: &str| {
+        let part = |name: &str| button[name].as_str().unwrap_or_default();
+        let (action, value) = (part("action_id"), part("value"));
+        slack.clicks(&bridge, BOB, at, action, value).await
+    };
+    let opened = taps(&opens[0], "1700000001.0000").await;
+    assert_eq!(opened, (200, json!({ "ok": true })));
+    let (status, opened) = taps(&amounts[1], "1700000002.0000").await;
+    assert_eq!(status, 200, "{opened}");
+    let says = text_of(&opened);
+    assert!(says.contains("New limit 300, 80 left"), "{says}");
+    let mut parts = opened["modal"]["blocks"].as_array().unwrap().iter();
+    let writes = parts.any(|part| part["type"] == "input");
+    assert!(!writes, "the amount is what the grant needs: {opened:#}");
+    let early = slack.confirms(&bridge, BOB, &opened["modal"]).await;
+    let why = told_in_the_dialog(&early);
+    assert!(why.contains("confirm_lock_active"), "{why}");
+    let mut again = early["view"].clone();
+    again["blocks"].as_array_mut().unwrap().remove(0);
+    assert_eq!(again, opened["modal"], "the dialog is there to confirm");
+    let of_another = slack.confirms(&bridge, ALICE, &opened["modal"]).await;
+    let why = told_in_the_dialog(&of_another);
+    assert!(why.contains("confirmation_actor_mismatch"), "{why}");
+    let shows = of_another["view"]["blocks"].as_array().unwrap();
+    assert_eq!(shows.len(), 1, "only its reader sees it: {of_another:#}");
+    slack.waits_for_the_lock();
+    let answer = slack.confirms(&bridge, BOB, &early["view"]).await;
+    assert_eq!(answer["response_action"], "update", "{answer}");
+    let says = &answer["view"]["blocks"][0]["text"]["text"];
+    assert_eq!(says, "Granted the run 100 more tokens");
+
+    review.ends(&run).await;
+    let log = review.log(&run);
+    let grants = |body: &EventBody| matches!(body, EventBody::GrantRecorded { .. });
+    let granted = event_of(&log, "grant", grants);
+    let bob = Actor {
+        relayed_by: Some("slack".into()),
+        ..Actor::person("bob", Surface::Bridge)
+    };
+    assert_eq!(granted.actor, bob);
+    let hundred = EventBody::GrantRecorded {
+        cap: CapKind::Tokens,
+        amount: 100,
+        node: None,
+    };
+    assert_eq!(granted.body, hundred);
+    let over = slack.confirms(&bridge, BOB, &early["view"]).await;
+    let why = told_in_the_dialog(&over);
+    assert!(why.contains("already submitted"), "{why}");
+    assert_eq!(over["view"].get("submit"), None, "{over:#}");
+    bridge.stop().await;
+    review.remote.stop().await;
+}
+
+/// A bridge that stopped before it said how far it got hears again what it told. An organization
+/// that hides its prices by then has the event say something else, and it is told once all the same.
+///
+/// Reached by: `crates/bridge/src/events.rs`, `crates/server/src/outbox.rs`, `crates/engine/src/limit_stops.rs`
+#[tokio::test]
+async fn a_stop_is_told_once_also_when_its_prices_are_hidden_since() {
+    let policy = |hidden: &[&str]| OrgPolicy {
+        per_day: SpendLimit {
+            cost: Some(Usd::from_micros(1)),
+            tokens: None,
+        },
+        metrics_groups_deny: hidden.iter().map(|group| (*group).to_owned()).collect(),
+        ..approves_from_a_bridge()
+    };
+    let review = Review::with(policy(&[]), &[("U_BOB", "bob")]).await;
+    let slack = Slack::new();
+    let (api, client) = SlackApi::start().await;
+    let config = SlackBridgeConfig {
+        default_channel: Place::of_channel("T1/C1"),
+        deliveries: Some(review.folder.path().join("deliveries.log")),
+        ..config()
+    };
+    let bridge = review.bridge(&slack, &[BOB], config.clone(), Some(client.clone()));
+    let bridge = bridge.await;
+    let starts = slack.command(&bridge, BOB, "trig-run", "run unlimited Ship from Slack");
+    let (status, answer) = starts.await;
+    assert_eq!(status, 200, "{answer}");
+    let stops = |said: &Value| said["text"].as_str().unwrap().contains("Run stopped");
+    until("the channel reading that the run stopped", || {
+        api.public().iter().any(stops)
+    })
+    .await;
+    hears_all(&review.dispatcher).await;
+    bridge.stop().await;
+    let told = api.public();
+
+    let connection = connect(&review.address(), &relay(&review.dispatcher)).await;
+    let from_the_start = json!({ "reader": config.reader, "cursor": 0 });
+    let kept = connection.call("events.ack", &from_the_start).await;
+    let _: AckResult = kept.unwrap();
+    let hears = json!({ "reader": config.reader });
+    let shown: EventsSincePage = connection.call("events.since", &hears).await.unwrap();
+    follow(&review.dispatcher, policy(&["economics"]));
+    let hidden: EventsSincePage = connection.call("events.since", &hears).await.unwrap();
+    assert_ne!(shown, hidden, "the stop says no dollars any more");
+    let bridge = review.bridge(&slack, &[BOB], config, Some(client)).await;
+    hears_all(&review.dispatcher).await;
+    assert_eq!(api.public(), told);
+    bridge.stop().await;
+    review.remote.stop().await;
+}
+
 /// What somebody opened of a decision is kept for them alone. A token of another project neither
 /// reads nor marks it, also when the decision is over, and a link opened in a browser where
 /// somebody else is signed in counts for whom the link is.
@@ -826,42 +1021,46 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
 
 /// Somebody who cannot answer from Slack reads the decision and gets its dialog, and there, where only
 /// they read it, what to do: how to be linked when their account is nobody's, or where to answer when
-/// their organization takes no approval from a bridge. Their answer changes nothing.
+/// their organization takes no approval from a bridge. An amount is told as any other answer. Their
+/// answer changes nothing.
 ///
 /// Reached by: `crates/server/src/dispatch/bridges.rs`, `crates/server/src/auth.rs`
 #[tokio::test]
 async fn whoever_cannot_answer_from_slack_learns_what_to_do_when_they_confirm() {
     let review = Review::with(OrgPolicy::default(), &[("U_ALICE", "alice")]).await;
-    let alice = Actor::person("alice", Surface::Cli);
-    let engine = review.dispatcher.engine();
-    let run = engine.start_run(&asks_for("Ship"), alice).await.unwrap();
     let slack = Slack::new();
     let bridge = review.bridge(&slack, &[ALICE, BOB], config(), None).await;
-    let decision = waits_for(&run);
-    let action = format!("yunta:decide:{decision}:approve");
-    let value = format!("{}:{decision}:approve", run.id);
-    let before = review.log(&run.id).len();
     let people = [
-        (BOB, "1700000001.0000", ["T1/U_BOB", "yunta identity link"]),
-        (
-            ALICE,
-            "1700000002.0000",
-            ["trusted_identity_mapping", "do it in Yunta"],
-        ),
+        (BOB, ["T1/U_BOB", "yunta identity link"]),
+        (ALICE, ["trusted_identity_mapping", "do it in Yunta"]),
     ];
-    for (person, name, what_to_do) in people {
-        let clicked = slack.clicks(&bridge, person, name, &action, &value);
-        let (status, opened) = clicked.await;
-        assert_eq!(status, 200, "{opened}");
-        slack.waits_for_the_lock();
-        let answer = slack.confirms(&bridge, person, &opened["modal"]).await;
-        let told = told_in_the_dialog(&answer);
-        for words in what_to_do {
-            assert!(told.contains(words), "{words}: {told}");
+    for (workflow, answer) in [("review", "approve"), ("limited", "grant:100")] {
+        let asked = RunRequest {
+            workflow: workflow.into(),
+            ..asks_for("Ship")
+        };
+        let alice = Actor::person("alice", Surface::Cli);
+        let engine = review.dispatcher.engine();
+        let run = engine.start_run(&asked, alice).await.unwrap();
+        let decision = waits_for(&run);
+        let action = format!("yunta:decide:{decision}:{answer}");
+        let value = format!("{}:{decision}:{answer}", run.id);
+        let before = review.log(&run.id).len();
+        for (person, what_to_do) in people {
+            let name = format!("1700000001.{}", person.user);
+            let clicked = slack.clicks(&bridge, person, &name, &action, &value);
+            let (status, opened) = clicked.await;
+            assert_eq!(status, 200, "{opened}");
+            slack.waits_for_the_lock();
+            let answer = slack.confirms(&bridge, person, &opened["modal"]).await;
+            let told = told_in_the_dialog(&answer);
+            for words in what_to_do {
+                assert!(told.contains(words), "{workflow}, {words}: {told}");
+            }
+            assert!(!told.contains("eligible project approver"), "{told}");
         }
-        assert!(!told.contains("eligible project approver"), "{told}");
+        assert_eq!(review.log(&run.id).len(), before, "{workflow}");
     }
-    assert_eq!(review.log(&run.id).len(), before);
     bridge.stop().await;
     review.remote.stop().await;
 }

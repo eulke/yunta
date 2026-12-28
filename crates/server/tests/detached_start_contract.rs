@@ -54,6 +54,7 @@ use yunta_domain::initiative::{
 use yunta_domain::merge_queue::{
     MergeQueueItem, MergeQueueItemState, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
+use yunta_domain::spend::{Prices, Usd, Used};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
 use yunta_environments::ComposeBackend;
@@ -1261,7 +1262,8 @@ async fn a_deadline_that_passed_while_the_run_was_stopped_counts_when_it_goes_on
 #[tokio::test]
 async fn an_approval_counts_while_something_else_is_written() {
     let fx = fixture();
-    let waiting = start(&fx.disp, json!({"workflow": "ships"})).await.unwrap();
+    let limited = json!({"workflow": "ships", "limit": {"tokens": "10k"}});
+    let waiting = start(&fx.disp, limited).await.unwrap();
     let opened_pr = waiting.pull_request.expect("the run opened a pull request");
     fx.forge
         .set_state(opened_pr.number, PullRequestState::Approved)
@@ -1282,7 +1284,13 @@ async fn an_approval_counts_while_something_else_is_written() {
         node: None,
     };
     let engine = Arc::clone(&fx.engine);
-    let grants = move || drop(engine.grant_run(&grant, Actor::engine()).unwrap());
+    let grants = move || {
+        drop(
+            engine
+                .grant_run(&grant, Actor::engine(), Prices::Shown)
+                .unwrap(),
+        )
+    };
     *fx.at_the_next_look.lock().unwrap() = Some(Box::new(grants));
     lets_it.send(()).unwrap();
     within("the forge's answer reaching the caller", asking)
@@ -1581,12 +1589,12 @@ async fn an_initiative_that_failed_at_its_start_starts_once_it_can() {
     assert_eq!(rollout(&fx).0, InitiativeState::Completed);
 }
 
-/// A stage that comes up when the day's spend ceiling is reached waits, and starts in the first
-/// round that finds room under it.
+/// A stage that comes up when its project reached its limit of the day waits, whether the limit is
+/// in dollars or in tokens, and starts in the first round that finds room.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/policy.rs`
 #[tokio::test]
-async fn a_stage_waits_for_room_under_a_spend_ceiling() {
+async fn a_stage_waits_for_room_in_the_limit_of_its_project() {
     use InitiativeStageStatus::{NoChanges, Running};
 
     let fx = fixture();
@@ -1603,22 +1611,37 @@ async fn a_stage_waits_for_room_under_a_spend_ceiling() {
     let first = stage_runs(&fx);
     goes_on_to_its_end(&fx, &first["notes"]).await;
 
-    let ceiling_at = |cents: u64| {
-        let policy = json!({"policy": {"daily_spend_ceiling_cents": cents}});
-        rpc(&fx.disp, "policy.save", policy)
-    };
+    let limited_to = |a_day: Value| rpc(&fx.disp, "policy.save", json!({ "policy": a_day }));
     let round = || within("a round of the initiatives", fx.disp.tick_initiatives());
-    ceiling_at(5).await.unwrap();
-    fx.disp.policy().record_spend_cents(5);
-    round().await;
-    let waits = rollout(&fx);
-    assert_eq!(waits.0, InitiativeState::Running);
-    let [(NoChanges, _), (Running, _)] = &waits.1[..] else {
-        panic!("{waits:#?}");
+    let used = Used {
+        cost: Usd::from_dollars(0.05).unwrap(),
+        tokens: 20_000,
+        unpriced_tokens: 0,
     };
-    assert_eq!(stage_runs(&fx), first);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    fx.disp
+        .policy()
+        .record_spend("default", &used, i64::try_from(now.as_millis()).unwrap())
+        .unwrap();
+    for reached in [
+        json!({"max_cost_per_day": "$0.05"}),
+        json!({"max_tokens_per_day": "20k"}),
+    ] {
+        limited_to(reached).await.unwrap();
+        round().await;
+        let waits = rollout(&fx);
+        assert_eq!(waits.0, InitiativeState::Running);
+        let [(NoChanges, _), (Running, _)] = &waits.1[..] else {
+            panic!("{waits:#?}");
+        };
+        assert_eq!(stage_runs(&fx), first);
+    }
 
-    ceiling_at(500).await.unwrap();
+    limited_to(json!({"max_cost_per_day": "$5", "max_tokens_per_day": "2M"}))
+        .await
+        .unwrap();
     round().await;
     let news = stage_runs(&fx)
         .remove("news")

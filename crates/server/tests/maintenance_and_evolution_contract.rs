@@ -190,6 +190,7 @@ fn build_drifted_maintenance_context(
         schedule_poll: Duration::from_secs(30),
         receipt_renderer: None,
         remote_mode: false,
+        price_lists: None,
     };
 
     let ctx = MaintenanceContext {
@@ -283,6 +284,7 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
         )
         .await
@@ -551,6 +553,7 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
         )
         .await
@@ -669,7 +672,7 @@ async fn lost_signing_key_recovers_via_maintenance_while_tampered_same_key_fails
     {
         let store = Arc::new(ControlStore::open_sqlite(&db_path).unwrap());
         let pm = PolicyManager::load_or_create(&data).unwrap();
-        pm.attach_store(Arc::clone(&store)).unwrap();
+        pm.attach_store(Arc::clone(&store), &project).unwrap();
         pm.save_policy(OrgPolicy::default(), 1_760_000_000_000, None, false)
             .unwrap();
     }
@@ -969,6 +972,7 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Some("proj-atomic"),
             Actor::person("alice", Surface::Cli),
@@ -1043,6 +1047,7 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
+                limit: Default::default(),
             },
             Actor::person("alice", Surface::Cli),
         )

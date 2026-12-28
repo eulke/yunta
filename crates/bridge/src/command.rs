@@ -44,6 +44,9 @@ pub enum BridgeCommand {
         text: String,
         decision: Option<DecisionId>,
     },
+    /// `/yunta status [run]`, which only a tool that answers in private takes: what a run used is not
+    /// for everybody who reads a comment.
+    Status,
     /// `/yunta stop`
     Stop,
     /// `/yunta resume [--runner <name>] [--model <pick>]`
@@ -55,7 +58,8 @@ pub enum BridgeCommand {
     },
     /// `/yunta close`
     Close,
-    /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`
+    /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`, where the amount says the cap of the
+    /// run it raises when none is named: `$7` its cost, and `7M` its tokens.
     Grant {
         /// As the person wrote it, in the cap's notation; the engine reads it.
         amount: String,
@@ -113,6 +117,10 @@ enum RawBridgeSubcommand {
         address: String,
         text: Vec<String>,
     },
+    Status {
+        /// The run, where `yunta status` of the shell has it.
+        of: Option<String>,
+    },
     Stop,
     Resume {
         #[arg(long)]
@@ -123,24 +131,24 @@ enum RawBridgeSubcommand {
     Close,
     Grant {
         amount: String,
-        #[arg(long, default_value = "tokens")]
-        cap: String,
+        #[arg(long)]
+        cap: Option<String>,
         #[arg(long)]
         node: Option<String>,
     },
 }
 
-/// Reads `line`, what follows `/yunta`, with the run it names in `--run`, if any.
+/// Reads `line`, what follows `/yunta`, with the run it names, if any.
 pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), ProtocolError> {
     let line = line.trim();
     if line.is_empty() {
         return Err(malformed(
-            "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
+            "missing subcommand after `/yunta` (expected run, status, say, decide, note, stop, resume, close, or grant)",
         ));
     }
     let arguments = command_words::arguments(line, &[])
         .ok_or_else(|| malformed("unclosed quote in `/yunta` command arguments"))?;
-    let RawBridgeCli { run, cmd } = RawBridgeCli::try_parse_from(arguments)
+    let RawBridgeCli { mut run, cmd } = RawBridgeCli::try_parse_from(arguments)
         .map_err(|error| malformed(error.render().to_string().trim()))?;
     let command = match cmd {
         RawBridgeSubcommand::Run {
@@ -205,6 +213,10 @@ pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), Proto
                 decision: named_decision(decision)?,
             }
         }
+        RawBridgeSubcommand::Status { of } => {
+            run = of.or(run);
+            BridgeCommand::Status
+        }
         RawBridgeSubcommand::Stop => BridgeCommand::Stop,
         RawBridgeSubcommand::Resume { runner, model } => {
             let runner = runner.map(|raw| {
@@ -221,10 +233,10 @@ pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), Proto
             let node = node.map(|raw| {
                 NodePath::parse(&raw).map_err(|why| not_a("invalid_node", "node", &raw, why))
             });
+            let cap = cap.map_or_else(|| Ok(CapKind::of_amount(&amount)), |named| named.parse());
             BridgeCommand::Grant {
+                cap: cap.map_err(|why: String| ProtocolError::invalid("invalid_cap", why))?,
                 amount,
-                cap: (cap.parse())
-                    .map_err(|why: String| ProtocolError::invalid("invalid_cap", why))?,
                 node: node.transpose()?,
             }
         }
@@ -348,6 +360,11 @@ mod tests {
                 decision: None,
             }
         );
+        assert_eq!(command("/yunta status").unwrap(), BridgeCommand::Status);
+        for named in ["status 4F2K9Q", "status --run 4F2K9Q"] {
+            let of_that_run = (Some("4F2K9Q".to_owned()), BridgeCommand::Status);
+            assert_eq!(parse(named).unwrap(), of_that_run, "{named}");
+        }
         assert_eq!(command("/yunta stop").unwrap(), BridgeCommand::Stop);
         assert_eq!(
             command("/yunta resume --runner backup").unwrap(),
@@ -409,6 +426,27 @@ mod tests {
             },
             "the engine reads the amount with its cap, so the bridge forwards what was written"
         );
+        for (written, amount, cap) in [
+            ("/yunta grant $7", "$7", CapKind::Cost),
+            ("/yunta grant '$ 7'", "$ 7", CapKind::Cost),
+            ("/yunta grant 2.5M", "2.5M", CapKind::Tokens),
+            ("/yunta grant 7 --cap cost", "7", CapKind::Cost),
+            (
+                "/yunta grant $2 --cap session-cost",
+                "$2",
+                CapKind::SessionCost,
+            ),
+        ] {
+            assert_eq!(
+                command(written).unwrap(),
+                BridgeCommand::Grant {
+                    amount: amount.into(),
+                    cap,
+                    node: None,
+                },
+                "{written}"
+            );
+        }
         assert_eq!(
             command("/yunta say fix --strict mode").unwrap(),
             BridgeCommand::Say {
@@ -623,7 +661,7 @@ mod tests {
             "/yunta dance",
             "/yunta say \"unclosed quote",
             "/yunta say",
-            "/yunta grant 10 --cap cost",
+            "/yunta grant 10 --cap dollars",
             "/yunta grant 10 --cap time",
             "/yunta grant 10 --cap bananas",
             "/yunta note plan",

@@ -586,12 +586,7 @@ impl RunWindow {
 
     /// The lines between the question and the options: the daemon's, which every client reads in
     /// the thread, then what only somebody about to answer needs.
-    pub(super) fn decision_details(
-        &self,
-        run: &RunView,
-        decision: &DecisionId,
-        now: Timestamp,
-    ) -> Vec<TonedLine> {
+    pub(super) fn decision_details(&self, decision: &DecisionId, now: Timestamp) -> Vec<TonedLine> {
         let mut lines = Vec::new();
         let entry = self.entries().iter().find_map(|entry| match &entry.body {
             ThreadEntryBody::Decision {
@@ -616,7 +611,6 @@ impl RunWindow {
             lines.extend(desk.answered_lines());
             lines.extend(match view.kind {
                 DecisionKind::Failure => view.config_drift.iter().flat_map(drift_lines).collect(),
-                DecisionKind::Scope | DecisionKind::Contest => budget_risk(view, run),
                 _ => Vec::new(),
             });
         } else if let Some(error) = &desk.unread {
@@ -676,17 +670,19 @@ impl RunWindow {
         options.collect()
     }
 
-    /// What `entry` is called. A grant names the amount that the daemon proposes, so it names none
-    /// while the field holds another one.
+    /// What `entry` is called. The daemon names a grant of each amount to tap, so one of another
+    /// amount has no name until it is read.
     pub(super) fn name_of(&self, decision: &DecisionId, entry: &DecisionMenuEntry) -> String {
-        let field = self
-            .amount_field(decision)
-            .filter(|_| entry.grant.is_some());
-        let written = field.map(|field| field.text.trim().to_string());
-        match written.filter(|text| !text.is_empty() && !proposes(entry, text)) {
-            Some(_) => GRANT_AS_WRITTEN.to_string(),
-            None => entry.label.clone(),
+        let field = self.amount_field(decision);
+        let Some((grant, field)) = entry.grant.as_ref().zip(field) else {
+            return entry.label.clone();
+        };
+        let amount = AmountField::sends(&field.text, &field.proposed);
+        if amount == grant.amount {
+            return entry.label.clone();
         }
+        let tapped = grant.choices.iter().find(|choice| choice.amount == amount);
+        tapped.map_or_else(|| GRANT_AS_WRITTEN.to_string(), |it| it.label.clone())
     }
 
     pub(super) fn amount_field(&self, decision: &DecisionId) -> Option<AmountField> {
@@ -697,11 +693,7 @@ impl RunWindow {
             .menu
             .iter()
             .find_map(|entry| entry.grant.as_ref())?;
-        Some(AmountField {
-            label: "Amount to add",
-            text: desk.amount.clone().unwrap_or_else(|| grant.amount.clone()),
-            proposed: grant.amount.clone(),
-        })
+        Some(AmountField::of(grant, desk.amount.as_deref()))
     }
 
     // Questions.
@@ -1093,34 +1085,4 @@ pub(super) fn drift_lines(drift: &ConfigDriftView) -> Vec<TonedLine> {
         .chain(drift.kept.clone())
         .map(TonedLine::plain)
         .collect()
-}
-
-/// Whether the tasks that did not start may not fit in what the run has left, by what each one
-/// that did start spent so far.
-fn budget_risk(view: &DecisionView, run: &RunView) -> Vec<TonedLine> {
-    let (Some(plan), Some(left)) = (&view.plan, run.available_tokens()) else {
-        return Vec::new();
-    };
-    let work = run.sessions.iter().filter(|held| held.node == view.node);
-    let work = work.filter_map(|held| held.accounting.as_ref());
-    let work = work.filter_map(|spent| Some((spent.task.as_ref()?, spent.tokens.weighted_tokens)));
-    let (mut started, mut spent) = (BTreeSet::new(), 0_u64);
-    for (task, tokens) in work {
-        started.insert(task);
-        spent = spent.saturating_add(tokens);
-    }
-    let waiting = plan.tasks.len().saturating_sub(started.len()) as u64;
-    if started.is_empty() || waiting == 0 {
-        return Vec::new();
-    }
-    let estimate = spent.saturating_mul(waiting).div_ceil(started.len() as u64);
-    if estimate <= left {
-        return Vec::new();
-    }
-    let grouped = yunta_domain::grant::grouped;
-    vec![TonedLine::caution(format!(
-        "{} weighted tokens left. At the current average, the tasks that did not start may use {}.",
-        grouped(left),
-        grouped(estimate)
-    ))]
 }

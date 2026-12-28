@@ -1150,7 +1150,7 @@ impl Dispatcher {
         &self,
         p: WorkListParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         if catalog.revision == 0 {
             return to_val(Page::<WorkItem> {
@@ -1246,7 +1246,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn work_response(&self, mut item: WorkItem) -> Result<Value, ProtocolError> {
+    fn work_response(&self, mut item: WorkItem) -> Result<Answer, ProtocolError> {
         self.preview_work(&mut item)?;
         to_val(item)
     }
@@ -1255,7 +1255,7 @@ impl Dispatcher {
         &self,
         p: WorkSubmitParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.managed_catalog()?;
         if p.request.trim().is_empty() || p.idempotency_key.trim().is_empty() {
             return Err(ProtocolError::invalid(
@@ -1446,7 +1446,7 @@ impl Dispatcher {
         p: WorkRespondParams,
         auth: &AuthContext,
         surface: Surface,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         if matches!(p.action, WorkAction::Accept | WorkAction::Decline) {
             auth.authorize_approval()?;
         }

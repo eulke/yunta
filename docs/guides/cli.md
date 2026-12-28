@@ -49,9 +49,23 @@ yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --model review-dire
 
 The first pick is for every step and the second for the step `review-direct`. `opus` is the newest Opus your organization allows, and an ID such as `claude-opus-5-5` is that version. A level follows the model after a colon, and each model has its own levels. When a step takes several reviewers, name one with `review-thorough@reviewer-alt`. [All the forms of a pick](../reference/cli-and-config.md#pick-the-models-of-one-run).
 
-Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt, so check the remaining credits in the provider account. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
+Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt. `yunta provider plans` shows how much of each plan is used. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
 
 To change what every run starts with, [edit the runner](#edit-one-setting) instead. To give a step another configured runner with its fallbacks, use `--runner implement=spare`.
+
+## Limit what one run may cost
+
+See what the last runs of the workflow cost, then set a limit for this one:
+
+```sh
+yunta workflow usage yunta/fragua
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --max-cost 25
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --max-cost 25 --max-tokens 40M
+```
+
+With both, the first one reached stops the run and asks you. `--max-cost none` starts it without the limit that your configuration or the workflow sets. Write `25` or `'$25'`: without the quotes, the shell reads `$25` as a variable.
+
+While the run goes on, the progress line shows what it cost and what is left. `yunta status <run-id> --full` adds the cost of each step, and `yunta stats` the total of your runs. [What a run costs, and every other limit](costs-and-limits.md)
 
 ## Edit one setting
 

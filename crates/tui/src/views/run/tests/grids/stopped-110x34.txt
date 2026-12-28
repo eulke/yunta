@@ -1,11 +1,11 @@
  yunta / Runs / H0XNN0                                                                              Connected
       Say in the guide when the wait stops growing
-      Stopped  It goes on when you resume it                                       r Record  a Side chat
+      Stopped  It goes on when you resume it                               $0.03   r Record  a Side chat
       ‖ change
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ‖ change builder · Opus 5.6 · High                                                               ▾
+      ‖ change builder · Opus 5.6 · High                                                       $0.03   ▾
       · You stopped the run
 
 

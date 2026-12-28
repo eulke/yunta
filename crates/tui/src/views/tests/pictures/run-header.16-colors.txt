@@ -1,0 +1,51 @@
+== 100 columns, Nothing used yet
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m           ^[[0;1m$0.00^[[0;90m of $25^[[0m ^[[0;2m░░░░░░░░░░░░░░░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Far from its limit
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m           ^[[0;1m$3.95^[[0;90m of $25^[[0m ^[[0;94m███^[[0;2m░░░░░░░░░░░░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Agents at work
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m          ^[[0;1m$11.14^[[0;90m of $25^[[0m ^[[0;94m█████▓▓^[[0;2m░░░░░░░░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, A turn about to start
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m          ^[[0;1m$11.14^[[0;90m of $25^[[0m ^[[0;94m█████▓▓═══^[[0;2m░░░░░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Near its limit
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m        ^[[0;33m! ^[[0;1m$22.31^[[0;90m of $25^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Past its limit
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;33mWaiting for an approver^[[0m  ^[[0;90mNothing for you right now^[[0m         ^[[0;1;91m! ^[[0;1m$26.45^[[0;90m of $25^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, No limit
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                                   ^[[0;1m$3.95^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Finished
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;92mDelivered^[[0m  ^[[0;90mNothing for you right now^[[0m                                 ^[[0;1m$3.95^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, A turn never said what it used
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;92mDelivered^[[0m  ^[[0;90mNothing for you right now^[[0m                       ^[[0;1mat least $26.45^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, A model with no price
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                 ^[[0;1m4.10M tokens^[[0;90m · no price^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, With and without a price
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                   ^[[0;1m$16.75^[[0;90m + 2.10M tokens^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, Prices hidden by the organization
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m     ^[[0;33m! ^[[0;1m89%^[[0;90m of its limit^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+
+== 100 columns, A limit in tokens
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m            ^[[0;1m16.9M^[[0;90m of 40M tokens · $22.31^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat

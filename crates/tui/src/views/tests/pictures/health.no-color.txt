@@ -1,0 +1,83 @@
+== 80 columns, what the runs cost
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  ^[[0;1;7m[4] Health  ^[[0m[5] Knowledge  [S] Settin
+^[[0;2mlocal · cockpit                                              ^[[0m  Connected · rev 0
+^[[0;1m┌ Metrics · all-time summary ──────────────────────────────────────────────────┐^[[0m
+^[[0;1m│^[[0;2mMetric                     Now    Detail  Trend         Scale^[[0m                 ^[[0;1m│^[[0m
+^[[0;1m│Flow^[[0m                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0;1;7m▸ active runs                2   1140.0s                0-4                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  waiting gates              1       150                0-4                   ^[[0;1m│^[[0m
+^[[0;1m│Quality^[[0m                                                                       ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  clean delivery         94.5%   0 flaky                0-100%                ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  rework & findings        0/0    0 open                0-5                   ^[[0;1m│^[[0m
+^[[0;1m│Harness^[[0m                                                                       ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  confined runs              0   0 gated                0-4                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  refusals & faults        0/0  0 faults                0-4                   ^[[0;1m│^[[0m
+^[[0;1m│Usage^[[0m                                                                         ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cost per run           $7.41    $1,244                0-$7.41               ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cache reads            96.2%      790M                0-100%                ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  no price               2.10M      812M                0-2.10M               ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
+^[[0;1m│^[[0;2mSamples: 0 populated, 24 gaps · 0 quarantined flaky tests^[[0m                     ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                              ^[[0;1m│^[[0m
+^[[0;1m└──────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;7m NORMAL ^[[0m Health (braille)  j/k metric | Enter inspect | b style | r refresh | :…
+
+== 100 columns, what the runs cost
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  ^[[0;1;7m[4] Health  ^[[0m[5] Knowledge  [S] Settings
+^[[0;2mlocal · cockpit                                                                  ^[[0m  Connected · rev 0
+^[[0;1m┌ Metrics · all-time summary ──────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m│^[[0;2mMetric                     Now    Detail  Trend         Scale^[[0m                                     ^[[0;1m│^[[0m
+^[[0;1m│Flow^[[0m                                                                                              ^[[0;1m│^[[0m
+^[[0;1m│^[[0;1;7m▸ active runs                2   1140.0s                0-4                                       ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  waiting gates              1       150                0-4                                       ^[[0;1m│^[[0m
+^[[0;1m│Quality^[[0m                                                                                           ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  clean delivery         94.5%   0 flaky                0-100%                                    ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  rework & findings        0/0    0 open                0-5                                       ^[[0;1m│^[[0m
+^[[0;1m│Harness^[[0m                                                                                           ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  confined runs              0   0 gated                0-4                                       ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  refusals & faults        0/0  0 faults                0-4                                       ^[[0;1m│^[[0m
+^[[0;1m│Usage^[[0m                                                                                             ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cost per run           $7.41    $1,244                0-$7.41                                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cache reads            96.2%      790M                0-100%                                    ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  no price               2.10M      812M                0-2.10M                                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
+^[[0;1m│^[[0;2mSamples: 0 populated, 24 gaps · 0 quarantined flaky tests^[[0m                                         ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                  ^[[0;1m│^[[0m
+^[[0;1m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;7m NORMAL ^[[0m Health (braille)  j/k metric | Enter inspect | b style | r refresh | : palette | ? keys
+
+== 140 columns, what the runs cost
+[t] Inbox  [M] Mig  [1] Runs  [2] Queue  [3] Packs  ^[[0;1;7m[4] Health  ^[[0m[5] Knowledge  [S] Settings  [6] Init  [7] Prov  [8] Daemon
+^[[0;2mlocal · cockpit                                                                                                          ^[[0m  Connected · rev 0
+^[[0;1m┌ Metrics · all-time summary ──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;1m│^[[0;2mMetric                     Now    Detail  Trend         Scale^[[0m                                                                             ^[[0;1m│^[[0m
+^[[0;1m│Flow^[[0m                                                                                                                                      ^[[0;1m│^[[0m
+^[[0;1m│^[[0;1;7m▸ active runs                2   1140.0s                0-4                                                                               ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  waiting gates              1       150                0-4                                                                               ^[[0;1m│^[[0m
+^[[0;1m│Quality^[[0m                                                                                                                                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  clean delivery         94.5%   0 flaky                0-100%                                                                            ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  rework & findings        0/0    0 open                0-5                                                                               ^[[0;1m│^[[0m
+^[[0;1m│Harness^[[0m                                                                                                                                   ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  confined runs              0   0 gated                0-4                                                                               ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  refusals & faults        0/0  0 faults                0-4                                                                               ^[[0;1m│^[[0m
+^[[0;1m│Usage^[[0m                                                                                                                                     ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cost per run           $7.41    $1,244                0-$7.41                                                                           ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  cache reads            96.2%      790M                0-100%                                                                            ^[[0;1m│^[[0m
+^[[0;1m│^[[0m  no price               2.10M      812M                0-2.10M                                                                           ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0;2mSamples: 0 populated, 24 gaps · 0 quarantined flaky tests^[[0m                                                                                 ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m│^[[0m                                                                                                                                          ^[[0;1m│^[[0m
+^[[0;1m└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;7m NORMAL ^[[0m Health (braille)  j/k metric | Enter inspect | b style | r refresh | : palette | ? keys

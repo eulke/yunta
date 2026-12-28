@@ -94,7 +94,14 @@ pub fn run(public_url: &str, run: &RunId) -> Result<String, ProtocolError> {
 /// The receipt of `run`.
 pub fn receipt(public_url: &str, run: &RunId) -> Result<String, ProtocolError> {
     let mut url = page(public_url, &format!("/runs/{run}"))?;
-    url.set_query(Some("tab=receipt"));
+    url.set_query(Some("record=receipt"));
+    Ok(url.into())
+}
+
+/// The page of `run` with the window that raises its limit, where the person signs it.
+pub fn raise_limit(public_url: &str, run: &RunId) -> Result<String, ProtocolError> {
+    let mut url = page(public_url, &format!("/runs/{run}"))?;
+    url.set_query(Some("raise=limit"));
     Ok(url.into())
 }
 
@@ -146,7 +153,14 @@ mod tests {
         let base = "https://review.example/entry?t=temporary#temporary";
         let page = format!("https://review.example/runs/{at}");
         assert_eq!(run(base, &at).unwrap(), page);
-        assert_eq!(receipt(base, &at).unwrap(), format!("{page}?tab=receipt"));
+        assert_eq!(
+            receipt(base, &at).unwrap(),
+            format!("{page}?record=receipt")
+        );
+        assert_eq!(
+            raise_limit(base, &at).unwrap(),
+            format!("{page}?raise=limit")
+        );
         let review = format!("{page}/decisions/{of}");
         let nowhere = Anchor::default();
         assert_eq!(decision(base, &at, &of, &nowhere).unwrap(), review);

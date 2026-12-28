@@ -16,7 +16,7 @@ use super::choose::Value;
 use super::paint::ink_of;
 use super::piece::Does;
 use super::text::{Spot, Words};
-use super::{RunWindowView, Side, NARROW_TALK};
+use super::{RunWindowView, Side, ONE_LINE_HEADER};
 use crate::run_window::{Evidence, RecordSection};
 use crate::theme::DesktopTheme;
 use crate::views::components::{icon_button, run_identity, Icon};
@@ -186,6 +186,7 @@ impl RunWindowView {
             .text_color(t.ink_muted())
             .child(SharedString::from(header.calm.clone()));
         let ways = self.ways_out_of_the_thread(&header.menu, t, cx);
+        let used = (header.meter.as_ref()).map(|meter| self.header_meter(meter, t, cx));
         let mut meta = div()
             .w_full()
             .flex()
@@ -195,12 +196,32 @@ impl RunWindowView {
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.))
             .child(standing);
-        let narrow = self.shares.talk < NARROW_TALK;
-        let calm = if narrow {
+        let under = if self.shares.talk < ONE_LINE_HEADER {
             meta = meta.child(div().flex_1());
-            (!header.calm.is_empty()).then_some(calm)
+            let says = !header.calm.is_empty() || used.is_some();
+            says.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x(t.scaled(8.))
+                    .text_size(t.scaled(13.))
+                    .line_height(t.scaled(20.))
+                    .child(calm)
+                    .children(used.map(|used| div().min_w_0().mr(t.scaled(-10.)).child(used)))
+            })
         } else {
-            meta = meta.child(calm.flex_1());
+            // The room around the words of the meter is part of the gap to what stands beside it,
+            // so what the run waits for keeps to one line.
+            let used = used.map(|used| {
+                div()
+                    .min_w_0()
+                    .ml(t.scaled(-4.))
+                    .mr(t.scaled(-6.))
+                    .child(used)
+            });
+            meta = meta.child(calm.flex_1()).children(used);
             None
         };
         let meta = meta.children(ways);
@@ -233,7 +254,7 @@ impl RunWindowView {
                             .child(title),
                     )
                     .child(meta)
-                    .children(calm.map(|calm| calm.text_size(t.scaled(13.)))),
+                    .children(under),
             )
             .children(rail)
             .children(lines);

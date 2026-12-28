@@ -4,8 +4,8 @@ import type { ConfigEdit, ConfigForm } from "../../protocol/generated";
 
 export type Change = (...edits: ConfigEdit[]) => void;
 
-type FieldIssue = {
-  path: string[] | undefined;
+export type FieldIssue = {
+  path?: string[] | undefined;
   message: string;
   rule?: string | undefined;
   location?: string | undefined;

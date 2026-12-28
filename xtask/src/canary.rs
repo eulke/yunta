@@ -434,6 +434,7 @@ async fn prepare_canary_session(
         }],
         reading_tools: Vec::new(),
         resume_handle: None,
+        already_counted: Vec::new(),
         policy,
         redactor: SecretRedactor::default(),
     };

@@ -10,11 +10,13 @@ import {
   decisionCame,
   failedAttempt,
   stepSays,
+  stepsFacts,
   stepsInOrder,
   taskSays,
   visitsSay,
 } from "../recordWords";
 import { useRunScreen } from "../runScreen";
+import { Facts } from "./Facts";
 import { StepsMap } from "./StepsMap";
 
 /** Every step of the workflow, the ones the run left out too, and what became of each. */
@@ -29,8 +31,10 @@ export const Steps = memo(function Steps({
   const events = useRunEvents(run.id).data?.items ?? [];
   const graph = useWorkflowGraph(null, run.id);
   const [map, setMap] = useState(false);
+  const facts = stepsFacts(run);
   return (
     <>
+      {facts.length > 0 ? <Facts facts={facts} /> : null}
       {graph.isError ? (
         <ErrorBanner error={graph.error} onRetry={() => void graph.refetch()} />
       ) : null}

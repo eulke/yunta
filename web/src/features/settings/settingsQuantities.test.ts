@@ -10,4 +10,6 @@ it("displays equivalent raw quantities in the same unit", () => {
   expect(formatQuantity("1 hour 30 minutes", "duration")).toBe("90 m");
   expect(formatQuantity("1M", "duration")).toBe("1M");
   expect(formatQuantity("1.5 GB", "bytes")).toBe("1.5 GB");
+  expect(formatQuantity("40000000", "tokens")).toBe("40M");
+  expect(formatQuantity("0.5", "money")).toBe("$0.50");
 });

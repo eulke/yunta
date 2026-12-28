@@ -14,11 +14,13 @@ use ratatui::text::Span;
 use surco_tokens::Tone;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
-    Acknowledge, Asks, Button, Confirmation, KeptNote, LimitForm, LineTone, NoteGoing,
-    NoteStanding, Press, TonedLine, Writing, WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
+    Acknowledge, AmountField, Asks, Button, Confirmation, Granted, KeptNote, LimitForm, LineTone,
+    NoteGoing, NoteStanding, PlanFit, Press, TonedLine, Writing, WritingBox, READ_AGAIN,
+    UNCHECKED_INPUTS,
 };
 
 use super::super::text_box::written_text;
+use super::super::usage;
 use super::pen::{after, indented, rows, Pen, RowInk};
 use super::thread::shifted_by;
 use crate::geometry::display_width;
@@ -34,6 +36,10 @@ pub(super) const FRAME_CELLS: usize = 4;
 
 /// The cells between two buttons.
 const BUTTON_GAP: usize = 2;
+
+/// An amount to write in a decision that proposes none. That is one about dollars, for a person who
+/// may not see the prices.
+const AN_AMOUNT: &str = "$5";
 
 #[derive(Default)]
 pub(super) struct Desk {
@@ -168,6 +174,9 @@ impl Paints<'_> {
         }
         desk.scroll("done", self.toned(&writing.done));
         desk.scroll("details", self.under_the_heading(writing));
+        if let Some(fit) = &writing.may_not_fit {
+            desk.scroll("may not fit", self.may_not_fit(fit));
+        }
         desk.scroll("inputs", self.unchecked(&writing.unchecked_inputs));
         for (at, note) in writing.notes.iter().enumerate() {
             let id = PieceId::part("notes", format!("{at:04}"));
@@ -175,13 +184,11 @@ impl Paints<'_> {
         }
 
         if let Some(amount) = &writing.amount {
-            let field = self.field(
-                amount.label,
-                Stop::Amount,
-                &self.screen.texts.amount,
-                &amount.proposed,
-            );
+            let text = &self.screen.texts.amount;
+            let empty = left_empty(amount, AN_AMOUNT);
+            let field = self.field(amount.label, Stop::Amount, text, &empty);
             self.stay_with(&mut desk, vec![field]);
+            desk.stays.extend(self.amounts(amount));
         }
         if let Some(quote) = &writing.quote {
             let row = (self.pen.row())
@@ -226,6 +233,53 @@ impl Paints<'_> {
         }
         desk.stays.extend(self.bar(writing));
         desk
+    }
+
+    /// The amounts to choose from, with the one in the field in bold, and where that one leaves the
+    /// limit. A row each, because they stay under the field whatever the height of the terminal.
+    fn amounts(&self, field: &AmountField) -> Vec<Row> {
+        let theme = self.pen.theme;
+        let choices = field.choices.iter().map(|choice| {
+            let amount = self.pen.clean(&choice.amount);
+            match (choice.chosen, theme.is_plain()) {
+                (true, true) => self.pen.row().say(format!("[{amount}]"), theme.primary()),
+                (true, false) => self.pen.row().say(amount, theme.primary()),
+                (false, _) => self.pen.row().say(amount, theme.muted()),
+            }
+        });
+        let choices = self.lines_of(choices.collect()).into_iter();
+        let choices = choices.map(|row| self.pen.end(row));
+        let granted = field.granted.as_ref().map(|granted| self.granted(granted));
+        choices.chain(granted).collect()
+    }
+
+    /// `New limit $32, $5.55 left`, and the bar it leaves with a mark where the limit was.
+    fn granted(&self, granted: &Granted) -> Row {
+        let theme = self.pen.theme;
+        let row = self
+            .pen
+            .row()
+            .say(self.pen.clean(&granted.line), theme.body());
+        let room = self.pen.cells.saturating_sub(row.used + usage::GAP);
+        let bar = usage::raised(granted, room.min(usage::WIDEST_BAR), theme);
+        if bar.is_empty() {
+            return self.pen.end(row);
+        }
+        self.pen.end(row.gap(usage::GAP).all(bar))
+    }
+
+    fn may_not_fit(&self, fit: &PlanFit) -> Vec<Row> {
+        let theme = self.pen.theme;
+        let caution = theme.tone(Tone::Warning);
+        let sign = Span::styled("! ", caution);
+        let pen = self.pen.narrower(sign.width());
+        let mut said = after(sign.clone(), pen.prose(fit.title, caution));
+        said.extend(indented(sign.width(), pen.body(&fit.line)));
+        let bar = usage::may_not_fit(fit, pen.cells.min(usage::WIDEST_BAR), theme);
+        if !bar.is_empty() {
+            said.extend(indented(sign.width(), vec![bar.into()]));
+        }
+        said
     }
 
     fn stay_with(&self, desk: &mut Desk, fields: Vec<(Row, Option<usize>)>) {
@@ -444,6 +498,9 @@ impl Paints<'_> {
         };
         self.about(&mut desk, "", Tone::Default, &open.title);
         desk.scroll("lines", self.toned(&open.lines));
+        if let Some(granted) = &open.granted {
+            desk.scroll("granted", vec![self.granted(granted)]);
+        }
         desk.scroll("inputs", self.unchecked(&open.unchecked_inputs));
         desk.scroll("answers", self.toned(&open.answers));
         for (at, note) in open.notes.iter().enumerate() {
@@ -518,11 +575,11 @@ impl Paints<'_> {
             painted.push(picks("For  ", Stop::Node, &step_words(limit.node.as_ref())));
         }
         let text = &self.screen.texts.limit;
-        // Without color an amount alone reads like one that is written.
-        let example = format!("for example {}", limit.placeholder);
-        let (row, cursor) = self.field("Add  ", Stop::LimitAmount, text, &example);
+        let empty = left_empty(&limit.amount, limit.placeholder);
+        let (row, cursor) = self.field("Add  ", Stop::LimitAmount, text, &empty);
         let at = painted.len();
         painted.push(row);
+        painted.extend(self.amounts(&limit.amount));
         Piece {
             cursor: cursor.map(|cell| (at, cell)),
             ..Piece::new(PieceId::Loose("limit"), painted)
@@ -559,6 +616,15 @@ pub(super) const fn line_tone(tone: LineTone) -> Tone {
         LineTone::Good => Tone::Success,
         LineTone::Caution => Tone::Warning,
         LineTone::Bad => Tone::Danger,
+    }
+}
+
+/// What a field of an amount says while it is empty. Without color an amount alone reads like one
+/// that is written.
+fn left_empty(field: &AmountField, example: &str) -> String {
+    match field.proposed.as_str() {
+        "" => format!("for example {example}"),
+        proposed => format!("{proposed} if you leave it empty"),
     }
 }
 

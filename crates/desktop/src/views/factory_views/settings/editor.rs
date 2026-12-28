@@ -141,8 +141,28 @@ impl Editor {
             }
             return Ok(edits);
         }
+        if let Editing::Line(_, specs) = &self.editing {
+            for (input, spec) in self.fields.iter().zip(specs) {
+                let mut current = form.fields.iter();
+                let field = current
+                    .find(|field| field.path == spec.path)
+                    .unwrap_or(spec);
+                let path = field.path.clone();
+                let old = value_at(&form.values, &path);
+                if input.text(cx).trim().is_empty() {
+                    edits.extend(old.map(|_| ConfigEdit::Unset { path }));
+                    continue;
+                }
+                let value = input.scalar(field, cx);
+                let value = value.map_err(|reason| format!("{}: {reason}", field.label))?;
+                if Some(&value) != old {
+                    edits.push(ConfigEdit::Set { path, value });
+                }
+            }
+            return Ok(edits);
+        }
         let Editing::Record(record, existing) = &self.editing else {
-            unreachable!()
+            return Ok(edits);
         };
         let (_, group, label) = record.id();
         let name = self.owner(cx);

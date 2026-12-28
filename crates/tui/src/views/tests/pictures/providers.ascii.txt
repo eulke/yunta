@@ -1,0 +1,140 @@
+== 80 columns, claude
++ Provider --------------------------------+
+|^[[0;1mclaude [ready] binary: claude (egress)^[[0m    |
+|^[[0;2mHosts: none^[[0m                               |
+|                                          |
+|Signed in with a plan                     |
+|5 hours        62% used  ^[[0;2mResets in 6 h^[[0m    |
+|Week           41% used  ^[[0;2mResets in 5 d 6 h^[[0m|
+|Week, Fable  ^[[0;1m! 84% used^[[0m  ^[[0;2mResets in 5 d 6 h^[[0m|
+|^[[0;2mClaude Code did not answer in time. This^[[0m  |
+|^[[0;2mis its last answer.^[[0m                       |
+|                                          |
+|^[[0;2mp probes how this provider would launch on^[[0m|
+|^[[0;2m the daemon's machine; no turn is sent.^[[0m   |
+|                                          |
+|^[[0;2mAsking for its models...^[[0m                  |
+|                                          |
+|^[[0;1mPrices^[[0;2m per million tokens^[[0m                 |
+|Fable 5.2         ^[[0;2mReported by Claude Code^[[0m |
+|  ^[[0;2mNew input $8^[[0m  ^[[0;2mCache read $0.20^[[0m          |
+|  ^[[0;2mCache write $10 or $16^[[0m  ^[[0;2mOutput $40^[[0m      |
+|internal-coder-2  ^[[0;1mNo price^[[0m                |
+|^[[0;2mp in your own Settings sets a price.^[[0m      |
+|^[[0;2mPublished prices, updated just now - r^[[0m    |
+|^[[0;2mlooks for newer ones^[[0m                      |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
++------------------------------------------+
+
+== 80 columns, codex
++ Provider --------------------------------+
+|^[[0;1mcodex [ready] binary: codex (egress)^[[0m      |
+|^[[0;2mHosts: none^[[0m                               |
+|                                          |
+|Billed to your API key                    |
+|                                          |
+|^[[0;2mp probes how this provider would launch on^[[0m|
+|^[[0;2m the daemon's machine; no turn is sent.^[[0m   |
+|                                          |
+|^[[0;2mAsking for its models...^[[0m                  |
+|                                          |
+|^[[0;1mPrices^[[0;2m per million tokens^[[0m                 |
+|GPT 6.2 Sol             ^[[0;2mPublished price^[[0m   |
+|  ^[[0;2mNew input $2^[[0m  ^[[0;2mCache read $0.10^[[0m          |
+|  ^[[0;2mCache write $2.50^[[0m  ^[[0;2mOutput $10^[[0m           |
+|GPT 6.2 Sol, over 272K  ^[[0;2mPublished price^[[0m   |
+|  ^[[0;2mNew input $4^[[0m  ^[[0;2mCache read $0.20^[[0m          |
+|  ^[[0;2mCache write $5^[[0m  ^[[0;2mOutput $15^[[0m              |
+|^[[0;2mPublished prices, updated just now - r^[[0m    |
+|^[[0;2mlooks for newer ones^[[0m                      |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
++------------------------------------------+
+
+== 80 columns, antigravity
++ Provider --------------------------------+
+|^[[0;1mantigravity [ready] binary: antigravity...^[[0m|
+|^[[0;2mHosts: none^[[0m                               |
+|                                          |
+|^[[0;2mp probes how this provider would launch on^[[0m|
+|^[[0;2m the daemon's machine; no turn is sent.^[[0m   |
+|                                          |
+|^[[0;2mAsking for its models...^[[0m                  |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
+|                                          |
++------------------------------------------+

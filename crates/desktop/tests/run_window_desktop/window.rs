@@ -1034,9 +1034,9 @@ fn the_record_says_who_answered() -> Outcome {
         served.at.run.receipt = Some(Digest::example());
         served.receipt = receipt;
     })?;
-    let says = |desk: &mut Desk, of: &str| {
+    let says = |desk: &mut Desk, role: &str, of: &str| {
         let painted = desk.painted().into_iter();
-        let models = painted.filter(|at| at.role == "Label" && at.id.contains(of));
+        let models = painted.filter(|at| at.role == role && at.id.contains(of));
         models.map(|at| at.label).collect::<Vec<_>>()
     };
     seen.desk.click("run-record")?;
@@ -1046,10 +1046,10 @@ fn the_record_says_who_answered() -> Outcome {
         "build · GPT 6.2 Sol · Medium · visit 1",
         "build · Opus 5.6 · High · visit 1",
     ];
-    assert_eq!(says(&mut seen.desk, "page/who:"), sessions);
+    assert_eq!(says(&mut seen.desk, "Button", "page/session:"), sessions);
     seen.desk.click("run-record-receipt")?;
     let figures = ["Opus 5.6", "Opus 5.6 then Opus 4.8, flagged request"];
-    assert_eq!(says(&mut seen.desk, "page/models/"), figures);
+    assert_eq!(says(&mut seen.desk, "Label", "page/models/"), figures);
     Ok(())
 }
 

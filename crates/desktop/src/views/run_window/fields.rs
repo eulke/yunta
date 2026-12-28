@@ -6,8 +6,9 @@
 
 use gpui::{prelude::*, App, Context, Entity, FocusHandle, Focusable, Subscription, Window};
 use yunta_domain::id::DecisionId;
-use yunta_render::run_window::{Action, ChatAct, QuestionControl, WritingBox};
+use yunta_render::run_window::{Action, AmountField, ChatAct, QuestionControl, WritingBox};
 
+use super::amounts::{ANOTHER, AN_AMOUNT};
 use super::piece::Piece;
 use super::{RunWindowView, SHORT};
 use crate::theme::DesktopTheme;
@@ -107,6 +108,21 @@ impl Field {
     }
 }
 
+/// The label of the text of `amount`, what it says while it is empty, and what is in it. `example`
+/// is how an amount is written, where there is none to tap.
+fn amount_shown<'a>(
+    amount: &'a AmountField,
+    example: &'a str,
+    writes: bool,
+) -> (&'a str, &'a str, &'a str) {
+    if amount.choices.is_empty() {
+        return (amount.label, example, &amount.text);
+    }
+    let tapped = !writes && amount.choices.iter().any(|choice| choice.chosen);
+    let says = if tapped { "" } else { &amount.text };
+    (ANOTHER, ANOTHER, says)
+}
+
 impl RunWindowView {
     pub(super) fn input(&self, field: &Field) -> Option<Entity<TextInput>> {
         let held = self.texts.iter().find(|text| text.field == *field);
@@ -134,7 +150,8 @@ impl RunWindowView {
         cx: &mut Context<Self>,
     ) {
         let height = f32::from(window.viewport_size().height) / t.zoom;
-        let shown = self.shown_texts(writing, cx);
+        let writes_an_amount = self.writes_an_amount(window, cx);
+        let shown = self.shown_texts(writing, writes_an_amount, cx);
         // The message keeps its field, and what a person can undo in it, while they confirm.
         let mut held = std::mem::take(&mut self.texts);
         for text in shown {
@@ -189,7 +206,7 @@ impl RunWindowView {
         self.handles.extend(answers);
     }
 
-    fn shown_texts(&self, writing: &WritingBox, cx: &App) -> Vec<Shown> {
+    fn shown_texts(&self, writing: &WritingBox, writes_an_amount: bool, cx: &App) -> Vec<Shown> {
         let mut shown = Vec::new();
         let mut show = |field, label: &str, placeholder: &str, text: &str, still| {
             shown.push(Shown {
@@ -211,14 +228,17 @@ impl RunWindowView {
                 let (asks, says) = (&writing.placeholder, &writing.text);
                 show(Field::Text, label, asks, says, false);
                 if let Some(amount) = &writing.amount {
-                    let (label, asks) = (amount.label, &amount.proposed);
-                    show(Field::Amount, label, asks, &amount.text, false);
+                    let example = Some(amount.proposed.as_str()).filter(|it| !it.is_empty());
+                    let example = example.unwrap_or(AN_AMOUNT);
+                    let (label, asks, says) = amount_shown(amount, example, writes_an_amount);
+                    show(Field::Amount, label, asks, says, false);
                 }
             }
             WritingBox::Confirming(confirming) => {
                 if let Some(limit) = &confirming.limit {
-                    let (asks, says) = (limit.placeholder, &limit.amount);
-                    show(Field::Amount, "Add", asks, says, false);
+                    let (label, asks, says) =
+                        amount_shown(&limit.amount, limit.placeholder, writes_an_amount);
+                    show(Field::Amount, label, asks, says, false);
                 }
             }
             WritingBox::ReadOnly(_) => {}

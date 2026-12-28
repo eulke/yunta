@@ -666,7 +666,7 @@ fn codex_state(home: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
 /// Asks the engine for its catalogs live and returns what the spy reported for `provider`.
 async fn discovered_facts(engine: &Engine, provider: &str) -> BTreeMap<String, String> {
     let catalogs = engine
-        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .provider_models(yunta_protocol::methods::Refresh::Now, false)
         .await;
     let catalog = catalogs
         .iter()
@@ -788,7 +788,7 @@ async fn a_model_list_under_the_builtin_gateway_launches_nothing() {
         })
     }));
     let catalogs = engine
-        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .provider_models(yunta_protocol::methods::Refresh::Now, false)
         .await;
     let codex = catalogs
         .iter()
@@ -2014,7 +2014,7 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
         run_id: run_id.clone(),
         runner_override: None,
         model: None,
-        grant_tokens: None,
+        grant: None,
     }
 }
 
@@ -4577,7 +4577,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
     > {
         use std::sync::atomic::Ordering;
         use yunta_providers::port::{
-            classify_provider_error, SessionEnd, SessionEvent, StopReason, Usage,
+            classify_provider_error, SessionEnd, SessionEvent, StopReason, TurnUsage,
         };
 
         let double = self.clone();
@@ -4663,7 +4663,7 @@ impl yunta_providers::port::ProviderRuntime for WaveDouble {
                         }
                     }
                     first = false;
-                    let usage = matches!(stop, StopReason::EndTurn).then(Usage::default);
+                    let usage = matches!(stop, StopReason::EndTurn).then(TurnUsage::default);
                     if events_tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,

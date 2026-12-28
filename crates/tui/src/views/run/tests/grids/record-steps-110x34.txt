@@ -1,6 +1,6 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
       ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Record 4 of 5                                                                            Esc Close
@@ -11,6 +11,8 @@
 
       Reading the map of the workflow…
 
+      Tasks            3 of 3 passed
+      Review reports   2 of 2 on this candidate
       plan
       finished · 2 visits
       Opus 5.6 · High
@@ -28,7 +30,5 @@
       Opus 5.6 · High
       review
       finished
-      reviewer: Opus 5.6 · High
-      reviewer-alt: Sonnet 5.6 · High
-      17 more below
+      19 more below
   ↑↓ Move  ] → Next  Esc Close  ? Keys

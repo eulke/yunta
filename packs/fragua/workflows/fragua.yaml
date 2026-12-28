@@ -9,7 +9,7 @@ nodes:
   sort:
     kind: agent
     runner: triage
-    max_weighted_tokens: 80000
+    max_cost: $0.50
     prompt: { file: prompts/sort.md }
     outputs: { recommendation: recommendation, files: int }
   kind:

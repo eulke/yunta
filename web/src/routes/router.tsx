@@ -254,10 +254,22 @@ function evidenceSearch(search: Record<string, unknown>): EvidenceSearch {
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",
-  validateSearch: evidenceSearch,
+  // `raise=limit` is the link of a notice that a limit is near.
+  validateSearch: (search: Record<string, unknown>): EvidenceSearch & { raise?: "limit" } => ({
+    ...evidenceSearch(search),
+    ...(search.raise === "limit" ? { raise: "limit" } : {}),
+  }),
   component: function RunRouteView() {
     const { runId } = runRoute.useParams();
-    return <RunOnScreen runId={runId} decisionId={null} search={runRoute.useSearch()} />;
+    const { raise, ...evidence } = runRoute.useSearch();
+    return (
+      <RunOnScreen
+        runId={runId}
+        decisionId={null}
+        search={evidence}
+        raisesLimit={raise === "limit"}
+      />
+    );
   },
 });
 
@@ -276,14 +288,22 @@ function RunOnScreen({
   runId,
   decisionId,
   search,
+  raisesLimit = false,
 }: {
   runId: string;
   decisionId: string | null;
   search: EvidenceSearch;
+  raisesLimit?: boolean;
 }) {
   return (
     <Suspense fallback={<RouteFallback label="Loading run" />}>
-      <RunPage key={runId} runId={runId} decisionId={decisionId} search={search} />
+      <RunPage
+        key={runId}
+        runId={runId}
+        decisionId={decisionId}
+        search={search}
+        raisesLimit={raisesLimit}
+      />
     </Suspense>
   );
 }

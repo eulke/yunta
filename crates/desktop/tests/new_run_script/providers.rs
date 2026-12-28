@@ -90,13 +90,13 @@ fn a_card_says_what_its_provider_runs(cx: &mut TestAppContext) {
     let mut desk = Desk::on(cx, daemon);
     desk.no_list_awaited();
     desk.click("nav-system");
-    desk.models_were_asked(ModelRefresh::Never);
+    desk.models_were_asked(Refresh::Never);
     assert_eq!(
         desk.card("codex"),
         lines(&[("note", "Asking for its models…")])
     );
     desk.list_models(&changes);
-    desk.models_were_asked(ModelRefresh::WhenOld);
+    desk.models_were_asked(Refresh::WhenOld);
     desk.list_models(&changes);
     desk.no_list_awaited();
 
@@ -123,7 +123,7 @@ fn a_card_says_what_its_provider_runs(cx: &mut TestAppContext) {
     );
 
     desk.click("providers-look-for-new");
-    desk.models_were_asked(ModelRefresh::Now);
+    desk.models_were_asked(Refresh::Now);
     let checked = desk.card("codex").into_iter().nth(1);
     assert_eq!(checked, lines(&[("checked", "Checking…")]).pop());
     desk.click("providers-look-for-new");

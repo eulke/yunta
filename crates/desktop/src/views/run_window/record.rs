@@ -13,11 +13,11 @@ use yunta_domain::id::Timestamp;
 use yunta_render::run_window::record::{Fact, RECORD};
 
 pub(super) use events::{filters, Lines, Narrowed};
-pub(super) use usage::shows_prices;
 
 use super::evidence::Desk;
 use super::piece::{NamedValue, Telling, Voice};
 use crate::run_window::RecordSection;
+use crate::views::when::in_zone;
 
 pub(super) fn record(tell: &mut Telling, desk: &mut Desk, section: RecordSection) {
     tell.say("intro", 0., Voice::Soft, RECORD);
@@ -27,7 +27,7 @@ pub(super) fn record(tell: &mut Telling, desk: &mut Desk, section: RecordSection
     match section {
         RecordSection::Events => events::events(tell, desk, run),
         RecordSection::Receipt => receipt::receipt(tell, desk, run),
-        RecordSection::Usage => usage::usage(tell, desk, run),
+        RecordSection::Usage => usage::usage(tell, run),
         RecordSection::Steps => steps::steps(tell, run),
         RecordSection::Details => details::details(tell, run),
     }
@@ -43,12 +43,9 @@ pub(super) fn on_the_clock(at: Timestamp) -> String {
 }
 
 fn said_in(at: Timestamp, zone: TimeZone) -> String {
-    match jiff::Timestamp::from_millisecond(at.as_millis()) {
-        Ok(at) => {
-            let at = at.to_zoned_datetime(zone);
-            at.strftime("%b %-d, %H:%M:%S").to_string()
-        }
-        Err(_) => at.as_millis().to_string(),
+    match in_zone(at, &zone) {
+        Some(at) => at.strftime("%b %-d, %H:%M:%S").to_string(),
+        None => at.as_millis().to_string(),
     }
 }
 

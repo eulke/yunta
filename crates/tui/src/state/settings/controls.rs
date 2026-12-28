@@ -63,10 +63,11 @@ fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
             Some(RunnerLine::Runner(runner)) => fields.runners.said(&runner),
             _ => String::new(),
         };
-        let text = format!("{} {} {path} {value}", field.section, field.label).to_lowercase();
+        let label = full_label(field);
+        let text = format!("{} {label} {path} {value}", field.section).to_lowercase();
         if terms.iter().all(|word| text.contains(word)) {
             rows.push(Row {
-                label: format!("{} · {path}", field.label),
+                label: format!("{label} · {path}"),
                 action: Selection::Focus(at),
             });
         }

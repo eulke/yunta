@@ -97,7 +97,7 @@ async fn a_run_is_followed_on_its_issue_and_on_its_pull_request() {
     assert_eq!(status, 200, "{answer}");
     assert_eq!(app.read(&run).status, RunStatus::Running);
     hold.release.notify_one();
-    let receipt = format!("https://review.example/runs/{run}?tab=receipt");
+    let receipt = format!("https://review.example/runs/{run}?record=receipt");
     until("the receipt on the pull request", || {
         told(78, &receipt) == 1
     })

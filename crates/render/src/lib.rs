@@ -15,6 +15,7 @@
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
+//! - `usage`: What every screen says of what was used: the meter and its parts, who pays, each model, each step, and the plans behind them.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
@@ -32,6 +33,7 @@ pub mod relay;
 pub mod run_window;
 pub mod runner_settings;
 pub mod stories;
+pub mod usage;
 pub mod views;
 pub mod voice;
 pub mod words;
@@ -87,9 +89,10 @@ mod tests {
     #[test]
     fn the_live_change_fixture_reads_in_the_engines_words_on_the_decision_page() {
         use yunta_domain::config::ConfigScope;
-        use yunta_domain::event::CapKind;
+        use yunta_domain::event::{CapKind, LimitStop};
         use yunta_domain::grant::{cap_stop, granted, GrantProposal};
         use yunta_domain::id::NodePath;
+        use yunta_domain::spend::Prices;
         use yunta_protocol::methods::Method;
         use yunta_protocol::views::GrantProposalView;
 
@@ -138,14 +141,14 @@ mod tests {
 
         let (cap, cap_lines) = case("cap");
         let sort = NodePath::parse("sort").unwrap();
-        let (used, allowed) = (1_800_400, 1_800_000);
+        let stop = LimitStop::at(CapKind::WallTime, 1_800_400, 1_800_000);
+        assert_eq!(cap.question, cap_stop(&sort, &stop, Prices::Shown));
+        let proposal = GrantProposal::for_cap(&stop, &sort);
+        assert_eq!(cap.menu[0].label, proposal.label(Prices::Shown));
         assert_eq!(
-            cap.question,
-            cap_stop(&sort, CapKind::WallTime, used, allowed)
+            cap.menu[0].grant,
+            Some(GrantProposalView::of(&proposal, None, None))
         );
-        let proposal = GrantProposal::for_cap(CapKind::WallTime, used, allowed, &sort);
-        assert_eq!(cap.menu[0].label, proposal.label());
-        assert_eq!(cap.menu[0].grant, Some(GrantProposalView::from(&proposal)));
         let after_grant: Vec<String> =
             serde_json::from_value(fixture["cap"]["after_grant"].clone()).unwrap();
         assert_eq!(
@@ -153,7 +156,8 @@ mod tests {
             [granted(
                 proposal.cap,
                 proposal.amount,
-                proposal.node.as_ref()
+                proposal.node.as_ref(),
+                Prices::Shown
             )]
         );
 
@@ -161,7 +165,7 @@ mod tests {
             "id": failure.run, "revision": 5, "workflow": "build", "status": "running",
             "base_sha": "abc1234", "head_commit": "abc1234", "route": { "nodes": [] },
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
-            "delivery": [], "usage": yunta_protocol::views::UsageView::default(),
+            "delivery": [], "usage": yunta_protocol::usage::UsageView::default(),
         });
         for (result, after) in [
             (
@@ -236,7 +240,7 @@ mod tests {
                 "status": "running", "base_sha": "abc1234", "head_commit": "abc1234",
                 "route": { "nodes": [] }, "tasks": [], "decisions": [], "findings": [],
                 "sessions": [], "trees": [], "delivery": [], "follows": follows,
-                "usage": yunta_protocol::views::UsageView::default(),
+                "usage": yunta_protocol::usage::UsageView::default(),
             });
             let report = serde_json::json!({
                 "mode": "launch", "ok": true, "workflow": "ship", "base_sha": "abc1234",

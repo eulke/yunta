@@ -154,7 +154,7 @@ mod tests {
     fn a_chat_reads_question_answer_sources_draft_and_cost() {
         let answered = chat(
             json!({ "kind": "answered" }),
-            json!({ "weighted_tokens": 9_000, "cost_usd": 0.004 }),
+            json!({ "cost": "0.004", "tokens": 9_000 }),
         );
         let page = drawn(&render_side_chat(&answered));
         let mut from = 0;
@@ -169,7 +169,7 @@ mod tests {
             "Nothing was sent. You could send:",
             "Add a test for attempt 0.",
             "What am I approving?",
-            "haiku · about $0.01, outside the run's budget",
+            "haiku · <$0.01",
         ] {
             let at = page.get(from..).unwrap().find(words);
             from += at.unwrap_or_else(|| panic!("`{words}` is not next in:\n{page}"));
@@ -181,8 +181,8 @@ mod tests {
     /// An answer says what it is doing while nobody can read it yet, and why it has no end.
     #[test]
     fn an_answer_says_how_it_goes() {
-        let free = json!({ "weighted_tokens": 0 });
-        let dear = json!({ "weighted_tokens": 12_400 });
+        let free = json!({ "cost": "0", "tokens": 0 });
+        let dear = json!({ "cost": "0", "tokens": 12_400, "unpriced_tokens": 12_400 });
         for (state, spent, words) in [
             (
                 json!({ "kind": "answering", "reading": "the diff" }),
@@ -200,9 +200,9 @@ mod tests {
             let page = drawn(&render_side_answer(&chat, chat.exchanges.last().unwrap()));
             assert!(page.contains(words), "{page}");
             let cost = if spent == &free {
-                "haiku · outside the run's budget"
+                "haiku"
             } else {
-                "haiku · 12k tokens, outside the run's budget"
+                "haiku · 12.4K tokens"
             };
             assert!(page.contains(cost), "{page}");
         }

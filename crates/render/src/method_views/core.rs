@@ -26,6 +26,7 @@ use crate::blocks::{
     table_block, titled_doc,
 };
 use crate::plan::{applied_lines, goes_on_lines};
+use crate::usage::limit_says;
 use crate::views::{
     by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
     node_status_tone, render_run_status,
@@ -113,7 +114,7 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
     headline_doc(
         Tone::Success,
         Some(IconKind::Check),
-        "Cap granted",
+        "Limit raised",
         res.run.id.short_id(),
     )
     .with(prose(&res.granted))
@@ -664,14 +665,8 @@ pub fn render_config_value(val: &Value) -> Document {
         kv("ask", ask_policy_label(cfg.run.default_ask)),
         kv("loads", cfg.run.default_loads.as_str()),
         kv("read mode", read_mode_label(cfg.host.read.mode)),
-        kv(
-            "run token cap",
-            cfg.run.limits.weighted_tokens_per_run.to_string(),
-        ),
-        kv(
-            "session token cap",
-            cfg.run.limits.weighted_tokens_per_session.to_string(),
-        ),
+        kv("each run", limit_says(&cfg.run.limits.run)),
+        kv("each session", limit_says(&cfg.run.limits.session)),
         kv("parallel runs", cfg.run.limits.parallel_runs.to_string()),
         kv(
             "parallel sessions",

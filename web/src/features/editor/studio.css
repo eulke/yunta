@@ -15,7 +15,7 @@
 .studio-link-rows button {
   cursor: pointer;
 }
-.studio-page :where(button, summary, a, input, textarea, select):focus-visible,
+.studio-page :where(button, summary, a, input:not(.amount-text), textarea, select):focus-visible,
 .studio-new :where(button, input, textarea):focus-visible,
 .studio-link-rows :where(button):focus-visible {
   outline: 2px solid var(--s-border-focus);
@@ -31,7 +31,7 @@
 .studio-page :where(button) svg {
   flex: none;
 }
-.studio-page :is(input, textarea, select):not(.cm-textfield),
+.studio-page :is(input, textarea, select):not(.cm-textfield, .amount-text),
 .studio-new :is(input, textarea) {
   display: block;
   min-width: 0;

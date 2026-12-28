@@ -1,93 +1,129 @@
-//! What asking costs a person: what a question reserves, and when there is room for one.
+//! What asking costs a person: the day their limit counts over, and when there is room in it again.
+//!
+//! A question sets nothing aside. It starts while the day has room, is charged what it used each
+//! time its CLI says so, and its turn ends where the day does. So the day of two questions asked
+//! at once passes its limit by no more than what each used since its CLI last said it, and a
+//! daemon that dies in the middle leaves the charge. The alternative, an amount each question
+//! reserves, refuses one that would have fit.
 
 use yunta_domain::id::Timestamp;
-use yunta_store::side_chat::SideChatDay;
+use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::spend::{SpendLimit, Used};
+use yunta_protocol::error::ProtocolError;
 
-/// 60,000 weighted tokens: a brief of a long run and a few files read take about a third of it.
-/// It is charged when a question is asked, so two of them never share the room of one, and a
-/// turn that passes it is interrupted.
-const RESERVATION: u64 = 60_000;
+use crate::engine::{store_error_to_protocol, Engine};
 
-/// 20,000 weighted tokens: that brief and those files, read once.
-const LEAST_RESERVATION: u64 = 20_000;
+/// 24 hours, the day a person's limit is counted over. It slides, so nobody waits for a midnight
+/// of another place.
+const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// 24 hours, the day a person's ceiling is counted over. It slides, so nobody waits for a
-/// midnight of another place.
-pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
-
-/// 10 raw tokens for each weighted one: a token read from a cache weighs a tenth. Yunta's gateway
-/// counts raw ones, so a turn inside its reservation never meets the gateway's limit.
-const RAW_TOKENS_PER_WEIGHTED: u64 = 10;
-
-/// Zero is how the configuration writes that there is no ceiling.
-pub(super) fn day_of(configured: u64) -> SideChatDay {
-    SideChatDay {
-        ceiling: (configured > 0).then_some(configured),
-        question: RESERVATION,
-        least: LEAST_RESERVATION,
-    }
-}
-
-pub(super) fn gateway_limit(reserved: u64) -> u64 {
-    reserved.saturating_mul(RAW_TOKENS_PER_WEIGHTED)
-}
-
-/// When a question fits in the day again, given what was charged in it, oldest first. `None`
+/// When a question fits in the `day` again, given what was charged in it, oldest first. `None`
 /// when it fits already.
-pub(super) fn room_at(charges: &[(Timestamp, u64)], day: SideChatDay) -> Option<Timestamp> {
-    let fits = |spent: u64| day.reserves(spent).is_some();
-    let mut spent = charges
+fn room_at(charges: &[(Timestamp, Used)], day: SpendLimit) -> Option<Timestamp> {
+    let mut used = charges
         .iter()
-        .fold(0_u64, |sum, (_, tokens)| sum.saturating_add(*tokens));
-    if fits(spent) {
-        return None;
-    }
-    charges.iter().find_map(|(at, tokens)| {
-        spent = spent.saturating_sub(*tokens);
+        .fold(Used::default(), |sum, (_, used)| sum.plus(*used));
+    day.reached(&used)?;
+    charges.iter().find_map(|(at, charge)| {
+        used = used.beyond(*charge);
         // The day includes its first instant, so the charge leaves it one after.
-        fits(spent).then(|| at.saturating_add_millis(DAY_MS + 1))
+        (day.reached(&used).is_none()).then(|| at.saturating_add_millis(DAY_MS + 1))
     })
+}
+
+/// When there is room again, and what sets how much a day allows.
+pub(super) fn room_words(at: Timestamp) -> String {
+    let minute = jiff::Timestamp::from_millisecond(at.as_millis()).map_or_else(
+        |_| "a later day".to_string(),
+        // Whoever reads it can be anywhere.
+        |at| at.strftime("%Y-%m-%d at %H:%M UTC").to_string(),
+    );
+    format!(
+        "There is room again on {minute}. `side_chat.cost_per_day` and `side_chat.tokens_per_day` set how much a day allows."
+    )
+}
+
+impl Engine {
+    /// When a question of `person` fits in what `day` allows them again. `None` when it fits
+    /// already.
+    pub(super) fn side_chat_room(
+        &self,
+        person: &str,
+        day: SpendLimit,
+    ) -> Result<Option<Timestamp>, ProtocolError> {
+        if day.is_none() {
+            return Ok(None);
+        }
+        let charges = self
+            .store_arc()
+            .side_chat_charges(person, self.side_chat_day_start())
+            .map_err(store_error_to_protocol)?;
+        Ok(room_at(&charges, day))
+    }
+
+    /// What `person` used of what `day` allows them. `None` when it allows anything.
+    pub(super) fn side_chat_meter(
+        &self,
+        person: &str,
+        day: SpendLimit,
+    ) -> Result<Option<Meter>, ProtocolError> {
+        if day.is_none() {
+            return Ok(None);
+        }
+        let spent = self
+            .store_arc()
+            .side_chat_day(person, self.side_chat_day_start())
+            .map_err(store_error_to_protocol)?;
+        Ok(Meter::read(Metered {
+            spent,
+            limit: day,
+            ..Metered::default()
+        }))
+    }
+
+    pub(super) fn side_chat_day_start(&self) -> Timestamp {
+        self.now().saturating_add_millis(-DAY_MS)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use yunta_domain::spend::{Measure, Usd};
+
     use super::*;
 
     fn at(ms: i64) -> Timestamp {
         Timestamp::example().saturating_add_millis(ms)
     }
 
-    /// A question takes its whole reservation, or what is left of the day while that is enough
-    /// for an answer. A day of less than that still has one question in it.
-    #[test]
-    fn a_question_goes_on_with_what_is_left_of_the_day() {
-        for (configured, spent, reserved) in [
-            (0, u64::MAX, Some(60_000)),
-            (1_000_000, 0, Some(60_000)),
-            (1_000_000, 960_000, Some(40_000)),
-            (1_000_000, 980_000, Some(20_000)),
-            (1_000_000, 980_001, None),
-            (50_000, 1_000, Some(49_000)),
-            (5_000, 0, Some(5_000)),
-            (5_000, 1, None),
-        ] {
-            assert_eq!(
-                day_of(configured).reserves(spent),
-                reserved,
-                "{spent} of {configured}"
-            );
+    fn used(cents: u64, tokens: u64) -> Used {
+        Used {
+            cost: Usd::from_micros(cents * Usd::CENT.micros()),
+            tokens,
+            unpriced_tokens: 0,
         }
     }
 
     #[test]
     fn there_is_room_again_when_enough_of_the_day_has_passed() {
-        let charges = [(at(0), 50_000), (at(10), 40_000), (at(20), 100_000)];
-        let room = |configured| room_at(&charges, day_of(configured));
-        assert_eq!(room(0), None);
-        assert_eq!(room(210_000), None);
-        assert_eq!(room(200_000), Some(at(DAY_MS + 1)));
-        assert_eq!(room(155_000), Some(at(10 + DAY_MS + 1)));
-        assert_eq!(room(100_000), Some(at(20 + DAY_MS + 1)));
-        assert_eq!(room_at(&[], day_of(5_000)), None);
+        let charges = [
+            (at(0), used(50, 5_000)),
+            (at(10), used(40, 4_000)),
+            (at(20), used(100, 10_000)),
+        ];
+        let cents = |cents: u64| SpendLimit::only(Measure::Cost, cents * Usd::CENT.micros());
+        let tokens = |tokens| SpendLimit::only(Measure::Tokens, tokens);
+        for (day, room) in [
+            (SpendLimit::NONE, None),
+            (cents(191), None),
+            (cents(190), Some(at(DAY_MS + 1))),
+            (cents(140), Some(at(10 + DAY_MS + 1))),
+            (cents(100), Some(at(20 + DAY_MS + 1))),
+            (tokens(19_001), None),
+            (tokens(12_000), Some(at(10 + DAY_MS + 1))),
+        ] {
+            assert_eq!(room_at(&charges, day), room, "{day:?}");
+        }
+        assert_eq!(room_at(&[], cents(1)), None);
     }
 }

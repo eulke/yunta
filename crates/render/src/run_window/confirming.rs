@@ -15,6 +15,12 @@
 //! The first act opens it and the second signs, [`ARMED_AFTER_MS`] after the last thing it says
 //! appeared.
 //!
+//! What a grant would do is the daemon's to say, in a decision with `decision.get` and for a limit
+//! a person raises by themselves with `run.grant_preview`. That one is asked for when the form
+//! opens, for each limit they pick and for each amount they type. Only the last thing asked counts,
+//! and an amount to tap is worded already. It is not asked again when the run moves: a grant adds
+//! to the limit, whatever was used meanwhile.
+//!
 //! An answer the connection dropped with may be the one that closed its decision. The window never
 //! guesses: once the decision is closed it sends the very same answer again, see
 //! [`RunWindow::ask_after_answers`].
@@ -35,6 +41,8 @@ use super::going_on::NextPick;
 use super::writing::{key, place_label, ANSWERED_BEFORE};
 use super::*;
 use crate::plan::{applied_lines, finding_severity_label, goes_on_lines, what_a_retry_repeats};
+use crate::usage::drawn_against;
+use yunta_domain::spend::Measure;
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -117,11 +125,84 @@ impl Offer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The limit a person raises by themselves, while [`RunAct::RaiseLimit`] asks.
+#[derive(Debug, Clone, PartialEq)]
 struct Limit {
     cap: CapKind,
     node: Option<NodePath>,
-    amount: String,
+    /// As the person left it. `None` holds what the engine proposes.
+    amount: Option<String>,
+    /// What a grant of it would do. Only a limit in dollars or in tokens has one.
+    preview: Option<GrantProposalView>,
+    /// Why nobody could say it.
+    unread: Option<String>,
+}
+
+impl Limit {
+    const fn of(cap: CapKind) -> Self {
+        Self {
+            cap,
+            node: None,
+            amount: None,
+            preview: None,
+            unread: None,
+        }
+    }
+
+    /// What the field of the form shows.
+    fn field(&self) -> AmountField {
+        let text = self.amount.as_deref();
+        let Some(preview) = &self.preview else {
+            return AmountField {
+                label: "Amount to add",
+                text: text.unwrap_or_default().to_string(),
+                proposed: String::new(),
+                choices: Vec::new(),
+                granted: None,
+            };
+        };
+        let mut field = AmountField::of(preview, text);
+        if field.granted.is_none() {
+            field.granted = match &preview.written {
+                Some(WrittenAmount::Grants { line, then, .. }) => {
+                    Some(Granted::of(preview, line, then.as_deref()))
+                }
+                Some(WrittenAmount::Refused { .. }) | None => None,
+            };
+        }
+        field
+    }
+
+    /// The amount that would be granted. Empty when there is none.
+    fn sends(&self) -> &str {
+        let proposed = self.preview.as_ref().map_or("", |view| &view.amount);
+        AmountField::sends(self.amount.as_deref().unwrap_or_default(), proposed)
+    }
+
+    /// The daemon worded this amount before anybody wrote it.
+    fn is_known(&self) -> bool {
+        let known = |preview: &GrantProposalView| {
+            let amount = self.sends();
+            let mut choices = preview.choices.iter();
+            amount == preview.amount || choices.any(|choice| choice.amount == amount)
+        };
+        self.preview.as_ref().is_some_and(known)
+    }
+
+    /// What the button that grants it says.
+    fn label(&self) -> String {
+        let named = self.preview.as_ref().and_then(|preview| {
+            let mut choices = preview.choices.iter();
+            if let Some(choice) = choices.find(|choice| choice.amount == self.sends()) {
+                return Some(&choice.label);
+            }
+            match preview.written.as_ref().filter(|_| !self.is_known())? {
+                WrittenAmount::Grants { label, .. } => Some(label),
+                WrittenAmount::Refused { .. } => None,
+            }
+        });
+        named.map_or_else(|| "Raise limit".to_string(), Clone::clone)
+    }
 }
 
 /// What was signed. The person sees it as it was until the box goes on.
@@ -157,7 +238,8 @@ pub(super) struct Confirming {
     since: Timestamp,
     /// The revision of the run an act was opened on, when it stands for one.
     opened_on: Option<u64>,
-    /// The read of the decision with the words that go, while it is on its way.
+    /// The read of what it would do, while it is on its way: the decision with the words that go,
+    /// or the preview of a grant.
     waits_for: Option<Ticket>,
     /// What that read brought. An answer stands for the revision of the run it was read at.
     shown: Option<DecisionView>,
@@ -189,11 +271,7 @@ impl Confirming {
             accepted: false,
             signed: None,
             refused: None,
-            limit: Limit {
-                cap: CapKind::Tokens,
-                node: None,
-                amount: String::new(),
-            },
+            limit: Limit::of(CapKind::WallTime),
             with: None,
         }
     }
@@ -217,9 +295,17 @@ impl Confirming {
         self.revision() > held
     }
 
-    /// An answer whose decision was not read with the words that go.
+    /// What it would do is not known: an answer whose decision was not read with the words that
+    /// go, or a grant whose amount nobody worded yet.
     fn is_unread(&self) -> bool {
-        self.act().is_none() && self.shown.is_none()
+        match &self.asks {
+            Asking::Answer { .. } => self.shown.is_none(),
+            Asking::Act(RunAct::RaiseLimit) => {
+                self.limit.cap.measure().is_some()
+                    && (self.waits_for.is_some() || self.limit.preview.is_none())
+            }
+            Asking::Act(_) => false,
+        }
     }
 
     /// The run held here, at `held`, went past the revision it stands for.
@@ -243,6 +329,9 @@ pub struct Confirmation {
     pub unchecked_inputs: BTreeMap<String, String>,
     pub answers: Vec<TonedLine>,
     pub notes: Vec<NoteGoing>,
+    /// Where the grant that is about to be signed leaves the limit. The form of a limit a person
+    /// raises by themselves has its own, in its amount.
+    pub granted: Option<Granted>,
     /// The places nobody opened, with the check that goes on without them.
     pub acknowledge: Option<Acknowledge>,
     pub limit: Option<LimitForm>,
@@ -288,14 +377,16 @@ pub struct LimitForm {
     /// the whole run is no step.
     pub nodes: Vec<NodePath>,
     pub node: Option<NodePath>,
-    pub amount: String,
+    pub amount: AmountField,
     pub placeholder: &'static str,
 }
 
 const fn cap_name(cap: CapKind) -> &'static str {
     match cap {
-        CapKind::Tokens => "Weighted tokens of the run",
-        CapKind::SessionTokens => "Weighted tokens of a session",
+        CapKind::Cost => "Cost of the run",
+        CapKind::Tokens => "Tokens of the run",
+        CapKind::SessionCost => "Cost of one session",
+        CapKind::SessionTokens => "Tokens in one session",
         CapKind::WallTime => "Wall time",
         CapKind::Visits => "Step visits",
         CapKind::Memory => "Memory",
@@ -306,9 +397,11 @@ const fn cap_name(cap: CapKind) -> &'static str {
 
 const fn amount_example(cap: CapKind) -> &'static str {
     match cap {
+        CapKind::Cost | CapKind::SessionCost => "$5",
+        CapKind::Tokens | CapKind::SessionTokens => "10M",
         CapKind::WallTime => "10m or 1h 30m",
         CapKind::Memory | CapKind::Disk => "512MiB",
-        CapKind::Tokens | CapKind::SessionTokens | CapKind::Visits | CapKind::Processes => "1000",
+        CapKind::Visits | CapKind::Processes => "10",
     }
 }
 
@@ -348,12 +441,80 @@ impl RunWindow {
     }
 
     pub(super) fn ask_to(&mut self, act: RunAct, now: Timestamp) -> Reaction {
+        let limit = self.run.as_ref().and_then(limit_to_raise);
+        self.open(act, limit, now)
+    }
+
+    /// Opens the form of a limit on what the whole run may use, whatever limit was reached.
+    pub(super) fn raise_the_limit_of_the_run(&mut self, now: Timestamp) -> Reaction {
+        self.close_the_picker();
+        let of_the_run = self.run.as_ref().and_then(closest_limit);
+        self.open(RunAct::RaiseLimit, of_the_run.map(|cap| (cap, None)), now)
+    }
+
+    fn open(
+        &mut self,
+        act: RunAct,
+        limit: Option<(CapKind, Option<NodePath>)>,
+        now: Timestamp,
+    ) -> Reaction {
         if !self.allows(&act) || self.link != Link::Online || self.is_signing() {
             return Reaction::default();
         }
         self.done.clear();
-        self.confirming = Some(Confirming::new(Asking::Act(act), self.revision(), now));
-        Reaction::focus(Focus::Confirmation)
+        let mut confirming = Confirming::new(Asking::Act(act), self.revision(), now);
+        if let Some((cap, node)) = limit {
+            confirming.limit = Limit {
+                node,
+                ..Limit::of(cap)
+            };
+        }
+        self.confirming = Some(confirming);
+        self.preview_the_grant()
+            .and(Reaction::focus(Focus::Confirmation))
+    }
+
+    /// Asks what a grant of the limit in the form would do, unless it is known.
+    fn preview_the_grant(&mut self) -> Reaction {
+        let open = self.confirming.as_mut();
+        let Some(open) = open.filter(|open| open.act() == Some(&RunAct::RaiseLimit)) else {
+            return Reaction::default();
+        };
+        // What was asked about another limit says nothing of this one.
+        open.waits_for = None;
+        open.limit.unread = None;
+        if open.limit.cap.measure().is_none() || open.limit.is_known() {
+            return Reaction::default();
+        }
+        let text = open.limit.amount.as_deref().map(str::trim);
+        let preview = RunGrantPreviewParams {
+            run_id: self.id.clone(),
+            cap: open.limit.cap,
+            node: open.limit.node.clone(),
+            text: text.filter(|text| !text.is_empty()).map(str::to_string),
+        };
+        let ticket = self.ticket();
+        if let Some(open) = &mut self.confirming {
+            open.waits_for = Some(ticket);
+        }
+        Reaction::send(Call::PreviewGrant(ticket, preview))
+    }
+
+    /// What a grant would do. One about a limit or an amount that is no longer in the form is
+    /// dropped.
+    pub fn grant_previewed(&mut self, ticket: Ticket, preview: GrantProposalView, now: Timestamp) {
+        if let Some(open) = (self.confirming.as_mut()).filter(|it| it.waits_for == Some(ticket)) {
+            open.waits_for = None;
+            open.since = now;
+            open.limit.preview = Some(preview);
+        }
+    }
+
+    pub fn grant_unpreviewed(&mut self, ticket: Ticket, error: &ProtocolError) {
+        if let Some(open) = (self.confirming.as_mut()).filter(|it| it.waits_for == Some(ticket)) {
+            open.waits_for = None;
+            open.limit.unread = Some(unread_says("the limit", error));
+        }
     }
 
     /// The confirmation that just opened goes on with this model.
@@ -491,7 +652,12 @@ impl RunWindow {
     /// What the daemon says that the amount a person wrote would do. Only the confirmation's own
     /// read says it, because the one the desk holds can be about another amount.
     fn written_amount(&self) -> Option<&WrittenAmount> {
-        self.confirming.as_ref()?.shown.as_ref()?;
+        let open = self.confirming.as_ref()?;
+        if open.act() == Some(&RunAct::RaiseLimit) {
+            let written = open.limit.preview.as_ref()?.written.as_ref();
+            return written.filter(|_| !open.limit.is_known());
+        }
+        open.shown.as_ref()?;
         self.chosen_entry()?.1.grant.as_ref()?.written.as_ref()
     }
 
@@ -641,11 +807,13 @@ impl RunWindow {
         let dropped =
             ProtocolError::new(yunta_protocol::error::ErrorCode::Unavailable, None, DROPPED);
         let signed = self.confirming.as_mut().and_then(|confirming| {
-            confirming.waits_for = None;
-            if confirming.is_unread() {
+            if confirming.waits_for.is_some() && confirming.act().is_some() {
+                confirming.limit.unread = Some(unread_says("the limit", &dropped));
+            } else if confirming.is_unread() && confirming.act().is_none() {
                 let unread = || unread_says("the decision", &dropped);
                 confirming.outdated.get_or_insert_with(unread);
             }
+            confirming.waits_for = None;
             let signed = confirming.signed.take()?;
             confirming.outdated = Some(NOBODY_KNOWS.to_string());
             confirming.refused = Some(dropped);
@@ -712,14 +880,19 @@ impl RunWindow {
             return Reaction::default();
         };
         let asks = confirming.asks.clone();
-        let limit = confirming.limit.clone();
+        // The grant nobody knows about may have moved the limit.
+        let limit = Limit {
+            preview: None,
+            unread: None,
+            ..confirming.limit.clone()
+        };
         let with = confirming.with.take();
         *confirming = Confirming {
             limit,
             with,
             ..Confirming::new(asks, revision, now)
         };
-        self.read_with_the_words()
+        self.read_with_the_words().and(self.preview_the_grant())
     }
 
     fn asks_to_be_read_again(&self) -> bool {
@@ -735,27 +908,37 @@ impl RunWindow {
         }
         let gave_up = open.waits_for_its_run(held) && self.run_reading == Reading::Idle;
         let unread = self.unread.run.as_ref().filter(|_| gave_up);
-        let outdated = open.outdated.clone();
-        outdated.or_else(|| unread.map(|error| unread_says("the run", error)))
+        let outdated = open.outdated.as_ref().or(open.limit.unread.as_ref());
+        let run_unread = || unread.map(|error| unread_says("the run", error));
+        outdated.cloned().or_else(run_unread)
     }
 
     // The amounts.
 
     pub(super) fn set_limit(&mut self, cap: CapKind, node: Option<NodePath>) -> Reaction {
-        if let Some(confirming) = &mut self.confirming {
-            if confirming.limit.cap != cap {
-                confirming.limit.amount.clear();
-            }
-            confirming.limit.cap = cap;
-            confirming.limit.node = node.filter(|_| !cap.belongs_to_run());
+        let Some(confirming) = &mut self.confirming else {
+            return Reaction::default();
+        };
+        let node = node.filter(|_| !cap.belongs_to_run());
+        let held = &confirming.limit;
+        if (held.cap, &held.node) == (cap, &node) {
+            return Reaction::default();
         }
-        Reaction::default()
+        // An amount in one unit says nothing in another. Of another step it still does.
+        let amount = held.amount.clone().filter(|_| held.cap == cap);
+        confirming.limit = Limit {
+            node,
+            amount,
+            ..Limit::of(cap)
+        };
+        self.preview_the_grant()
     }
 
     pub(super) fn set_amount(&mut self, amount: String) -> Reaction {
         match &mut self.confirming {
             Some(confirming) if confirming.act() == Some(&RunAct::RaiseLimit) => {
-                confirming.limit.amount = amount;
+                confirming.limit.amount = Some(amount);
+                return self.preview_the_grant();
             }
             Some(_) => {}
             None => {
@@ -809,7 +992,7 @@ impl RunWindow {
         let resume = |model| ResumeSubmission {
             resume: RunResumeParams {
                 run_id: run_id.clone(),
-                grant_tokens: None,
+                grant: None,
                 runner_override: None,
                 model,
             },
@@ -858,7 +1041,7 @@ impl RunWindow {
             RunAct::RaiseLimit => Call::Grant(RunGrantParams {
                 run_id,
                 cap: confirming.limit.cap,
-                amount: confirming.limit.amount.trim().to_string(),
+                amount: confirming.limit.sends().to_string(),
                 node: confirming.limit.node.clone(),
             }),
             RunAct::StartOver => self.next_run()?,
@@ -974,19 +1157,15 @@ impl RunWindow {
         }
     }
 
+    /// The confirmation had the keyboard and is gone, so the box takes it.
     fn leave_what_is_done(&mut self) -> Reaction {
         match self.confirming.take().map(|confirming| confirming.asks) {
-            Some(Asking::Answer { decision, .. }) => {
-                self.the_answer_is_in(&decision);
-                Reaction::focus(Focus::Text)
-            }
-            Some(Asking::Act(RunAct::Stop)) => {
-                // Whatever the box held, it says now that the run is stopped.
-                self.chosen = None;
-                Reaction::default()
-            }
-            _ => Reaction::default(),
+            Some(Asking::Answer { decision, .. }) => self.the_answer_is_in(&decision),
+            // Whatever the box held, it says now that the run is stopped.
+            Some(Asking::Act(RunAct::Stop)) => self.chosen = None,
+            Some(Asking::Act(_)) | None => {}
         }
+        Reaction::focus(Focus::Text)
     }
 
     /// What went with the answer to `decision` leaves the window with it. What stayed out of it is
@@ -1075,6 +1254,7 @@ impl RunWindow {
             unchecked_inputs: BTreeMap::new(),
             answers: Vec::new(),
             notes: Vec::new(),
+            granted: None,
             acknowledge: None,
             limit: None,
             signs: signs(run, confirming.revision()),
@@ -1087,7 +1267,7 @@ impl RunWindow {
             sending: false,
         };
         match &confirming.asks {
-            Asking::Act(act) => self.act_says(&mut it, act, run, confirming),
+            Asking::Act(act) => self.act_says(&mut it, act, run, confirming, now),
             Asking::Answer { .. } => self.answer_says(&mut it, run, confirming)?,
         }
         it.blocked = self.blocked(confirming, now, armed_at);
@@ -1108,7 +1288,7 @@ impl RunWindow {
             Some(reason.clone())
         } else if !open.accepted && !self.unopened(open).is_empty() {
             fixed("Open the places left, or say that you go on without them.")
-        } else if open.act() == Some(&RunAct::RaiseLimit) && open.limit.amount.trim().is_empty() {
+        } else if open.act() == Some(&RunAct::RaiseLimit) && open.limit.sends().is_empty() {
             fixed("Say how much to add.")
         } else if now < armed_at {
             fixed("Arming confirmation…")
@@ -1143,7 +1323,19 @@ impl RunWindow {
         let written = self.written_amount();
         let refused = matches!(written, Some(WrittenAmount::Refused { .. }));
         let grant = entry.grant.as_ref().filter(|_| !refused);
-        let adds = grant.map(|grant| text.as_deref().unwrap_or(&grant.amount));
+        it.granted = grant.and_then(|grant| {
+            grant.cap.measure()?;
+            match written {
+                Some(WrittenAmount::Grants { line, then, .. }) => {
+                    Some(Granted::of(grant, line, then.as_deref()))
+                }
+                _ => AmountField::of(grant, text.as_deref()).granted,
+            }
+        });
+        let adds = grant.filter(|_| it.granted.is_none());
+        let adds = adds.map(|grant| text.as_deref().unwrap_or(&grant.amount));
+        // Who may not see prices is not told the amount. The name of the answer says its share.
+        let adds = adds.filter(|amount| !amount.is_empty());
         it.lines = what_follows(view, entry, run, adds);
         if let Some(with) = &open.with {
             it.title = format!("Confirm: Continue with {}", with.name);
@@ -1151,7 +1343,7 @@ impl RunWindow {
             it.lines.push(TonedLine::plain(with.reaches()));
         } else {
             let name = match written {
-                Some(WrittenAmount::Grants { label }) => label.clone(),
+                Some(WrittenAmount::Grants { label, .. }) => label.clone(),
                 _ => self.name_of(decision, entry),
             };
             it.title = format!("Confirm: {name}");
@@ -1238,7 +1430,14 @@ impl RunWindow {
         }
     }
 
-    fn act_says(&self, it: &mut Confirmation, act: &RunAct, run: &RunView, open: &Confirming) {
+    fn act_says(
+        &self,
+        it: &mut Confirmation,
+        act: &RunAct,
+        run: &RunView,
+        open: &Confirming,
+        now: Timestamp,
+    ) {
         let short = run.id.short_id();
         let wrote = |to: &AddresseeKind| {
             let draft = self.draft(to);
@@ -1283,12 +1482,9 @@ impl RunWindow {
                 )];
                 let with = open.with.as_ref();
                 lines.extend(with.map(|with| TonedLine::plain(with.reaches())));
-                if let Some(StopReason::Cap { cap }) = &run.stop_reason {
-                    lines.push(TonedLine::caution(format!(
-                        "It stopped at its limit of {}. Raise it first, or it stops there again.",
-                        cap.noun()
-                    )));
-                }
+                let limit = run.limit_reached.as_ref();
+                let caution = limit.and_then(|limit| stops_again(limit, now));
+                lines.extend(caution.map(TonedLine::caution));
                 let next = self.addressees().iter().map(|to| &to.to);
                 if next.filter(|to| key(to) == "next").any(wrote) {
                     lines.push(TonedLine::caution(
@@ -1354,20 +1550,22 @@ impl RunWindow {
             }
             RunAct::RaiseLimit => {
                 let mut lines = Vec::new();
-                if open.limit.cap == CapKind::Tokens && run.usage.cap > 0 {
-                    let grouped = yunta_domain::grant::grouped;
-                    lines.push(TonedLine::plain(format!(
-                        "This run has used {} of {} weighted tokens.",
-                        grouped(run.usage.weighted_tokens),
-                        grouped(run.usage.cap)
-                    )));
-                }
+                let used = open.limit.preview.as_ref();
+                let used = used.and_then(|preview| preview.now.as_ref());
+                lines.extend(used.map(|used| {
+                    let whose = whose_limit(open.limit.node.as_ref(), open.limit.cap);
+                    TonedLine::plain(format!("{whose} has used {}.", used.amount))
+                }));
                 if run.status == RunStatus::Stopped {
                     lines.push(TonedLine::plain(
                         "After a grant the run stays stopped. Resume it separately.",
                     ));
                 }
-                says("Raise a limit".into(), "Raise limit".into(), false, lines);
+                let title = match open.limit.cap {
+                    CapKind::Cost | CapKind::Tokens => "Raise the limit of this run",
+                    _ => "Raise a limit",
+                };
+                says(title.into(), open.limit.label(), false, lines);
                 it.limit = Some(limit_form(run, &open.limit));
             }
             RunAct::StartOver => {
@@ -1390,15 +1588,59 @@ impl RunWindow {
 
 fn limit_form(run: &RunView, limit: &Limit) -> LimitForm {
     let nodes = run.route.nodes.iter().map(|node| node.path.clone());
+    let caps = CapKind::ALL.into_iter().filter(|cap| can_raise(run, *cap));
     LimitForm {
-        caps: (CapKind::ALL.into_iter())
-            .map(|cap| (cap, cap_name(cap)))
-            .collect(),
+        caps: caps.map(|cap| (cap, cap_name(cap))).collect(),
         cap: limit.cap,
         nodes: nodes.filter(|_| !limit.cap.belongs_to_run()).collect(),
         node: limit.node.clone(),
-        amount: limit.amount.clone(),
+        amount: limit.field(),
         placeholder: amount_example(limit.cap),
+    }
+}
+
+/// The limit somebody who raises one means: the one that was reached, with its step, else the one
+/// the run is closest to. `None` when nothing stopped the run and it has no limit of its own.
+#[must_use]
+pub fn limit_to_raise(run: &RunView) -> Option<(CapKind, Option<NodePath>)> {
+    let asked = run.decisions.iter().filter(|decision| decision.open);
+    let asked = asked.filter_map(|decision| decision.limit_reached.as_ref());
+    let mut reached = run.limit_reached.iter().chain(asked);
+    let reached = reached.find_map(|limit| match &limit.room {
+        LimitRoom::Grant { cap, node, .. } => Some((*cap, node.clone())),
+        LimitRoom::NextPeriod { .. } => None,
+    });
+    reached.or_else(|| Some((closest_limit(run)?, None)))
+}
+
+/// The limit in dollars or in tokens the run is closest to. `None` when it has none.
+pub(super) fn closest_limit(run: &RunView) -> Option<CapKind> {
+    let meter = run.usage.meter.as_ref()?;
+    let mut limited = Measure::ALL.into_iter();
+    let limited = limited.find(|measure| meter.limit.of(*measure).is_some());
+    drawn_against(meter).or(limited).map(CapKind::of_run)
+}
+
+/// Whether something of the run has a limit of `cap`: a grant raises one and sets none.
+fn can_raise(run: &RunView, cap: CapKind) -> bool {
+    let Some(measure) = cap.measure() else {
+        return true;
+    };
+    let limits =
+        |meter: &Meter| meter.limit.of(measure).is_some() || drawn_against(meter) == Some(measure);
+    if cap.belongs_to_run() {
+        run.usage.meter.as_ref().is_some_and(limits)
+    } else {
+        let mut counts = run.sessions.iter().filter_map(|it| it.accounting.as_ref());
+        counts.any(|counts| counts.meter.as_ref().is_some_and(limits))
+    }
+}
+
+/// Who used what a preview says, at the start of a sentence.
+fn whose_limit(node: Option<&NodePath>, cap: CapKind) -> String {
+    match node.filter(|_| !cap.belongs_to_run()) {
+        Some(node) => format!("A session of {node}"),
+        None => "This run".to_string(),
     }
 }
 

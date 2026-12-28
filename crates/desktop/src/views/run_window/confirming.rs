@@ -18,7 +18,6 @@ use yunta_render::run_window::{
 };
 
 use super::choose::Value;
-use super::fields::Field;
 use super::piece::Does;
 use super::writing::{faced, lines, place, unchecked, Weight};
 use super::{RunWindowView, NARROW_TALK};
@@ -67,29 +66,42 @@ impl Signing {
     }
 
     fn scroll_by(&self, down: Pixels) {
-        let at = self.scroll.offset();
-        let y = (at.y - down).clamp(-self.scroll.max_offset().y, px(0.));
-        self.scroll.set_offset(point(at.x, y));
+        scroll_by(&self.scroll, down);
     }
 
     fn page(&self) -> Pixels {
-        self.scroll.bounds().size.height * STEP
+        page_of(&self.scroll)
     }
 
-    /// Scrolls as `key` says. `false` for a key that scrolls nothing.
     pub(super) fn walk(&self, key: &str) -> bool {
-        let whole = self.scroll.max_offset().y;
-        self.scroll_by(match key {
-            "down" => px(LINE_STEP),
-            "up" => px(-LINE_STEP),
-            "pagedown" | "space" => self.page(),
-            "pageup" => -self.page(),
-            "end" => whole,
-            "home" => -whole,
-            _ => return false,
-        });
-        true
+        walk_text(&self.scroll, key)
     }
+}
+
+fn scroll_by(scroll: &ScrollHandle, down: Pixels) {
+    let at = scroll.offset();
+    let y = (at.y - down).clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(point(at.x, y));
+}
+
+fn page_of(scroll: &ScrollHandle) -> Pixels {
+    scroll.bounds().size.height * STEP
+}
+
+/// Scrolls the text of `scroll` as `key` says. `false` for a key that scrolls nothing.
+pub(super) fn walk_text(scroll: &ScrollHandle, key: &str) -> bool {
+    let whole = scroll.max_offset().y;
+    let down = match key {
+        "down" => px(LINE_STEP),
+        "up" => px(-LINE_STEP),
+        "pagedown" | "space" => page_of(scroll),
+        "pageup" => -page_of(scroll),
+        "end" => whole,
+        "home" => -whole,
+        _ => return false,
+    };
+    scroll_by(scroll, down);
+    true
 }
 
 /// Everything a person has to read before they sign, to tell a text from another.
@@ -146,6 +158,7 @@ impl RunWindowView {
             .iter()
             .enumerate()
             .map(|(at, note)| going(at, note, t));
+        let granted = (it.granted.as_ref()).map(|granted| self.granted(Some(granted), t));
         let limit = it.limit.as_ref().map(|limit| self.limit(limit, t, cx));
         let unopened = (it.acknowledge.as_ref()).map(|asks| self.unopened(asks, t, cx));
         let text = div()
@@ -175,6 +188,7 @@ impl RunWindowView {
                     .child(title.clone()),
             )
             .children(whole(lines("run-confirms", &it.lines, 14., t)))
+            .children(granted.map(|granted| granted.flex_shrink_0()))
             .children(unchecked("run-confirms-inputs", &it.unchecked_inputs, t))
             .children(whole(lines("run-confirms-answer", &it.answers, 14., t)))
             .children(whole(notes))
@@ -437,10 +451,7 @@ impl RunWindowView {
             });
             self.select("run-limit-node", "For", nodes.collect(), t, cx)
         });
-        let amount = self.input(&Field::Amount).map(|input| {
-            let amount = div().debug_selector(|| "run-amount".to_string());
-            amount.child(input).into_any_element()
-        });
+        let amount = self.amount_to_add(&form.amount, t, cx);
         let named = |name: &'static str, control: AnyElement| {
             div()
                 .flex()
@@ -462,7 +473,7 @@ impl RunWindowView {
             .text_size(t.scaled(13.))
             .child(named("Limit", caps))
             .children(steps.map(|steps| named("For", steps)))
-            .children(amount.map(|amount| named("Add", amount)))
+            .child(amount.pt(t.scaled(4.)))
             .into_any_element()
     }
 }

@@ -331,6 +331,8 @@ impl RunWindowView {
         let in_the_confirmation = signs.is_some_and(|it| it.contains_focused(window, cx));
         if self.list.take().is_some() {
             cx.notify();
+        } else if self.shows_the_usage(cx) {
+            self.leave_the_usage(window, cx);
         } else if self.is_picking_a_model(cx) {
             self.leave_the_models(window, cx);
         } else if chat && self.is_in_the_chat(window, cx) {

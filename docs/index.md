@@ -51,6 +51,7 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 ## Build workflows
 
 - [Configure a repository](guides/configure.md) — Install Yunta, connect a provider CLI, wire your real test suite, and ship a pull request.
+- [See what a run costs and limit it](guides/costs-and-limits.md) — Read the cost of a run, set your prices, and limit dollars, tokens, or both.
 - [Workflow gallery and recipes](gallery.md) — Compare starter workflows, explore Fragua's three depths, and reuse proven patterns.
 - [Write and test a workflow](guides/writing-workflows.md) — Author a multi-phase YAML workflow, trace each node, and run local verification.
 - [Share workflow packs](guides/writing-packs.md) — Bundle workflows, prompts, and skills with capability manifests and lockfile audits.
@@ -78,7 +79,7 @@ You can start, follow, and answer the same run from any client, or from a tool y
 - [Learn from repeated work](guides/learning.md) — Turn recurring review findings into draft pull requests and permanent checks.
 - [Track metrics and manage storage](guides/metrics-rag-and-learning.md) — Read Health quadrants, configure access ceilings, and run PostgreSQL + S3 storage.
 - [Connect a team server](guides/server.md) — Run a shared TLS/OIDC daemon with RBAC tokens, schedules, and signed webhooks.
-- [Set organization policy](guides/organizations.md) — Enforce provider, model, network, spend, and approval ceilings across repositories.
+- [Set organization policy](guides/organizations.md) — Set the providers, models, networks, limits of cost and approvals every repository follows.
 - [Route incoming work safely](guides/ingestion-and-adoption.md) — Deduplicate webhooks, guard untrusted inputs, and promote adoption levels.
 - [Test and queue a pull request](guides/environments-and-merge-queue.md) — Provision ephemeral environments, diagnose flaky tests, and run the PR-only merge queue.
 - [Coordinate workers and initiatives](guides/cluster-and-initiatives.md) — Scale isolated `yunta-worker` pools and orchestrate multi-repository rollouts.
@@ -86,7 +87,7 @@ You can start, follow, and answer the same run from any client, or from a tool y
 
 ## Technical reference
 
-- [Workflow language and replay](reference/language.md) — YAML schema, typed inputs, expressions, sub-workflow calls, token budgets, and fold replay.
+- [Workflow language and replay](reference/language.md) — YAML schema, typed inputs, expressions, sub-workflow calls, limits of cost and tokens, and fold replay.
 - [CLI and configuration reference](reference/cli-and-config.md) — Complete `yunta` command map, global flags, environment variables, and configuration layers.
 - [Protocol and MCP reference](reference/protocol.md) — JSON-RPC 2.0 methods, live subscriptions, structured errors, MCP tools, and exit codes.
 - [Sandbox and provider sessions](explanation/security-and-sessions.md) — OS confinement, egress proxy, secret redaction, and persistent provider drivers.

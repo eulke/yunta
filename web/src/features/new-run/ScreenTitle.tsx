@@ -42,7 +42,7 @@ export function ScreenTitle({
                   trigger={<TitleButton>{project}</TitleButton>}
                   {...opens("project")}
                 >
-                  <h3>Project</h3>
+                  <h2>Project</h2>
                   <PickerList>
                     <RadioRows label="Project">
                       {offered.map(({ name, path }) => (

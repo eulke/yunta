@@ -181,9 +181,10 @@ impl WrittenCommand {
             BridgeCommand::Resume { .. } => run.status == RunStatus::Stopped,
             // Words sent to the wrong run make an agent do the wrong thing, so `say` counts every
             // run that is not over, also those with no agent at work.
-            BridgeCommand::Say { .. } | BridgeCommand::Close | BridgeCommand::Grant { .. } => {
-                !run.status.is_final()
-            }
+            BridgeCommand::Say { .. }
+            | BridgeCommand::Status
+            | BridgeCommand::Close
+            | BridgeCommand::Grant { .. } => !run.status.is_final(),
             BridgeCommand::Run(_) => false,
         }
     }
@@ -300,8 +301,8 @@ pub(crate) fn code(text: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
-    use yunta_domain::document::TokenTotals;
     use yunta_domain::id::DecisionId;
+    use yunta_protocol::usage::UsageView;
 
     /// A run of an item: its project, its status and its decisions, each with whether it is open.
     pub(crate) type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
@@ -311,14 +312,11 @@ pub(crate) mod tests {
         let run = |(place, (project, status, decisions)): (usize, &Of)| {
             let decision = |(id, open): &(&DecisionId, bool)| json!({"id": id, "kind": "gate", "node": "approve", "open": open, "note_count": 0});
             let decisions: Vec<_> = decisions.iter().map(decision).collect();
-            let usage = json!({
-                "tokens": TokenTotals::default(), "weighted_tokens": 0, "cap": 0,
-                "cache_hit_rate": 0.0,
-            });
             serde_json::from_value(json!({
                 "id": id(place), "revision": 1, "workflow": "yunta/fix", "status": status,
                 "base_sha": "", "head_commit": "", "route": {"nodes": []}, "tasks": [],
-                "decisions": decisions, "findings": [], "sessions": [], "usage": usage, "trees": [],
+                "decisions": decisions, "findings": [], "sessions": [], "trees": [],
+                "usage": UsageView::default(),
                 "delivery": [], "project": project,
             }))
             .unwrap()
@@ -406,6 +404,7 @@ pub(crate) mod tests {
             ("/yunta resume", vec![id(2)]),
             ("/yunta stop", shop_and_mobile),
             ("/yunta say hold on", not_over.clone()),
+            ("/yunta status", not_over.clone()),
             ("/yunta close", not_over.clone()),
             ("/yunta grant 50000", not_over),
         ] {
@@ -560,8 +559,10 @@ pub(crate) mod tests {
             ("mobile", RunStatus::Running, &[]),
         ]);
         for written in [
+            "status",
             "stop",
             "close",
+            "grant $7",
             "grant '1h 30m' --cap wall-time --node build",
             "say hold on",
             "say --interrupt",

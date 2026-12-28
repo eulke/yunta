@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::Timestamp;
+use yunta_domain::spend::Used;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::side_chat::{ExchangeState, RunReference, SideChatExchange};
 use yunta_store::side_chat::SideChatRecord;
@@ -155,8 +156,8 @@ pub(super) struct KeptExchange {
     pub(super) id: u64,
     pub(super) at: Timestamp,
     pub(super) exchange: Exchange,
-    pub(super) weighted_tokens: u64,
-    pub(super) cost_usd: Option<f64>,
+    /// What answering it used, as far as its CLI said.
+    pub(super) used: Used,
 }
 
 impl KeptExchange {
@@ -178,8 +179,7 @@ impl KeptExchange {
             id: record.id,
             at: record.at,
             exchange,
-            weighted_tokens: record.charge.weighted_tokens,
-            cost_usd: record.charge.cost_usd,
+            used: record.used,
         })
     }
 
@@ -219,7 +219,6 @@ impl KeptExchange {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use yunta_store::side_chat::SideChatCharge;
 
     fn said(text: &str) -> Answer {
         Answer {
@@ -242,7 +241,7 @@ mod tests {
             at: Timestamp::example(),
             open,
             body: serde_json::to_string(exchange).unwrap(),
-            charge: SideChatCharge::default(),
+            used: Used::default(),
         }
     }
 

@@ -31,7 +31,7 @@ use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
     adapts, at_effort, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
 };
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{Distinct, LaunchIssueView, ProviderModelsView, ProviderStatusView};
 
 use crate::words::{counted, sentence, time_ago, HOUR_MS};
@@ -282,53 +282,49 @@ pub struct ModelsView {
 
 /// The lists of models a screen picks from, and which question about them is on its way.
 ///
-/// Every method that gives a [`ModelRefresh`] gives the `provider.models` to send now. Its answer
+/// Every method that gives a [`Refresh`] gives the `provider.models` to send now. Its answer
 /// goes to [`Self::listed`] and its error to [`Self::unanswered`], with the question it answers.
 #[derive(Debug, Clone, Default)]
 pub struct ModelLists {
     /// `None` until the daemon says which providers there are.
     lists: Option<Vec<ProviderModelsView>>,
-    asked: Option<ModelRefresh>,
+    asked: Option<Refresh>,
 }
 
 impl ModelLists {
     /// A person comes to a place that shows models.
     #[must_use]
-    pub fn opened(&mut self) -> Option<ModelRefresh> {
+    pub fn opened(&mut self) -> Option<Refresh> {
         let ask = match self.lists {
-            None => ModelRefresh::Never,
-            Some(_) => ModelRefresh::WhenOld,
+            None => Refresh::Never,
+            Some(_) => Refresh::WhenOld,
         };
         self.asked.is_none().then(|| *self.asked.insert(ask))
     }
 
     /// A person looks for new models. Nothing to send while that is already on its way.
     #[must_use]
-    pub fn look_for_new(&mut self) -> Option<ModelRefresh> {
-        let looking = self.asked == Some(ModelRefresh::Now);
-        (!looking).then(|| *self.asked.insert(ModelRefresh::Now))
+    pub fn look_for_new(&mut self) -> Option<Refresh> {
+        let looking = self.asked == Some(Refresh::Now);
+        (!looking).then(|| *self.asked.insert(Refresh::Now))
     }
 
     /// The daemon answered `asked`. The first answer is what the daemon had, so the lists that
     /// are old are asked for next. One that lands after a later question was answered is older
     /// than what is here, and changes nothing.
     #[must_use]
-    pub fn listed(
-        &mut self,
-        asked: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    pub fn listed(&mut self, asked: Refresh, lists: Vec<ProviderModelsView>) -> Option<Refresh> {
         let waited = self.asked?;
         self.lists = Some(lists);
         if waited != asked {
             return None;
         }
-        self.asked = (asked == ModelRefresh::Never).then_some(ModelRefresh::WhenOld);
+        self.asked = (asked == Refresh::Never).then_some(Refresh::WhenOld);
         self.asked
     }
 
     /// `asked` got no answer. What the lists said stays, and coming back asks again.
-    pub fn unanswered(&mut self, asked: ModelRefresh) {
+    pub fn unanswered(&mut self, asked: Refresh) {
         self.asked.take_if(|waited| *waited == asked);
     }
 

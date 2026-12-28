@@ -29,9 +29,9 @@ import type {
   KnownCli,
   LaunchIssueView,
   Model,
-  ModelRefresh,
   ProviderModelsView,
   ProviderStatusView,
+  Refresh,
 } from "../../protocol/generated";
 import {
   ADAPTIVE,
@@ -226,16 +226,16 @@ export function shownRows<P>(section: Section<P>): ReadonlyArray<Row<P>> {
 /**
  * The lists of models a screen picks from, and which question about them is on its way.
  *
- * Every method that gives a `ModelRefresh` gives the `provider.models` to send now. Its answer goes
+ * Every method that gives a `Refresh` gives the `provider.models` to send now. Its answer goes
  * to `listed` and its error to `unanswered`, with the question it answers.
  */
 export class ModelLists {
   /** `null` until the daemon says which providers there are. */
   private lists: ReadonlyArray<ProviderModelsView> | null = null;
-  private asked: ModelRefresh | null = null;
+  private asked: Refresh | null = null;
 
   /** A person comes to a place that shows models. */
-  opened(): ModelRefresh | null {
+  opened(): Refresh | null {
     if (this.asked !== null) {
       return null;
     }
@@ -244,7 +244,7 @@ export class ModelLists {
   }
 
   /** A person looks for new models. Nothing to send while that is already on its way. */
-  lookForNew(): ModelRefresh | null {
+  lookForNew(): Refresh | null {
     if (this.asked === "now") {
       return null;
     }
@@ -257,7 +257,7 @@ export class ModelLists {
    * are asked for next. One that lands after a later question was answered is older than what is
    * here, and changes nothing.
    */
-  listed(asked: ModelRefresh, lists: ReadonlyArray<ProviderModelsView>): ModelRefresh | null {
+  listed(asked: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     const waited = this.asked;
     if (waited === null) {
       return null;
@@ -271,7 +271,7 @@ export class ModelLists {
   }
 
   /** `asked` got no answer. What the lists said stays, and coming back asks again. */
-  unanswered(asked: ModelRefresh): void {
+  unanswered(asked: Refresh): void {
     if (this.asked === asked) {
       this.asked = null;
     }

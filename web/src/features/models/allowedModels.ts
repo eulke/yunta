@@ -18,7 +18,7 @@
 //
 // Reached by: `crates/domain/src/policy.rs`.
 
-import type { KnownCli, Model, ModelRefresh, ProviderModelsView } from "../../protocol/generated";
+import type { KnownCli, Model, ProviderModelsView, Refresh } from "../../protocol/generated";
 import { byFamily, isNewer, knownCli, ruleOf } from "./model";
 import { ModelLists } from "./modelPicker";
 
@@ -102,18 +102,15 @@ export class AllowedModels {
   }
 
   /** The page comes on screen. Gives the `provider.models` to send. */
-  shown(): ModelRefresh | null {
+  shown(): Refresh | null {
     return this.lists.opened();
   }
 
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     return this.lists.listed(refresh, lists);
   }
 
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.lists.unanswered(refresh);
   }
 

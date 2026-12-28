@@ -8,22 +8,22 @@
 //! A draft is words for the box. Taking it puts them there, after what the person wrote, and
 //! sends nothing.
 
+use yunta_domain::meter::MeterBar;
 use yunta_domain::relay::Figure;
+use yunta_domain::spend::MeterLevel;
 use yunta_protocol::side_chat::{
     ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
 };
 
 use super::writing::Quoted;
 use super::*;
+use crate::usage::used_says;
 
 pub const SIDE_CHAT_INTRO: &str = "Ask what it's doing, why, or what comes next. \
      This chat reads the run and can't change it. Only you see it.";
 
 /// More than three suggestions are a menu to read instead of a question to ask.
 const SUGGESTIONS_SHOWN: usize = 3;
-
-/// The least a cost says: a cent reads as cheap, and `$0.00` as a mistake.
-const LEAST_COST_USD: f64 = 0.01;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatAct {
@@ -172,8 +172,23 @@ pub struct ChatBox {
     pub off: Option<String>,
     /// There is something to ask and it can go. What the daemon refused can go again.
     pub can_ask: bool,
-    /// What answers and what it cost. Empty when nothing can answer.
-    pub cost: String,
+    /// What answers and what it cost. Absent when nothing can answer.
+    pub cost: Option<ChatCost>,
+}
+
+/// What answers the side chat, and what it cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCost {
+    /// `Haiku 5.5`.
+    pub answered_by: String,
+    /// `$0.02 of $1 today`, or what this chat used where nothing limits a day. Absent when that is
+    /// nothing.
+    pub amount: Option<String>,
+    /// How close the day is to its limit.
+    pub level: MeterLevel,
+    pub bar: Option<MeterBar>,
+    /// For who hears it: `Haiku 5.5, $0.02 of $1, $0.98 left today`.
+    pub reader: String,
 }
 
 impl RunWindow {
@@ -533,7 +548,7 @@ impl RunWindow {
                 Vec::new()
             },
             off: off.or_else(|| problem.map(|error| error.fix.clone())),
-            cost: chat.map(side_chat_cost).unwrap_or_default(),
+            cost: chat.and_then(ChatCost::of),
         }
     }
 }
@@ -559,32 +574,34 @@ pub(crate) fn written_by(chat: &SideChat, exchange: &SideChatExchange) -> Option
         .cloned()
 }
 
-/// `haiku · about $0.01, outside the run's budget`. Empty when nothing can answer.
-#[must_use]
-pub fn side_chat_cost(chat: &SideChat) -> String {
-    let Some(model) = &chat.answered_by else {
-        return String::new();
-    };
-    let outside = "outside the run's budget";
-    let spent = &chat.spent;
-    match spent.cost_usd {
-        _ if spent.weighted_tokens == 0 => format!("{model} · {outside}"),
-        Some(cost) => format!(
-            "{model} · about ${:.2}, {outside}",
-            cost.max(LEAST_COST_USD)
-        ),
-        None => format!("{model} · {} tokens, {outside}", few(spent.weighted_tokens)),
+impl ChatCost {
+    fn of(chat: &SideChat) -> Option<Self> {
+        let answered_by = chat.answered_by.clone()?;
+        let day = chat.day.as_ref();
+        let used = || (!chat.spent.is_zero()).then(|| used_says(&chat.spent));
+        let amount = day.map(|day| format!("{} today", day.amount)).or_else(used);
+        let heard = day.map(|day| format!("{} today", day.reader));
+        let heard = heard.or_else(|| amount.clone());
+        Some(Self {
+            reader: std::iter::once(answered_by.clone())
+                .chain(heard)
+                .collect::<Vec<_>>()
+                .join(", "),
+            level: day.map_or(MeterLevel::Clear, |day| day.level),
+            bar: day.and_then(|day| day.bar),
+            answered_by,
+            amount,
+        })
     }
 }
 
-/// A count of tokens in the least that tells it: `940`, `12k`, `1.2M`.
-fn few(tokens: u64) -> String {
-    match tokens {
-        0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{}k", tokens / 1_000),
-        _ => {
-            let tenths = tokens / 100_000;
-            format!("{}.{}M", tenths / 10, tenths % 10)
-        }
-    }
+/// [`ChatCost`] in one line, where nothing but words fits: `Haiku 5.5 · $0.02 of $1 today`. Empty
+/// when nothing can answer.
+#[must_use]
+pub fn side_chat_cost(chat: &SideChat) -> String {
+    let Some(cost) = ChatCost::of(chat) else {
+        return String::new();
+    };
+    let says = std::iter::once(cost.answered_by).chain(cost.amount);
+    says.collect::<Vec<_>>().join(" · ")
 }

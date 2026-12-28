@@ -18,8 +18,10 @@ use yunta_domain::event::{
     StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
+use yunta_domain::grant::{at_cap, grouped};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::spend::Prices;
 use yunta_protocol::side_chat::ReferenceTarget;
 use yunta_protocol::thread::{RunPlan, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
@@ -79,6 +81,8 @@ pub(super) struct RunRecord {
     pub(super) change: Result<Arc<Vec<FileDiff>>, String>,
     /// How long each step usually takes in this project, in milliseconds.
     pub(super) usual: BTreeMap<NodePath, i64>,
+    /// Whether whoever asks may see what things cost. The rest of the record is worded for them.
+    pub(super) prices: Prices,
 }
 
 pub(super) struct StepWords {
@@ -1026,7 +1030,7 @@ impl Writer<'_> {
             self.line(&format!(
                 "- `{label}`, visit {visit}, {}: {}{after} {mark}",
                 self.ago(at),
-                failure_words(failure, self.quotes),
+                failure_words(failure, self.quotes, record.prices),
             ));
             let output = match failure {
                 Failure::Command { output, .. } => output.as_ref(),
@@ -1266,18 +1270,32 @@ impl Writer<'_> {
             ));
         }
         let usage = &record.view.usage;
-        let ceiling = if usage.cap > 0 {
-            format!(" of the {} it may spend", usage.cap)
-        } else {
-            String::new()
-        };
-        self.line(&format!(
-            "It spent {} weighted tokens{ceiling}: {} read, {} read again from the provider's cache, {} written. The run records tokens and no price. {mark}",
-            usage.weighted_tokens,
-            usage.tokens.uncached_input.saturating_add(usage.tokens.cache_write),
-            usage.tokens.cache_read,
-            usage.tokens.output,
-        ));
+        let shown = record.prices == Prices::Shown;
+        if let Some(meter) = &usage.meter {
+            let at = if shown {
+                ", at the prices of its providers' APIs"
+            } else {
+                ""
+            };
+            self.line(&format!("What it used{at}: {}. {mark}", meter.reader));
+        }
+        if !shown {
+            self.line("The organization keeps prices from whoever asks.");
+        }
+        for model in &usage.models {
+            let cost = match record.prices {
+                Prices::Hidden => String::new(),
+                Prices::Shown if model.used.has_no_price() => " no price".to_owned(),
+                Prices::Shown => format!(" {}", model.used.cost.reading()),
+            };
+            self.line(&format!(
+                "{} used{cost}: {} tokens read, {} read again from the provider's cache, {} written. {mark}",
+                model.model_name,
+                grouped(model.tokens.uncached_input.saturating_add(model.tokens.cache_write)),
+                grouped(model.tokens.cache_read),
+                grouped(model.tokens.output),
+            ));
+        }
         if record.usual.is_empty() {
             self.line("This project has too few finished runs of this workflow to say how long a step usually takes.");
         }
@@ -1346,7 +1364,12 @@ fn stop_words(reason: &StopReason) -> String {
             "A person stopped it. It goes on when somebody resumes it.".to_string()
         }
         StopReason::Cap { cap } => {
-            format!("It stopped at its ceiling of {cap}. It goes on when somebody resumes it.")
+            let noun = cap.noun();
+            format!("It stopped at a limit of {noun}. It goes on when somebody raises that limit and resumes it.")
+        }
+        StopReason::ProjectLimit(limit) => {
+            let period = limit.period.noun();
+            format!("{}, which the organization sets for all its runs together. It can go on once the {period} ends, in UTC, or the organization raises that limit, and somebody resumes it.", limit.title())
         }
         StopReason::ProviderLimit { .. } => {
             "It stopped at a limit of the provider's account.".to_string()
@@ -1364,7 +1387,7 @@ fn decision_words(decision: &DecisionView) -> &'static str {
         DecisionKind::JudgeChange => "an agent changed a file that judges it",
         DecisionKind::Failure if decision.about_the_checks => "the checks of the run failed",
         DecisionKind::Failure => "a step failed",
-        DecisionKind::Cap => "the run reached a ceiling",
+        DecisionKind::Cap => "a limit was reached",
         DecisionKind::Reopen => "a decision the workflow asks again",
     }
 }
@@ -1386,7 +1409,7 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
         }));
     }
     if let Some(grant) = &option.grant {
-        words.push(format!("it raises the ceiling by {}", grant.amount));
+        words.push(format!("it raises the limit by {}", grant.amount));
     }
     if option.to_node.is_none() {
         let known = match (decision.kind, option.option.as_str()) {
@@ -1549,7 +1572,7 @@ fn base_words(status: BaseStatus) -> &'static str {
     }
 }
 
-fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
+fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices) -> String {
     let list = |items: &[String]| {
         let items: Vec<String> = items.iter().map(|item| quotes.of(item)).collect();
         items.join(" ")
@@ -1609,14 +1632,7 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
             quotes.of(criterion),
             quotes.start_of(reason, LONG_TEXT)
         ),
-        Failure::Cap { cap, used, allowed } => {
-            let notation = cap.notation();
-            format!(
-                "it reached its ceiling of {cap}, {} of {}.",
-                notation.reading(*used),
-                notation.reading(*allowed)
-            )
-        }
+        Failure::Cap(stop) => format!("it reached a limit: {}.", at_cap(stop, prices)),
         Failure::Checkout { .. } => {
             "its copy of the repository was not at the commit it expected.".to_string()
         }

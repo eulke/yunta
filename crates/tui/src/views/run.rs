@@ -9,6 +9,9 @@
 //! there is room and over it where there is not. With the keys in the run's column, only the
 //! thread is covered, so a person writes with what they write about in sight.
 //!
+//! What the run uses is in its header at every moment, and [`usage_card`] opens under it with what
+//! it is made of.
+//!
 //! Rows give way in one order when there are few: the title keeps one, the rail keeps the one
 //! where the run is, and the box scrolls what explains and keeps its question, its text and its
 //! buttons, so that the thread never has fewer than [`THREAD_ROWS`].
@@ -18,6 +21,7 @@ mod pen;
 mod record;
 mod side_chat;
 mod thread;
+mod usage_card;
 mod writing_box;
 
 #[cfg(unix)]
@@ -35,12 +39,12 @@ use surco_tokens::Tone;
 use yunta_render::run_window::{Header, Standing, RESUME_FROM_CHECKPOINT};
 
 use self::evidence::Around;
-use self::pen::{Pen, RowInk};
+use self::pen::{Pen, RowInk, SIDES_GAP};
 use self::writing_box::{line_tone, Desk};
 use super::model_picker::{self, Extras};
 use super::popup::paint_with_keys;
 use super::rail::rail_around_now;
-use super::{cell_at, error_line, render_key_bar};
+use super::{cell_at, error_line, render_key_bar, usage};
 use crate::geometry::display_width;
 use crate::state::model_picker::as_open;
 use crate::state::run::evidence::Sheet;
@@ -71,6 +75,13 @@ const CHAT_PART: u16 = 31;
 /// The rows from which a title and a rail that need more than one have them.
 const ROOMY_ROWS: u16 = 30;
 
+/// The cells of the bar in the header: enough to tell the parts of a run apart, and far from the
+/// width of the words around it.
+const HEADER_BAR: usize = 16;
+
+/// The cells between what the run uses and what opens beside it, which are two things.
+const HEADER_GAP: usize = 3;
+
 /// The rows a long title takes where there is room.
 const TITLE_ROWS: usize = 2;
 
@@ -99,6 +110,7 @@ pub(crate) fn render_run(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, th
         theme,
         screen: &mut screen,
         pill: None,
+        meter: None,
     }
     .paint(area, app);
     app.run_screens.put_back(screen);
@@ -110,12 +122,16 @@ struct Window<'a, 'b> {
     screen: &'a mut RunScreen,
     /// Where the pill that says a model was painted, which its picker opens beside.
     pill: Option<Cell>,
+    /// Where the meter of the run was painted, which its card opens under.
+    meter: Option<Cell>,
 }
 
 /// The rows at the top of the run's column.
 struct Top {
     rows: Vec<Row>,
     stops: Vec<Stop>,
+    /// The row and the cell where the meter starts.
+    meter: Option<(usize, usize)>,
 }
 
 struct Places {
@@ -229,6 +245,7 @@ impl Window<'_, '_> {
             self.list(body);
         }
         self.models(area, app);
+        self.usage_card(body);
     }
 
     /// Paints `row` in `area`, a cell in from its start. That first cell has the sign of what the
@@ -508,6 +525,7 @@ impl Window<'_, '_> {
             let at = u16::try_from(at).unwrap_or(u16::MAX);
             self.row(rows_from(column, at, 1), row, None);
         }
+        self.meter = (top.meter).map(|(row, cell)| cell_at(column, cell + usize::from(SIDE), row));
         let above = u16::try_from(top.rows.len()).unwrap_or(u16::MAX);
         let line = rows_from(area, above, 1);
         let rest = rows_from(area, above + 1, area.height);
@@ -581,6 +599,7 @@ impl Window<'_, '_> {
         let mut top = Top {
             rows: Vec::new(),
             stops: Vec::new(),
+            meter: None,
         };
         let Some(header) = screen.window.header(screen.now) else {
             let title = format!("Run {}", screen.id.short_id());
@@ -609,7 +628,9 @@ impl Window<'_, '_> {
             let title = pen.row().say(pen.clean(&header.title), theme.primary());
             top.rows.push(pen.end(title));
         }
-        top.rows.push(self.standing(pen, &header));
+        let (standing, meter) = self.standing(pen, &header);
+        top.meter = meter.map(|cell| (top.rows.len(), cell));
+        top.rows.push(standing);
 
         let stops = screen.window.run().map(|run| run.route.stops.as_slice());
         let stops = stops.unwrap_or_default();
@@ -636,8 +657,12 @@ impl Window<'_, '_> {
         top
     }
 
-    /// How the run stands, when it needs the person, and the two things that open from here.
-    fn standing(&self, pen: Pen<'_>, header: &Header) -> Row {
+    /// How the run stands, when it needs the person, what it uses, and the two things that open
+    /// from here. Gives back the cell where the meter starts.
+    ///
+    /// The amount is always whole. Where there is little room the bar goes first, then the names
+    /// of what opens, and then the end of how the run stands.
+    fn standing(&self, pen: Pen<'_>, header: &Header) -> (Row, Option<usize>) {
         let theme = self.theme;
         let tone = standing_tone(header.standing);
         let style = theme.tone(tone).patch(Style {
@@ -663,9 +688,36 @@ impl Window<'_, '_> {
         if !self.screen.window.side_chat_is_open() {
             right = named(right, "a", "Side chat");
         }
-        // The row of keys says them too, so they are the first to go.
-        let fits = left.used + right.used + 2 <= pen.cells;
-        pen.between(left, if fits { right } else { pen.row() })
+        let Some(meter) = &header.meter else {
+            // The row of keys says them too, so they are the first to go.
+            let fits = left.used + right.used + SIDES_GAP <= pen.cells;
+            return (
+                pen.between(left, if fits { right } else { pen.row() }),
+                None,
+            );
+        };
+        let mut used = pen.row().all(usage::amount(meter, theme));
+        let hints = right.used + HEADER_GAP;
+        let taken = left.used + SIDES_GAP + used.used;
+        let free = pen.cells.saturating_sub(taken + hints);
+        let bar = usage::bar(meter, free.saturating_sub(1).min(HEADER_BAR), theme);
+        if !bar.is_empty() {
+            used = used.gap(1).all(bar);
+        }
+        if taken + hints <= pen.cells {
+            used = used.gap(HEADER_GAP).then(right);
+        }
+        let starts = pen.cells.saturating_sub(used.used);
+        (pen.between(left, used), Some(starts))
+    }
+
+    /// The card of the meter, under it.
+    fn usage_card(&mut self, area: Rect) {
+        let (Some(meter), Some(card)) = (self.meter, self.screen.usage_card()) else {
+            return;
+        };
+        let popup = usage_card::popup(&card, usize::from(area.width), self.screen.now, self.theme);
+        popup.paint(self.frame, meter, area, self.theme);
     }
 
     // What scrolls.
@@ -979,7 +1031,6 @@ impl Window<'_, '_> {
 
         let around = Around {
             graph: app.run_graphs.get(&self.screen.id),
-            prices: (app.health.summary.as_ref()).map(|summary| summary.economics.is_some()),
         };
         let mut memo = std::mem::take(&mut self.screen.talk_memo);
         let sheet = evidence::sheet(self.screen, &mut memo, around, pen);

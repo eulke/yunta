@@ -47,6 +47,21 @@
       ],
       "type": "string"
     },
+    "Billing": {
+      "description": "Who a turn is billed to.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "The person's plan with the provider: the amounts say what the API would charge.",
+          "type": "string"
+        },
+        {
+          "const": "api_key",
+          "description": "The person's API key, which pays them.",
+          "type": "string"
+        }
+      ]
+    },
     "BridgeName": {
       "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
       "type": "string"
@@ -97,13 +112,23 @@
       "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
+          "const": "cost",
+          "description": "Millionths of a dollar the run may cost.",
+          "type": "string"
+        },
+        {
           "const": "tokens",
-          "description": "The run's weighted token budget.",
+          "description": "Tokens the run may use.",
+          "type": "string"
+        },
+        {
+          "const": "session_cost",
+          "description": "Millionths of a dollar one session may cost, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "description": "Tokens one session may use, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
@@ -216,6 +241,86 @@
         "cmd"
       ],
       "type": "object"
+    },
+    "Cost": {
+      "description": "Who puts a price on the tokens of a model.",
+      "oneOf": [
+        {
+          "description": "The tool that ran it said what it cost.",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/Usd"
+            },
+            "from": {
+              "const": "reported",
+              "type": "string"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What its provider publishes for it, which only tells its kinds of token apart."
+            }
+          },
+          "required": [
+            "from",
+            "amount"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The person who configures this machine set the rate.",
+          "properties": {
+            "from": {
+              "const": "yours",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Its provider publishes the rate.",
+          "properties": {
+            "from": {
+              "const": "published",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nobody publishes one, so it is never read in dollars.",
+          "properties": {
+            "from": {
+              "const": "unpriced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "CredentialSource": {
       "description": "Who holds the credential a session authenticates with.",
@@ -1452,17 +1557,18 @@
             "session": {
               "$ref": "#/$defs/SessionId"
             },
+            "spent": {
+              "$ref": "#/$defs/Spend",
+              "description": "What it used, by model and price. An older log has the counts of the whole turn, under\nanother name."
+            },
             "stop_reason": {
               "type": "string"
-            },
-            "usage": {
-              "$ref": "#/$defs/TokenTotals"
             }
           },
           "required": [
             "kind",
             "session",
-            "usage",
+            "spent",
             "stop_reason"
           ],
           "type": "object"
@@ -3424,30 +3530,15 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/LimitStop",
           "properties": {
-            "allowed": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "cap": {
-              "$ref": "#/$defs/CapKind"
-            },
             "kind": {
               "const": "cap",
               "type": "string"
-            },
-            "used": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             }
           },
           "required": [
-            "kind",
-            "cap",
-            "used",
-            "allowed"
+            "kind"
           ],
           "type": "object"
         },
@@ -4244,6 +4335,54 @@
       "description": "Unique ULID identifier of a worktree lease.",
       "type": "string"
     },
+    "LimitPeriod": {
+      "description": "How long what a project may use holds before it starts again, in UTC.",
+      "enum": [
+        "day",
+        "month"
+      ],
+      "type": "string"
+    },
+    "LimitStop": {
+      "description": "The limit a step stopped at, its own or the run's, in the unit of `cap`.",
+      "properties": {
+        "allowed": {
+          "description": "The whole limit, also for a step that could not use all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap": {
+          "$ref": "#/$defs/CapKind"
+        },
+        "kept": {
+          "description": "What of `allowed` the run keeps for the steps after its tasks, when it was a task that\nstopped: it had that much less.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wanted": {
+          "description": "What the turn that could not start would have set aside. Absent when the cap stopped\nsomething under way.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cap",
+        "used",
+        "allowed"
+      ],
+      "type": "object"
+    },
     "LimitsConfig": {
       "description": "Resource and execution ceilings.",
       "properties": {
@@ -4274,14 +4413,9 @@
           ],
           "default": null
         },
-        "downstream_tokens": {
-          "description": "Weighted tokens unavailable to task workers, for downstream agents.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "downstream": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What the tasks leave of the run's limit for the steps after them: `downstream_cost`,\n`downstream_tokens`."
         },
         "inline_context": {
           "$ref": "#/$defs/ByteSize"
@@ -4318,6 +4452,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "run": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What one run may use: `cost_per_run`, `tokens_per_run`."
+        },
+        "session": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What one session may use: `cost_per_session`, `tokens_per_session`."
+        },
         "session_idle": {
           "$ref": "#/$defs/DurationSpec"
         },
@@ -4352,8 +4494,8 @@
           ],
           "default": null
         },
-        "strict_token_budget": {
-          "description": "Require enforceable weighted limits before calling a provider.",
+        "strict_budget": {
+          "description": "Refuse to start a run that has a limit no provider holds exactly.",
           "type": "boolean"
         },
         "tool_output_inline": {
@@ -4363,21 +4505,9 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
-        },
-        "weighted_tokens_per_run": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "weighted_tokens_per_session": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
-        "weighted_tokens_per_run",
-        "weighted_tokens_per_session",
         "tool_output_inline",
         "session_idle",
         "parallel_sessions",
@@ -4528,6 +4658,29 @@
       },
       "required": [
         "model"
+      ],
+      "type": "object"
+    },
+    "ModelSpend": {
+      "description": "What one model used at one price.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "model": {
+          "description": "The ID its provider gives it. Absent when nobody said which model it was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/$defs/TokenTotals"
+        }
+      },
+      "required": [
+        "tokens",
+        "cost"
       ],
       "type": "object"
     },
@@ -5002,33 +5155,35 @@
       ],
       "type": "object"
     },
-    "PricingConfig": {
-      "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
-      "properties": {
-        "models": {
-          "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "description": "Optional per-model USD cents per one million weighted tokens.",
-          "type": "object"
-        },
-        "weighted_tokens_per_cent": {
-          "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
     "ProjectId": {
       "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
       "type": "string"
+    },
+    "ProjectLimit": {
+      "description": "A limit of the organization that a project reached.",
+      "properties": {
+        "limit": {
+          "$ref": "#/$defs/SpendLimit"
+        },
+        "period": {
+          "$ref": "#/$defs/LimitPeriod"
+        },
+        "starts_again_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the next period starts, and with it the count."
+        },
+        "used": {
+          "$ref": "#/$defs/Used",
+          "description": "What every run of the project used in the period."
+        }
+      },
+      "required": [
+        "period",
+        "used",
+        "limit",
+        "starts_again_at"
+      ],
+      "type": "object"
     },
     "ProviderId": {
       "description": "Identifier of a configured provider.",
@@ -5692,6 +5847,35 @@
         }
       ]
     },
+    "Rate": {
+      "description": "Dollars for a million tokens of each kind, as providers publish them.",
+      "properties": {
+        "cache_read": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write_1h": {
+          "$ref": "#/$defs/Usd",
+          "description": "For what the cache keeps an hour."
+        },
+        "input": {
+          "$ref": "#/$defs/Usd"
+        },
+        "output": {
+          "$ref": "#/$defs/Usd"
+        }
+      },
+      "required": [
+        "input",
+        "cache_read",
+        "cache_write",
+        "cache_write_1h",
+        "output"
+      ],
+      "type": "object"
+    },
     "ReadBinding": {
       "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
       "properties": {
@@ -5887,9 +6071,6 @@
         },
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
-        },
-        "pricing": {
-          "$ref": "#/$defs/PricingConfig"
         },
         "project_base": {
           "type": "string"
@@ -6584,6 +6765,37 @@
       "description": "Identifier of a federated knowledge source.",
       "type": "string"
     },
+    "Spend": {
+      "description": "What a turn, a session or a run used: one entry for each model at each price, in the order\nthey were first used.",
+      "items": {
+        "$ref": "#/$defs/ModelSpend"
+      },
+      "type": "array"
+    },
+    "SpendLimit": {
+      "description": "How much may be used: a cost, a number of tokens, or both, and then whichever is reached first\nholds. One that names neither is no limit.",
+      "properties": {
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "StaleApprovalPolicy": {
       "description": "Strategy when repository branch protection dismisses stale approvals on sync.",
       "enum": [
@@ -6648,6 +6860,7 @@
           "type": "object"
         },
         {
+          "description": "Somebody answered that the run stops at a limit of its own, or of one of its steps.",
           "properties": {
             "cap": {
               "$ref": "#/$defs/CapKind"
@@ -6660,6 +6873,20 @@
           "required": [
             "kind",
             "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectLimit",
+          "description": "The organization's limit for the project. No grant to the run raises it.",
+          "properties": {
+            "kind": {
+              "const": "project_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         },
@@ -6736,29 +6963,34 @@
       "type": "integer"
     },
     "TokenTotals": {
-      "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+      "description": "Tokens, by the kinds a provider prices apart.",
       "properties": {
         "cache_read": {
+          "description": "Sent and read from the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "cache_write": {
+          "description": "Sent and kept in the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_1h": {
+          "description": "The part of `cache_write` kept for an hour, which costs more.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "output": {
+          "description": "Written by the model, its reasoning included.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "uncached_input": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "weighted_tokens": {
+          "description": "Sent and not in the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -6768,8 +7000,7 @@
         "uncached_input",
         "cache_write",
         "cache_read",
-        "output",
-        "weighted_tokens"
+        "output"
       ],
       "type": "object"
     },
@@ -6866,6 +7097,10 @@
         "node": {
           "$ref": "#/$defs/NodePath"
         },
+        "reserved": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What the turn sets aside of the run's limit until it says what it used. Nothing in a\nsession with no limit of its own."
+        },
         "role": {
           "anyOf": [
             {
@@ -6886,11 +7121,6 @@
             }
           ]
         },
-        "tokens": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "visit": {
           "format": "uint32",
           "minimum": 0,
@@ -6900,14 +7130,24 @@
       "required": [
         "node",
         "visit",
-        "implementation",
-        "tokens"
+        "implementation"
       ],
       "type": "object"
     },
     "TurnMetrics": {
       "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
       "properties": {
+        "billing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Billing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who pays for it. Absent when nothing its CLI said tells."
+        },
         "prompt_bytes": {
           "format": "uint64",
           "minimum": 0,
@@ -6921,17 +7161,6 @@
           },
           "description": "Bytes of supplied context by source. Includes no document content.",
           "type": "object"
-        },
-        "provisional": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TokenTotals"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Estimate visible before the provider supplies its final turn totals."
         },
         "reasoning": {
           "format": "uint64",
@@ -6983,6 +7212,36 @@
         "tool_calls",
         "tool_errors",
         "repair"
+      ],
+      "type": "object"
+    },
+    "Usd": {
+      "description": "An amount of dollars, in millionths: whole numbers, so every replay adds up to the same.\nNot cents, because one request to a small model costs less than one.\n\nWritten as the dollars it is, with every decimal it has and no more: `26.445347`, `32`.",
+      "type": "string"
+    },
+    "Used": {
+      "description": "The figures of what was used that a limit is compared with and a meter draws.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Usd",
+          "description": "Of the tokens that have a price."
+        },
+        "tokens": {
+          "description": "Every token, with a price or not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unpriced_tokens": {
+          "description": "The part of `tokens` nobody publishes a price for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cost",
+        "tokens"
       ],
       "type": "object"
     },

@@ -6,16 +6,19 @@ import {
   GitBranch,
   type LucideIcon,
   MessageCircleQuestion,
+  OctagonAlert,
   ThumbsUp,
   X,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
+import { LevelMark, UsageBar } from "../../components/UsageMeter";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import { ModelList, ModelsFooter } from "../models/ModelList";
 import type { ModelPill } from "../models/nextModel";
 import { ProviderMark } from "../models/ProviderMark";
+import { AmountToAdd } from "./AmountToAdd";
 import { Confirming } from "./Confirming";
 import { Lines } from "./Lines";
 import { PlainText } from "./PlainText";
@@ -23,10 +26,12 @@ import { keepFocus, oncePerPress } from "./presses";
 import { MESSAGE_FIELD } from "./runPage";
 import { useRunScreen } from "./runScreen";
 import {
+  AN_AMOUNT,
   type Asks,
   type Button,
   type KeptNote,
   NOBODY_WORKS,
+  type PlanFit,
   READING_OPTIONS,
   type TonedLine,
   UNCHECKED_INPUTS,
@@ -116,7 +121,6 @@ function WritingParts({ box, hint }: { box: Writing | null; hint: string }) {
 /** What a person reads before they write: what is asked, and what already goes with an answer. */
 function Above({ box }: { box: Writing }) {
   const { live } = useRunScreen();
-  const amount = useId();
   return (
     <div className="run-above">
       {box.done.length > 0 ? (
@@ -125,17 +129,9 @@ function Above({ box }: { box: Writing }) {
         </div>
       ) : null}
       {box.heading === null ? null : <Asked box={box} />}
+      {box.mayNotFit ? <MayNotFit fit={box.mayNotFit} /> : null}
       {box.amount ? (
-        <div className="run-amount">
-          <label htmlFor={amount}>{box.amount.label}</label>
-          <input
-            id={amount}
-            type="text"
-            value={box.amount.text}
-            placeholder={box.amount.proposed}
-            onChange={({ target }) => live.act({ kind: "set_amount", amount: target.value })}
-          />
-        </div>
+        <AmountToAdd field={box.amount} example={box.amount.proposed || AN_AMOUNT} />
       ) : null}
       {box.notes.map((note) => (
         <NoteRow key={`${note.place}:${note.standing.kind}:${note.words}`} note={note} />
@@ -172,7 +168,7 @@ function Above({ box }: { box: Writing }) {
 function Asked({ box }: { box: Writing }) {
   const { live } = useRunScreen();
   const { heading, details, which } = box;
-  const [Sign, tone] = SIGNS[box.asks];
+  const [Sign, tone] = box.amount ? A_LIMIT : SIGNS[box.asks];
   return (
     <div className="run-asked" data-tone={tone}>
       <Sign aria-hidden />
@@ -201,6 +197,22 @@ const SIGNS: Readonly<Record<Asks, readonly [LucideIcon, "caution" | "bad" | "pl
   questions: [CircleHelp, "caution"],
   failure: [CircleAlert, "bad"],
 };
+
+/** A limit that was reached asks for an amount, and has the sign of its meter. */
+const A_LIMIT = [OctagonAlert, "caution"] as const;
+
+function MayNotFit({ fit: { title, line, meter, expected } }: { fit: PlanFit }) {
+  return (
+    <div className="run-fits">
+      <h3>
+        <LevelMark level="near" />
+        {title}
+      </h3>
+      <UsageBar of={meter} expected={expected} size="block" />
+      <p className="run-line">{line}</p>
+    </div>
+  );
+}
 
 function NoteRow({ note }: { note: KeptNote }) {
   const { live } = useRunScreen();

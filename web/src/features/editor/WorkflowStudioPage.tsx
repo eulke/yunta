@@ -49,6 +49,7 @@ import {
   useRuns,
   useWorkflowMutations,
   useWorkflowSource,
+  useWorkflowUsage,
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { type InspectorDraft, NodeInspector, pendingName } from "./NodeInspector";
@@ -218,6 +219,12 @@ export function WorkflowStudioPage({
       ? effectiveConfigQuery.data
       : null;
   const runnersHere = useProjectRunners(checkProject, effectiveConfig);
+
+  const usageQuery = useWorkflowUsage(
+    workflowName,
+    checkProject,
+    workspaceReady && sourceQuery.isSuccess,
+  );
 
   const checkKey = `${checkProject ?? "default"}:${yamlText}`;
   const [daemonCheck, setDaemonCheck] = useState<{
@@ -1691,6 +1698,7 @@ export function WorkflowStudioPage({
                 edges={checkResult?.graph?.edges ?? []}
                 rootProperties={checkResult?.graph?.properties ?? []}
                 runners={runnersHere}
+                past={usageQuery.data ?? null}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
                 readOnly={editingLocked || !checkResult?.graph}
                 draft={draft}

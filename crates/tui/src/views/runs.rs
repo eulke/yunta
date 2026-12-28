@@ -3,13 +3,18 @@
 //! below it on narrow terminals. Delivery and initiatives use the same shell.
 
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::id::Timestamp;
+use yunta_domain::meter::Meter;
 use yunta_domain::relay::Figure;
+use yunta_domain::spend::Measure;
 use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::usage::LimitReachedView;
 use yunta_protocol::views::DecisionSummaryView;
 use yunta_render::next_model::same_model_button;
 use yunta_render::relay::{conversation_of, role_of};
@@ -18,12 +23,13 @@ use yunta_render::views::{
 };
 
 use super::figure::{rows, Inks};
+use super::text_box::wrapped;
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::inbox::{Row, Section};
-use crate::state::{ScreenId, TuiApp, WorkTab};
+use crate::state::{ScreenId, TuiApp, WorkTab, MIN_FULL_COLS};
 use crate::theme::TuiTheme;
 use crate::views::{
-    compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar,
+    compact_target, render_canonical_dag_lines, render_cockpit_header, render_status_bar, usage,
 };
 
 /// At 80 cells both a two-line case and a complete run identifier fit side by side.
@@ -31,6 +37,16 @@ const SIDE_SPLIT_MIN_COLS: u16 = 80;
 
 /// The cells a fact's name takes: the longest one and two spaces.
 const FIELD_CELLS: usize = 10;
+
+/// The cells of a bar in the list: enough to see how much of the limit is left, and it leaves the
+/// rest of the row to what the run is.
+const LIST_BAR: usize = 10;
+
+/// The fewest cells what a run is keeps beside its bar: `The run reached its limit` whole.
+const FEWEST_WORDS: usize = 28;
+
+/// The rows from which a detail has room for the bar of what the run used and its parts.
+const DETAIL_BAR_ROWS: u16 = 14;
 
 /// The cells of a decision's id where there is no room for all of it: its last ones tell the
 /// decisions of a run apart.
@@ -284,7 +300,15 @@ fn render_queue(
     frame.render_widget(Paragraph::new(lines), summary_area);
     let list_w = body.width / 2 - body.width / 25;
     let width = if wide { list_w - 1 } else { body.width };
-    let (mut list, cursor) = queue_lines(rows, selected, width, !wide && rows.len() > 2, theme);
+    let list = List {
+        inbox,
+        width: usize::from(width),
+        compact: !wide && rows.len() > 2,
+        bars: area.width >= MIN_FULL_COLS,
+        now: app.now,
+        theme,
+    };
+    let (mut list, cursor) = list.lines(rows, selected);
     let filters = !app.run_filter.is_empty();
     if list.is_empty() {
         let empty = if filters {
@@ -463,102 +487,177 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
     actions
 }
 
-fn queue_lines(
-    rows: &[Row<'_>],
-    selected: usize,
-    width: u16,
+/// How the rows of a queue are painted.
+struct List<'a> {
+    inbox: bool,
+    width: usize,
+    /// One line for each row but the selected one.
     compact: bool,
-    theme: &TuiTheme,
-) -> (Vec<Line<'static>>, Option<usize>) {
-    let mut group = None;
-    let mut lines = Vec::new();
-    let mut cursor = None;
-    let w = usize::from(width);
-    for (i, row) in rows.iter().enumerate() {
-        if group != Some(row.section) {
-            let name = match row.section {
-                Section::NeedsYou => "Needs a decision",
-                Section::Recovery => "Paused or stopped / needs you",
-                Section::ReadOnly => "Read only",
-                Section::Active => "In progress",
-                Section::Stopped => "Paused or stopped",
-                Section::Receipt => "Verify receipts",
-                Section::History => "History",
+    /// Whether the terminal is wide enough for a bar beside an amount.
+    bars: bool,
+    now: Timestamp,
+    theme: &'a TuiTheme,
+}
+
+impl List<'_> {
+    /// The rows in lines, and the line the selected one starts at.
+    fn lines(&self, rows: &[Row<'_>], selected: usize) -> (Vec<Line<'static>>, Option<usize>) {
+        let theme = self.theme;
+        let mut group = None;
+        let mut lines = Vec::new();
+        let mut cursor = None;
+        let meters: Vec<Option<&Meter>> = rows.iter().map(|row| self.meter(row)).collect();
+        let amount = |meter: &Meter| usage::cells(&usage::figure(meter, theme));
+        let amounts = meters.iter().flatten().map(|meter| amount(meter)).max();
+        let amounts = amounts.map_or(0, |cells| cells + usage::GAP);
+        let has_bars = meters.iter().flatten().any(|meter| meter.bar.is_some());
+        let with_bars = amounts + LIST_BAR + usage::GAP;
+        let bars = self.bars && has_bars && self.width >= FEWEST_WORDS + with_bars;
+        for (i, (row, meter)) in rows.iter().zip(meters).enumerate() {
+            if group != Some(row.section) {
+                let name = match row.section {
+                    Section::NeedsYou => "Needs a decision",
+                    Section::Recovery => "Paused or stopped / needs you",
+                    Section::ReadOnly => "Read only",
+                    Section::Active => "In progress",
+                    Section::Stopped => "Paused or stopped",
+                    Section::Receipt => "Verify receipts",
+                    Section::History => "History",
+                };
+                lines.push(Line::styled(name, theme.muted()));
+                group = Some(row.section);
+            }
+            let active = i == selected;
+            if active {
+                cursor = Some(lines.len());
+            }
+            let ink = |style: Style| {
+                if active {
+                    theme.selected().patch(style)
+                } else {
+                    style
+                }
             };
-            lines.push(Line::styled(name, theme.muted()));
-            group = Some(row.section);
+            let figure = meter.map_or_else(Vec::new, |meter| usage::figure(meter, theme));
+            let alone = usage::cells(&figure) + 1;
+            let spent = |bars: bool, columns: usize| {
+                let bar = |meter| {
+                    let drawn = usage::bar(meter, LIST_BAR, theme);
+                    let blank = LIST_BAR + usage::GAP - usage::cells(&drawn);
+                    drawn.into_iter().chain([Span::raw(" ".repeat(blank))])
+                };
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                if bars {
+                    let drawn = meter.map(bar).into_iter().flatten();
+                    spans.extend(drawn);
+                }
+                let blank = columns.saturating_sub(usage::cells(&spans) + usage::cells(&figure));
+                // What stands before an amount lines the amounts up at their end.
+                spans.push(Span::raw(" ".repeat(blank)));
+                spans.extend(figure.clone());
+                for span in &mut spans {
+                    span.style = ink(span.style);
+                }
+                spans
+            };
+            let run = row.run;
+            let state = if row.section == Section::Receipt {
+                "verify"
+            } else {
+                run_status_label(run.status)
+            };
+            let one_line = self.compact && !active;
+            // In one line the amount goes before the state, where the names of the run end.
+            let beside = if one_line {
+                spent(false, amounts)
+            } else {
+                Vec::new()
+            };
+            let taken = usage::cells(&beside) + display_width(state) + 2;
+            let style = ink(theme.body());
+            let heading = pad_to_width(
+                &self.heading(row, active),
+                self.width.saturating_sub(taken),
+                theme.ellipsis(),
+            );
+            let mut first = vec![Span::styled(heading, style)];
+            first.extend(beside);
+            first.push(Span::styled(
+                format!(" {state} "),
+                style.patch(theme.tone(run_status_tone(run.status))),
+            ));
+            lines.push(Line::from(first));
+            if !one_line {
+                // Only a bar needs the amounts in a column. Without one each row keeps for its words
+                // all that its own amount leaves.
+                let beside = spent(bars, if bars { with_bars } else { alone });
+                // The words end a cell before what stands beside them.
+                let room = self.width.saturating_sub(usage::cells(&beside) + 1);
+                let about = pad_to_width(&self.about(row, room), room, theme.ellipsis());
+                let about = format!("{about} ");
+                let style = if active { style } else { theme.muted() };
+                let mut second = vec![Span::styled(about, style)];
+                second.extend(beside);
+                lines.push(Line::from(second));
+            }
         }
-        let active = i == selected;
-        if active {
-            cursor = Some(lines.len());
-        }
+        (lines, cursor)
+    }
+
+    /// What the row shows an amount of. A case of the Inbox is about the limit it reached, which
+    /// can be the project's or one step's.
+    fn meter<'a>(&self, row: &Row<'a>) -> Option<&'a Meter> {
+        let reached = row.limit_reached().filter(|_| self.inbox);
+        let reached = reached.and_then(|limit| limit.meter.as_ref());
+        reached.or(row.run.usage.meter.as_ref())
+    }
+
+    fn heading(&self, row: &Row<'_>, active: bool) -> String {
         let run = row.run;
         let id = run
             .target
             .as_ref()
             .and_then(|t| t.work_item.as_deref())
             .unwrap_or_else(|| run.id.short_id());
-        let state = if row.section == Section::Receipt {
-            "verify"
+        let cursor = if active {
+            self.theme.cursor_glyph()
         } else {
-            run_status_label(run.status)
+            " "
         };
-        let mut heading = format!(
-            "{} {id}  {}",
-            if active { theme.cursor_glyph() } else { " " },
-            run.workflow
-        );
-        if compact && !active {
-            if let Some(d) = row.decision {
-                heading.push_str(&format!(" / {}", d.node));
-            }
+        let node = row.decision.filter(|_| self.compact && !active);
+        let node = node.map_or_else(String::new, |decision| format!(" / {}", decision.node));
+        format!("{cursor} {id}  {}{node}", run.workflow)
+    }
+
+    /// What the run is about, in as many words as `room` takes whole.
+    fn about(&self, row: &Row<'_>, room: usize) -> String {
+        let run = row.run;
+        if let Some(limit) = row.limit_reached() {
+            let again = crate::inbox::starts_again(limit, self.now);
+            let again = again.map_or_else(String::new, |again| format!(" {again}"));
+            let (title, whole) = (&limit.title, limit.in_a_line());
+            let ways = [
+                format!("  {whole}.{again}"),
+                format!("  {title}.{again}"),
+                format!("  {whole}"),
+            ];
+            let mut fit = ways.into_iter().filter(|says| display_width(says) <= room);
+            return fit.next().unwrap_or_else(|| format!("  {title}"));
         }
-        let description = if let Some(d) = row.decision {
-            format!(
-                "  {}  {}",
-                d.node,
-                run.request
-                    .as_deref()
-                    .unwrap_or_else(|| decision_kind_label(d.kind))
-            )
+        if let Some(d) = row.decision {
+            let request = run.request.as_deref();
+            let about = request.unwrap_or_else(|| decision_kind_label(d.kind));
+            format!("  {}  {about}", d.node)
         } else if let Some(request) = &run.request {
             format!("  {request}")
         } else if let Some(reason) = &run.stop_reason {
             format!("  Stopped by {}", stop_reason_label(reason))
         } else {
-            format!(
-                "  {}  rev {}",
-                run.project.as_deref().unwrap_or(run.id.short_id()),
-                run.revision
-            )
-        };
-        let style = if active {
-            theme.selected()
-        } else {
-            theme.body()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                pad_to_width(
-                    &heading,
-                    w.saturating_sub(state.len() + 2),
-                    theme.ellipsis(),
-                ),
-                style,
-            ),
-            Span::styled(
-                format!(" {state} "),
-                style.patch(theme.tone(run_status_tone(run.status))),
-            ),
-        ]));
-        if !compact || active {
-            lines.push(Line::styled(
-                pad_to_width(&description, w, theme.ellipsis()),
-                if active { style } else { theme.muted() },
-            ));
+            let project = run.project.as_deref();
+            let project = project.unwrap_or_else(|| run.id.short_id());
+            format!("  {project}  rev {}", run.revision)
         }
     }
-    (lines, cursor)
 }
 
 /// What the panel says of a run, each fact behind its name.
@@ -586,6 +685,53 @@ impl Facts<'_> {
         for mut row in rows(figure, room, Inks::of(self.theme), self.theme) {
             let under = " ".repeat(field.len());
             let before = std::mem::replace(&mut field, under);
+            row.spans
+                .insert(0, Span::styled(before, self.theme.muted()));
+            self.lines.push(row);
+        }
+    }
+
+    /// What the run used of its limit, and what it is made of where there is room for more than
+    /// one row.
+    fn add_usage(&mut self, meter: &Meter, roomy: bool) {
+        let theme = self.theme;
+        let field = Self::field(match meter.measure {
+            Measure::Cost => "Cost",
+            Measure::Tokens => "Used",
+        });
+        let room = self.width.saturating_sub(field.len());
+        let mut rows = usage::whole(meter, room, theme);
+        if roomy {
+            let parts = usage::made_of(meter);
+            let parts = parts.map_or_else(Vec::new, |parts| wrapped(&parts, room));
+            rows.extend((parts.into_iter()).map(|row| Line::styled(row, theme.muted())));
+        } else {
+            rows.truncate(1);
+        }
+        self.add_rows(field, rows);
+    }
+
+    /// Who reached `limit`, how far it got, and when it starts again if nobody raises it.
+    fn add_limit(&mut self, limit: &LimitReachedView, now: Timestamp) {
+        let field = Self::field("Stopped");
+        let room = self.width.saturating_sub(field.len());
+        let again = crate::inbox::starts_again(limit, now);
+        let (warning, body) = (self.theme.tone(Tone::Warning), self.theme.body());
+        let title = wrapped(&format!("{}.", limit.title), room).into_iter();
+        let says = [Some(format!("{}.", limit.says)), again];
+        let says = says.into_iter().flatten().flat_map(|it| wrapped(&it, room));
+        let rows = title
+            .map(|row| (row, warning))
+            .chain(says.map(|row| (row, body)));
+        let rows = rows.map(|(row, ink)| Line::from(Span::styled(row, ink)));
+        self.add_rows(field, rows);
+    }
+
+    /// `rows` after the name of their field, which only the first one says.
+    fn add_rows(&mut self, mut field: String, rows: impl IntoIterator<Item = Line<'static>>) {
+        let under = " ".repeat(field.len());
+        for mut row in rows {
+            let before = std::mem::replace(&mut field, under.clone());
             row.spans
                 .insert(0, Span::styled(before, self.theme.muted()));
             self.lines.push(row);
@@ -667,6 +813,9 @@ fn render_inspector(
         }
         facts.add("", crate::inbox::failure_summary(failure), Tone::Danger);
     }
+    if let Some(limit) = row.limit_reached() {
+        facts.add_limit(limit, app.now);
+    }
     if let Some(d) = row.decision {
         let open = run.findings.iter().filter(|f| !f.settled).count();
         let visit = run
@@ -707,7 +856,9 @@ fn render_inspector(
         };
         facts.add("Decision", decision.to_string(), Tone::Muted);
     } else if let Some(reason) = &run.stop_reason {
-        facts.add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
+        if run.limit_reached.is_none() {
+            facts.add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
+        }
         facts.add("Base", run.base_sha.clone(), Tone::Muted);
     } else if let Some(digest) = &run.receipt {
         let verdict = match app.verification(run) {
@@ -723,16 +874,9 @@ fn render_inspector(
             facts.add("Session", session, Tone::Default);
             facts.add_models("Model", &talk.figure());
         }
-        let cap = if run.usage.cap > 0 {
-            format!(" / {}", run.usage.cap)
-        } else {
-            String::new()
-        };
-        facts.add(
-            "Tokens",
-            format!("{}{cap} weighted", run.usage.weighted_tokens),
-            Tone::Default,
-        );
+    }
+    if let Some(meter) = &run.usage.meter {
+        facts.add_usage(meter, area.height >= DETAIL_BAR_ROWS);
     }
     if let Some(follows) = &run.follows {
         facts.add("Follows", follows.run.to_string(), Tone::Muted);

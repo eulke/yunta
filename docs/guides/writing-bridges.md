@@ -178,7 +178,7 @@ Ask for the events after the last ones you handled, under a name that the server
 }
 ```
 
-Each event has its `position`, its `kind` and its `run_id`. Handle it, and then say so:
+Each event has its `position`, when it happened in `at_ms`, its `kind` and its `run_id`. Handle it, and then say so:
 
 ```json bridge
 {
@@ -192,7 +192,7 @@ After the last event of an answer, say its `next_cursor`, also when it brings no
 A new reader starts with what happens from then on, in the projects your bridge reaches [by itself](#act-by-itself).
 
 - **An event can come twice**, when the program stops between the two requests. Give each message you write in the tool a name, and write it once.
-- **A `position` can come again with another event**, when the server goes back to a backup. Ask with your `reader` alone, because the place the server keeps is right for its own events. Make the name of a message from the whole event.
+- **A `position` can come again with another event**, when the server goes back to a backup. Ask with your `reader` alone, because the place the server keeps is right for its own events. Make the name of a message from the `position` and the `at_ms` of its event. Leave out what the event says: its words change when an organization hides its prices.
 
 ## What a bridge can ask
 
@@ -201,7 +201,7 @@ Your token reaches these methods. [The reference](../reference/protocol.md) says
 | For whom | Methods |
 | --- | --- |
 | Itself | `bridge.register`, `ingestion.submit`, `events.since`, `events.ack`, `run.sync`, `workspace.enabled`, `daemon.status` |
-| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `decision.mark_opened` |
+| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened` |
 | A person, once for each `delivery` | `decision.resolve`, `decision.note`, `run.grant`, `session.steer`, `session.interrupt`, `delivery.claim` |
 | A person, once for each `delivery`, or itself on a run of its own | `run.stop`, `run.resume`, `run.close` |
 | A person or itself | `run.list`, `run.get`, `run.link`, `run.thread`, `run.plan`, `run.changes`, `run.receipt`, `decision.list`, `decision.get` |

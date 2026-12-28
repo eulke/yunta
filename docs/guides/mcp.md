@@ -49,7 +49,27 @@ For the second part the assistant calls `provider_models`, which lists the model
 
 The first entry is for every step and the second for one. The assistant repeats `run_preflight` with the choice and uses the same arguments for `run_start`. A wrong step, model or level comes back with what to write instead. The assistant leaves the models as they are when you ask for none.
 
-A quota warning describes a recent refusal in this project. Resolve sign-in problems separately. Check actual credits in the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
+A quota warning describes a recent refusal in this project. Resolve sign-in problems separately. To see how much of a plan is left, ask the assistant for `provider_quotas`. For credits, check the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
+
+## Limit what a run may cost
+
+Ask what the workflow usually costs, then say your limit:
+
+> What did the last runs of `yunta/fragua` cost? Start this one with a limit of $25.
+
+The assistant reads `workflow_usage` and passes your limit to `run_preflight` and `run_start`:
+
+```json
+{ "limit": { "cost": "$25", "tokens": "40M" } }
+```
+
+Write a cost, tokens, or both. `"none"` lifts a limit that is configured. The assistant sets none unless you ask.
+
+- **When the run reaches its limit,** the assistant shows the amounts you can grant and what each one leaves. It answers with the one you choose, after you approve it.
+- **Before the run reaches it,** ask to raise the limit. `run_grant_preview` shows the amounts and `run_grant` grants one.
+- **To see prices,** `provider_prices` lists what each model costs and where the price comes from. `run_stats` adds up what your runs cost.
+
+[How limits work](costs-and-limits.md#set-a-limit)
 
 ## Preview and save settings
 
@@ -77,7 +97,7 @@ Ask the assistant to read that run, or open it in the [web app](web.md) with `yu
 
 ## Ask about a run
 
-Your assistant can answer from what it reads, or put the question to the [side chat](web.md#ask-about-a-run) of the run with `side_chat_ask`. The side chat spends your tokens, outside the run's budget, and changes nothing in the run.
+Your assistant can answer from what it reads, or put the question to the [side chat](web.md#ask-about-a-run) of the run with `side_chat_ask`. The side chat uses your tokens, which no limit of the run counts, and changes nothing in the run.
 
 > Ask the side chat of this run why the check failed. Show me the answer and what it is based on.
 

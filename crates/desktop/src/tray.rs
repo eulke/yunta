@@ -8,7 +8,7 @@
 //! - Neither the tray menu nor any OS notification ever approves a decision in one click:
 //!   every decision action brings the workstation forward, to the window of the run that asks.
 
-use crate::inbox::InboxTarget;
+use crate::inbox::{Alert, InboxTarget};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -208,16 +208,18 @@ fn build_tray_icon(has_pending: bool) -> Option<Icon> {
 }
 
 /// Emits a single passive alert for a newly actionable case. Only an explicit
-/// click opens Yunta. No question, log, draft or project path crosses the OS boundary.
+/// click opens Yunta. [`DesktopStore::alert`] says what crosses the OS boundary.
+///
+/// [`DesktopStore::alert`]: crate::workspace::DesktopStore::alert
 pub trait NotificationService: Send + Sync {
-    fn notify_case(&self, target: &InboxTarget) -> Result<bool, String>;
+    fn notify_case(&self, alert: &Alert) -> Result<bool, String>;
 }
 
 #[derive(Debug, Default)]
 pub struct NoopNotificationService;
 
 impl NotificationService for NoopNotificationService {
-    fn notify_case(&self, _target: &InboxTarget) -> Result<bool, String> {
+    fn notify_case(&self, _alert: &Alert) -> Result<bool, String> {
         Ok(false)
     }
 }
@@ -226,23 +228,16 @@ impl NotificationService for NoopNotificationService {
 pub struct OsNotificationService;
 
 impl NotificationService for OsNotificationService {
-    fn notify_case(&self, target: &InboxTarget) -> Result<bool, String> {
+    fn notify_case(&self, alert: &Alert) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         if !std::env::current_exe()
             .is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS"))
         {
             return Err("Desktop alerts require a packaged app on macOS.".into());
         }
-        let summary = match target {
-            InboxTarget::Decision(..) => "Yunta · Decision waiting",
-            InboxTarget::Run(_) => "Yunta · Run stopped",
-        };
         let handle = notify_rust::Notification::new()
-            .summary(summary)
-            .body(&format!(
-                "Open r/{} in Inbox to review your options.",
-                target.run().short_id()
-            ))
+            .summary(&format!("Yunta · {}", alert.title))
+            .body(&alert.text)
             .action("review", "Review")
             .show()
             .map_err(|err| err.to_string())?;
@@ -299,8 +294,11 @@ mod tests {
     #[test]
     fn noop_notification_service_succeeds_silently_without_os_side_effects() {
         let svc = NoopNotificationService;
-        let target = InboxTarget::Run(yunta_domain::id::RunId::example());
-        assert_eq!(svc.notify_case(&target), Ok(false));
+        let alert = Alert {
+            title: "Run stopped".to_owned(),
+            text: String::new(),
+        };
+        assert_eq!(svc.notify_case(&alert), Ok(false));
     }
 
     #[test]

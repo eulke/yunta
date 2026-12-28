@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use super::*;
 use yunta_domain::id::{ByteSize, CommandName, DurationSpec, SecretName};
 use yunta_domain::settings::ConfigQuantity;
+use yunta_domain::spend::{parse_tokens, Usd};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reference {
@@ -56,6 +57,12 @@ pub(super) fn magnitude(unit: ConfigQuantity, raw: &str) -> Result<u64, String> 
         ConfigQuantity::Bytes => ByteSize::parse(raw)
             .map(ByteSize::as_bytes)
             .map_err(|_| "Enter a byte count or a size such as 16MiB.".into()),
+        ConfigQuantity::Money => Usd::parse(raw)
+            .map(Usd::micros)
+            .map_err(|_| "Enter dollars such as $25 or 0.50.".into()),
+        ConfigQuantity::Tokens => {
+            parse_tokens(raw).map_err(|_| "Enter tokens such as 40M or 600,000.".into())
+        }
     }
 }
 
@@ -63,6 +70,7 @@ pub(super) fn units(quantity: ConfigQuantity) -> &'static [&'static str] {
     match quantity {
         ConfigQuantity::Duration => &["s", "m", "h", "d"],
         ConfigQuantity::Bytes => &["B", "KiB", "MiB", "GiB"],
+        ConfigQuantity::Money | ConfigQuantity::Tokens => &[],
     }
 }
 

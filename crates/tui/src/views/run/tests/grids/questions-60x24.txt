@@ -1,6 +1,6 @@
  yunta / Runs / GAZ770                            Connected
  Say in the guide when the wait stops growing
- Needs you  The run waits for your answer
+ Needs you  The run waits for your answer             $0.03
  ◆ brief
 ──────────────────────────────────────────── 3 more above ──
 

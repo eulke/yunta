@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{Digest, ProjectId, RunId, Seq, SessionId, Timestamp, WorkflowName};
+use yunta_domain::spend::{Cost, ModelSpend, Rate, Spend, TokenTotals, Usd};
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
 
@@ -57,6 +57,26 @@ fn main() -> ExitCode {
 
     let mut samples = Vec::with_capacity(ITERATIONS);
     let session = SessionId::example();
+    let spent: Spend = std::iter::once(ModelSpend {
+        model: Some("model".to_string()),
+        tokens: TokenTotals {
+            uncached_input: 500,
+            cache_write: 100,
+            cache_write_1h: 0,
+            cache_read: 2000,
+            output: 80,
+        },
+        cost: Cost::Published {
+            rate: Rate {
+                input: Usd::from_micros(3_000_000),
+                cache_read: Usd::from_micros(300_000),
+                cache_write: Usd::from_micros(3_750_000),
+                cache_write_1h: Usd::from_micros(6_000_000),
+                output: Usd::from_micros(15_000_000),
+            },
+        },
+    })
+    .collect();
     for i in 0..ITERATIONS {
         let Ok(seq) = Seq::new(u64::try_from(i + 2).unwrap_or(2)) else {
             return ExitCode::FAILURE;
@@ -69,13 +89,7 @@ fn main() -> ExitCode {
             body: EventBody::TurnFinished {
                 metrics: None,
                 session: session.clone(),
-                usage: TokenTotals {
-                    uncached_input: 500,
-                    cache_write: 100,
-                    cache_read: 2000,
-                    output: 80,
-                    weighted_tokens: 1225,
-                },
+                spent: spent.clone(),
                 stop_reason: "end_turn".to_string(),
             },
         };

@@ -17,6 +17,8 @@ use yunta_domain::merge_queue::{
     MergeQueueEventKind, MergeQueueEventRecord, MergeQueueItem, TrackedPrRecord,
 };
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::project_limit::LimitPeriod;
+use yunta_domain::spend::Used;
 
 use crate::blobs::LocalBlobStore;
 use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
@@ -1376,26 +1378,31 @@ impl ControlStore {
         dispatch_store!(self, clear_policy_bundle_json())
     }
 
-    pub fn record_spend_cents(
+    pub fn record_spend(
         &self,
         project_id: &str,
         day_key: &str,
         month_key: &str,
-        cents: u64,
-    ) -> Result<(u64, u64), StoreError> {
-        dispatch_store!(
-            self,
-            record_spend_cents(project_id, day_key, month_key, cents)
-        )
+        used: &Used,
+    ) -> Result<(Used, Used), StoreError> {
+        dispatch_store!(self, record_spend(project_id, day_key, month_key, used))
     }
 
-    pub fn get_spend_cents(
+    pub fn get_spend(
         &self,
         project_id: &str,
         day_key: &str,
         month_key: &str,
-    ) -> Result<(u64, u64), StoreError> {
-        dispatch_store!(self, get_spend_cents(project_id, day_key, month_key))
+    ) -> Result<(Used, Used), StoreError> {
+        dispatch_store!(self, get_spend(project_id, day_key, month_key))
+    }
+
+    pub fn spend_by_project(
+        &self,
+        period: LimitPeriod,
+        key: &str,
+    ) -> Result<Vec<(String, Used)>, StoreError> {
+        dispatch_store!(self, spend_by_project(period, key))
     }
 
     pub fn record_opened_place(
@@ -1456,9 +1463,9 @@ impl ControlStore {
         &self,
         chat: &crate::side_chat::SideChatKey,
         id: u64,
-        charge: crate::side_chat::SideChatCharge,
+        used: &Used,
     ) -> Result<(), StoreError> {
-        dispatch_store!(self, charge_side_exchange(chat, id, charge))
+        dispatch_store!(self, charge_side_exchange(chat, id, used))
     }
 
     pub fn side_exchanges(
@@ -1478,9 +1485,13 @@ impl ControlStore {
     pub fn side_chat_charges(
         &self,
         person: &str,
-        day_start: Timestamp,
-    ) -> Result<Vec<(Timestamp, u64)>, StoreError> {
-        dispatch_store!(self, side_chat_charges(person, day_start))
+        since: Timestamp,
+    ) -> Result<Vec<(Timestamp, Used)>, StoreError> {
+        dispatch_store!(self, side_chat_charges(person, since))
+    }
+
+    pub fn side_chat_day(&self, person: &str, since: Timestamp) -> Result<Used, StoreError> {
+        dispatch_store!(self, side_chat_day(person, since))
     }
 
     pub fn side_ledger_is_open(

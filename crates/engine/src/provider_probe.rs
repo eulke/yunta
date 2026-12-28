@@ -1131,12 +1131,14 @@ impl ProofSteps<'_> {
             skills: Vec::new(),
             reading_tools: Vec::new(),
             resume_handle: None,
+            already_counted: Vec::new(),
             policy,
             redactor: redactor.clone(),
         };
         let mut session = driver.open(spec).await.map_err(|e| e.to_string())?;
         let control = Arc::clone(&session.control);
         let turn_id = "probe-turn".to_string();
+        let mut payer = engine.payer_of(&self.cfg.host, self.session);
         let answer = async {
             control
                 .send(Turn {
@@ -1146,6 +1148,7 @@ impl ProofSteps<'_> {
                 .await
                 .map_err(|e| e.to_string())?;
             while let Some(event) = session.events.recv().await {
+                payer.hears(engine, &event);
                 match event {
                     SessionEvent::TurnEnded {
                         turn_id: ended,
@@ -1258,12 +1261,13 @@ fn ended_before_the_turn(end: &SessionEnd) -> String {
             }
         }
         SessionEnd::Failed(SessionFailureCause::Silent) => "the CLI went silent".to_string(),
-        SessionEnd::Failed(SessionFailureCause::CapExceeded { cap, used, limit }) => {
-            let notation = cap.notation();
+        SessionEnd::Failed(SessionFailureCause::CapExceeded(stop)) => {
+            let notation = stop.cap.notation();
             format!(
-                "the session went past `{cap}` ({} of {})",
-                notation.reading(notation.round_up(*used)),
-                notation.reading(*limit)
+                "the session went past `{}` ({} of {})",
+                stop.cap,
+                notation.reading(notation.round_up(stop.used)),
+                notation.reading(stop.allowed)
             )
         }
     };

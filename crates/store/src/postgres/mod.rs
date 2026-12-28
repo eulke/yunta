@@ -2992,18 +2992,30 @@ async fn apply_event_projections_in_tx(
                 .map_err(pg_err)?;
         }
         EventBody::TurnFinished { .. } => {
-            let wt = i64::try_from(next_state.tokens.weighted_tokens).unwrap_or(i64::MAX);
-            let cr = i64::try_from(next_state.tokens.cache_read).unwrap_or(i64::MAX);
+            let [cost_micros, tokens, unpriced_tokens, input_tokens, cache_read_tokens] =
+                crate::spend::run_to_columns(&next_state.spent());
             let stmt = tx
                 .prepare_cached(
-                    "UPDATE runs SET weighted_tokens = $2, cache_read_tokens = $3,
-                     status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
+                    "UPDATE runs SET cost_micros = $2, tokens = $3, unpriced_tokens = $4,
+                     input_tokens = $5, cache_read_tokens = $6,
+                     status = $7, outcome = $8, last_seq = $9, updated_at_ms = $10 WHERE run_id = $1",
                 )
                 .await
                 .map_err(pg_err)?;
             tx.execute(
                 &stmt,
-                &[&run_s, &wt, &cr, &status_s, &outcome_s, &seq_i, &at_ms],
+                &[
+                    &run_s,
+                    &cost_micros,
+                    &tokens,
+                    &unpriced_tokens,
+                    &input_tokens,
+                    &cache_read_tokens,
+                    &status_s,
+                    &outcome_s,
+                    &seq_i,
+                    &at_ms,
+                ],
             )
             .await
             .map_err(pg_err)?;
@@ -3111,6 +3123,7 @@ pub(crate) async fn insert_public_event_in_tx(
     crate::server_state::mirror_decision_id_field(&mut inner_payload);
     let payload_str = serde_json::to_string(&serde_json::json!({
         "position": pos,
+        "at_ms": at_ms,
         "kind": kind,
         "run_id": run_id,
         "payload": inner_payload,

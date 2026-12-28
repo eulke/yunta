@@ -476,7 +476,14 @@ pub(super) async fn handle_command(
             };
             person.call("work.respond", &starts).await
         }
-        Command::Status { id } => return Some(status(person, sent, id.or(args.run)).await),
+        Command::Status { id } => {
+            return match state.bridge.has_workspaces().await {
+                Ok(true) => Some(status(person, sent, id.or(args.run)).await),
+                // Nobody has an item to ask about there, so it asks how a run goes.
+                Ok(false) => None,
+                Err(_) => Some(unavailable()),
+            };
+        }
         Command::Workflows { workspace } => {
             let params = WorkspaceWorkflowsParams {
                 workspace,

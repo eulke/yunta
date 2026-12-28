@@ -1,0 +1,77 @@
+== 100 columns, every limit set
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings: organization (read-only policy) (1-19/50) ─────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;90m person ^[[0m ^[[0;90m project ^[[0m ^[[0;1;44m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each run, at most   Cost $50      ^[[0;90mTokens No limit^[[0m                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each day            Cost $100     ^[[0;90mTokens No limit^[[0m                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;90mshop used^[[0m ^[[0;1m$47.50^[[0;90m of $100 today,^[[0m ^[[0;90m$9.10 of it in progress^[[0m                                         ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░░^[[0m                                                        ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each month          Cost $1,500   ^[[0;90mTokens No limit^[[0m                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;33m! ^[[0;90mshop used^[[0m ^[[0;1m$1,244^[[0;90m of $1,500 this month,^[[0m ^[[0;90m$9.10 of it in progress^[[0m                                ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;33m█████████████████████████████████^[[0;2m░░░░░░░^[[0m                                                        ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  1 | {                                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  2 |   "active": true,                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  3 |   "policy": {                                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  4 |     "providers_allow": [],                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  5 |     "models_allow": [],                                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  6 |     "packs_publishers_allow": [],                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  7 |     "network_ceiling": "open",                                                              ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  8 |     "network_hosts_deny": [],                                                               ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m organization  Tab scope | j/k scroll | r reload policy | : palette | ? keys
+
+== 100 columns, no limit set
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings: organization (read-only policy) (1-19/43) ─────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;90m person ^[[0m ^[[0;90m project ^[[0m ^[[0;1;44m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each run, at most   ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                             ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each day            ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                             ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each month          ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                             ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  1 | {                                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  2 |   "active": true,                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  3 |   "policy": {                                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  4 |     "providers_allow": [],                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  5 |     "models_allow": [],                                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  6 |     "packs_publishers_allow": [],                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  7 |     "network_ceiling": "open",                                                              ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  8 |     "network_hosts_deny": [],                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  9 |     "permissions_paths_deny": [],                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m 10 |     "guards_required": [],                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m 11 |     "execution": "local",                                                                   ^[[0;96m│^[[0m
+^[[0;96m│^[[0m 12 |     "no_self_approval": false,                                                              ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m organization  Tab scope | j/k scroll | r reload policy | : palette | ? keys
+
+== 100 columns, prices hidden by the organization
+[t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
+^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
+^[[0;96m┌ Settings: organization (read-only policy) (1-19/52) ─────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0;90m person ^[[0m ^[[0;90m project ^[[0m ^[[0;1;44m organization ^[[0m                                                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;90mYour organization hides prices.^[[0m                                                                   ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each run, at most   Tokens 80M                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each day            Tokens 80M                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;90mshop used^[[0m ^[[0;1m47%^[[0;90m of its limit today,^[[0m ^[[0;90m900K tokens of it in progress^[[0m                                 ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;94m███████████████▓▓▓▓^[[0;2m░░░░░░░░░░░░░░░░░░░░░^[[0m                                                        ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each month          Tokens 80M                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;33m! ^[[0;90mshop used^[[0m ^[[0;1m82%^[[0;90m of its limit this month,^[[0m ^[[0;90m900K tokens of it in progress^[[0m                          ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  ^[[0;33m█████████████████████████████████^[[0;2m░░░░░░░^[[0m                                                        ^[[0;96m│^[[0m
+^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  1 | {                                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  2 |   "active": true,                                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  3 |   "policy": {                                                                               ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  4 |     "providers_allow": [],                                                                  ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  5 |     "models_allow": [],                                                                     ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  6 |     "packs_publishers_allow": [],                                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  7 |     "network_ceiling": "open",                                                              ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1;44m SETTINGS ^[[0m organization  Tab scope | j/k scroll | r reload policy | : palette | ? keys

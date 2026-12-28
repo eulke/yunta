@@ -28,7 +28,7 @@ use yunta_domain::event::{
     DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::grant::{at_cap, granted, raised};
+use yunta_domain::grant::{at_cap, cap_question, granted, raised};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, TaskId, Timestamp,
 };
@@ -39,14 +39,18 @@ use yunta_domain::outline::{
 use yunta_domain::scheduler::{
     next, next_for_call, prefix_step, project_call_state, value_env_from_state, Step,
 };
+use yunta_domain::spend::{Prices, SpendLimit};
 use yunta_domain::workflow::{GateNode, Node, NodeCriterion, NodeKind, ReadKind, TaskPlanSource};
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, ChangedFile, CheckFailure, ChecksState, FactTone, RunThread,
     StepDoes, ThreadEntry, ThreadEntryBody, ThreadNote,
 };
+use yunta_protocol::usage::{sessions_cost, UsageView};
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
+use crate::exec_loop::budget::LiveSpends;
 use crate::follow::NextStart;
+use crate::limit_stops::starts_again;
 use crate::model_views::{
     nobody_left, reviews_done, rule_in_words, seat_views, workers, NobodyLeft, Worker,
 };
@@ -98,6 +102,8 @@ pub(crate) struct Sources<'a> {
     pub(crate) redact: &'a dyn Fn(&str) -> String,
     /// Whether the readers are on another machine.
     pub(crate) remote: bool,
+    /// Whether they may see what things cost.
+    pub(crate) prices: Prices,
 }
 
 impl Sources<'_> {
@@ -155,6 +161,7 @@ impl Row {
 
 /// The thread of a run before anybody reads it.
 pub(crate) struct Told {
+    prices: Prices,
     state: RunState,
     plan: CheckedWorkflow,
     calls: BTreeMap<NodePath, CheckedWorkflow>,
@@ -210,6 +217,8 @@ pub(crate) struct Around {
     pub(crate) followed_by: Vec<(RunId, Timestamp)>,
     pub(crate) followed_is_gone: bool,
     pub(crate) next: NextStart,
+    /// What the turns under way used so far.
+    pub(crate) live: LiveSpends,
 }
 
 impl Told {
@@ -287,10 +296,15 @@ impl Told {
                 ThreadEntryBody::Outcome {
                     decisions_by_reader,
                     pull_request,
+                    cost,
                     ..
                 } => {
                     *decisions_by_reader = reader.names.iter().map(answered).sum();
                     pull_request.clone_from(&around.pull_request);
+                    *cost = self.cost_of_the_run(around);
+                }
+                ThreadEntryBody::Step { sessions, cost, .. } => {
+                    *cost = self.cost_of(sessions, around);
                 }
                 ThreadEntryBody::Decision {
                     decision, detail, ..
@@ -314,6 +328,25 @@ impl Told {
             body: ThreadEntryBody::FollowedBy { run: run.clone() },
         });
         of_the_run.chain(after).collect()
+    }
+
+    /// What the sessions of a row used, with what the open ones used so far. No session works in
+    /// two visits, so no two rows count the same one.
+    fn cost_of(&self, sessions: &[SessionId], around: &Around) -> Option<String> {
+        match self.prices {
+            Prices::Shown => sessions_cost(&self.state, sessions, &around.live),
+            Prices::Hidden => None,
+        }
+    }
+
+    fn cost_of_the_run(&self, around: &Around) -> Option<String> {
+        match self.prices {
+            // What a run used reads the same under any limit.
+            Prices::Shown => {
+                UsageView::of(&self.state, &around.live, SpendLimit::NONE).cost_in_words()
+            }
+            Prices::Hidden => None,
+        }
     }
 
     /// Who takes the reader's words now: the open decisions they can answer, then the agents at
@@ -1398,13 +1431,14 @@ impl<'a> Teller<'a> {
                     detail: files.unwrap_or_default().to_owned(),
                 }
             }
-            DecisionKind::Cap => About::Asks {
-                question: words::how_to_go_on(&format!("{step} reached a limit")),
-                detail: match self.failed.get(node).map(|last| &last.failure) {
-                    Some(Failure::Cap { cap, used, allowed }) => {
-                        words::sentence(&at_cap(*cap, *used, *allowed))
-                    }
-                    _ => String::new(),
+            DecisionKind::Cap => match self.failed.get(node).map(|last| &last.failure) {
+                Some(Failure::Cap(stop)) => About::Asks {
+                    question: cap_question(stop.cap, &step),
+                    detail: words::sentence(&at_cap(stop, self.from.prices)),
+                },
+                _ => About::Asks {
+                    question: words::how_to_go_on(&format!("{step} reached a limit")),
+                    detail: String::new(),
                 },
             },
             DecisionKind::Failure => {
@@ -1677,13 +1711,20 @@ impl<'a> Teller<'a> {
         let (theirs, text, tone) = match &event.body {
             EventBody::RunStopped { reason } => match reason {
                 StopReason::Person => (true, "stopped the run".to_owned(), FactTone::Neutral),
-                StopReason::Cap { cap } => (
+                // Its question, in the row above, says who reached which.
+                StopReason::Cap { .. } => (
+                    false,
+                    "The run stopped at a limit".to_owned(),
+                    FactTone::Bad,
+                ),
+                StopReason::ProjectLimit(limit) => (
                     false,
                     format!(
-                        "The run stopped at its limit of {}",
-                        cap.as_str().replace('_', " ")
+                        "{}, so the run stopped. {}",
+                        limit.title(),
+                        starts_again(limit)
                     ),
-                    FactTone::Bad,
+                    FactTone::Neutral,
                 ),
                 StopReason::ProviderLimit { .. } => (
                     false,
@@ -1729,10 +1770,10 @@ impl<'a> Teller<'a> {
             }
             EventBody::GrantRecorded { cap, amount, node } => {
                 let node = node.as_ref();
-                if self.came_of_an_answer(&granted(*cap, *amount, node)) {
+                if self.came_of_an_answer(&granted(*cap, *amount, node, self.from.prices)) {
                     return;
                 }
-                let granted = format!("granted {}", raised(*cap, *amount, node));
+                let granted = format!("granted {}", raised(*cap, *amount, node, self.from.prices));
                 (true, granted, FactTone::Good)
             }
             EventBody::RunnerRebound {
@@ -1828,6 +1869,7 @@ impl<'a> Teller<'a> {
             branch: self.state.bound_branch.clone(),
             pull_request: None,
             receipt: self.state.receipt.clone(),
+            cost: None,
         };
         let place = Place { seq, order: 3 };
         self.rows
@@ -2131,6 +2173,7 @@ impl<'a> Teller<'a> {
             .flat_map(|plan| plan.written(&self.state))
             .collect();
         Told {
+            prices: self.from.prices,
             plan: self.from.plan.clone(),
             calls: self.calls,
             plans,

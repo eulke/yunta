@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use reqwest::{Client, ClientBuilder, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use slack_blocks::Block;
 use url::Url;
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
@@ -27,6 +27,36 @@ const SLACK_API_RETRY_MAX_SECS: u64 = 4;
 
 /// Maximum `Retry-After` wait respected on Slack 429 / 503 responses (`60` seconds).
 const SLACK_API_MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// The body of a message: its `text`, which is what a notification says when it has `blocks` too.
+fn message(
+    channel: &str,
+    thread_ts: Option<&str>,
+    text: &str,
+    blocks: &[Block<'_>],
+) -> Map<String, Value> {
+    /// Slack accepts up to 50 blocks in one message.
+    const MAX_MESSAGE_BLOCKS: usize = 50;
+    /// Plain notifications stay within the readable fallback budget.
+    const MAX_PLAIN_CHARS: usize = 4000;
+    let mut body = Map::from_iter([("channel".into(), json!(channel))]);
+    if let Some(ts) = thread_ts.filter(|ts| !ts.trim().is_empty()) {
+        body.insert("thread_ts".into(), json!(ts));
+    }
+    if blocks.is_empty() {
+        body.insert("text".into(), json!(text));
+        return body;
+    }
+    let fallback: String = text.chars().take(MAX_PLAIN_CHARS).collect();
+    body.insert("text".into(), json!(fallback));
+    let mut visible: Vec<_> = blocks.iter().take(MAX_MESSAGE_BLOCKS).collect();
+    if blocks.len() > MAX_MESSAGE_BLOCKS {
+        visible.pop();
+        visible.extend(blocks.last());
+    }
+    body.insert("blocks".into(), json!(visible));
+    body
+}
 
 /// Real Slack Web API client (`chat.postMessage`, `views.open`).
 #[derive(Clone)]
@@ -79,29 +109,7 @@ impl SlackApiClient {
         plain_fallback: &str,
         blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
-        /// Slack accepts up to 50 blocks in one message.
-        const MAX_MESSAGE_BLOCKS: usize = 50;
-        /// Plain notifications stay within the readable fallback budget.
-        const MAX_PLAIN_CHARS: usize = 4000;
-        let fallback: String = plain_fallback.chars().take(MAX_PLAIN_CHARS).collect();
-        let mut visible: Vec<_> = blocks.iter().take(MAX_MESSAGE_BLOCKS).collect();
-        if blocks.len() > MAX_MESSAGE_BLOCKS {
-            visible.pop();
-            visible.extend(blocks.last());
-        }
-        let payload = {
-            let mut body = json!({
-                "channel": channel,
-                "text": fallback,
-                "blocks": visible,
-            });
-            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("thread_ts".to_string(), json!(ts));
-                }
-            }
-            body
-        };
+        let payload = json!(message(channel, thread_ts, plain_fallback, blocks));
         let body = self.post_api_json("chat.postMessage", &payload).await?;
         body.get("ts")
             .and_then(Value::as_str)
@@ -117,27 +125,18 @@ impl SlackApiClient {
     }
 
     /// Posts a private ephemeral message visible only to `user` via `chat.postEphemeral`
-    /// and returns Slack's `message_ts` when supplied.
+    /// and returns Slack's `message_ts` when supplied. Without `blocks` it is its `text` alone.
     pub async fn post_ephemeral(
         &self,
         channel: &str,
         user: &str,
         thread_ts: Option<&str>,
         text: &str,
+        blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
-        let payload = {
-            let mut body = json!({
-                "channel": channel,
-                "user": user,
-                "text": text,
-            });
-            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("thread_ts".to_string(), json!(ts));
-                }
-            }
-            body
-        };
+        let mut payload = message(channel, thread_ts, text, blocks);
+        payload.insert("user".into(), json!(user));
+        let payload = json!(payload);
         let body = self.post_api_json("chat.postEphemeral", &payload).await?;
         Ok(body
             .get("message_ts")

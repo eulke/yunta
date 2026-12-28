@@ -621,7 +621,7 @@ impl RunWindowView {
             .into_any_element()
     }
 
-    fn choice_chip(
+    pub(in crate::views::run_window) fn choice_chip(
         &mut self,
         id: &SharedString,
         label: &SharedString,

@@ -12,13 +12,13 @@
 //! The lists of [`TuiApp::model_lists`] are the ones Providers shows. The terminal asks for them as
 //! it starts, for what the daemon already has: only a place that shows models makes a CLI answer.
 
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::ProviderModelsView;
 
 use super::{ScreenId, TuiApp};
 use crate::intent::Effect;
 
-pub(super) const fn ask(refresh: ModelRefresh) -> Effect {
+pub(super) const fn ask(refresh: Refresh) -> Effect {
     Effect::GetProviderModels { refresh }
 }
 
@@ -37,6 +37,7 @@ impl TuiApp {
     pub(super) fn read_providers(&mut self) -> Vec<Effect> {
         let mut effects = vec![Effect::GetProviderStatus];
         effects.extend(self.model_lists.opened().map(ask));
+        effects.extend(self.read_plans_and_prices());
         effects
     }
 
@@ -47,7 +48,7 @@ impl TuiApp {
     /// Gives the answer to the question `refresh` to every place, and returns what they ask next.
     pub(super) fn take_model_lists(
         &mut self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: &[ProviderModelsView],
     ) -> Vec<Effect> {
         self.model_lists_error = None;
@@ -76,7 +77,7 @@ impl TuiApp {
     }
 
     /// The question `refresh` got no answer: every place keeps what it has.
-    pub(super) fn model_lists_failed(&mut self, refresh: ModelRefresh) {
+    pub(super) fn model_lists_failed(&mut self, refresh: Refresh) {
         self.model_lists.unanswered(refresh);
         for cfg in [&mut self.person_config, &mut self.project_config] {
             cfg.fields.runners.settings.models_unlisted(refresh);

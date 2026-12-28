@@ -6,8 +6,9 @@ use surco_tokens::Tone;
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::merge_queue::MergeQueueItem;
-use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::metrics::{EconomicsMetrics, MetricsSummaryView};
 use yunta_domain::naming::ResolvedWorkspaceNames;
+use yunta_domain::spend::{tokens_reading, Used};
 use yunta_protocol::methods::{
     AdoptionStatusView, DeploymentStatusResult, IngestionSubmitResult, InitiativeAbortResult,
     InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
@@ -23,6 +24,7 @@ use super::labels::{
     work_status_label,
 };
 use super::truncate_preview;
+use super::usage::cost_in_words;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, problem_callout, prose, section, section_toned, table_block, titled_doc,
@@ -33,9 +35,6 @@ const SNIPPET_PREVIEW_LIMIT: usize = 96;
 
 /// Basis points divisor (`100.00% = 10_000 bps`) used when formatting percentages.
 const BASIS_POINTS_DIVISOR: f64 = 100.0;
-
-/// Cents per US dollar used when formatting estimated token costs.
-const CENTS_PER_DOLLAR: f64 = 100.0;
 
 /// Renders workspace naming preview (`yunta workspace preview`).
 #[must_use]
@@ -362,16 +361,10 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(section(
             "Economics",
             vec![kv_block(vec![
-                kv("weighted tokens", e.total_weighted_tokens.to_string()),
-                kv("cache read tokens", e.total_cache_read_tokens.to_string()),
-                kv(
-                    "avg tokens per run",
-                    e.avg_weighted_tokens_per_run.to_string(),
-                ),
-                kv(
-                    "estimated cost",
-                    format!("${:.2}", e.estimated_cost_cents as f64 / CENTS_PER_DOLLAR),
-                ),
+                kv("cost", what_runs_cost(e)),
+                kv("tokens", tokens_reading(e.tokens)),
+                kv("read from the cache", cache_share(e)),
+                kv("average cost of a run", e.avg_cost_per_run.reading()),
             ])],
         ));
     }
@@ -383,6 +376,20 @@ pub fn render_metrics_summary(view: &MetricsSummaryView) -> Document {
         doc = doc.with(prose("All metric quadrants are hidden by policy."));
     }
     doc
+}
+
+fn what_runs_cost(economics: &EconomicsMetrics) -> String {
+    cost_in_words(Used {
+        cost: economics.cost,
+        tokens: economics.tokens,
+        unpriced_tokens: economics.unpriced_tokens,
+    })
+}
+
+/// The part of what the models were sent that they read again: `97.6%`.
+fn cache_share(economics: &EconomicsMetrics) -> String {
+    let sent = economics.input_tokens.max(1) as f64;
+    format!("{:.1}%", economics.cache_read_tokens as f64 / sent * 100.0)
 }
 
 /// Renders flaky test observations (`yunta metrics flaky`).

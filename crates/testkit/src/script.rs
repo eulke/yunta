@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{DoubleModel, ACCOUNT};
+use crate::quota::DoubleWindow;
 
 /// Script loaded by a compiled protocol double via `--script <path>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +36,13 @@ pub struct DoubleScript {
     /// When true, `fake-codex` verifies `~/.codex/config.toml` is readable during `model/list`.
     #[serde(default)]
     pub expect_codex_config_readable: bool,
-    /// What the double does when it is asked for its models.
+    /// What is left of the plan of the double, when it is asked.
+    #[serde(default)]
+    pub quota: Vec<DoubleWindow>,
+    /// Whether the double says that it is signed in with a key. Antigravity never says it.
+    #[serde(default)]
+    pub on_a_key: bool,
+    /// What the double does when it is asked for its models, or for what is left of its plan.
     #[serde(default)]
     pub model_list: ModelListAnswer,
     /// Whether the double writes the conversation where the real CLI keeps it. A test that gives
@@ -115,18 +122,20 @@ impl Default for DoubleScript {
             resolved_model: None,
             models: Vec::new(),
             expect_codex_config_readable: false,
+            quota: Vec::new(),
             model_list: ModelListAnswer::Models,
+            on_a_key: false,
             keeps: KeepsConversation::Never,
             turns: Vec::new(),
         }
     }
 }
 
-/// What a double does when it is asked for its models.
+/// What a double does when it is asked something without a turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelListAnswer {
-    /// Offers [`DoubleScript::models`].
+    /// Says [`DoubleScript::models`], or [`DoubleScript::quota`].
     #[default]
     Models,
     /// Refuses, as a CLI with nobody logged in, and names the account that was.

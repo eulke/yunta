@@ -1,6 +1,6 @@
  yunta / Runs / ECB43W                            Connected
  Cap webhook retry backoff at 30 seconds and cover the att…
- Needs you  Nothing is written until you answer
+ Needs you  Nothing is written until you answer       $0.06
  ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ──
 ──────────────────────────────────────────── 6 more above ──
  Plan 3 tasks · 2 choices

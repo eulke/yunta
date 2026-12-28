@@ -69,7 +69,7 @@ Predicates in `when`, `requires`, `fits`, and `criteria.expect` evaluate typed e
 
 ## Sub-workflow calls (`kind: call`)
 
-A `kind: call` node executes another workflow (`workflow: <name>`) inside the same run under a hierarchical node path (`<call>/<child>`), sharing one event log, worktree, token budget, and receipt:
+A `kind: call` node executes another workflow (`workflow: <name>`) inside the same run under a hierarchical node path (`<call>/<child>`), sharing one event log, worktree, limit, and receipt:
 
 - **Inputs and pre-answered gates:** `inputs:` and `gates:` accept literals or `${...}` templates evaluated in the caller's environment and validated against the child workflow's schema.
 - **Outputs and nested decisions:** Declared `outputs:` map onto `nodes.<call>.<output>` for downstream `context:` and `plan:` reads. Child gates, criteria, and failure routes pause and resolve through the same `decision.*` protocol.
@@ -90,26 +90,43 @@ A `kind: call` node executes another workflow (`workflow: <name>`) inside the sa
 > [!NOTE]
 > Review notes address the original index in `shows` even when an optional conditional read is absent. A gate showing changes before another possible edit still checks invariants, project guards, and completed tasks; changes to shared instructions, integration order, or findings trigger full revalidation even on the same commit.
 
-## Token budgets, limits, and recovery
+## Limits and recovery
 
 ### Check timeouts (`limits.judgment_timeout`)
 
 Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any single criterion or guard, including clean-checkout builds. Machine and person layers set the ceiling; projects may only shorten it. A timeout yields `no_result` (never a failing base proof) and routes closing/integration failures through `on_failure.infra` without asking the agent to edit code. Command nodes use their own `timeout` field.
 
-### Token reservations and enforcement
+### Limits of cost and tokens
 
-- **Reserve before dispatch:** Each turn reserves capacity in the event log before calling the provider. Reported usage consumes that reservation first (100 reserved, 35 reported → 65 still reserved) and final usage replaces the estimate once.
-- **Interruptions and refusals:** An interrupted turn without a reliable total holds its unused reservation until a matching receipt arrives. Auth, quota, or rate-limit refusals with zero spend release the reservation immediately.
-- **Strict ceilings (`limits.strict_token_budget: true`):** Requires a provider that can enforce a hard ceiling; providers that only report or interrupt fail preflight cleanly. Standard finite budgets sum active turns and request interruption when crossed.
-- **Downstream reserve (`limits.downstream_tokens`):** Holds back tokens for post-task steps such as reviewers (for example, a `500000` run budget with `100000` reserved caps task workers at `400000` including planning).
-- **Session limits and grants:** A session that reaches its own token limit stops its node with a decision that proposes a grant to that node (`session_tokens`); the retry runs under the raised limit, and Yunta checks the remaining run balance before opening another session. A `grant` names what it raises: the run budget (`tokens`) belongs to the run, and every other cap is raised for one node or, without a node, for every node.
-- **Grants and parallel batches:** Parallel batches verify enough room for full reservations before starting; an independent reviewer requires room for its entire configured session allowance. When a limit blocks work, grant the proposed amount or enter another whole number of weighted tokens; a grant of another cap takes the notation the configuration takes for that limit, such as `10m` of wall time or `512MiB` of memory. The organization ceiling still applies.
+`max_cost` and `max_tokens` limit a run, or each session of a step. Write one, or both to stop at the first one reached. Without them there is no limit:
+
+```yaml
+version: 1
+max_cost: $25
+max_tokens: 40M
+nodes:
+  sort:
+    kind: agent
+    max_cost: $0.50
+    prompt: "Say which files this request needs."
+```
+
+- **At the top of the workflow:** what one run of it may use. The lowest of this and `limits.cost_per_run` or `limits.tokens_per_run` holds, unless the person who starts the run sets another limit. A `call` ignores the one of the workflow it runs, because the whole run has one limit.
+- **On an `agent` or `tasks` node:** what each session of the step may use. The lowest of this and `limits.cost_per_session` or `limits.tokens_per_session` holds, in a called workflow too.
+- **When a limit is passed:** a turn under way is interrupted and its step asks. A grant raises the limit of the run (`cost`, `tokens`) or of the step (`session_cost`, `session_tokens`), and the step goes on. A turn that ends by itself keeps its work, also past the limit, and the next one does not start.
+- **How far past it can go:** a provider says what a request used when the request ends. A run can pass its limit by what its open requests use.
+- **Sessions that run together:** a session with a limit of its own sets that amount aside from the run's when it starts, and what it does not use goes back. An independent reviewer starts only when its whole amount is left. The last task of a batch can start with less. A session with no limit of its own sets nothing aside, so several run together while the run has room.
+- **Kept for later steps:** `limits.downstream_cost` and `limits.downstream_tokens` are what the tasks of a plan leave for the steps after them. With a run limit of `$25` and `downstream_cost: $4`, the tasks stop at `$21`, what the steps before them used included. The question then says that the run keeps `$4`, and each amount you can choose says what it leaves for the tasks.
+- **Models with no price:** their tokens count for a limit of tokens and add nothing to one of cost. A start warns when a model of the run has no price.
+- **Exact limits:** `limits.strict_budget: true` refuses to start a run that has a limit of cost or tokens.
+
+[What a run costs](../guides/costs-and-limits.md) · [Keys of the configuration](cli-and-config.md#limit-keys)
 
 ### Multi-role reviews and task recovery
 
 - **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
-- **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
+- **Integration repairs:** Share the limit of the session that did the task. One that passes it follows `on_failure.cap`.
 
 ## What a step reaches (`network`)
 

@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use gpui::{
-    div, percentage, prelude::*, svg, App, Div, ElementId, FontWeight, Hsla, SharedString,
-    Stateful, Svg, Transformation, Window,
+    div, percentage, prelude::*, svg, AnyView, App, Context, Div, ElementId, FontWeight, Hsla,
+    Render, Role, SharedString, Stateful, Svg, Transformation, Window,
 };
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
@@ -61,6 +61,8 @@ pub(crate) enum Icon {
     Lower,
     Back,
     Warning,
+    Octagon,
+    Gauge,
     Spinner,
     Swap,
     More,
@@ -115,6 +117,8 @@ impl Icon {
             Self::Lower => "M 19 12L12 19L5 12M 12 5V19",
             Self::Back => "M 15 6L9 12L15 18",
             Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
+            Self::Octagon => "M 8 2.5H16L21.5 8V16L16 21.5H8L2.5 16V8ZM 12 8V12.5M 12 16V16.1",
+            Self::Gauge => "M 12 14L16 10M 3.34 19A10 10 0 1 1 20.66 19",
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
             Self::Swap => "M 16 3L20 7L16 11M 20 7H4M 8 21L4 17L8 13M 4 17H20",
             Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
@@ -130,6 +134,42 @@ impl Icon {
             .size(t.scaled(size))
             .flex_shrink_0()
             .text_color(color)
+    }
+}
+
+/// The widest that what a sign says goes, about forty letters: two names and their joint fit.
+const TIP_WIDTH: f32 = 280.;
+
+/// `words` beside whoever stops over what has too little room for them.
+pub(crate) fn tip(words: SharedString, theme: DesktopTheme, cx: &mut App) -> AnyView {
+    cx.new(|_| Tip { words, theme }).into()
+}
+
+struct Tip {
+    words: SharedString,
+    theme: DesktopTheme,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        div()
+            .id("tip")
+            .role(Role::Tooltip)
+            .aria_label(self.words.clone())
+            .debug_selector(|| "tip".to_string())
+            .max_w(t.scaled(TIP_WIDTH))
+            .px(t.scaled(8.))
+            .py(t.scaled(4.))
+            .rounded(t.scaled(6.))
+            .border_1()
+            .border_color(t.border_default())
+            .bg(t.surface_overlay())
+            .shadow(t.shadow(t.tokens.shadows.md))
+            .text_size(t.scaled(12.))
+            .line_height(t.scaled(18.))
+            .text_color(t.ink_body())
+            .child(self.words.clone())
     }
 }
 

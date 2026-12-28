@@ -9,6 +9,7 @@
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
 //! - `new_run`: the New run screens the app holds, one per daemon, workspace and project, and one per correction.
+//! - `plans_and_prices`: what the Providers page knows of the plans of a person's accounts and the prices of their models.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
 //! - `run_window`: the windows of the runs, one per run and daemon, and what lies open in each.
 //! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
@@ -26,6 +27,7 @@ pub mod connection;
 pub mod geometry;
 pub mod inbox;
 pub mod new_run;
+mod plans_and_prices;
 pub mod preview;
 pub mod run_window;
 pub mod syntax;
@@ -336,10 +338,11 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                                     let notifier = notifier.clone();
                                     let tx = tx.clone();
                                     let daemon = daemon.clone();
+                                    let alert = store_tray.read(cx).alert(&target);
                                     let spawned = std::thread::Builder::new()
                                         .name("yunta-alert".into())
                                         .spawn(move || {
-                                            let outcome = notifier.notify_case(&target);
+                                            let outcome = notifier.notify_case(&alert);
                                             tx.send((daemon, target, outcome))
                                         });
                                     if spawned.is_err() {

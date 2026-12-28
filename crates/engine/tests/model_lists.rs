@@ -23,7 +23,7 @@ use yunta_domain::id::{ProviderId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::ModelRefresh::{self, Never, Now, WhenOld};
+use yunta_protocol::methods::Refresh::{self, Never, Now, WhenOld};
 use yunta_protocol::views::{ModelListSource, ProviderModelsView};
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_testkit::models::{break_cli, plant_cli, starts, DoubleModel, ACCOUNT};
@@ -143,15 +143,11 @@ fn older_opus() -> DoubleModel {
 }
 
 /// The view of one provider, read by a person on this machine or by a remote one.
-async fn read(engine: &Engine, provider: &str, refresh: ModelRefresh) -> ProviderModelsView {
+async fn read(engine: &Engine, provider: &str, refresh: Refresh) -> ProviderModelsView {
     pick(engine.provider_models(refresh, false).await, provider)
 }
 
-async fn read_remotely(
-    engine: &Engine,
-    provider: &str,
-    refresh: ModelRefresh,
-) -> ProviderModelsView {
+async fn read_remotely(engine: &Engine, provider: &str, refresh: Refresh) -> ProviderModelsView {
     pick(engine.provider_models(refresh, true).await, provider)
 }
 

@@ -5,7 +5,14 @@ import type { Field, FieldView } from "./newRun";
 
 /** The id of the control that holds `field`, on the box or in a picker. */
 export function fieldId(field: Field): string {
-  return field.kind === "text" ? "new-run-text" : `new-run-input-${field.name}`;
+  switch (field.kind) {
+    case "text":
+      return "new-run-text";
+    case "input":
+      return `new-run-input-${field.name}`;
+    case "limit":
+      return `new-run-limit-${field.measure}`;
+  }
 }
 
 /** The id of the words that say what is wrong with `field`. */

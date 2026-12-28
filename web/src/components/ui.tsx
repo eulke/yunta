@@ -81,6 +81,12 @@ export function TonePill({
   );
 }
 
+/** What has the focus before a dialog: an item of a menu leaves with it, and its button stays. */
+function opener(focused: HTMLElement): HTMLElement {
+  const button = focused.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+  return (button && document.getElementById(button)) || focused;
+}
+
 export function ModalDialog({
   open,
   onOpenChange,
@@ -116,7 +122,7 @@ export function ModalDialog({
         <RadixDialog.Content
           onOpenAutoFocus={() => {
             if (document.activeElement instanceof HTMLElement)
-              previous.current = document.activeElement;
+              previous.current = opener(document.activeElement);
           }}
           onCloseAutoFocus={(event) => {
             onCloseAutoFocus?.(event);

@@ -13,7 +13,7 @@ use gpui::{
     Subscription, Text,
 };
 use yunta_domain::settings::{ConfigEdit, ConfigForm};
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::ProviderModelsView;
 use yunta_render::model_picker::{ModelRef, CHOOSE_A_MODEL, SEARCH_MODELS};
 use yunta_render::runner_settings::{
@@ -333,7 +333,7 @@ impl RunnersView {
         held.settings.providers_read(&store.providers);
     }
 
-    fn ask(&self, on: Layer, refresh: ModelRefresh, cx: &mut Context<Self>) {
+    fn ask(&self, on: Layer, refresh: Refresh, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         self.connection.update(cx, |conn, cx| {
             conn.list_models(refresh, cx, move |lists, cx| {
@@ -346,7 +346,7 @@ impl RunnersView {
     fn listed(
         &mut self,
         on: Layer,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Option<Vec<ProviderModelsView>>,
         cx: &mut Context<Self>,
     ) {

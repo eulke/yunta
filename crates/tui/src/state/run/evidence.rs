@@ -211,7 +211,6 @@ pub(crate) struct Shown {
     pub(crate) live: Option<(Timestamp, u64)>,
     pub(crate) notes: Vec<KeptNote>,
     pub(crate) has_graph: bool,
-    pub(crate) prices: Option<bool>,
 }
 
 /// The evidence as it was last painted.

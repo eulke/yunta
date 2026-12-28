@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 
 use yunta_domain::id::{SessionId, Timestamp};
+use yunta_domain::meter::Meter;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
@@ -23,15 +24,16 @@ use yunta_render::model_picker::PickerAction;
 use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, KeptNote,
-    Link, ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, TalkLine, Ticket,
-    TonedLine, Writing, WritingBox,
+    plan_says, Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView,
+    Focus, Granted, KeptNote, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
+    RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
-    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow,
-    ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote,
-    ShownOpens, ShownQuestion, ShownSaid, ShownWaiting, Step,
+    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatCost,
+    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage,
+    ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan, ShownPlanFit,
+    ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
 };
 
 /// A screen ticks once a second.
@@ -191,6 +193,10 @@ impl<'a> Screen<'a> {
             Call::ReadChat(_) => self.model.chat_read(self.chat.clone()),
             Call::ReadModels(refresh) => self.model.models_read(refresh, &self.at.models),
             Call::ReadProviders => self.model.providers_read(&[]),
+            Call::ReadQuotas(params) => {
+                same(&params.project, &self.at.run.project)?;
+                (self.model).quotas_read(params.refresh, self.script.quotas.clone())
+            }
             other => return Err(format!("{other:?} is no read")),
         };
         self.react(reaction)
@@ -294,6 +300,32 @@ impl<'a> Screen<'a> {
                 same(&header.offers_checkpoint, &true)?;
                 self.act(Action::ResumeFromCheckpoint)
             }
+            Step::OpenUsage {} => {
+                let header = self.model.header(self.now).ok_or("no header shows")?;
+                same(&header.meter.is_some(), &true)?;
+                self.act(Action::Usage(UsageAct::Open))
+            }
+            Step::CloseUsage {} => self.act(Action::Usage(UsageAct::Close)),
+            Step::RaiseTheLimit {} => {
+                let card = self
+                    .model
+                    .usage_card(self.now)
+                    .ok_or("the card is closed")?;
+                same(&card.raises_the_limit, &true)?;
+                self.act(Action::Usage(UsageAct::RaiseTheLimit))
+            }
+            Step::OpenUsageInTheRecord {} => {
+                let card = self.model.usage_card(self.now);
+                card.ok_or("the card is closed")?;
+                self.act(Action::Usage(UsageAct::OpenRecord))
+            }
+            Step::TapAmount { amount } => {
+                let field = self.amount_field()?;
+                let mut choices = field.choices.iter();
+                let tapped = choices.find(|choice| choice.amount == *amount);
+                let tapped = tapped.ok_or_else(|| format!("the model has {field:?}"))?;
+                self.act(Action::SetAmount(tapped.amount.clone()))
+            }
             Step::SetLimit { cap, node } => self.act(Action::SetLimit {
                 cap: *cap,
                 node: node.clone(),
@@ -393,6 +425,10 @@ impl<'a> Screen<'a> {
                         Call::ReadModels(refresh) => self.model.models_unread(refresh),
                         // What stops a provider stays unknown, and nothing waits for it.
                         Call::ReadProviders => Reaction::default(),
+                        Call::ReadQuotas(_) => {
+                            self.model.quotas_unread();
+                            Reaction::default()
+                        }
                         other => return Err(format!("{other:?} is no read")),
                     };
                     self.react(reaction)?;
@@ -424,6 +460,16 @@ impl<'a> Screen<'a> {
                 let view = self.at.read_with_words(&params.decision_id, words)?;
                 self.model.decision_read(ticket, view, self.now)
             }
+            Step::GrantWouldDo { preview } => {
+                let Call::PreviewGrant(ticket, _) =
+                    self.next(|call| matches!(call, Call::PreviewGrant(..)))?
+                else {
+                    return Err("no preview waits".to_string());
+                };
+                let preview = self.script.preview(preview)?;
+                self.model.grant_previewed(ticket, preview, self.now);
+                return Ok(());
+            }
             Step::AcceptMessage {} => match self.next(|call| matches!(call, Call::Steer(..)))? {
                 Call::Steer(ticket, _) => self.model.message_accepted(ticket),
                 other => return Err(format!("{other:?}")),
@@ -445,6 +491,10 @@ impl<'a> Screen<'a> {
                     Call::KeepNote(ticket, _) => self.model.note_refused(ticket, &error),
                     Call::ReadDecision(ticket, _) => self.model.decision_unread(ticket, error),
                     Call::Resolve(ticket, _) => self.model.answer_refused(ticket, error),
+                    Call::PreviewGrant(ticket, _) => {
+                        self.model.grant_unpreviewed(ticket, &error);
+                        Reaction::default()
+                    }
                     _ => self.model.refused(error),
                 }
             }
@@ -575,6 +625,13 @@ impl<'a> Screen<'a> {
                 Call::ReadDecision(_, params) => {
                     same(&(&params.text, &params.notes), &(text, notes))
                 }
+                _ => took(),
+            },
+            Step::GrantRead { cap, node, text } => match self.taken()? {
+                Call::PreviewGrant(_, params) => same(
+                    &(params.cap, &params.node, &params.text),
+                    &(*cap, node, text),
+                ),
                 _ => took(),
             },
             Step::MessageSent {
@@ -718,6 +775,7 @@ impl<'a> Screen<'a> {
                     Opens::Run { run, warnings } => ShownOpens::Run { id: run, warnings },
                     Opens::NewRun { request, .. } => ShownOpens::NewRun(request),
                     Opens::Runs => ShownOpens::Runs,
+                    Opens::Usage => ShownOpens::Usage,
                 });
                 same(&opened.as_ref(), &Some(opens))
             }
@@ -728,6 +786,30 @@ impl<'a> Screen<'a> {
     fn shows(&self, step: &Step) -> Outcome {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
+            Step::MeterShows(shown) => {
+                let header = self.model.header(self.now).ok_or("no header shows")?;
+                let meter = header.meter.ok_or("the header has no meter")?;
+                meter_shows(&meter, shown)
+            }
+            Step::NoMeter {} => {
+                let header = self.model.header(self.now).ok_or("no header shows")?;
+                same(&header.meter, &None)
+            }
+            Step::UsageCardShows(shown) => self.usage_card_shows(shown),
+            Step::NoUsageCard {} => same(&self.model.usage_card(self.now), &None),
+            Step::StepAmount { entry, says, level } => {
+                let thread = self.model.thread().ok_or("no thread shows")?;
+                let entry = thread.entries.iter().find(|held| held.id == *entry);
+                let amount = self.model.step_amount(&entry.ok_or("no row is it")?.body);
+                let (seen, close) = match amount {
+                    None => ("", None),
+                    Some(StepAmount::Cost(cost)) => (cost, None),
+                    Some(StepAmount::OfItsLimit(meter)) => {
+                        (meter.amount.as_str(), Some(meter.level))
+                    }
+                };
+                same(&(seen, close), &(says.as_str(), *level))
+            }
             Step::BoxShows(shown) => self.box_shows(shown),
             Step::ModelsOpen { open } => same(&self.model.models(self.now).is_some(), open),
             Step::NoBox { words } => match self.model.writing_box(self.now) {
@@ -815,7 +897,12 @@ impl<'a> Screen<'a> {
                 stated("suggestions", seen.suggestions, suggestions.as_ref())?;
                 stated("off", seen.off.unwrap_or_default(), off.as_ref())?;
                 stated("can_ask", seen.can_ask, can_ask.as_ref())?;
-                stated("cost", seen.cost, cost.as_ref())
+                let shown = seen.cost.map(|cost| ShownChatCost {
+                    answered_by: cost.answered_by,
+                    amount: cost.amount.unwrap_or_default(),
+                    level: cost.level,
+                });
+                stated("cost", shown.unwrap_or_default(), cost.as_ref())
             }
             other => Err(format!("the driver does not run {other:?}")),
         }
@@ -839,6 +926,44 @@ impl<'a> Screen<'a> {
         stated("lines", texts(&seen.lines), lines.as_ref())
     }
 
+    fn usage_card_shows(&self, shown: &ShownUsageCard) -> Outcome {
+        let ShownUsageCard {
+            meter,
+            parts,
+            models,
+            plans,
+            who_pays,
+            raises_the_limit,
+        } = shown;
+        let seen = self.model.usage_card(self.now);
+        let seen = seen.ok_or("the card is closed")?;
+        if let Some(meter) = meter {
+            meter_shows(&seen.meter, meter)?;
+        }
+        let named = seen.parts.iter();
+        let named = named.map(|part| format!("{} {}", part.name.words(), part.says));
+        stated("parts", named.collect(), parts.as_ref())?;
+        let used = seen.models.into_iter().map(|model| ShownModelUse {
+            provider: model.provider_name,
+            model: model.model_name,
+            used: model.used,
+            in_progress: model.in_progress.unwrap_or_default(),
+        });
+        stated("models", used.collect(), models.as_ref())?;
+        let windows = seen.plans.into_iter().map(|window| ShownPlan {
+            provider: window.provider_name,
+            name: window.name,
+            used: window.used,
+            level: window.level,
+            resets_at: window.resets_at,
+        });
+        stated("plans", windows.collect(), plans.as_ref())?;
+        let pays = seen.who_pays.unwrap_or_default().to_string();
+        stated("who_pays", pays, who_pays.as_ref())?;
+        let raises = seen.raises_the_limit;
+        stated("raises_the_limit", raises, raises_the_limit.as_ref())
+    }
+
     fn box_shows(&self, shown: &ShownBox) -> Outcome {
         let ShownBox {
             to,
@@ -849,6 +974,10 @@ impl<'a> Screen<'a> {
             unchecked_inputs,
             which,
             amount,
+            amounts,
+            chosen,
+            new_limit,
+            may_not_fit,
             notes,
             quote,
             text,
@@ -862,9 +991,9 @@ impl<'a> Screen<'a> {
         let seen = self.writing()?;
         let thread = self.model.thread().ok_or("no thread shows")?;
         let mut listed = thread.addressees.iter();
-        let chosen = listed.find(|listed| listed.to == seen.to);
-        let chosen = chosen.map(|listed| listed.label.clone());
-        stated("to", chosen.unwrap_or_default(), to.as_ref())?;
+        let writes_to = listed.find(|listed| listed.to == seen.to);
+        let writes_to = writes_to.map(|listed| listed.label.clone());
+        stated("to", writes_to.unwrap_or_default(), to.as_ref())?;
         let shown = seen.recipients.iter().map(|to| to.label.clone());
         stated("recipients", shown.collect(), recipients.as_ref())?;
         let marked: Vec<_> = seen.recipients.iter().filter(|to| to.chosen).collect();
@@ -888,8 +1017,20 @@ impl<'a> Screen<'a> {
         stated("unchecked_inputs", seen.unchecked_inputs, inputs)?;
         let which_words = seen.which.map(|(words, _)| words);
         stated("which", which_words.unwrap_or_default(), which.as_ref())?;
-        let held = seen.amount.map(|amount| amount.text);
+        let field = seen.amount.as_ref();
+        let held = field.map(|field| field.text.clone());
         stated("amount", held.unwrap_or_default(), amount.as_ref())?;
+        let (offered, taken) = field.map(shown_amounts).unwrap_or_default();
+        stated("amounts", offered, amounts.as_ref())?;
+        stated("chosen", taken, chosen.as_ref())?;
+        let grants = shown_new_limit(field.and_then(|field| field.granted.as_ref()));
+        stated("new_limit", grants, new_limit.as_ref())?;
+        let fits = seen.may_not_fit.as_ref().map(shown_plan_fit);
+        stated(
+            "may_not_fit",
+            fits.unwrap_or_default(),
+            may_not_fit.as_ref(),
+        )?;
         let kept = seen.notes.iter().map(|note| ShownNote {
             place: note.place.clone(),
             words: note.words.clone(),
@@ -924,6 +1065,7 @@ impl<'a> Screen<'a> {
             notes,
             unopened,
             accepted,
+            new_limit,
             limit,
             signs,
             confirm,
@@ -949,11 +1091,22 @@ impl<'a> Screen<'a> {
         stated("unopened", left, unopened.as_ref())?;
         let taken = seen.acknowledge.is_some_and(|ask| ask.accepted);
         stated("accepted", taken, accepted.as_ref())?;
-        let form = seen.limit.map(|form| ShownLimit {
-            cap: form.cap,
-            amount: form.amount,
-            placeholder: form.placeholder.to_string(),
-            nodes: form.nodes,
+        let grants = shown_new_limit(seen.granted.as_ref());
+        stated("new_limit", grants, new_limit.as_ref())?;
+        let form = seen.limit.map(|form| {
+            let caps = limit.as_ref().and_then(|limit| limit.caps.as_ref());
+            let named = form.caps.iter().map(|(_, name)| (*name).to_string());
+            let (amounts, chosen) = shown_amounts(&form.amount);
+            ShownLimit {
+                cap: form.cap,
+                caps: caps.map(|_| named.collect()),
+                amounts,
+                chosen,
+                new_limit: shown_new_limit(form.amount.granted.as_ref()),
+                amount: form.amount.text,
+                placeholder: form.placeholder.to_string(),
+                nodes: form.nodes,
+            }
         });
         stated("limit", form.as_ref(), limit.as_ref().map(Some).as_ref())?;
         stated("signs", seen.signs, signs.as_ref())?;
@@ -969,6 +1122,16 @@ impl<'a> Screen<'a> {
             seen.refused.unwrap_or_default(),
             refused.as_ref(),
         )
+    }
+
+    /// The field of the amount that raises a limit, wherever it stands.
+    fn amount_field(&self) -> Result<AmountField, String> {
+        let field = match self.model.writing_box(self.now) {
+            WritingBox::Writing(writing) => writing.amount,
+            WritingBox::Confirming(confirmation) => confirmation.limit.map(|form| form.amount),
+            WritingBox::Reading | WritingBox::ReadOnly(_) => None,
+        };
+        field.ok_or_else(|| "no amount is asked".to_string())
     }
 
     fn writing(&self) -> Result<Writing, String> {
@@ -1042,6 +1205,47 @@ impl<'a> Screen<'a> {
     }
 }
 
+fn meter_shows(seen: &Meter, shown: &ShownMeter) -> Outcome {
+    let ShownMeter {
+        amount,
+        level,
+        aside,
+        left,
+        reader,
+    } = shown;
+    same(&(&seen.amount, seen.level), &(amount, *level))?;
+    let said = |words: &Option<String>| words.clone().unwrap_or_default();
+    stated("aside", said(&seen.aside), aside.as_ref())?;
+    stated("left", said(&seen.left), left.as_ref())?;
+    stated("reader", seen.reader.clone(), reader.as_ref())
+}
+
+/// The amounts to tap, and the one the field holds.
+fn shown_amounts(field: &AmountField) -> (Vec<String>, String) {
+    let amounts = field.choices.iter().map(|choice| choice.amount.clone());
+    let chosen = field.choices.iter().find(|choice| choice.chosen);
+    let chosen = chosen.map(|choice| choice.amount.clone());
+    (amounts.collect(), chosen.unwrap_or_default())
+}
+
+fn shown_new_limit(granted: Option<&Granted>) -> ShownNewLimit {
+    let shown = granted.map(|granted| ShownNewLimit {
+        line: granted.line.clone(),
+        amount: (granted.meter.as_ref()).map_or_else(String::new, |meter| meter.amount.clone()),
+        was: granted.was,
+    });
+    shown.unwrap_or_default()
+}
+
+fn shown_plan_fit(fit: &PlanFit) -> ShownPlanFit {
+    ShownPlanFit {
+        title: fit.title.to_string(),
+        line: fit.line.clone(),
+        amount: fit.meter.amount.clone(),
+        expected: fit.expected,
+    }
+}
+
 /// The method of a call the driver answers by itself.
 fn read_method(call: &Call) -> Option<&'static str> {
     match call {
@@ -1054,6 +1258,7 @@ fn read_method(call: &Call) -> Option<&'static str> {
         Call::ReadChat(params) if params.after.is_none() => Some("side_chat.get"),
         Call::ReadModels(_) => Some("provider.models"),
         Call::ReadProviders => Some("provider.status"),
+        Call::ReadQuotas(_) => Some("provider.quotas"),
         _ => None,
     }
 }

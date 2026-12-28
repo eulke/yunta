@@ -40,9 +40,10 @@ use yunta_domain::routing::DiagnosisMode;
 use yunta_domain::workspaces::{Access, Member, WorkAction, WorkExplanation, WorkStatus};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{InitiativeCheckResult, Method, Role};
+use yunta_protocol::usage::UsageView;
 use yunta_protocol::views::{
     DaemonStatusView, DecisionMenuEntry, DecisionSummaryView, DecisionView, MigrationPlanView,
-    Page, PreflightReport, RouteView, RunTargetView, RunView, UsageView,
+    Page, PreflightReport, RouteView, RunTargetView, RunView,
 };
 
 #[path = "workspaces_desktop_contract/bridges.rs"]
@@ -1151,6 +1152,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         workflow: "review".into(),
         status: RunStatus::Running,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Started from work item".into()),
         base_sha: "abc1234".into(),
@@ -1161,12 +1163,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: Vec::new(),
-        usage: UsageView {
-            tokens: Default::default(),
-            weighted_tokens: 0,
-            cap: 100_000,
-            cache_hit_rate: 0.0,
-        },
+        usage: UsageView::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,
@@ -2858,6 +2855,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     workflow: "vault-rotate".into(),
                     status: RunStatus::Waiting,
                     stop_reason: None,
+                    limit_reached: None,
                     outcome: None,
                     request: Some("Rotate vault keys for external operation".into()),
                     base_sha: "abc1234".into(),
@@ -2875,15 +2873,11 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         note_count: 0,
                         resolved_option: None,
                         expires_at: None,
+                        limit_reached: None,
                     }],
                     findings: Vec::new(),
                     sessions: Vec::new(),
-                    usage: UsageView {
-                        tokens: Default::default(),
-                        weighted_tokens: 0,
-                        cap: 100_000,
-                        cache_hit_rate: 0.0,
-                    },
+                    usage: UsageView::default(),
                     trees: Vec::new(),
                     delivery: Vec::new(),
                     pull_request: None,
@@ -3029,6 +3023,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 launch_issues: Vec::new(),
                                 config_drift: None,
                                 stopped_on: None,
+                                may_not_fit: None,
                             })
                             .unwrap())
                         }

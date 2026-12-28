@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use yunta_domain::event::{RunStatus, StopReason};
 use yunta_domain::model::ModelPick;
-use yunta_protocol::methods::{ModelRefresh, Role};
+use yunta_protocol::methods::{Refresh, Role};
 use yunta_protocol::views::StoppedSessionView;
 use yunta_render::model_picker::CHOOSE_A_MODEL;
 use yunta_render::run_window::{Button, Call, Press, WritingBox};
@@ -94,7 +94,7 @@ fn run(
     }
     same(
         &(driver.asked, driver.listing),
-        &(VecDeque::new(), None::<ModelRefresh>),
+        &(VecDeque::new(), None::<Refresh>),
     )
     .map_err(|why| format!("at the end, not taken: {why}"))
 }
@@ -106,9 +106,9 @@ struct Stopped<'a> {
     case: &'a ScriptCase,
     at: Watched,
     /// The `provider.models` no `models_asked` step took yet, oldest first.
-    asked: VecDeque<ModelRefresh>,
+    asked: VecDeque<Refresh>,
     /// The newest one, until it is answered.
-    listing: Option<ModelRefresh>,
+    listing: Option<Refresh>,
 }
 
 impl<'a> Stopped<'a> {
@@ -416,7 +416,7 @@ fn tab_walks_the_parts_of_a_picker_both_ways() {
     assert_eq!(place(&mut driver), action(looks));
     driver.at.models = None;
     driver.press(KeyCode::Enter);
-    assert_eq!(driver.asked, [ModelRefresh::Now]);
+    assert_eq!(driver.asked, [Refresh::Now]);
 }
 
 #[test]

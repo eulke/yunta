@@ -1,0 +1,195 @@
+/* The surer it is that an amount is gone, the more solid its part: spent is full, in progress is
+   lighter, reserved is an outline and expected is dashed. */
+
+.usage-meter {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+}
+.usage-words {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+/* A narrow place breaks the line between two amounts, and inside one only when it alone is wider. */
+.usage-amounts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+}
+.usage-amount b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.usage-meter[data-size="line"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  white-space: nowrap;
+}
+.usage-meter[data-size="block"] {
+  gap: 10px;
+}
+.usage-meter[data-size="block"] > .usage-words {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+.usage-meter[data-size="block"] b {
+  font-size: 22px;
+  line-height: 28px;
+  letter-spacing: -0.02em;
+}
+.usage-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+.usage-left[data-level="near"] {
+  color: var(--s-tone-warning-fg);
+}
+.usage-left[data-level="reached"] {
+  color: var(--s-tone-danger-fg);
+}
+
+.usage-mark {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+.usage-mark[data-level="near"] {
+  color: var(--s-tone-warning-fg);
+}
+.usage-mark[data-level="reached"] {
+  color: var(--s-tone-danger-fg);
+}
+.usage-meter[data-size="block"] > .usage-words > .usage-mark {
+  align-self: center;
+  width: 18px;
+  height: 18px;
+}
+
+.usage-bar {
+  --fill: var(--s-dataviz-0);
+  --track: var(--s-border-subtle);
+  /* Three times the contrast of the track in every theme, which half of the color does not reach. */
+  --lighter: color-mix(in srgb, var(--fill) 75%, var(--track));
+  --round: 2px;
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  height: 4px;
+  border-radius: var(--round);
+  background: var(--track);
+}
+.usage-bar[data-size="line"] {
+  --round: 3px;
+  height: 6px;
+}
+.usage-meter > .usage-bar[data-size="line"] {
+  order: -1;
+  width: 56px;
+}
+.usage-bar[data-size="block"] {
+  --round: 5px;
+  height: 14px;
+}
+.usage-bar[data-level="near"] {
+  --fill: var(--s-tone-warning-fg);
+}
+.usage-bar[data-level="reached"] {
+  --fill: var(--s-tone-danger-fg);
+}
+
+.usage-bar > [data-part] {
+  box-sizing: border-box;
+  flex: 0 1 0;
+  min-width: 2px;
+  height: 100%;
+  background-clip: padding-box;
+  transition: flex-basis var(--s-motion-slow) var(--s-ease-standard);
+}
+.usage-bar > [data-part]:first-child {
+  border-radius: var(--round) 0 0 var(--round);
+}
+/* The line that parts two of them is the surface behind the bar, over at least two pixels of each. */
+.usage-bar
+  > [data-part]
+  + [data-part]:not([data-part="left"], [data-part="limit"], [data-part="was"]) {
+  min-width: 4px;
+  border-left: 2px solid var(--meter-surface, var(--s-surface-base));
+}
+.usage-bar > [data-part="spent"] {
+  background-color: var(--fill);
+}
+.usage-bar > [data-part="in_progress"] {
+  background-color: var(--lighter);
+}
+.usage-bar > [data-part="reserved"],
+.usage-bar > [data-part="expected"] {
+  border: 1px solid var(--lighter);
+}
+.usage-bar > [data-part="expected"] {
+  border-style: dashed;
+  border-color: var(--s-ink-muted);
+}
+.usage-bar > [data-part="left"] {
+  flex: 1 0 2px;
+}
+.usage-bar
+  > :nth-last-child(1 of :not([data-part="left"], [data-part="limit"], [data-part="was"])) {
+  border-top-right-radius: var(--round);
+  border-bottom-right-radius: var(--round);
+}
+.usage-bar[data-from-end="true"] {
+  flex-direction: row-reverse;
+}
+.usage-bar[data-from-end="true"] > :first-child {
+  border-radius: var(--round);
+}
+
+.usage-bar > :is([data-part="limit"], [data-part="was"]) {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  height: auto;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--s-ink-primary);
+  box-shadow: 0 0 0 2px var(--meter-surface, var(--s-surface-base));
+  transition: left var(--s-motion-slow) var(--s-ease-standard);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduced-motion="true"]) .usage-bar > [data-part="in_progress"] {
+    animation: usage-in-progress 2.4s ease-in-out infinite;
+  }
+}
+@keyframes usage-in-progress {
+  50% {
+    opacity: 0.6;
+  }
+}
+
+@media (forced-colors: active) {
+  .usage-bar {
+    outline: 1px solid CanvasText;
+  }
+  .usage-bar > [data-part="spent"],
+  .usage-bar > [data-part="in_progress"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+  .usage-bar > :is([data-part="limit"], [data-part="was"]) {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+}

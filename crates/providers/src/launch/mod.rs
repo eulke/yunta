@@ -34,7 +34,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use yunta_domain::config::{
-    Config, GatewayAccess, HostConfig, LoadsPolicy, ParsedGatewayUrl, SecretSource,
+    Config, GatewayAccess, HostConfig, KnownCli, LoadsPolicy, ParsedGatewayUrl, SecretSource,
 };
 use yunta_domain::id::{ProviderId, SecretName};
 use yunta_domain::launch::SandboxBackend;
@@ -121,6 +121,15 @@ pub struct ProviderRequest<'a> {
 pub struct BuiltinGateway {
     pub url: String,
     pub api: ModelApi,
+}
+
+impl BuiltinGateway {
+    /// Whether a launch of `cli` goes through it.
+    #[must_use]
+    pub fn serves(&self, cli: Option<KnownCli>) -> bool {
+        let speaks = cli.and_then(|cli| cli.profile().builtin_gateway_api());
+        speaks == Some(self.api)
+    }
 }
 
 /// A provider's network after [`check_provider_network`]: what it opens, without reading any

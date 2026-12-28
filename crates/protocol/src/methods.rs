@@ -11,7 +11,7 @@ use yunta_domain::cluster::{
     WorkerNodeRecord,
 };
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
-use yunta_domain::event::{Event, EventBody, Surface};
+use yunta_domain::event::{CapKind, Event, EventBody, Surface};
 use yunta_domain::id::{
     DecisionId, Digest, GateId, NodePath, OptionId, RunId, RunnerName, SessionId,
 };
@@ -24,6 +24,7 @@ use yunta_domain::learning::{
 use yunta_domain::merge_queue::{
     MergeQueueEventRecord, MergeQueueItem, MergeQueueItemState, MergeQueueMode,
 };
+use yunta_domain::meter::Meter;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
@@ -36,6 +37,7 @@ use yunta_domain::routing::{
     WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
 };
 
+use yunta_domain::spend::{Measure, WrittenLimit};
 use yunta_domain::workspaces::{
     WorkItem, WorkListParams, WorkRespondParams, WorkSubmitParams, Workspace, WorkspaceListResult,
     WorkspaceRemoveParams, WorkspaceSaveParams,
@@ -48,20 +50,20 @@ use crate::bridges::{
 use crate::error::{ErrorCode, ProtocolError};
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
+use crate::usage::{ProviderPricesView, ProviderQuotasView, StatsView, WorkflowUsageView};
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProjectView,
-    ProviderModelsView, ProviderStatusView, RunView, RunnerChangeView, StatsView,
+    GrantProposalView, LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView,
+    ProjectView, ProviderModelsView, ProviderStatusView, RunView, RunnerChangeView,
     SubscriptionEvent, VerifyReport, VoiceMessage, WorkflowCheckView, WorkflowGraphView,
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `6` because a version `5`
-/// bridge says whom it acts for in a field of each method, where this protocol reads it in one
-/// place, and because a version `5` rule has conditions this one does not know; a breaking wire
-/// change increments it, so such a peer fails at `initialize`, not on the first frame it cannot
-/// decode.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Current wire protocol version negotiated during `initialize`. It is `7` because a version `6`
+/// peer reads what a run used as one weighted count, and this protocol says it in the tokens and
+/// dollars of each model; a breaking wire change increments it, so such a peer fails at
+/// `initialize`, not on the first run it cannot decode.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -205,6 +207,7 @@ method_table! {
     WorkflowCheck => "workflow.check",
     WorkflowGraph => "workflow.graph",
     WorkflowSave => "workflow.save",
+    WorkflowUsage => "workflow.usage",
     DocumentShape => "document.shape",
 
     // Runs
@@ -218,6 +221,7 @@ method_table! {
     RunDelete => "run.delete",
     RunPrune => "run.prune",
     RunGrant => "run.grant",
+    RunGrantPreview => "run.grant_preview",
     RunSync => "run.sync",
     RunEvents => "run.events",
     RunReceipt => "run.receipt",
@@ -257,6 +261,8 @@ method_table! {
     ProviderModels => "provider.models",
     ProviderStatus => "provider.status",
     ProviderProbe => "provider.probe",
+    ProviderPrices => "provider.prices",
+    ProviderQuotas => "provider.quotas",
     ConfigGet => "config.get",
     ConfigEdit => "config.edit",
     ConfigCheck => "config.check",
@@ -435,6 +441,7 @@ impl Method {
             | Self::WorkflowGet
             | Self::WorkflowCheck
             | Self::WorkflowGraph
+            | Self::WorkflowUsage
             | Self::DocumentShape
             | Self::RunGet
             | Self::RunList
@@ -455,6 +462,8 @@ impl Method {
             | Self::ProviderList
             | Self::ProviderModels
             | Self::ProviderStatus
+            | Self::ProviderPrices
+            | Self::ProviderQuotas
             | Self::ConfigGet
             | Self::ConfigEdit
             | Self::ConfigCheck
@@ -515,9 +524,11 @@ impl Method {
             | Self::InitiativeResume
             | Self::InitiativeAbort => Role::Runner,
 
-            Self::RunGrant | Self::DecisionNote | Self::DecisionResolve | Self::LearningDismiss => {
-                Role::Approver
-            }
+            Self::RunGrant
+            | Self::RunGrantPreview
+            | Self::DecisionNote
+            | Self::DecisionResolve
+            | Self::LearningDismiss => Role::Approver,
 
             Self::ProjectInit
             | Self::ProjectAdd
@@ -623,6 +634,7 @@ impl Method {
             | Self::WorkflowCheck
             | Self::WorkflowGraph
             | Self::WorkflowSave
+            | Self::WorkflowUsage
             | Self::DocumentShape
             | Self::RunPreflight
             | Self::RunStart
@@ -634,6 +646,7 @@ impl Method {
             | Self::RunDelete
             | Self::RunPrune
             | Self::RunGrant
+            | Self::RunGrantPreview
             | Self::RunSync
             | Self::RunLink
             | Self::RunEvents
@@ -661,6 +674,8 @@ impl Method {
             | Self::ProviderList
             | Self::ProviderModels
             | Self::ProviderStatus
+            | Self::ProviderPrices
+            | Self::ProviderQuotas
             | Self::ConfigGet
             | Self::ConfigEdit
             | Self::ConfigCheck
@@ -806,6 +821,10 @@ pub struct RunRequest {
     /// The models a person picks for this run, instead of what its runners stand for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelPick>,
+    /// What this run may use, as the person wrote it, instead of what its workflow and the
+    /// configuration say. An organization's limit holds over it.
+    #[serde(default, skip_serializing_if = "WrittenLimit::is_empty")]
+    pub limit: WrittenLimit,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,6 +896,17 @@ pub struct RunStartResult {
     /// when the idempotency key gives back a run already started: that call checks nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+impl RunStartResult {
+    /// The same for who may not see prices. The engine words `warnings` for their reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            run: self.run.without_prices(),
+            ..self
+        }
+    }
 }
 
 /// Parameters for a method that takes one run and nothing else.
@@ -1014,14 +1044,24 @@ pub struct RunListParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResumeParams {
     pub run_id: RunId,
-    #[serde(default)]
-    pub grant_tokens: Option<u64>,
+    /// What the run's limit rises by before it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<GrantAmount>,
     #[serde(default)]
     pub runner_override: Option<RunnerName>,
     /// The model the run goes on with, in the sessions it has yet to open. Refused beside
     /// `runner_override`: both say what the next session runs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
+}
+
+/// More room for a run that goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantAmount {
+    /// Which of its two limits rises. The run has to have it: a grant sets none.
+    pub cap: Measure,
+    /// The amount as a person wrote it, as the configuration takes it: `$7`, `10M`.
+    pub amount: String,
 }
 
 /// Parameters for `run.resume`, with whether the call waits for the run.
@@ -1051,6 +1091,17 @@ pub struct RunResumeResult {
     pub warnings: Vec<String>,
 }
 
+impl RunResumeResult {
+    /// The same for who may not see prices. The engine words `warnings` for their reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            run: self.run.without_prices(),
+            ..self
+        }
+    }
+}
+
 /// Parameters for `run.sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunSyncParams {
@@ -1074,13 +1125,28 @@ pub struct RunLinkParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunGrantParams {
     pub run_id: RunId,
-    pub cap: yunta_domain::event::CapKind,
+    pub cap: CapKind,
     /// The amount as a person wrote it, in the notation the configuration takes for the cap's
-    /// limit: `20000`, `10m`, `512MiB`. The engine reads it with the cap.
+    /// limit: `$7`, `10M`, `10m`, `512MiB`. The engine reads it with the cap.
     pub amount: String,
     /// The node whose cap rises. Absent for a grant to the whole run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodePath>,
+}
+
+/// Parameters for `run.grant_preview`: what a grant could be, before anyone signs it. Nothing is
+/// recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunGrantPreviewParams {
+    pub run_id: RunId,
+    /// The run has to have a limit of it: a grant sets none.
+    pub cap: CapKind,
+    /// The node whose cap would rise. Absent for a grant to the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
+    /// What a person wrote as the amount so far, for `written` to say what it would do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Result of `run.grant`: the run the grant raised, and what it raised in a person's words.
@@ -1090,6 +1156,17 @@ pub struct RunGrantResult {
     /// The amount read back with its unit and its scope:
     /// `Granted sort 7m 30s more of wall time`.
     pub granted: String,
+}
+
+impl RunGrantResult {
+    /// The same for who may not see prices. The engine words `granted` for its reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            run: self.run.without_prices(),
+            ..self
+        }
+    }
 }
 
 /// Parameters for `run.stats`.
@@ -1188,16 +1265,17 @@ pub struct DecisionMarkOpenedParams {
     pub place: String,
 }
 
-/// When `provider.models` asks each CLI for its models again.
+/// When a call asks again whoever knows it, instead of answering with what the daemon has: the
+/// CLIs for their models and their plans, the published list for prices.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ModelRefresh {
-    /// Answers at once with the lists the daemon has. A remote caller always gets this.
+pub enum Refresh {
+    /// Answers at once with what the daemon has. A remote caller always gets this.
     Never,
-    /// Asks the CLIs whose list is missing or old.
+    /// Asks for what is missing or old.
     #[default]
     WhenOld,
-    /// Asks every CLI: a person looks for new models.
+    /// Asks for all of it: a person looks for what is new.
     Now,
 }
 
@@ -1205,7 +1283,25 @@ pub enum ModelRefresh {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderModelsParams {
     #[serde(default)]
-    pub refresh: ModelRefresh,
+    pub refresh: Refresh,
+}
+
+/// Parameters for `provider.prices`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderPricesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub refresh: Refresh,
+}
+
+/// Parameters for `provider.quotas`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderQuotasParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub refresh: Refresh,
 }
 
 /// Parameters for `workflow.list`.
@@ -1213,6 +1309,14 @@ pub struct ProviderModelsParams {
 pub struct WorkflowListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+}
+
+/// Parameters for `workflow.usage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowUsageParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub workflow: String,
 }
 
 /// Parameters for `metrics.summary`.
@@ -1295,6 +1399,18 @@ pub struct DecisionResolveResult {
     /// applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+impl DecisionResolveResult {
+    /// The same for who may not see prices. The engine words `granted` and `warnings` for their
+    /// reader.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            run: self.run.without_prices(),
+            ..self
+        }
+    }
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1991,6 +2107,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<WorkflowSaveParams>(),
             schema_val::<WorkflowSaveResult>(),
         ),
+        Method::WorkflowUsage => (
+            schema_val::<WorkflowUsageParams>(),
+            schema_val::<WorkflowUsageView>(),
+        ),
         Method::DocumentShape => (
             schema_val::<DocumentShapeParams>(),
             schema_val::<serde_json::Value>(),
@@ -2024,6 +2144,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::RunGrant => (
             schema_val::<RunGrantParams>(),
             schema_val::<RunGrantResult>(),
+        ),
+        Method::RunGrantPreview => (
+            schema_val::<RunGrantPreviewParams>(),
+            schema_val::<GrantProposalView>(),
         ),
         Method::RunEvents => (schema_val::<RunEventsParams>(), schema_val::<Page<Event>>()),
         Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
@@ -2083,6 +2207,14 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ProviderProbe => (
             schema_val::<ProviderProbeParams>(),
             schema_val::<ProviderProbeResult>(),
+        ),
+        Method::ProviderPrices => (
+            schema_val::<ProviderPricesParams>(),
+            schema_val::<ProviderPricesView>(),
+        ),
+        Method::ProviderQuotas => (
+            schema_val::<ProviderQuotasParams>(),
+            schema_val::<ProviderQuotasView>(),
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
@@ -2551,8 +2683,13 @@ pub struct EventsSinceParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PublicEventRecord {
     pub position: u64,
+    /// When it happened. With `position` it tells the event from every other one, also from the one
+    /// that had that position before the server went back to a backup.
+    pub at_ms: i64,
     pub kind: String,
     pub run_id: RunId,
+    /// What happened, in the words for whoever reads it now. They change when the organization hides
+    /// its prices.
     pub payload: serde_json::Value,
 }
 
@@ -2620,6 +2757,10 @@ pub struct DiagnoseBundle {
 pub struct PolicyStatusView {
     pub active: bool,
     pub policy: OrgPolicy,
+    /// The organization hides prices from who reads this, so `policy` leaves its limits in
+    /// dollars out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prices_hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2629,6 +2770,49 @@ pub struct PolicyStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<SignedPolicyBundle>,
     pub gateway_enabled: bool,
+    /// The project closest to what the organization lets each one use in a day, since the day
+    /// began in UTC, of the ones the reader may see. Absent when no day has a limit, and while no
+    /// project used any of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<ProjectUsageView>,
+    /// The same since the month began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_month: Option<ProjectUsageView>,
+}
+
+/// What a project used of what the organization lets each one use in a day or in a month.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectUsageView {
+    /// The name it is registered by. `default` for a repository nobody registered.
+    pub project: String,
+    pub meter: Meter,
+}
+
+impl ProjectUsageView {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            meter: self.meter.without_prices(),
+            ..self
+        }
+    }
+}
+
+impl PolicyStatusView {
+    /// The same for who may not see prices: neither what was used nor the limits of the policy are
+    /// in dollars. Its signed copy goes too, since it holds them.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        Self {
+            policy: self.policy.without_prices(),
+            prices_hidden: true,
+            bundle: None,
+            today: self.today.map(ProjectUsageView::without_prices),
+            this_month: self.this_month.map(ProjectUsageView::without_prices),
+            ..self
+        }
+    }
 }
 
 /// Parameters for `policy.save`.
@@ -3323,6 +3507,102 @@ mod tests {
                 assert!(m.mcp_tool.is_some());
             }
         }
+    }
+
+    /// A read takes the permission of what it is a part of: whoever sees models sees what they cost
+    /// and what is left of their plans, whoever lists workflows sees what their runs used, and the
+    /// amounts of a grant are for whoever can sign it.
+    #[test]
+    fn a_read_of_usage_has_the_permission_of_what_it_belongs_to() {
+        for (read, like) in [
+            (Method::ProviderPrices, Method::ProviderModels),
+            (Method::ProviderQuotas, Method::ProviderModels),
+            (Method::WorkflowUsage, Method::WorkflowList),
+            (Method::RunGrantPreview, Method::RunGrant),
+        ] {
+            for role in Role::ALL {
+                assert_eq!(
+                    role.can_invoke(read),
+                    role.can_invoke(like),
+                    "{read:?} {role:?}"
+                );
+            }
+            assert!(!read.requires_unscoped_operator(), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn what_an_organization_used_is_a_share_of_its_limit_without_prices() {
+        use yunta_domain::meter::Metered;
+        use yunta_domain::spend::{SpendLimit, Usd, Used};
+        let used = |limit| {
+            let meter = Meter::read(Metered {
+                spent: Used {
+                    cost: Usd::parse("$45").unwrap(),
+                    tokens: 30_000_000,
+                    unpriced_tokens: 0,
+                },
+                limit,
+                ..Metered::default()
+            });
+            let project = "shop".to_string();
+            meter.map(|meter| ProjectUsageView { project, meter })
+        };
+        let cost = SpendLimit::only(Measure::Cost, 50_000_000);
+        let tokens = SpendLimit::only(Measure::Tokens, 100_000_000);
+        let policy = OrgPolicy {
+            per_day: cost,
+            per_month: tokens,
+            ..OrgPolicy::default()
+        };
+        let status = PolicyStatusView {
+            prices_hidden: false,
+            active: true,
+            bundle: Some(SignedPolicyBundle {
+                signed_payload_json: serde_json::to_string(&policy).ok(),
+                policy: policy.clone(),
+                issued_at_ms: 0,
+                expires_at_ms: 1,
+                key_id: String::new(),
+                signature_hex: String::new(),
+            }),
+            policy,
+            key_id: None,
+            public_key_hex: None,
+            expires_at_ms: None,
+            gateway_enabled: false,
+            today: used(cost),
+            this_month: used(tokens),
+        };
+        let hidden = status.clone().without_prices();
+        let words = |used: &Option<ProjectUsageView>| Some(used.as_ref()?.meter.reader.clone());
+        assert_eq!(
+            words(&status.today).as_deref(),
+            Some("$45.00 of $50, $5 left")
+        );
+        assert_eq!(words(&hidden.today).as_deref(), Some("90% of its limit"));
+        assert_eq!(
+            words(&hidden.this_month).as_deref(),
+            Some("30.0M of 100M tokens")
+        );
+        let limits = [hidden.policy.per_day, hidden.policy.per_month];
+        assert_eq!(limits, [SpendLimit::NONE, tokens]);
+        let says = serde_json::to_string(&hidden).unwrap();
+        assert!(!says.contains("max_cost"), "{says}");
+        assert_eq!(hidden.clone().without_prices(), hidden);
+    }
+
+    #[test]
+    fn a_request_carries_the_limit_as_it_was_written() {
+        let request = |limit: serde_json::Value| -> RunRequest {
+            serde_json::from_value(serde_json::json!({ "workflow": "ship", "limit": limit }))
+                .unwrap()
+        };
+        let written = request(serde_json::json!({ "cost": "$25", "tokens": "none" }));
+        assert_eq!(written.limit.cost.as_deref(), Some("$25"));
+        assert_eq!(written.limit.tokens.as_deref(), Some("none"));
+        let nothing = serde_json::to_value(request(serde_json::json!({}))).unwrap();
+        assert_eq!(nothing.get("limit"), None);
     }
 
     #[test]

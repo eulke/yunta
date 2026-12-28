@@ -1,9 +1,8 @@
  yunta / Runs / ECB43W                            Connected
  Cap webhook retry backoff at 30 seconds and cover the att…
- Delivered  Pull request #1 is open   r Record  a Side chat
+ Delivered  Pull request #1 is open                   $0.26
  ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
-─────────────────────────────────────────── 52 more above ──
- Changes 6 files · +17 −3
+─────────────────────────────────────────── 53 more above ──
  ±  docs/webhooks.md                                  +1 −1
  ±  src/attempt.rs                                    +1 −1
  ±  src/retry.rs                                      +6 −1
@@ -16,6 +15,7 @@
  Commit        60d4c8b
  Checks        8 passed on this commit
  Took          6 m 12 s, 4 decisions by you
+ Cost          $0.26
 
 ┌──────────────────────────────────────────────────────────┐
 │ What should change next?                                 │

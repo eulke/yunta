@@ -1,13 +1,10 @@
 import { yuntaClient } from "../../protocol/client";
-import type { ModelRefresh, ProviderModelsView } from "../../protocol/generated";
+import type { ProviderModelsView, Refresh } from "../../protocol/generated";
 
 /** The state of a place that offers models, and asks for their lists: `RunnerSettings`. */
 interface AsksForLists {
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null;
-  modelsUnlisted(refresh: ModelRefresh): void;
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null;
+  modelsUnlisted(refresh: Refresh): void;
 }
 
 /**
@@ -36,15 +33,15 @@ export class Connected<M extends AsksForLists> {
   }
 
   /** Takes a step, and sends the `provider.models` it gives. */
-  ask(step: (model: M) => ModelRefresh | null): void {
-    let refresh: ModelRefresh | null = null;
+  ask(step: (model: M) => Refresh | null): void {
+    let refresh: Refresh | null = null;
     this.change((model) => {
       refresh = step(model);
     });
     this.list(refresh);
   }
 
-  private list(refresh: ModelRefresh | null): void {
+  private list(refresh: Refresh | null): void {
     if (refresh === null) return;
     yuntaClient.call("provider.models", { refresh }).then(
       (lists) => this.ask((model) => model.modelsListed(refresh, lists)),

@@ -10,6 +10,7 @@ pub(crate) mod new_run;
 mod relays;
 pub(crate) mod run_window;
 mod stopped;
+pub(crate) mod usage;
 
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ use yunta_domain::bridges::{AccountLink, KnownBridge};
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
-    QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument, TokenTotals,
+    QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
@@ -34,17 +35,19 @@ use yunta_domain::metrics::{
 use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_domain::routing::{AutomationRule, WorkspaceWorkflowEntry};
 use yunta_domain::session_model::RelayCause;
+use yunta_domain::spend::Usd;
 use yunta_domain::workspaces::{
     Access, Member, Operation, OperationContract, Organization, Team, WorkHistoryEntry, WorkItem,
     WorkRunSummary, WorkStatus, Workspace,
 };
 use yunta_protocol::methods::MergeQueueStatusView;
+use yunta_protocol::usage::{PlanFitView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DocumentDelivererView, FindingView, MigrationPlanView, NodeRouteView, NoteDestination,
     NoteState, NoteView, PackSummary, PartDiffState, ProviderStatusView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, UsageView,
-    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{ConfigScope, ProjectEntry, WorktreeFileEntry, WorktreeFileStatus};
@@ -162,7 +165,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let task_retry = TaskId::parse("retry-backoff").unwrap_or_else(|_| TaskId::example());
     let task_webhook = TaskId::parse("webhook-dedupe").unwrap_or_else(|_| TaskId::example());
 
-    let waiting_run = RunView {
+    let mut waiting_run = RunView {
         target: None,
         id: run_pay.clone(),
         revision: 4,
@@ -171,6 +174,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("PAY-142: Idempotent payment retry and webhook deduplication".to_string()),
         base_sha: "4a91c8e".to_string(),
@@ -251,6 +255,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             node: node_gate.clone(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 1,
             resolved_option: None,
             expires_at: None,
@@ -285,18 +290,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             parked: true,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         }],
-        usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 9_300,
-                output: 4_120,
-                cache_read: 29_100,
-                cache_write: 3_200,
-                weighted_tokens: 41_200,
-            },
-            weighted_tokens: 41_200,
-            cap: 200_000,
-            cache_hit_rate: 0.76,
-        },
+        usage: UsageView::default(),
         trees: vec![TreeView {
             path: "/tmp/yunta-preview/payments-api".to_string(),
             holder: "plan".to_string(),
@@ -310,6 +304,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         worker_recovery: None,
         external_refs: Vec::new(),
     };
+
+    usage::of_sessions(&mut waiting_run, &[1_560], usage::dollars(25));
 
     // The account of the builder ran out, its list names the reviewer, and the CLI of that one went
     // on with a smaller model.
@@ -331,7 +327,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let sol = relays::stand_in(&sess_impl, "GPT 6.2 Sol", RelayCause::Flagged);
     sess_impl.stand_in = Some(sol.clone());
 
-    let running_run = RunView {
+    let mut running_run = RunView {
         target: None,
         id: run_api.clone(),
         revision: 2,
@@ -340,6 +336,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         stopped_on: None,
         status: RunStatus::Running,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("API-311: Rate-limit middleware metrics export".to_string()),
         base_sha: "91d0c1a".to_string(),
@@ -384,18 +381,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: vec![first_impl.clone(), sess_impl.clone()],
-        usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 4_400,
-                output: 2_310,
-                cache_read: 11_800,
-                cache_write: 1_900,
-                weighted_tokens: 18_500,
-            },
-            weighted_tokens: 18_500,
-            cap: 200_000,
-            cache_hit_rate: 0.72,
-        },
+        usage: UsageView::default(),
         trees: vec![TreeView {
             path: "/tmp/yunta-preview/auth-svc".to_string(),
             holder: "implement".to_string(),
@@ -409,6 +395,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
         worker_recovery: None,
         external_refs: Vec::new(),
     };
+
+    usage::of_sessions(&mut running_run, &[1_675, 556], usage::dollars(25));
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());
     let plan_doc = TasksDocument {
@@ -682,12 +670,26 @@ pub fn build_preview_dataset() -> PreviewDataset {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
+        may_not_fit: waiting_run.usage.meter.clone().map(|meter| PlanFitView {
+            line: "$9.40 left. At the average so far, the 2 tasks that did not start may use \
+                   about $11.20."
+                .to_string(),
+            meter,
+            expected: 11_200_000,
+            tasks: 2,
+        }),
     };
 
     let mut decisions = BTreeMap::new();
     decisions.insert(dec_plan, decision_view);
     let question = stopped::question();
     decisions.insert(question.id.clone(), question);
+    let at_a_limit = || {
+        let recorded = run_window::runs().iter();
+        recorded.filter(|held| usage::AT_A_LIMIT.contains(&held.state.as_str()))
+    };
+    let of_a_limit = at_a_limit().filter_map(|held| held.decision.clone());
+    decisions.extend(of_a_limit.map(|decision| (decision.id.clone(), decision)));
 
     let mut files = BTreeMap::new();
     files.insert(
@@ -795,7 +797,7 @@ nodes:
         ConfigScope::Organization,
         ConfigSourceView {
             scope: "org".to_string(),
-            source: r#"{"org_policy":{"require_sandbox":true,"max_adoption_level":2}}"#.to_string(),
+            source: usage::policy_status(),
             revision: Some("rev-org-preview".to_string()),
         },
     );
@@ -823,11 +825,12 @@ nodes:
             engine_faults: 0,
         }),
         economics: Some(EconomicsMetrics {
-            cost_basis: None,
-            total_weighted_tokens: 4_820_000,
-            total_cache_read_tokens: 3_615_000,
-            avg_weighted_tokens_per_run: 114_760,
-            estimated_cost_cents: 1_940,
+            cost: Usd::from_micros(318_400_000),
+            tokens: 214_600_000,
+            unpriced_tokens: 4_100_000,
+            input_tokens: 206_100_000,
+            cache_read_tokens: 171_100_000,
+            avg_cost_per_run: Usd::from_micros(7_580_000),
         }),
     };
 
@@ -1358,6 +1361,7 @@ nodes:
         runs: [waiting_run, running_run]
             .into_iter()
             .chain(stopped::runs())
+            .chain(at_a_limit().map(|held| held.run.clone()))
             .collect(),
         workflows: new_run::workflows(),
         workflow_sources: vec![WorkflowSourceView {

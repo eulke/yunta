@@ -188,6 +188,7 @@ impl Work {
                 _ => None,
             },
             sessions: self.sessions.clone(),
+            cost: None,
             ended_at: self.end.as_ref().map(|(at, _)| *at),
             output: self.output(from),
             findings: found,
@@ -222,12 +223,10 @@ impl Work {
             (Some((_, End::Failed(failure))), StepState::Waiting) => {
                 format!(
                     "{} · it tries again by itself",
-                    from.clean(&words::failure(failure, self.attempt, from.remote))
+                    self.why_it_failed(failure, from)
                 )
             }
-            (Some((_, End::Failed(failure))), _) => {
-                from.clean(&words::failure(failure, self.attempt, from.remote))
-            }
+            (Some((_, End::Failed(failure))), _) => self.why_it_failed(failure, from),
             (Some((_, End::NotPassed)), _) => "Its checks do not pass".to_owned(),
             (Some((_, End::Done)), _) => self.outcome(found, from, reads),
             (Some((_, End::Asked(asked))), _) => from.clean(asked),
@@ -240,6 +239,15 @@ impl Work {
             },
             (Some((_, End::Cut)) | None, _) => String::new(),
         }
+    }
+
+    fn why_it_failed(&self, failure: &Failure, from: &Sources<'_>) -> String {
+        from.clean(&words::failure(
+            failure,
+            self.attempt,
+            from.remote,
+            from.prices,
+        ))
     }
 
     fn outcome(&self, found: &[FindingView], from: &Sources<'_>, reads: Reads<'_>) -> String {

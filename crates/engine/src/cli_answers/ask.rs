@@ -1,19 +1,20 @@
-//! Asking one CLI for its models, and what a reader is told when it gives none.
+//! Starting one CLI to ask it something that takes no turn.
 //!
 //! The launch is the one a session of the same provider gets, derived read-only in a scratch
-//! conversation under the data directory, so a list names what a session can run.
-//! `yunta_providers::model_list` has the question each CLI understands.
+//! conversation under the data directory, so the answer is the one that session would live by.
+//! `yunta_providers` has the questions each CLI understands.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures_util::future::BoxFuture;
 use yunta_domain::config::{Config, KnownCli};
 use yunta_domain::launch::{CredentialSource, LaunchIssue, SandboxBackend};
-use yunta_domain::model::ProviderModels;
 use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::OrgPolicy;
-use yunta_providers::launch::{derive_launch, LaunchSite, ProviderRequest, StateAccess};
-use yunta_providers::model_list::{list_models, NoList, LIST_TIMEOUT};
+use yunta_providers::launch::{
+    derive_launch, LaunchSite, ProviderLaunch, ProviderRequest, StateAccess,
+};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::ProcessMark;
 
@@ -26,95 +27,43 @@ use crate::exec_loop::confinement::{
 use crate::exec_loop::gateway::resolve_reading_gateway_source;
 use crate::refusal::{launch_refusal, provider_refusal, LaunchFailure};
 
-/// Why a provider has no new list.
+/// Why a CLI could not be started to be asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum NoNewList {
-    /// Nobody asked it yet.
-    Unasked,
-    /// The configuration names the program that would answer, and nobody asked it yet.
-    CommandUnasked,
-    /// Its agent has no question for its models.
-    ListsNone,
-    /// The machine has no such program.
-    NotInstalled,
+pub(crate) enum NoLaunch {
     /// Yunta's gateway mints a credential for a run's session and for nothing else.
     GatewayOfRuns,
-    TooSlow,
-    Empty,
-    /// In the words of the CLI, or of the check that stopped its launch.
+    /// In the words of the check that stopped it, for a reader on this machine: they can name its
+    /// paths.
     Failed(String),
 }
 
-impl From<NoList> for NoNewList {
-    fn from(why: NoList) -> Self {
-        match why {
-            NoList::Empty => Self::Empty,
-            NoList::TooSlow => Self::TooSlow,
-            NoList::Failed(why) => Self::Failed(why),
-        }
-    }
+/// A CLI ready to be asked.
+pub(crate) struct Asked<'a> {
+    pub(crate) launch: &'a ProviderLaunch,
+    pub(crate) process_mark: &'a ProcessMark,
+    pub(crate) redactor: &'a SecretRedactor,
 }
 
-impl NoNewList {
-    /// What a reader of the list of `provider` is told. A remote one learns what happened and
-    /// nothing in the words of this machine, which can name its paths.
-    pub(super) fn note(&self, provider: &str, remote: bool) -> String {
-        match (self, remote) {
-            (Self::Unasked, false) => format!("Look for new models to list what {provider} offers."),
-            (Self::CommandUnasked, false) => {
-                "Look for new models to list what this command offers.".to_owned()
-            }
-            (Self::Unasked | Self::CommandUnasked, true) => format!(
-                "The models of {provider} are listed once someone looks for them on the machine that runs Yunta."
-            ),
-            (Self::ListsNone, _) => format!(
-                "{provider} does not list its models, so they appear here as its sessions run them."
-            ),
-            (Self::GatewayOfRuns, _) => format!(
-                "{provider} runs through Yunta's gateway, which serves only runs, so its models appear here as sessions run them."
-            ),
-            (Self::NotInstalled, false) => {
-                format!("Install {provider} on this machine to list its models.")
-            }
-            (Self::NotInstalled, true) => {
-                format!("Install {provider} on the machine that runs Yunta to list its models.")
-            }
-            (Self::TooSlow, _) => {
-                format!("{provider} did not answer in time: look for new models to ask it again.")
-            }
-            (Self::Empty, _) => format!(
-                "{provider} listed no models: check that it is signed in, then look for new models."
-            ),
-            (Self::Failed(why), false) => format!(
-                "{provider} did not list its models: {}.",
-                why.trim_end_matches('.')
-            ),
-            (Self::Failed(_), true) => {
-                format!("{provider} did not list its models on the machine that runs Yunta.")
-            }
-        }
-    }
+fn refused(issue: impl Into<LaunchIssue>) -> NoLaunch {
+    NoLaunch::Failed(launch_refusal(issue, false).fix)
 }
 
-/// What stopped the launch, as a reader on this machine may read it: [`NoNewList::note`] keeps
-/// it from a remote one.
-fn refused(issue: impl Into<LaunchIssue>) -> NoNewList {
-    NoNewList::Failed(launch_refusal(issue, false).fix)
-}
-
-fn scratch_failure(err: impl std::fmt::Display) -> NoNewList {
-    NoNewList::Failed(format!("its scratch directory cannot be created: {err}"))
+fn scratch_failure(err: impl std::fmt::Display) -> NoLaunch {
+    NoLaunch::Failed(format!("its scratch directory cannot be created: {err}"))
 }
 
 impl Engine {
-    /// Asks `cli`, launched as a session of `binding` would be, for its models.
-    pub(super) async fn ask_for_models(
+    /// Has `ask` put its question to `cli`, launched as a session of `binding` would be. `about`
+    /// names the question in the process it starts.
+    pub(crate) async fn ask_a_cli<T, E: From<NoLaunch>>(
         &self,
         cli: KnownCli,
         binding: &ProviderBinding<'_>,
         config: &Config,
         reader: &Reader,
-    ) -> Result<ProviderModels, NoNewList> {
+        about: &'static str,
+        ask: impl for<'a> FnOnce(Asked<'a>) -> BoxFuture<'a, Result<T, E>>,
+    ) -> Result<T, E> {
         /// Tells apart the questions of one daemon.
         static QUESTIONS: AtomicU64 = AtomicU64::new(1);
 
@@ -129,7 +78,7 @@ impl Engine {
         });
         let policy = policy.as_ref();
         let Some(backend) = SandboxBackend::on_host(external_sandbox) else {
-            return Err(NoNewList::Failed(sandbox_unavailable().fix));
+            return Err(NoLaunch::Failed(sandbox_unavailable().fix).into());
         };
         let ca_bundle = crate::trust::load_ca_bundle(
             &config.host,
@@ -154,9 +103,9 @@ impl Engine {
             ca_bundle: ca_bundle.clone(),
         })
         .await
-        .map_err(|issues| NoNewList::Failed(provider_refusal(issues, false).fix))?;
+        .map_err(|issues| NoLaunch::Failed(provider_refusal(issues, false).fix))?;
         if resolved.credential == CredentialSource::RunToken {
-            return Err(NoNewList::GatewayOfRuns);
+            return Err(NoLaunch::GatewayOfRuns.into());
         }
         let secrets =
             resolve_provider_secrets(config, host_paths, &resolved.secrets).map_err(refused)?;
@@ -196,10 +145,10 @@ impl Engine {
         .await
         .map_err(|failure| match failure {
             LaunchFailure::Refused(issue) => refused(issue),
-            LaunchFailure::Engine(err) => NoNewList::Failed(err.fix),
+            LaunchFailure::Engine(err) => NoLaunch::Failed(err.fix),
         })?;
         let question = QUESTIONS.fetch_add(1, Ordering::Relaxed);
-        let process_mark = ProcessMark::new(data_dir, &format!("models-{question}"));
+        let process_mark = ProcessMark::new(data_dir, &format!("{about}-{question}"));
         let pinned_loopback = std::mem::take(&mut network.pinned_loopback);
         let launch = async {
             let mut session_box = build_session_box(&SessionBoxInput {
@@ -209,7 +158,7 @@ impl Engine {
                 session_dir: dir,
                 knowledge_ro_dir: &dir.join("k"),
                 process_mark: &process_mark,
-                step_id: Some("model-list"),
+                step_id: Some(about),
                 writable_tree: false,
                 scope: &[],
                 approved_judge_paths: &BTreeSet::new(),
@@ -227,7 +176,7 @@ impl Engine {
                 helper_binary: resolve_helper_binary(),
                 host_paths,
             })
-            .map_err(|err| NoNewList::Failed(format!("its box cannot be built: {err}")))?;
+            .map_err(|err| NoLaunch::Failed(format!("its box cannot be built: {err}")))?;
             ca_bundle
                 .stage(dir, &mut session_box)
                 .await
@@ -248,10 +197,14 @@ impl Engine {
                 hidden.extend(proxies.flat_map(|proxy| proxy.redaction_values()));
                 let patterns = policy.map_or(&[][..], |policy| &policy.redaction_patterns);
                 let redactor = SecretRedactor::with_patterns(hidden, patterns);
-                let listed = list_models(cli, &launch, &process_mark, &redactor, LIST_TIMEOUT);
-                listed.await.map_err(NoNewList::from)
+                ask(Asked {
+                    launch: &launch,
+                    process_mark: &process_mark,
+                    redactor: &redactor,
+                })
+                .await
             }
-            Err(why) => Err(why),
+            Err(why) => Err(why.into()),
         };
         network.close().await;
         answer

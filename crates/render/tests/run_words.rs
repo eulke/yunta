@@ -16,15 +16,20 @@ use yunta_domain::config::ReadMode;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{NodePath, TaskId};
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::outline::{BaseStatus, TaskProof};
+use yunta_domain::spend::{SpendLimit, TokenTotals, Used};
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind, RunPlan, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::usage::UsageView;
 use yunta_protocol::views::{
     DecisionView, NoteAnswerView, NoteState, PartDiffState, RunTargetView, RunView,
+    SessionAccounting,
 };
 use yunta_render::relay::step_agents;
 use yunta_render::run_window::evidence::{self, RoundBefore};
-use yunta_render::run_window::record::{self, Count, Fact, ReceiptStanding};
+use yunta_render::run_window::record::{self, Fact, ReceiptStanding};
 use yunta_render::run_window::{LineTone, TonedLine};
+use yunta_render::usage::{TokenKind, UNCERTAIN};
 use yunta_render::views::checks_failed;
 use yunta_testkit::run_thread::RecordedRun;
 
@@ -45,7 +50,7 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
         "judged": judged(),
         "locations": locations(),
         "rounds": rounds(),
-        "costs": costs(),
+        "usage": usage(),
         "steps": steps(),
         "receipts": ReceiptStanding::ALL.map(|standing| json!({
             "standing": key_of(standing),
@@ -134,6 +139,7 @@ fn run_says(state: &RecordedRun) -> Value {
         "recovery": recovery.unwrap_or_default(),
         "failures": failures_of(run),
         "usage": usage_says(run),
+        "progress": facts(&record::steps_facts(run)),
         "steps": steps_say(run, entries),
         "failed_attempts": attempts.collect::<Vec<_>>(),
         "details": {
@@ -192,25 +198,23 @@ fn round_says(round: RoundBefore) -> Value {
 }
 
 fn usage_says(run: &RunView) -> Value {
-    let spent = record::spent_by_session(run);
-    let sessions = spent.iter().map(|spent| {
+    let sessions = record::by_session(run).into_iter().map(|spent| {
         json!({
             "session": spent.session.id,
             "about": spent.about(),
             "marks": spent.marks(),
             "figure": spent.figure().to_string(),
-            "counts": Count::ALL.map(|count| json!({
-                "name": count.name(),
-                "value": spent.count(count),
+            "cost": spent.cost(),
+            "counts": TokenKind::ALL.map(|kind| json!({
+                "name": kind.name(),
+                "tokens": spent.count(kind),
             })),
-            "prompt": spent.prompt_says(),
+            "title": spent.title(),
+            "lines": spent.lines(),
         })
     });
-    json!({
-        "facts": facts(&record::usage_facts(run, Some(true))),
-        "uncertain": spent.iter().any(record::Spent::is_uncertain),
-        "sessions": sessions.collect::<Vec<_>>(),
-    })
+    let sessions: Vec<_> = sessions.collect();
+    json!({ "show_all": record::show_all(sessions.len()), "sessions": sessions })
 }
 
 fn steps_say(run: &RunView, entries: &[ThreadEntry]) -> Value {
@@ -407,19 +411,110 @@ fn rounds() -> Value {
     cases.into_iter().collect()
 }
 
-fn costs() -> Value {
-    let cases = [
-        (None, 5),
-        (Some(false), 5),
-        (Some(true), 0),
-        (Some(true), 1),
-        (Some(true), 1_234_567),
-        (Some(true), 912_345_678_901),
+/// Six sessions, one more than the ones shown first: what a turn under way used, a limit of its
+/// own, a turn whose provider did not say what it used, and a model nobody publishes a price for.
+fn usage() -> Value {
+    let dollars = |cost: &str, tokens| Used {
+        cost: serde_json::from_value(json!(cost)).unwrap(),
+        tokens,
+        unpriced_tokens: 0,
+    };
+    let of_one = SpendLimit {
+        cost: serde_json::from_value(json!("5")).unwrap(),
+        tokens: None,
+    };
+    let ended = TokenTotals {
+        uncached_input: 48,
+        cache_write: 79_555,
+        cache_read: 1_614_413,
+        output: 22_087,
+        ..TokenTotals::default()
+    };
+    let nothing = SessionAccounting::default();
+    let sessions = [
+        (Metered::default(), nothing.clone()),
+        (
+            Metered {
+                spent: dollars("2.479627", 1_716_103),
+                limit: of_one,
+                ..Metered::default()
+            },
+            SessionAccounting {
+                task: Some("overflow".to_string()),
+                tokens: ended,
+                turns: 3,
+                repair_turns: 1,
+                tool_calls: 84,
+                tool_errors: 2,
+                reasoning: Some(9_120),
+                prompt_bytes: 5_052,
+                prompt_parts: [("context", 2_245), ("plan", 2_577)]
+                    .map(|(part, bytes)| (part.to_string(), bytes))
+                    .into(),
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                in_progress: dollars("1.04822", 2_650_446),
+                reserved: dollars("0.5", 0),
+                limit: of_one,
+                ..Metered::default()
+            },
+            nothing.clone(),
+        ),
+        (
+            Metered {
+                spent: dollars("1.566338", 709_171),
+                in_progress: dollars("0.31", 90_000),
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 1,
+                tokens: ended,
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                spent: dollars("0.428985", 39_867),
+                at_least: true,
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 2,
+                uncertain: true,
+                tokens: ended,
+                ..nothing.clone()
+            },
+        ),
+        (
+            Metered {
+                spent: Used {
+                    unpriced_tokens: 1_716_103,
+                    ..dollars("0", 1_716_103)
+                },
+                ..Metered::default()
+            },
+            SessionAccounting {
+                turns: 1,
+                tokens: ended,
+                ..nothing
+            },
+        ),
     ];
-    let cases = cases.map(|(shows, tokens)| {
-        json!({ "shows": shows, "tokens": tokens, "says": record::cost_says(shows, tokens) })
-    });
-    cases.into_iter().collect()
+    let mut run = recorded("ship").run;
+    run.tasks.clear();
+    run.decisions.clear();
+    run.usage = UsageView::default();
+    run.sessions.truncate(sessions.len());
+    for (session, (metered, counts)) in run.sessions.iter_mut().zip(sessions) {
+        session.accounting = Some(SessionAccounting {
+            meter: Meter::read(metered),
+            ..counts
+        });
+    }
+    json!([{ "usage": usage_says(&run), "run": run }])
 }
 
 fn steps() -> Value {
@@ -536,6 +631,7 @@ fn failures() -> Value {
     for decision in &mut run.decisions {
         decision.kind = DecisionKind::Failure;
         decision.about_the_checks = true;
+        decision.limit_reached = None;
     }
     let says = checks_failed(&run.decisions[0].node, true);
     json!([{ "run": run, "says": says }])
@@ -549,7 +645,8 @@ fn sentences() -> Value {
         "no_plan": evidence::NO_PLAN,
         "no_change": evidence::NO_CHANGE,
         "no_lines": evidence::NO_LINES,
-        "uncertain": record::UNCERTAIN,
+        "uncertain": UNCERTAIN,
+        "nothing_used": record::NOTHING_USED,
         "output_counts_reasoning": record::OUTPUT_COUNTS_REASONING,
         "record": record::RECORD,
         "verifying": record::VERIFYING,

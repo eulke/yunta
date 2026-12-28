@@ -31,6 +31,9 @@
 //! the request it judged stands as it was, so taking a way out clears its words before the next
 //! report arrives.
 //!
+//! What a run may use is one more thing a person can set (`limit`): the daemon reads the amounts
+//! and says which limit holds, and a plan that is nearly used is told and holds nothing back.
+//!
 //! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every
 //! screen runs, this model included: a rule all of them share is a case there.
 
@@ -44,10 +47,11 @@ use yunta_domain::id::{
     GateId, NodePath, OptionId, ProjectId, ProviderId, RunId, RunnerName, Timestamp,
 };
 use yunta_domain::model::{Model, ModelPick, ModelRule};
+use yunta_domain::spend::Measure;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ModelRefresh, PreflightMode, ProviderModelsParams, RunPreflightParams, RunRequest,
-    RunStartParams,
+    PreflightMode, ProviderModelsParams, Refresh, RunPreflightParams, RunRequest, RunStartParams,
+    WorkflowUsageParams,
 };
 use yunta_protocol::views::{
     Distinct, EarlyAnswer, EarlyDecision, ExecutionFallback, ExecutionPlan, ExecutionProvider,
@@ -62,6 +66,13 @@ use crate::model_picker::{
     NOT_ALLOWED, NOT_IN_EVERY_STEP,
 };
 use crate::words::{capital, counted, listed, sentence, time_ago};
+
+pub use limit::{
+    LimitField, LimitPicker, LowPlan, LowPlans, PastLimit, PastRun, PastRuns, IT_RESETS,
+};
+use limit::{OwnLimit, WorkflowUsage};
+
+mod limit;
 
 /// The label that opens what the summary leaves out, and the one that closes it.
 pub const DETAILS: &str = "Details";
@@ -109,13 +120,15 @@ pub struct Target {
     pub workspace: Option<String>,
 }
 
-/// What a New run screen writes into: the text, or one declared input.
+/// What a New run screen writes into: the text, one declared input, or an amount of the limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Field {
     /// The one text of the run, whatever the workflow uses it for: every input bound to the
     /// request reads it.
     Text,
     Input(String),
+    /// One of [`LimitPicker::fields`]. Empty for no limit.
+    Limit(Measure),
 }
 
 /// What a person does on the screen.
@@ -143,6 +156,8 @@ pub enum Action {
     PickRecent(RecentRun),
     /// Something in the model picker.
     Models(ModelsAction),
+    /// Opens [`NewRun::limit_picker`], which reads what the last runs of the workflow used.
+    OpenLimit,
     /// Answers `gate` before the run reaches it, or takes the answer back.
     Decide {
         gate: String,
@@ -224,6 +239,9 @@ pub enum Call {
     /// `provider.models`. Its answer goes back with its `refresh` to [`NewRun::models_listed`], or
     /// its error to [`NewRun::models_unlisted`].
     ListModels(ProviderModelsParams),
+    /// `workflow.usage`. Its answer goes back with its `workflow` to [`NewRun::usage_read`], or its
+    /// error to [`NewRun::usage_unread`].
+    ReadUsage(WorkflowUsageParams),
 }
 
 /// Which `run.preflight` of a [`NewRun`] an answer is for. Not the request that call carries: a
@@ -234,7 +252,8 @@ pub struct Question(u64);
 /// Where the focus goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Focus {
-    /// A field of the box, or one of [`NewRun::options`], whose picker the screen opens.
+    /// A field of the box, or one of [`NewRun::options`] or of [`NewRun::limit_picker`], whose
+    /// picker the screen opens.
     Field(Field),
     /// One of [`Notice::ways_out`].
     WayOut(WayOut),
@@ -318,9 +337,16 @@ pub struct NewRun {
     lists: ModelLists,
     /// While the model picker is open.
     picking: Option<Picking>,
+    /// What the last runs of a workflow used, the last one asked about.
+    used: Option<WorkflowUsage>,
+    /// The workflow the [`Call::ReadUsage`] on its way is about.
+    reading_usage: Option<String>,
 
     open: bool,
     questions: u64,
+    /// How many questions were sent before the last lists of models arrived. A report that answers
+    /// one of them can be from before the daemon had those lists.
+    before_the_lists: u64,
     asked: Option<Asked>,
     answer: Option<Answer>,
     start: Start,
@@ -388,6 +414,7 @@ struct Setup {
     answers: BTreeMap<GateId, OptionId>,
     /// Asking at every gate hides the answers and sends none, and keeps them for when it is off.
     asks_at_every_gate: bool,
+    limit: OwnLimit,
 }
 
 impl Setup {
@@ -495,8 +522,11 @@ impl NewRun {
             text_open: false,
             lists: ModelLists::default(),
             picking: None,
+            used: None,
+            reading_usage: None,
             open: false,
             questions: 0,
+            before_the_lists: 0,
             asked: None,
             answer: None,
             start: Start::Ready,
@@ -526,8 +556,9 @@ impl NewRun {
         if !in_picker {
             self.picking = None;
         }
-        let listing = match action {
-            Action::Open => self.lists.opened(),
+        let reads = match action {
+            Action::Open => self.lists.opened().map(list_models),
+            Action::OpenLimit => self.read_usage(),
             _ => None,
         };
         let focus = match action {
@@ -554,7 +585,7 @@ impl NewRun {
                 self.asked = None;
                 None
             }
-            Action::LeaveField => None,
+            Action::LeaveField | Action::OpenLimit => None,
             Action::OpenText => {
                 self.text_open = true;
                 self.first_to_write()
@@ -589,7 +620,7 @@ impl NewRun {
             }
         };
         Reaction {
-            send: self.ask().chain(listing.map(list_models)).collect(),
+            send: self.ask().chain(reads).collect(),
             focus,
         }
     }
@@ -614,6 +645,16 @@ impl NewRun {
                 return;
             }
             Field::Input(name) => name,
+            Field::Limit(measure) => {
+                // Going through a field is no choice of what it shows.
+                let text = text.trim();
+                if text != self.limit_text(*measure) {
+                    if let Some(setup) = self.setup_mut() {
+                        setup.limit.write(*measure, text);
+                    }
+                }
+                return;
+            }
         };
         let Some(held) = self
             .input(name)
@@ -642,7 +683,7 @@ impl NewRun {
     }
 
     /// Takes a step inside the model picker. Returns the question about the lists to send.
-    fn pick(&mut self, action: ModelsAction) -> Option<ModelRefresh> {
+    fn pick(&mut self, action: ModelsAction) -> Option<Refresh> {
         match action {
             ModelsAction::Open => {
                 if !self.rows().is_empty() {
@@ -758,7 +799,7 @@ impl NewRun {
             .collect()
     }
 
-    fn pick_in_list(&mut self, action: PickerAction) -> Option<ModelRefresh> {
+    fn pick_in_list(&mut self, action: PickerAction) -> Option<Refresh> {
         let at = self.at()?;
         match action {
             PickerAction::Search(text) => self.picking.as_mut()?.picker.search(text),
@@ -1015,6 +1056,7 @@ impl NewRun {
                 if let Some(setup) = self.setup_mut() {
                     *setup = Setup {
                         inputs: std::mem::take(&mut setup.inputs),
+                        limit: std::mem::take(&mut setup.limit),
                         ..Setup::default()
                     };
                 }
@@ -1160,25 +1202,26 @@ impl NewRun {
 
     /// The lists of models that answer the [`Call::ListModels`] sent with `refresh`. The daemon
     /// may now know the version of a runner of this run that the last report did not, so it is
-    /// asked again.
-    pub fn models_listed(
-        &mut self,
-        refresh: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Reaction {
+    /// asked again. A report still on its way is compared with them when it lands.
+    pub fn models_listed(&mut self, refresh: Refresh, lists: Vec<ProviderModelsView>) -> Reaction {
         let next = self.lists.listed(refresh, lists).map(list_models);
-        let ask = self.open && !self.is_starting() && self.report_is_behind();
-        let run = self.request().filter(|_| ask);
-        let again = run.map(|run| self.question(run, false));
+        self.before_the_lists = self.questions;
         Reaction {
-            send: again.into_iter().chain(next).collect(),
+            send: self.ask_if_behind().into_iter().chain(next).collect(),
             focus: None,
         }
     }
 
     /// The [`Call::ListModels`] sent with `refresh` got an error. The picker keeps what it has.
-    pub fn models_unlisted(&mut self, refresh: ModelRefresh) {
+    pub fn models_unlisted(&mut self, refresh: Refresh) {
         self.lists.unanswered(refresh);
+    }
+
+    /// The question once more, when the last report is behind the lists.
+    fn ask_if_behind(&mut self) -> Option<Call> {
+        let ask = self.open && !self.is_starting() && self.report_is_behind();
+        let run = self.request().filter(|_| ask)?;
+        Some(self.question(run, false))
     }
 
     /// Whether the lists say another version than the last report for a runner this run uses.
@@ -1210,6 +1253,9 @@ impl NewRun {
     }
 
     /// The report that answers `question`. One that answers an older question changes nothing.
+    /// One asked for before the last lists of models arrived, and behind them, is asked for once
+    /// more. The next is taken as it comes, so a version the daemon does not give is no reason to
+    /// ask for ever.
     pub fn checked(&mut self, question: Question, report: PreflightReport) -> Reaction {
         let Some(asked) = self.asked.as_ref().filter(|a| a.question == question) else {
             return Reaction::default();
@@ -1227,9 +1273,14 @@ impl NewRun {
             report,
             confirmed,
         });
-        match &self.start {
-            Start::Asking(run) => self.start_or_stop(run.clone()),
-            _ => Reaction::default(),
+        if let Start::Asking(run) = &self.start {
+            return self.start_or_stop(run.clone());
+        }
+        let was_before = question.0 <= self.before_the_lists;
+        let again = was_before.then(|| self.ask_if_behind()).flatten();
+        Reaction {
+            send: again.into_iter().collect(),
+            focus: None,
         }
     }
 
@@ -1384,6 +1435,7 @@ impl NewRun {
             with_changes: self.uncommitted,
             runners: BTreeMap::new(),
             models: setup.models,
+            limit: setup.limit.written(),
             work_item: None,
             idempotency_key: None,
         })
@@ -1478,6 +1530,11 @@ impl NewRun {
                 Some(text) => self.input(name)?.held(text),
                 None => self.setup()?.inputs.get(name).map(String::as_str),
             },
+            Field::Limit(measure) => {
+                let held = typed.map(str::trim);
+                let held = held.or_else(|| self.setup()?.limit.text(*measure));
+                held.filter(|text| !text.is_empty())
+            }
         }
     }
 
@@ -1532,6 +1589,7 @@ impl NewRun {
             PreflightIssueKind::OverrideInvalid { .. } => {
                 judged.models == run.models && judged.gates == run.gates
             }
+            PreflightIssueKind::LimitInvalid { measure } => self.judged_limit(answer, *measure),
             PreflightIssueKind::BaseRefInvalid => judged.base == run.base,
             PreflightIssueKind::ProjectNotInitialized
             | PreflightIssueKind::ConfigInvalid { .. }
@@ -1543,15 +1601,26 @@ impl NewRun {
         answer.report.issues.iter().filter(stands).collect()
     }
 
-    /// The field an input issue names; `None` for any other issue, and for an input the screen
+    /// The field an issue names; `None` for one about anything else, and for an input the screen
     /// has no field for.
     fn field_named(&self, issue: &PreflightIssue) -> Option<Field> {
-        let (PreflightIssueKind::InputMissing { input }
-        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
-        else {
-            return None;
-        };
-        self.input(input).map(field_of)
+        match &issue.kind {
+            PreflightIssueKind::InputMissing { input }
+            | PreflightIssueKind::InputInvalid { input, .. } => self.input(input).map(field_of),
+            PreflightIssueKind::LimitInvalid { measure } => Some(Field::Limit(*measure)),
+            PreflightIssueKind::ProjectNotInitialized
+            | PreflightIssueKind::ConfigInvalid { .. }
+            | PreflightIssueKind::MissingRunners { .. }
+            | PreflightIssueKind::MissingCommands { .. }
+            | PreflightIssueKind::Provider { .. }
+            | PreflightIssueKind::WorkflowNotFound { .. }
+            | PreflightIssueKind::WorkflowInvalid { .. }
+            | PreflightIssueKind::OverrideInvalid { .. }
+            | PreflightIssueKind::PolicyDenied { .. }
+            | PreflightIssueKind::ParallelRunsCap { .. }
+            | PreflightIssueKind::BaseRefInvalid
+            | PreflightIssueKind::GatewayUnavailable { .. } => None,
+        }
     }
 
     const fn followed(&self) -> Option<&Followed> {
@@ -2125,6 +2194,10 @@ impl NewRun {
         let issue = issues.find(|issue| self.field_named(issue).as_ref() == Some(field))?;
         Some(match issue.kind {
             PreflightIssueKind::InputMissing { .. } => self.words_for_missing(field),
+            // A person who wrote no amount wants to know how one is written.
+            PreflightIssueKind::LimitInvalid { .. } => {
+                format!("{} {}", sentence(&issue.message), sentence(&issue.fix))
+            }
             _ => issue.message.clone(),
         })
     }
@@ -2159,6 +2232,7 @@ impl NewRun {
             workflow,
             self.model_pill(),
             self.decisions_pill(),
+            self.limit_pill(),
             self.options_pill(),
         ]
         .into_iter()
@@ -2858,6 +2932,7 @@ pub enum PillKind {
     Workflow,
     Model,
     Decisions,
+    Limit,
     Options,
 }
 
@@ -2869,6 +2944,7 @@ impl PillKind {
             Self::Workflow => "Workflow",
             Self::Model => "Model",
             Self::Decisions => "Decisions",
+            Self::Limit => "Limit",
             Self::Options => "Options",
         }
     }
@@ -3211,7 +3287,7 @@ fn stands_for_today<'a>(rule: &str, list: &'a ProviderModelsView) -> Option<&'a 
     })
 }
 
-fn list_models(refresh: ModelRefresh) -> Call {
+fn list_models(refresh: Refresh) -> Call {
     Call::ListModels(ProviderModelsParams { refresh })
 }
 

@@ -7,6 +7,7 @@
 //! - [`keys`]: that the row of keys and `?` say what each key does.
 //! - [`models`]: the model a stopped run goes on with, and the picker it is chosen in.
 //! - [`relay`]: another model in the row of a step.
+//! - [`usage_pictures`]: what the run used and what limits it, as a terminal paints it.
 //!
 //! [`Seen`] is the grid in the parts a person tells apart. It is read by the lines and the frames
 //! that divide them, so a part that is not where it should be is not found. A [`Terminal`] is
@@ -39,6 +40,7 @@ mod recorded;
 mod relay;
 mod script;
 mod states;
+mod usage_pictures;
 
 /// The grid most people have.
 const WIDE: (u16, u16) = (110, 34);
@@ -298,7 +300,9 @@ impl Terminal {
             let Ok(screen) = other.screen() else {
                 break;
             };
-            let beside = screen.evidence.is_some() || screen.window.side_chat_is_open();
+            let beside = screen.evidence.is_some()
+                || screen.window.side_chat_is_open()
+                || screen.usage_card().is_some();
             if !beside {
                 break;
             }

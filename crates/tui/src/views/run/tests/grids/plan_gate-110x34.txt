@@ -1,12 +1,12 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Needs you  Nothing is written until you answer                               r Record  a Side chat
+      Needs you  Nothing is written until you answer                       $0.06   r Record  a Side chat
       ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
-      ✓ plan 3 tasks, each with a proof                                                           23 s ▾
-      ✓ spec Proofs for 3 tasks                                                                   10 s ▾
+      ✓ plan 3 tasks, each with a proof                                                    $0.03  23 s ▾
+      ✓ spec Proofs for 3 tasks                                                            $0.03  10 s ▾
 
       Plan 3 tasks · 2 choices
       Every wait goes through one capped function, and attempt 64 stops overflowing.

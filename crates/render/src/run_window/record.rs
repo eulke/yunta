@@ -1,11 +1,13 @@
-//! What the record of a run says, from what the daemon sent to words and data: what it spent, how
-//! each step stands and what was decided there, its receipt, and where it works.
+//! What the record of a run says, from what the daemon sent to words and data: what each session
+//! used, how each step stands and what was decided there, its receipt, and where it works.
 //!
 //! A fact is a name and a value, in the order they are read; how they are drawn, and the clock a
 //! moment is told by, are each screen's own.
 //!
 //! The web says the same from `web/src/features/runs/recordWords.ts`. What both say of every
 //! recorded run is in `crates/testkit/data/run_words.json`.
+
+use std::cmp::Reverse;
 
 use serde_json::Value;
 use yunta_domain::config::ReadMode;
@@ -21,13 +23,11 @@ use yunta_protocol::views::{
 
 use super::evidence::short_commit;
 use super::TonedLine;
+use crate::usage::{parts, used_by, used_says, TokenKind};
 
 /// What the record opens with, whatever its section.
 pub const RECORD: &str = "The run’s own record, in order. The thread is drawn from it. Side chat \
                           questions never enter it.";
-/// Under what the run spent, when a provider left something out.
-pub const UNCERTAIN: &str =
-    "A provider did not say what one of its turns spent, so the count can be higher.";
 /// Under `By session`.
 pub const OUTPUT_COUNTS_REASONING: &str = "The output of a finished turn counts its reasoning too.";
 pub const VERIFYING: &str =
@@ -37,15 +37,12 @@ pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
 pub const NO_EVENTS: &str = "No events match these filters.";
 
-/// What a million weighted tokens is said to cost, in cents: the price the workspace's metrics
-/// count with.
-const CENTS_PER_MILLION: u64 = 300;
+/// In place of the usage of a run that has none yet.
+pub const NOTHING_USED: &str = "This run used nothing yet.";
 
-/// The tokens that price is for.
-const A_MILLION: u64 = 1_000_000;
-
-/// The cents of a dollar.
-const A_DOLLAR: u64 = 100;
+/// The rows `By session` starts with: what cost most is in the first ones, and all of them push the
+/// rest of the record away.
+pub const SESSIONS_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
@@ -70,122 +67,7 @@ fn code(name: &'static str, value: Option<String>) -> Option<Fact> {
 
 // Usage.
 
-/// What the run spent, against its limit. `prices` is whether the policy of this machine shows
-/// what tokens cost, `None` until it is read.
-#[must_use]
-pub fn usage_facts(run: &RunView, prices: Option<bool>) -> Vec<Fact> {
-    let (live, reserved) = run.pending_tokens();
-    let spent = run.usage.weighted_tokens;
-    let limit = match run.available_tokens() {
-        Some(left) => format!("{}, {} left", grouped(run.usage.cap), grouped(left)),
-        None => "None".to_string(),
-    };
-    let some = |count: u64| (count > 0).then(|| grouped(count));
-    let passed = run.tasks.iter().filter(|task| task.status == "passed");
-    let tasks = format!("{} of {} passed", passed.count(), run.tasks.len());
-    let (done, reports) = run.review_progress();
-    let facts = [
-        fact("Weighted tokens", Some(grouped(spent))),
-        fact("Limit", Some(limit)),
-        fact("In progress", some(live)),
-        fact("Reserved", some(reserved)),
-        fact("Cost", Some(cost_says(prices, spent))),
-        fact("Tasks", (!run.tasks.is_empty()).then_some(tasks)),
-        fact(
-            "Review reports",
-            (reports > 0).then(|| format!("{done} of {reports} on this candidate")),
-        ),
-    ];
-    facts.into_iter().flatten().collect()
-}
-
-/// The price of `tokens`, where the policy of this machine lets it show.
-#[must_use]
-pub fn cost_says(prices: Option<bool>, tokens: u64) -> String {
-    match prices {
-        None => "Reading…".to_string(),
-        Some(false) => "Not shown on this machine".to_string(),
-        Some(true) if tokens == 0 => "Nothing spent yet".to_string(),
-        Some(true) => {
-            let cents = tokens.saturating_mul(CENTS_PER_MILLION) / A_MILLION;
-            format!(
-                "About ${}.{:02}, at ${} per million weighted tokens",
-                grouped(cents / A_DOLLAR),
-                cents % A_DOLLAR,
-                CENTS_PER_MILLION / A_DOLLAR,
-            )
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Count {
-    Visit,
-    Turns,
-    Repairs,
-    Weighted,
-    InProgress,
-    Reserved,
-    NewInput,
-    CacheRead,
-    CacheWrite,
-    Output,
-    Reasoning,
-    Tools,
-    ToolErrors,
-}
-
-impl Count {
-    /// In the order a table of them has.
-    pub const ALL: [Self; 13] = [
-        Self::Visit,
-        Self::Turns,
-        Self::Repairs,
-        Self::Weighted,
-        Self::InProgress,
-        Self::Reserved,
-        Self::NewInput,
-        Self::CacheRead,
-        Self::CacheWrite,
-        Self::Output,
-        Self::Reasoning,
-        Self::Tools,
-        Self::ToolErrors,
-    ];
-
-    /// The ones that stand together where there is no room for a table. The visit is in the title.
-    const LINES: [&[Self]; 3] = [
-        &[Self::Weighted, Self::InProgress, Self::Reserved],
-        &[
-            Self::NewInput,
-            Self::CacheRead,
-            Self::CacheWrite,
-            Self::Output,
-            Self::Reasoning,
-        ],
-        &[Self::Turns, Self::Repairs, Self::Tools, Self::ToolErrors],
-    ];
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Visit => "Visit",
-            Self::Turns => "Turns",
-            Self::Repairs => "Repairs",
-            Self::Weighted => "Weighted",
-            Self::InProgress => "In progress",
-            Self::Reserved => "Reserved",
-            Self::NewInput => "New input",
-            Self::CacheRead => "Cache read",
-            Self::CacheWrite => "Cache write",
-            Self::Output => "Output",
-            Self::Reasoning => "Reasoning",
-            Self::Tools => "Tools",
-            Self::ToolErrors => "Tool errors",
-        }
-    }
-}
-
+/// What one session used.
 #[derive(Debug, Clone, Copy)]
 pub struct Spent<'a> {
     pub session: &'a SessionView,
@@ -194,10 +76,11 @@ pub struct Spent<'a> {
     reviewed: bool,
 }
 
-/// What each session of the run spent, in the order they started. One that counted nothing is
-/// left out.
+/// What each session of the run used, the one that cost most first. One that counted nothing is
+/// left out. A screen starts with [`SESSIONS_SHOWN`] of them, and [`show_all`] is the button that
+/// brings the rest.
 #[must_use]
-pub fn spent_by_session(run: &RunView) -> Vec<Spent<'_>> {
+pub fn by_session(run: &RunView) -> Vec<Spent<'_>> {
     let sessions = run.sessions.iter().filter_map(|session| {
         let counts = session.accounting.as_ref()?;
         Some(Spent {
@@ -206,7 +89,18 @@ pub fn spent_by_session(run: &RunView) -> Vec<Spent<'_>> {
             reviewed: counts.reviewed_commit.as_ref() == Some(&run.head_commit),
         })
     });
-    sessions.collect()
+    let mut sessions: Vec<Spent<'_>> = sessions.collect();
+    sessions.sort_by_key(|spent| {
+        let used = used_by(spent.session).unwrap_or_default();
+        Reverse((used.cost, used.tokens))
+    });
+    sessions
+}
+
+/// `Show all 28`, when there are more sessions than the ones shown first.
+#[must_use]
+pub fn show_all(sessions: usize) -> Option<String> {
+    (sessions > SESSIONS_SHOWN).then(|| format!("Show all {}", grouped(sessions as u64)))
 }
 
 impl Spent<'_> {
@@ -218,46 +112,34 @@ impl Spent<'_> {
         named.unwrap_or_else(|| self.session.node.to_string())
     }
 
-    #[must_use]
-    pub const fn is_uncertain(&self) -> bool {
-        self.counts.uncertain
-    }
-
     /// What tells it from the others: `reviewed`, `uncertain`.
     #[must_use]
     pub fn marks(&self) -> Vec<&'static str> {
         let reviewed = self.reviewed.then_some("reviewed");
-        let uncertain = self.is_uncertain().then_some("uncertain");
+        let uncertain = self.counts.uncertain.then_some("uncertain");
         reviewed.into_iter().chain(uncertain).collect()
-    }
-
-    /// `None` is what the provider did not say.
-    #[must_use]
-    pub fn count(&self, count: Count) -> Option<u64> {
-        let Self {
-            session, counts, ..
-        } = self;
-        Some(match count {
-            Count::Visit => u64::from(session.visit),
-            Count::Turns => counts.turns,
-            Count::Repairs => counts.repair_turns,
-            Count::Weighted => counts.tokens.weighted_tokens,
-            Count::InProgress => counts.in_flight_weighted,
-            Count::Reserved => counts.reserved_weighted,
-            Count::NewInput => counts.tokens.uncached_input,
-            Count::CacheRead => counts.tokens.cache_read,
-            Count::CacheWrite => counts.tokens.cache_write,
-            Count::Output => counts.tokens.output,
-            Count::Reasoning => return counts.reasoning,
-            Count::Tools => counts.tool_calls,
-            Count::ToolErrors => counts.tool_errors,
-        })
     }
 
     /// Who answered in it. The session it took over from has a row of its own.
     #[must_use]
     pub fn figure(&self) -> Figure {
         Conversation::of(self.session).figure()
+    }
+
+    /// `$2.48`, or its tokens where they have no price. `None` when it used nothing.
+    #[must_use]
+    pub fn cost(&self) -> Option<String> {
+        let used = used_by(self.session).filter(|used| !used.is_zero());
+        used.map(|used| used_says(&used))
+    }
+
+    /// How many tokens of `kind` its turns used, whole. `None` is what nobody said: the turn under
+    /// way says its kinds when it ends.
+    #[must_use]
+    pub fn count(&self, kind: TokenKind) -> Option<u64> {
+        let tokens = &self.counts.tokens;
+        let of_an_open_turn = tokens.is_zero() && self.cost().is_some();
+        (!of_an_open_turn).then(|| kind.tokens(tokens))
     }
 
     /// `overflow · Opus 5.6 · High · visit 1 · reviewed`.
@@ -269,27 +151,34 @@ impl Spent<'_> {
         says.join(" · ")
     }
 
-    /// Every count, in lines: `Weighted 1,234 · in progress 0 · reserved 0`.
+    /// What its row opens, a line each: its amounts, every kind of token to the last one, what it
+    /// did, and the text it was given.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let lines = Count::LINES.iter().map(|line| {
-            let says = line.iter().enumerate().map(|(at, count)| {
-                let name = match at {
-                    0 => count.name().to_string(),
-                    _ => count.name().to_lowercase(),
-                };
-                let value = self.count(*count);
-                let value = value.map_or_else(|| "not reported".to_string(), grouped);
-                format!("{name} {value}")
-            });
-            says.collect::<Vec<_>>().join(" · ")
-        });
-        lines.chain([self.prompt_says()]).collect()
+        let counts = self.counts;
+        let amounts = counts.meter.iter().flat_map(parts);
+        let amounts = amounts.map(|part| (part.name.words(), Some(part.says)));
+        let kinds = TokenKind::ALL.map(|kind| (kind.name(), self.count(kind).map(grouped)));
+        let kinds = kinds
+            .into_iter()
+            .chain([("Reasoning", counts.reasoning.map(grouped))]);
+        let did = [
+            ("Turns", counts.turns),
+            ("Repairs", counts.repair_turns),
+            ("Tools", counts.tool_calls),
+            ("Tool errors", counts.tool_errors),
+        ];
+        let did = did.map(|(name, count)| (name, Some(grouped(count))));
+        let lines = [amounts.collect(), kinds.collect(), did.to_vec()];
+        let lines = lines.into_iter().filter(|line: &Vec<_>| !line.is_empty());
+        lines
+            .map(|line| in_a_line(&line))
+            .chain([self.prompt_says()])
+            .collect()
     }
 
     /// `Prompt 1,234 bytes: plan 1,000, notes 234`.
-    #[must_use]
-    pub fn prompt_says(&self) -> String {
+    fn prompt_says(&self) -> String {
         let parts = self.counts.prompt_parts.iter();
         let parts: Vec<String> = parts
             .map(|(part, bytes)| format!("{part} {}", grouped(*bytes)))
@@ -303,7 +192,37 @@ impl Spent<'_> {
     }
 }
 
+/// `Turns 3 · repairs 0 · tools 12`. What nobody said has no value.
+fn in_a_line(named: &[(&'static str, Option<String>)]) -> String {
+    let says = named.iter().enumerate().map(|(at, (name, value))| {
+        let name = match at {
+            0 => (*name).to_string(),
+            _ => name.to_lowercase(),
+        };
+        let value = value.as_deref().unwrap_or("not reported");
+        format!("{name} {value}")
+    });
+    says.collect::<Vec<_>>().join(" · ")
+}
+
 // Its steps.
+
+/// How far the run is, over its steps: the tasks that passed, and the reviews of the commit it is
+/// at.
+#[must_use]
+pub fn steps_facts(run: &RunView) -> Vec<Fact> {
+    let passed = run.tasks.iter().filter(|task| task.status == "passed");
+    let tasks = format!("{} of {} passed", passed.count(), run.tasks.len());
+    let (done, reports) = run.review_progress();
+    let facts = [
+        fact("Tasks", (!run.tasks.is_empty()).then_some(tasks)),
+        fact(
+            "Review reports",
+            (reports > 0).then(|| format!("{done} of {reports} on this candidate")),
+        ),
+    ];
+    facts.into_iter().flatten().collect()
+}
 
 /// The steps as the rail has them, and after them the ones it leaves out as the workflow has
 /// them. When each began is no order: a check that delivery runs has no beginning of its own.
@@ -628,6 +547,8 @@ pub fn event_says(body: &Value) -> Option<String> {
 mod tests {
     use serde_json::json;
     use yunta_domain::id::NodePath;
+    use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::spend::{Measure, SpendLimit, TokenTotals, Usd, Used};
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -661,8 +582,25 @@ mod tests {
         );
     }
 
+    /// A session that spent `cost` in turns that ended.
+    fn spent(cost: &str, tokens: TokenTotals) -> SessionAccounting {
+        SessionAccounting {
+            meter: Meter::read(Metered {
+                spent: Used {
+                    cost: Usd::parse(cost).unwrap(),
+                    tokens: tokens.total(),
+                    unpriced_tokens: 0,
+                },
+                limit: SpendLimit::only(Measure::Cost, Usd::parse("5").unwrap().micros()),
+                ..Metered::default()
+            }),
+            tokens,
+            ..SessionAccounting::default()
+        }
+    }
+
     #[test]
-    fn a_session_says_its_counts_in_lines_where_no_table_fits() {
+    fn a_session_opens_everything_known_of_what_it_used() {
         let mut run = recorded("ship");
         run.sessions.truncate(1);
         run.sessions[0].accounting = Some(SessionAccounting {
@@ -670,14 +608,23 @@ mod tests {
             reviewed_commit: Some(run.head_commit.clone()),
             uncertain: true,
             turns: 3,
-            in_flight_weighted: 1_200,
+            tool_calls: 12,
             prompt_bytes: 2_048,
             prompt_parts: [("plan".to_string(), 2_000)].into(),
-            ..SessionAccounting::default()
+            ..spent(
+                "2.48",
+                TokenTotals {
+                    uncached_input: 48,
+                    cache_write: 79_600,
+                    cache_write_1h: 79_600,
+                    cache_read: 1_610_233,
+                    output: 22_100,
+                },
+            )
         });
-        let spent = spent_by_session(&run);
-        let [spent] = spent.as_slice() else {
-            panic!("{spent:?}");
+        let sessions = by_session(&run);
+        let [spent] = sessions.as_slice() else {
+            panic!("{sessions:?}");
         };
         let title = spent.title();
         assert!(title.starts_with("cap · "), "{title}");
@@ -685,15 +632,58 @@ mod tests {
             title.ends_with(" · visit 1 · reviewed · uncertain"),
             "{title}"
         );
+        assert_eq!(spent.cost().as_deref(), Some("$2.48"));
         assert_eq!(
             spent.lines(),
             [
-                "Weighted 0 · in progress 1,200 · reserved 0",
-                "New input 0 · cache read 0 · cache write 0 · output 0 · reasoning not reported",
-                "Turns 3 · repairs 0 · tools 0 · tool errors 0",
+                "Spent $2.48 · left $2.52 · limit $5",
+                "Cache read 1,610,233 · new input 48 · cache write 79,600 · output 22,100 · \
+                 reasoning not reported",
+                "Turns 3 · repairs 0 · tools 12 · tool errors 0",
                 "Prompt 2,048 bytes: plan 2,000",
             ]
         );
+    }
+
+    /// The daemon sends the kinds of a turn when it ends, and a zero would say there were none.
+    #[test]
+    fn the_first_turn_under_way_says_no_kinds_yet() {
+        let mut run = recorded("ship");
+        run.sessions.truncate(1);
+        let under_way = Used {
+            cost: Usd::parse("1.05").unwrap(),
+            tokens: 2_000_000,
+            unpriced_tokens: 0,
+        };
+        run.sessions[0].accounting = Some(SessionAccounting {
+            meter: Meter::read(Metered {
+                in_progress: under_way,
+                ..Metered::default()
+            }),
+            ..SessionAccounting::default()
+        });
+        let sessions = by_session(&run);
+        assert_eq!(sessions[0].cost().as_deref(), Some("$1.05"));
+        assert_eq!(sessions[0].count(TokenKind::Output), None);
+        assert!(sessions[0].lines()[1].starts_with("Cache read not reported · "));
+
+        run.sessions[0].accounting = Some(SessionAccounting::default());
+        let sessions = by_session(&run);
+        assert_eq!(sessions[0].cost(), None);
+        assert_eq!(sessions[0].count(TokenKind::Output), Some(0));
+    }
+
+    #[test]
+    fn the_session_that_cost_most_goes_first() {
+        let mut run = recorded("ship");
+        run.sessions.truncate(3);
+        for (session, cost) in run.sessions.iter_mut().zip(["0.43", "2.48", "2.33"]) {
+            session.accounting = Some(spent(cost, TokenTotals::default()));
+        }
+        let costs: Vec<_> = by_session(&run).iter().filter_map(Spent::cost).collect();
+        assert_eq!(costs, ["$2.48", "$2.33", "$0.43"]);
+        assert_eq!(show_all(5), None);
+        assert_eq!(show_all(28).as_deref(), Some("Show all 28"));
     }
 
     #[test]

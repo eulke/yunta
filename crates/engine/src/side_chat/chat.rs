@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use serde::Serialize as _;
 use yunta_domain::id::{Digest, RunId, Timestamp};
+use yunta_domain::spend::{SpendLimit, Used};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::side_chat::{
-    ReferenceTarget, RunReference, SideChat, SideChatRefusal, SideChatSpent,
-};
+use yunta_protocol::side_chat::{ReferenceTarget, RunReference, SideChat, SideChatRefusal};
 use yunta_store::side_chat::{SideChatKey, SideChatLimits, SideChatOpening, SideQuestion};
 
 use super::answering::Asked;
@@ -19,7 +18,7 @@ use super::exchange::{End, Exchange, Failure, KeptExchange, Question};
 use super::gather::Whereabouts;
 use super::in_flight::Stopping;
 use super::references::{choice_label, line_label, task_label};
-use super::spending::{day_of, room_at, DAY_MS};
+use super::spending::room_words;
 use super::suggestions::suggestions;
 use super::{Reader, LOST_AFTER_MS};
 use crate::changes::Unread;
@@ -32,6 +31,9 @@ const WAITS_FOR: Duration = Duration::from_secs(20);
 /// 250 ms between two looks at the store while somebody waits: an answer that grows reads as
 /// typing, and a look is one read of the person's own rows.
 const LOOKS_EVERY: Duration = Duration::from_millis(250);
+
+/// Why a question is refused while the day of its person has no room.
+const DAY_LIMIT: &str = "side_chat_day_limit";
 
 /// 80 characters: the name of a row a client gives, which is only shown back to whoever gave it.
 const LONGEST_LABEL: usize = 80;
@@ -207,12 +209,14 @@ impl Engine {
             thread,
             stage,
         } = self.whereabouts(run, &reader.of_run)?;
-        let mut answered_by = None;
+        let (mut answered_by, mut day) = (None, None);
         let unavailable = if reader.can_ask {
             match self.side_answerer(&view, &events, reader.of_run.remote) {
                 Ok(answerer) => {
                     answered_by = Some(answerer.name());
-                    self.day_is_over(reader, &answerer.config.host.side_chat)?
+                    let allowed = answerer.config.host.side_chat.per_day;
+                    day = self.side_chat_meter(&reader.person.key(), allowed)?;
+                    self.day_is_over(reader, allowed)?
                 }
                 Err(refusal) => Some(refusal),
             }
@@ -226,12 +230,15 @@ impl Engine {
                 .iter()
                 .filter(|kept| kept.exchange.moment() == thread.moment)
                 .map(|kept| kept.exchange.question());
-            suggestions(stage, &thread, here)
+            suggestions(stage, &thread, self.prices(), here)
         };
         let mut chat = SideChat {
             run: run.clone(),
             answered_by,
-            spent: spent(&kept),
+            spent: kept
+                .iter()
+                .fold(Used::default(), |sum, kept| sum.plus(kept.used)),
+            day,
             exchanges: kept.iter().map(KeptExchange::view).collect(),
             suggestions,
             unavailable,
@@ -244,21 +251,13 @@ impl Engine {
     fn day_is_over(
         &self,
         reader: &Reader,
-        config: &yunta_domain::config::SideChatConfig,
+        allowed: SpendLimit,
     ) -> Result<Option<SideChatRefusal>, ProtocolError> {
-        let day_start = self.now().saturating_add_millis(-DAY_MS);
-        let charges = self
-            .store_arc()
-            .side_chat_charges(&reader.person.key(), day_start)
-            .map_err(store_error_to_protocol)?;
-        let room = room_at(&charges, day_of(config.weighted_tokens_per_day));
+        let room = self.side_chat_room(&reader.person.key(), allowed)?;
         Ok(room.map(|at| SideChatRefusal {
-            code: "side_chat_day_ceiling".to_string(),
+            code: DAY_LIMIT.to_string(),
             message: "You asked as much as a day allows.".to_string(),
-            fix: format!(
-                "There is room again on {}. `side_chat.weighted_tokens_per_day` sets how much a day allows.",
-                minute_of(at)
-            ),
+            fix: room_words(at),
         }))
     }
 
@@ -284,6 +283,12 @@ impl Engine {
         let chat = reader.chat_about(run);
         let ledger = self.next_run_id();
         let now = self.now();
+        let day = answerer.config.host.side_chat.per_day;
+        let day_start = self.side_chat_day_start();
+        let used = self
+            .store_arc()
+            .side_chat_day(&chat.person, day_start)
+            .map_err(store_error_to_protocol)?;
         let opening = self
             .store_arc()
             .open_side_exchange(&SideQuestion {
@@ -294,31 +299,32 @@ impl Engine {
                 ledger: ledger.clone(),
                 limits: SideChatLimits {
                     lost_before: self.lost_before(),
-                    day_start: now.saturating_add_millis(-DAY_MS),
-                    day: day_of(answerer.config.host.side_chat.weighted_tokens_per_day),
+                    day_start,
+                    day,
                 },
             })
             .map_err(store_error_to_protocol)?;
         match opening {
-            SideChatOpening::Opened { id, reserved } => Ok(Asked {
+            SideChatOpening::Opened { id } => Ok(Asked {
                 chat,
                 id,
                 exchange,
                 answerer,
                 ledger,
                 reader: reader.clone(),
-                reserved,
+                tokens_left: day.left(&used).tokens,
+                day,
                 until,
             }),
             SideChatOpening::Busy => Err(ProtocolError::refused(
                 "side_chat_busy",
                 "Your last question about this run is still being answered. Wait for it, or stop it.",
             )),
-            SideChatOpening::OverCeiling => {
-                let over = self.day_is_over(reader, &answerer.config.host.side_chat)?;
+            SideChatOpening::DayLimitReached => {
+                let over = self.day_is_over(reader, day)?;
                 Err(over.map_or_else(
                     // The day moved on between the two reads.
-                    || ProtocolError::refused("side_chat_day_ceiling", "Ask it again."),
+                    || ProtocolError::refused(DAY_LIMIT, "Ask it again."),
                     refused,
                 ))
             }
@@ -414,23 +420,6 @@ fn refused(refusal: SideChatRefusal) -> ProtocolError {
     )
 }
 
-/// What the exchanges that ended cost. One still open has only reserved.
-fn spent(kept: &[KeptExchange]) -> SideChatSpent {
-    let ended = || kept.iter().filter(|kept| !kept.is_open());
-    let weighted_tokens = ended().fold(0_u64, |sum, kept| sum.saturating_add(kept.weighted_tokens));
-    // A sum that leaves one of them out would read as the whole cost.
-    let costs: Option<Vec<f64>> = ended()
-        .filter(|kept| kept.weighted_tokens > 0)
-        .map(|kept| kept.cost_usd)
-        .collect();
-    SideChatSpent {
-        weighted_tokens,
-        cost_usd: costs
-            .filter(|costs| !costs.is_empty())
-            .map(|costs| costs.iter().sum()),
-    }
-}
-
 fn mark_of(chat: &SideChat) -> Result<String, ProtocolError> {
     /// 16 of 64 characters: enough to tell two states of one chat apart.
     const LENGTH: usize = 16;
@@ -439,12 +428,4 @@ fn mark_of(chat: &SideChat) -> Result<String, ProtocolError> {
         .map_err(|err| ProtocolError::internal(err.to_string()))?;
     let digest = Digest::of_bytes(&said);
     Ok(digest.hex().chars().take(LENGTH).collect())
-}
-
-/// A moment as anybody reads it, wherever they are.
-fn minute_of(at: Timestamp) -> String {
-    jiff::Timestamp::from_millisecond(at.as_millis()).map_or_else(
-        |_| "a later day".to_string(),
-        |at| at.strftime("%Y-%m-%d at %H:%M UTC").to_string(),
-    )
 }

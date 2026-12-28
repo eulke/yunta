@@ -201,10 +201,10 @@ async fn a_command_on_github_leaves_one_comment_with_what_it_applied() {
 
 /// A person whose command is refused reads why on the same issue, in one comment that names the
 /// command: one nobody can read, a model that is not there or that the organization forbids, a
-/// step that is not there, a decision somebody answered first. The words are the ones the shell
-/// prints, and the delivery counts as handled. The run keeps its log, and the same delivery again
-/// says nothing and runs nothing, even when the command would be taken by then. A person that Yunta
-/// does not know is told nothing.
+/// step that is not there, a decision somebody answered first, how a run goes, which says what it
+/// used. The words are the ones the shell prints, and the delivery counts as handled. The run keeps
+/// its log, and the same delivery again says nothing and runs nothing, even when the command would
+/// be taken by then. A person that Yunta does not know is told nothing.
 ///
 /// Reached by: `crates/bridge/src/refusal.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/bridges.rs`
 #[tokio::test]
@@ -262,6 +262,14 @@ async fn a_command_refused_on_github_is_answered_there_once() {
             vec![
                 "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5",
                 "fix: plan failed and waits for an answer. Answer it with retry and the model.",
+            ],
+        ),
+        (
+            "/yunta status",
+            vec![
+                "refused [status_is_private]: /yunta status",
+                "fix: Everybody here would read the answer, and it says what the run used. Open \
+                 the run in Yunta.",
             ],
         ),
     ];
@@ -388,8 +396,8 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let lines = [
         "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
-        "fix: unknown cap 'bananas'; expected one of tokens, session_tokens, wall_time, visits, \
-         memory, processes, disk",
+        "fix: unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
+         wall_time, visits, memory, processes, disk",
     ];
     assert_eq!(said, Some(answer(&lines)));
     github.comments_again(3, refused).await;

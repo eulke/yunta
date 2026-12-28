@@ -14,6 +14,8 @@ use tokio::sync::{broadcast, Notify};
 use url::{Host, Url};
 use yunta_domain::id::{BridgeName, RunId};
 use yunta_domain::network_address::{is_cloud_metadata_ip, is_non_global_ip};
+use yunta_domain::spend::Prices;
+use yunta_engine::limit_stops;
 use yunta_engine::trust::{http_client_builder, DaemonCaBundle};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -30,6 +32,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Callback returning the cached active [`SecretRedactor`] applied to every outbound webhook payload.
 pub type RedactorFn = Arc<dyn Fn() -> Arc<SecretRedactor> + Send + Sync>;
+
+/// Callback telling whether people see what things cost now, for what an event says of a limit.
+pub type PricesFn = Arc<dyn Fn() -> Prices + Send + Sync>;
 
 /// Named cursor stream for global outward public events (`events.since` / `events.ack`).
 const PUBLIC_EVENTS_STREAM: &str = "public_events";
@@ -148,6 +153,7 @@ pub struct OutboxHub {
     failed_deliveries: Arc<std::sync::atomic::AtomicU64>,
     notify: Arc<Notify>,
     redactor_fn: Mutex<Option<RedactorFn>>,
+    prices_fn: Mutex<Option<PricesFn>>,
 }
 
 impl OutboxHub {
@@ -160,6 +166,7 @@ impl OutboxHub {
             failed_deliveries,
             notify: Arc::new(Notify::new()),
             redactor_fn: Mutex::new(None),
+            prices_fn: Mutex::new(None),
         }
     }
 
@@ -176,6 +183,18 @@ impl OutboxHub {
             .ok()
             .and_then(|g| g.clone())
             .map_or_else(|| Arc::new(SecretRedactor::default()), |f| f())
+    }
+
+    /// Installs a callback telling whether people see what things cost.
+    pub fn set_prices_fn(&self, f: PricesFn) {
+        if let Ok(mut guard) = self.prices_fn.lock() {
+            *guard = Some(f);
+        }
+    }
+
+    fn prices(&self) -> Prices {
+        let prices = (self.prices_fn.lock().ok()).and_then(|guard| guard.clone());
+        prices.map_or(Prices::Shown, |prices| prices())
     }
 
     /// Returns `true` (all outbox hubs persist durably to a [`ControlStore`]).
@@ -265,6 +284,7 @@ impl OutboxHub {
             (None, None) => 0,
         };
         let redactor = self.active_redactor();
+        let prices = self.prices();
         let mut items = Vec::new();
         let mut cursor = start_after;
         let mut scanned: usize = 0;
@@ -300,12 +320,14 @@ impl OutboxHub {
                 } else {
                     let mut value: serde_json::Value = serde_json::from_str(&row.body_json)
                         .unwrap_or_else(|_| serde_json::json!({}));
+                    say_its_limit(&mut value, prices);
                     mirror_decision_id_field(&mut value);
                     redact_json_value(&mut value, &redactor);
                     value
                 };
                 items.push(PublicEventRecord {
                     position: row.position,
+                    at_ms: row.at_ms,
                     kind: row.kind,
                     run_id,
                     payload,
@@ -488,7 +510,8 @@ impl OutboxHub {
             }
 
             let redactor = self.active_redactor();
-            let clean_payload = redact_json_payload(&row.payload, &redactor);
+            let told = with_its_limit_said(&row.payload, self.prices());
+            let clean_payload = redact_json_payload(&told, &redactor);
             let secret = Zeroizing::new(wh.secret);
             let timestamp_ms = now_ms;
             let body_bytes = clean_payload.as_bytes();
@@ -753,6 +776,28 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     yunta_engine::engine::store_error_to_protocol(err)
 }
 
+/// Has `event`, a public event as the store keeps it, say who reached the limit it is about, for
+/// whoever sees `prices`. The store has the figures alone, because who reads can differ by then.
+fn say_its_limit(event: &mut serde_json::Value, prices: Prices) {
+    let read = serde_json::from_value(event.clone()).ok();
+    let said = read.and_then(|event| limit_stops::notice(event, prices));
+    if let Some(said) = said.and_then(|said| serde_json::to_value(said).ok()) {
+        *event = said;
+    }
+}
+
+/// `record`, the body of a webhook, with what [`say_its_limit`] does to the event in it.
+fn with_its_limit_said(record: &str, prices: Prices) -> String {
+    let mut read = serde_json::from_str::<serde_json::Value>(record).unwrap_or_default();
+    match read.get_mut("payload") {
+        Some(event) => {
+            say_its_limit(event, prices);
+            read.to_string()
+        }
+        None => record.to_owned(),
+    }
+}
+
 /// Redacts a webhook JSON payload while guaranteeing the returned body remains valid JSON,
 /// including when `redactor` is in fail-closed regex-error mode (returning `"\"[REDACTED]\""`).
 pub(crate) fn redact_json_payload(payload: &str, redactor: &SecretRedactor) -> String {
@@ -924,6 +969,98 @@ mod tests {
             "the worker must dead-letter the delivery it cannot send"
         );
         worker.abort();
+    }
+
+    /// A reader of the events and the server a webhook names hear who reached a limit in the same
+    /// words, with the prices people may see as the event goes out and not as it was written.
+    ///
+    /// Reached by: `crates/engine/src/limit_stops.rs`, `crates/domain/src/event.rs`, `crates/server/src/dispatch.rs`
+    #[tokio::test]
+    async fn an_event_about_a_limit_says_who_reached_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use yunta_domain::event::{CapKind, FailureKind, LimitStop, PublicEvent};
+
+        let td = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(ControlStore::open_sqlite(td.path().join("limit.db")).expect("db"));
+        let hub = OutboxHub::with_store(store);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        hub.set_webhook(&WebhookSetParams {
+            name: "chat".into(),
+            url: format!("http://127.0.0.1:{port}/hook"),
+            secret: "sec".into(),
+        })
+        .expect("register");
+        let stopped = PublicEvent::NodeFailed {
+            node: yunta_domain::id::NodePath::parse("sort").expect("a step"),
+            visit: 1,
+            failure_kind: FailureKind::Cap,
+            limit: Some(LimitStop::at(CapKind::Cost, 26_450_000, 25_000_000)),
+            says: None,
+        };
+        let payload = serde_json::to_value(&stopped).expect("json");
+        hub.record("node_failed", RunId::example(), payload);
+        hub.record(
+            "run_closed",
+            RunId::example(),
+            serde_json::json!({ "kind": "run_closed" }),
+        );
+
+        let read = || {
+            let page = hub.since(&EventsSinceParams::default()).expect("events");
+            serde_json::to_value(&page.events[0]).expect("json")
+        };
+        let shown = read();
+        assert_eq!(
+            shown["payload"]["says"],
+            "The run reached its limit: $26.45, over the run's limit of $25"
+        );
+        assert_eq!(shown["payload"]["limit"]["used"], 26_450_000);
+
+        hub.set_prices_fn(Arc::new(|| Prices::Hidden));
+        let hidden = read();
+        assert_eq!(
+            hidden["payload"]["says"],
+            "The run reached its limit: 105% of the run's limit"
+        );
+        assert_eq!(hidden["payload"]["limit"], serde_json::Value::Null);
+
+        let hears = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut caller, _) = listener.accept().await.expect("a delivery");
+                let mut heard = String::new();
+                while !heard.ends_with("}}") {
+                    let mut part = [0; 1024];
+                    let read = caller.read(&mut part).await.expect("its body");
+                    assert!(read > 0, "it ended early: {heard}");
+                    heard.push_str(&String::from_utf8_lossy(&part[..read]));
+                }
+                let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                caller.write_all(ok).await.expect("the answer");
+                let (_, body) = heard.split_once("\r\n\r\n").expect("a body");
+                bodies.push(serde_json::from_str::<serde_json::Value>(body).expect("json"));
+            }
+            bodies
+        });
+        let cfg = WebhookWorkerConfig {
+            allow_private_ips: true,
+            ..WebhookWorkerConfig::default()
+        };
+        let client = build_webhook_http_client(&cfg, &CaBundle::default()).expect("client");
+        let now = jiff::Timestamp::now().as_millisecond() + 1_000;
+        assert_eq!(
+            hub.deliver_due_once(&client, &cfg, now)
+                .await
+                .expect("sent"),
+            2
+        );
+        let mut bodies = hears.await.expect("both");
+        bodies.sort_by_key(|body| body["position"].as_u64());
+        assert_eq!(bodies[0], hidden);
+        assert_eq!(bodies[1]["payload"]["kind"], "run_closed");
     }
 
     #[test]

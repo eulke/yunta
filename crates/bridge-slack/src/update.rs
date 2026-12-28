@@ -26,7 +26,7 @@ use yunta_bridge::render::views::{checks_failed, failure_summary, run_status_lab
 use yunta_bridge::written_command::run_name;
 
 use super::blocks::{
-    build_decision_card, build_receipt_blocks, build_run_status_blocks, escape_slack_text,
+    build_decision_card, build_receipt_blocks, build_run_message, escape_slack_text,
     markdown_section_block, truncate_mrkdwn_block,
 };
 use super::place::Place;
@@ -158,22 +158,26 @@ impl SlackServerState {
             (News::Asks, Some(decision)) => self.question(run, &decision).await?,
             (News::Answered, Some(decision)) => self.answer(run, &decision),
             (News::Asks | News::Answered, None) => None,
-            (News::Finished, _) => {
-                let receipt = self.bridge.receipt(&run.id).await?;
-                let told = match &receipt {
-                    Some(receipt) => build_receipt_blocks(receipt),
-                    None => build_run_status_blocks(run),
-                };
-                Some(self.with_page(told.into(), run, receipt.is_some()))
-            }
+            (News::Finished, _) => Some(match self.bridge.receipt(&run.id).await? {
+                Some(receipt) => {
+                    let told = build_receipt_blocks(&receipt).into();
+                    self.with_page(told, run, true)
+                }
+                None => self.how_it_goes(run),
+            }),
             (News::Halted, _) => {
-                let mut told = Message::from(build_run_status_blocks(run));
+                let mut told = self.how_it_goes(run);
                 if run.status == RunStatus::Stopped {
                     told = told.opens_with("Run stopped. Inspect the cause before resuming. To test a new commit, prepare a correction.");
                 }
-                Some(self.with_page(told, run, false))
+                Some(told)
             }
         })
+    }
+
+    /// How `run` goes, with the buttons that open it.
+    fn how_it_goes(&self, run: &RunView) -> Message {
+        build_run_message(run, None, self.config.public_url.as_deref()).into()
     }
 
     /// The card of `decision`, which has a button for each answer.

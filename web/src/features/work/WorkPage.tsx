@@ -8,6 +8,7 @@ import {
   CircleDot,
   Diamond,
   MoreHorizontal,
+  OctagonAlert,
   PauseCircle,
   Play,
   Plus,
@@ -30,13 +31,13 @@ import {
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { Button, ModalDialog } from "../../components/ui";
+import { UsageMeter } from "../../components/UsageMeter";
+import { Button } from "../../components/ui";
 import {
   decodeUlidTimestampMs,
   formatBytes,
   formatRelativeAge,
   formatStopReason,
-  formatTokens,
   groupRuns,
   RUN_GROUP_LABELS,
   RUN_GROUP_ORDER,
@@ -44,13 +45,7 @@ import {
 } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
-import {
-  CAP_KINDS,
-  type CapKind,
-  RUN_ONLY_CAP_KINDS,
-  type RunPruneResult,
-  type RunView,
-} from "../../protocol/generated";
+import type { RunPruneResult, RunView } from "../../protocol/generated";
 import {
   useMaintenanceState,
   useOptionalRealtimeConnectionState,
@@ -59,9 +54,17 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { checksFailed, focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
+import {
+  checksFailed,
+  focusStep,
+  limitReached,
+  reviewLabel,
+  runDecision,
+  statusOf,
+} from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
+import { RaiseLimitDialog } from "./RaiseLimitDialog";
 import { WorkItems } from "./WorkItems";
 
 export type WorkTab = "runs" | (typeof deliveryTabs)[number][0];
@@ -117,9 +120,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
-  const [grantCap, setGrantCap] = useState<CapKind>(CAP_KINDS[0]);
-  const [grantNode, setGrantNode] = useState("");
-  const [grantAmount, setGrantAmount] = useState("");
 
   // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
   const [pruneOpen, setPruneOpen] = useState(false);
@@ -193,21 +193,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
     );
   };
 
-  // A cap that is the run's alone rises for the whole run; the engine refuses a node for it.
-  const grantTakesNode = !(RUN_ONLY_CAP_KINDS as readonly CapKind[]).includes(grantCap);
-  const amount = grantAmount.trim();
-  const parsedGrantAmount = /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(amount)
-    ? Number(amount.replaceAll(",", ""))
-    : Number.NaN;
-  const isDuration = grantCap === "wall_time";
-  const isSize = grantCap === "disk" || grantCap === "memory";
-  const grantAmountValid =
-    isDuration || isSize
-      ? amount.length > 0
-      : Number.isSafeInteger(parsedGrantAmount) &&
-        parsedGrantAmount > 0 &&
-        (grantCap !== "tokens" ||
-          Number.isSafeInteger((grantTarget?.usage.cap ?? 0) + parsedGrantAmount));
   const actionBlocker = (target: RunView | null) => {
     if (!target) return undefined;
     if (!connected || runsQuery.isPaused)
@@ -223,15 +208,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const closeBlocker = actionBlocker(closeTarget);
   const deleteBlocker = actionBlocker(deleteTarget);
   const grantBlocker = actionBlocker(grantTarget);
-  const grantUnit =
-    grantCap === "tokens"
-      ? "weighted tokens"
-      : grantCap === "session_tokens"
-        ? "session tokens"
-        : grantCap;
-  const grantLabel =
-    isDuration || isSize ? amount : `${parsedGrantAmount.toLocaleString()} ${grantUnit}`;
-  const grantReady = canApprove && !grantBlocker && grantAmountValid;
   const actionMutation = pendingAction?.action === "stop" ? mutations.stopRun : mutations.resumeRun;
 
   return (
@@ -447,7 +423,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                           {groupName} ({items.length})
                         </h2>
                       </div>
-                      <ul className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
+                      <ul className="@container divide-y divide-border-subtle rounded-lg border border-border-subtle">
                         {items.map((run) => (
                           <RunListRow
                             key={run.id}
@@ -468,9 +444,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onGrant={() => {
                               mutations.grantRun.reset();
                               setGrantTarget(run);
-                              setGrantCap(CAP_KINDS[0]);
-                              setGrantNode("");
-                              setGrantAmount("");
                             }}
                             onSync={() => mutations.syncRun.mutate(run.id)}
                             onClose={() => {
@@ -500,7 +473,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           description={
             pendingAction.action === "stop"
               ? "This interrupts active work."
-              : "This continues from the same base and may use more of the run budget."
+              : "This continues from the same base and may use more."
           }
           confirmLabel={pendingAction.action === "stop" ? "Stop run" : "Resume run"}
           confirmTone={pendingAction.action === "stop" ? "danger" : "primary"}
@@ -591,120 +564,22 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         ) : null}
       </ConfirmModal>
 
-      <ModalDialog
-        open={Boolean(grantTarget)}
-        dismissDisabled={mutations.grantRun.isPending}
-        onOpenChange={(open) => {
-          if (!open && !mutations.grantRun.isPending) {
+      {grantTarget ? (
+        <RaiseLimitDialog
+          run={grantTarget}
+          blocker={grantBlocker}
+          mayGrant={canApprove}
+          isGranting={mutations.grantRun.isPending}
+          error={mutations.grantRun.error}
+          onGrant={(grant) =>
+            mutations.grantRun.mutate(grant, { onSuccess: () => setGrantTarget(null) })
+          }
+          onClose={() => {
             setGrantTarget(null);
             mutations.grantRun.reset();
-          }
-        }}
-        title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              disabled={mutations.grantRun.isPending}
-              onClick={() => {
-                setGrantTarget(null);
-                mutations.grantRun.reset();
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!grantReady || mutations.grantRun.isPending}
-              onClick={() => {
-                if (!grantTarget || !grantReady) return;
-                mutations.grantRun.mutate(
-                  {
-                    run_id: grantTarget.id,
-                    cap: grantCap,
-                    amount: grantAmount.trim(),
-                    ...(grantTakesNode && grantNode ? { node: grantNode } : {}),
-                  },
-                  { onSuccess: () => setGrantTarget(null) },
-                );
-              }}
-            >
-              {grantAmountValid ? `Add ${grantLabel}` : "Grant cap"}
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <label className="block">
-            <span className="text-label text-ink-primary">Cap</span>
-            <select
-              value={grantCap}
-              onChange={(e) => {
-                setGrantCap(e.target.value as CapKind);
-                setGrantNode("");
-                setGrantAmount("");
-              }}
-              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-            >
-              {CAP_KINDS.map((cap) => (
-                <option key={cap} value={cap}>
-                  {cap}
-                </option>
-              ))}
-            </select>
-          </label>
-          {grantTakesNode ? (
-            <label className="block">
-              <span className="text-label text-ink-primary">Node</span>
-              <select
-                value={grantNode}
-                onChange={(e) => setGrantNode(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-              >
-                <option value="">the whole run</option>
-                {(grantTarget?.route.nodes ?? []).map((node) => (
-                  <option key={node.path} value={node.path}>
-                    {node.path}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          <label className="block">
-            <span className="text-label text-ink-primary">Amount to add</span>
-            <input
-              type="text"
-              placeholder={isDuration ? "10m or 1h 30m" : isSize ? "512MiB" : "1,000"}
-              aria-invalid={amount !== "" && !grantAmountValid}
-              value={grantAmount}
-              onChange={(e) => setGrantAmount(e.target.value)}
-              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
-            />
-          </label>
-          {grantTarget ? (
-            <div className="space-y-1 text-label" role="status">
-              <p>
-                {grantTarget.project} · {grantTarget.workflow} · Revision {grantTarget.revision}
-              </p>
-              {grantBlocker ? (
-                <p className="text-tone-warning-fg">{grantBlocker}</p>
-              ) : !grantAmountValid ? (
-                <p>Enter a positive whole number within the supported range.</p>
-              ) : grantCap === "tokens" && grantTarget.usage.cap > 0 ? (
-                <p>
-                  {grantTarget.usage.cap.toLocaleString()} →{" "}
-                  {(grantTarget.usage.cap + parsedGrantAmount).toLocaleString()} weighted tokens.
-                  This run has used {grantTarget.usage.weighted_tokens.toLocaleString()}.
-                </p>
-              ) : (
-                <p>This adds {grantLabel} to the current allowance.</p>
-              )}
-              <p>After a grant the run stays stopped. Resume it separately.</p>
-            </div>
-          ) : null}
-          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
-        </div>
-      </ModalDialog>
+          }}
+        />
+      ) : null}
 
       <ConfirmModal
         open={pruneOpen}
@@ -799,20 +674,24 @@ function RunListRow({
 }) {
   const openDecision = runDecision(run, canApprove);
   const historyState = { runList: { filters, id: run.id } };
+  const limit = limitReached(run, openDecision);
   const incident = openDecision?.kind === "failure";
   const checks = openDecision ? checksFailed(openDecision) : null;
   const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
   const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
-  const stopReasonText = formatStopReason(run.stop_reason);
+  const stopReasonText =
+    limit && openDecision ? null : (limit?.title ?? formatStopReason(run.stop_reason));
   const Icon = incident
     ? AlertTriangle
-    : openDecision
-      ? Diamond
-      : run.status === "stopped"
-        ? PauseCircle
-        : run.status === "running"
-          ? CircleDot
-          : CircleCheck;
+    : limit
+      ? OctagonAlert
+      : openDecision
+        ? Diamond
+        : run.status === "stopped"
+          ? PauseCircle
+          : run.status === "running"
+            ? CircleDot
+            : CircleCheck;
   const node = focusStep(run, openDecision);
   const workItem = run.target?.work_item;
   const location = [run.target?.workspace, run.target?.project_id ?? run.project]
@@ -885,7 +764,7 @@ function RunListRow({
           className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
         >
           <ShieldAlert className="h-3.5 w-3.5 text-ink-muted" />
-          Grant cap…
+          Raise a limit…
         </ItemComp>
       ) : null}
 
@@ -927,12 +806,12 @@ function RunListRow({
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
         <li className="px-4 py-3.5 hover:bg-ctrl-highlight/40 transition-colors [overflow-wrap:anywhere]">
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <div className="grid grid-cols-[20px_minmax(0,1fr)] items-center gap-x-4 gap-y-1 @[640px]:grid-cols-[20px_minmax(0,1fr)_136px_196px]">
             <Icon
               aria-hidden="true"
-              className={`size-5 self-start mt-1 shrink-0 ${incident ? "text-tone-danger-fg" : openDecision ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
+              className={`size-5 self-start mt-1 shrink-0 ${incident ? "text-tone-danger-fg" : openDecision || limit ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
             />
-            <div className="min-w-0 flex-1 basis-44 space-y-1">
+            <div className="min-w-0 space-y-1">
               <Link
                 to="/runs/$runId"
                 params={{ runId: run.id }}
@@ -954,8 +833,9 @@ function RunListRow({
                 >
                   {checks ?? (incident ? "Step failed" : statusOf(run, openDecision, canApprove))}
                 </span>
-                {node && !checks && <> · {node}</>}
-                {failed && !checks && (incident || run.status === "stopped") ? (
+                {limit && openDecision ? <> · {limit.title}</> : null}
+                {node && !checks && !limit && <> · {node}</>}
+                {failed && !checks && !limit && (incident || run.status === "stopped") ? (
                   <span>
                     {" "}
                     · Attempt {failed.visit}
@@ -981,16 +861,13 @@ function RunListRow({
                     : null,
                   run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
                   run.tasks.length ? `${run.tasks.length} tasks` : null,
-                  run.usage.weighted_tokens
-                    ? `${formatTokens(run.usage.weighted_tokens)} tokens`
-                    : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
               </p>
-              {stopReasonText && (
+              {stopReasonText ? (
                 <p className="text-caption text-tone-danger-fg">{stopReasonText}</p>
-              )}
+              ) : null}
               {(run.target || run.branch) && (
                 <details>
                   <summary className="cursor-pointer text-caption text-ink-muted hover:text-tone-accent-fg">
@@ -1022,7 +899,12 @@ function RunListRow({
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {run.usage.meter ? (
+              <div className="col-start-2 mt-2 min-w-0 @[640px]:col-start-3 @[640px]:mt-0">
+                <UsageMeter of={run.usage.meter} />
+              </div>
+            ) : null}
+            <div className="col-start-2 flex items-center justify-end gap-2 @[640px]:col-start-4">
               {openDecision ? (
                 <RunAction run={run} decision={openDecision} canApprove={canApprove} />
               ) : (

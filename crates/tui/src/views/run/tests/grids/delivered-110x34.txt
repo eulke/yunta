@@ -1,9 +1,8 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
       ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
-───────────────────────────────────────────────────────────────────────────────────────────── 38 more above ──
-      thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
+───────────────────────────────────────────────────────────────────────────────────────────── 39 more above ──
       could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
       test result: FAILED. 213 passed; 1 failed
 
@@ -26,6 +25,7 @@
       Commit        60d4c8b
       Checks        8 passed on this commit
       Took          6 m 12 s, 4 decisions by you
+      Cost          $0.26
 
      ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
      │ What should change next?                                                                         │

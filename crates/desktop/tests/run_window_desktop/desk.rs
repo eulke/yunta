@@ -21,6 +21,7 @@ use yunta_desktop::{
     DesktopTransport, FactorySection, MainWindow, PersistedWorkspaceGeometry,
 };
 use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::spend::MeterLevel;
 
 use crate::daemon::{daemon_option, ScriptDaemon, HOME, WORKSPACE};
 
@@ -374,6 +375,16 @@ impl Desk {
             .ok_or_else(|| "the focus is on nothing that has a name".to_string())
     }
 
+    /// How close the meter `whose` is painted to be to its limit. One with no bar has none.
+    pub fn level_of(&mut self, whose: &str) -> MeterLevel {
+        let mut paints = |level: &str| self.bounds(&format!("{whose}/{level}")).is_some();
+        match () {
+            () if paints("near") => MeterLevel::Near,
+            () if paints("reached") => MeterLevel::Reached,
+            () => MeterLevel::Clear,
+        }
+    }
+
     pub fn bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
         self.cx.run_until_parked();
         // The test context takes a name that lives as long as the test.
@@ -441,6 +452,31 @@ impl Desk {
             }
         }
         self.settle()
+    }
+
+    /// Presses Tab until the focus is on `id`.
+    pub fn tabs_to(&mut self, id: &str) -> Outcome {
+        self.tabs_until(id, |at| at.id == id)
+    }
+
+    /// Presses Tab until the focus is on the text that is called `label`.
+    pub fn tabs_to_the_text(&mut self, label: &str) -> Outcome {
+        self.tabs_until(label, |at| at.is_text() && at.label == label)
+    }
+
+    fn tabs_until(&mut self, what: &str, is_it: impl Fn(&Painted) -> bool) -> Outcome {
+        let mut stops = Vec::new();
+        for _ in 0..MOST_TURNS {
+            self.press("tab")?;
+            let stop = self.focused().unwrap_or_default();
+            if is_it(&stop) {
+                return Ok(());
+            }
+            stops.push((stop.id, stop.label));
+        }
+        stops.sort();
+        stops.dedup();
+        Err(format!("Tab never stops at `{what}`: {stops:?}"))
     }
 
     /// Goes on pressing `key`, which is down already.

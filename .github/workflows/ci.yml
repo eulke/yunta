@@ -53,6 +53,8 @@ jobs:
       run: cargo xtask sdk --check
     - name: committed Surco web tokens match surco-tokens
       run: cargo xtask tokens --check
+    - name: built-in price list is as its command writes it
+      run: cargo xtask prices --check
     - name: smell counts have not risen
       run: cargo xtask smells --check
     - name: agent and living docs hold

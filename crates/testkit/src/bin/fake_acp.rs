@@ -6,10 +6,12 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use yunta_testkit::models::{antigravity_models, DoubleModel};
+use yunta_testkit::quota::antigravity_usage;
 use yunta_testkit::script::{
     find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
     ModelListAnswer, TurnAction,
 };
+use yunta_testkit::spent::Spent;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,7 +28,10 @@ fn main() -> ExitCode {
     };
 
     if args.iter().any(|arg| arg == "models") {
-        return print_models(&script);
+        return print(&script, &antigravity_models(&script.models));
+    }
+    if args.iter().any(|arg| arg == "usage") {
+        return print(&script, &antigravity_usage(&script.quota).to_string());
     }
 
     let stdin = io::stdin();
@@ -40,9 +45,6 @@ fn main() -> ExitCode {
     let mut runs = AcpOptions::of(&script);
     let mut turn_idx = 0usize;
     let mut server_req_id = 2000u64;
-    let mut cum_input = 0u64;
-    let mut cum_output = 0u64;
-    let mut cum_cached = 0u64;
 
     while let Some(Ok(line)) = lines.next() {
         let trimmed = line.trim();
@@ -163,6 +165,7 @@ fn main() -> ExitCode {
                 turn_idx += 1;
 
                 let mut stop_reason = "end_turn";
+                let mut spent: Option<Spent> = None;
                 let mut failed_msg: Option<String> = None;
 
                 for action in actions {
@@ -232,12 +235,13 @@ fn main() -> ExitCode {
                             output,
                             cached,
                         } => {
-                            cum_input = cum_input.saturating_add(input);
-                            cum_output = cum_output.saturating_add(output);
-                            cum_cached = cum_cached.saturating_add(cached);
-                            let used = cum_input
-                                .saturating_add(cum_cached)
-                                .saturating_add(cum_output);
+                            let request = Spent {
+                                input,
+                                cached,
+                                output,
+                            };
+                            let until_now = spent.unwrap_or_default().plus(request);
+                            spent = Some(until_now);
                             emit(
                                 &mut stdout,
                                 &json!({
@@ -247,15 +251,11 @@ fn main() -> ExitCode {
                                         "sessionId": session_id,
                                         "update": {
                                             "sessionUpdate": "usage_update",
-                                            "used": used,
+                                            "used": request.total(),
                                             "size": 200_000,
-                                            "cost": {
-                                                "amount": (used as f64) * 0.00001,
-                                                "currency": "USD"
+                                            "_meta": {
+                                                "antigravity": { "turnUsage": turn_usage(until_now) }
                                             },
-                                            "inputTokens": cum_input.saturating_add(cum_cached),
-                                            "outputTokens": cum_output,
-                                            "cachedReadTokens": cum_cached,
                                         }
                                     }
                                 }),
@@ -555,7 +555,10 @@ fn main() -> ExitCode {
                             &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": { "stopReason": stop_reason }
+                                "result": {
+                                    "stopReason": stop_reason,
+                                    "usage": spent.map(turn_usage),
+                                }
                             }),
                         );
                     }
@@ -629,12 +632,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// What `agy models` does, which speaks no protocol.
-fn print_models(script: &DoubleScript) -> ExitCode {
-    eprintln!("Fetching available models...");
+/// What `agy models` and `agy usage` do, which speak no protocol.
+fn print(script: &DoubleScript, answer: &str) -> ExitCode {
+    eprintln!("Fetching...");
     match script.model_list {
         ModelListAnswer::Models => {
-            print!("{}", antigravity_models(&script.models));
+            print!("{answer}");
             ExitCode::SUCCESS
         }
         ModelListAnswer::Refuses => {
@@ -752,6 +755,18 @@ impl AcpOptions {
             }
         })
     }
+}
+
+/// What Antigravity says a turn used until some moment. It counts the cached tokens apart.
+fn turn_usage(spent: Spent) -> Value {
+    json!({
+        "inputTokens": spent.input,
+        "outputTokens": spent.output,
+        "cachedReadTokens": spent.cached,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 0,
+        "totalTokens": spent.total(),
+    })
 }
 
 fn emit(stdout: &mut io::Stdout, val: &Value) {

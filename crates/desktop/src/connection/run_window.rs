@@ -27,13 +27,16 @@ use yunta_protocol::methods::{
     ProviderModelsParams, RunChangesParams, RunDeleteResult, RunEventsParams, RunGrantResult,
     RunIdParams, RunPlanParams, RunResumeResult, RunStartResult, SideChatGetParams,
 };
-use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
+use yunta_protocol::usage::ProviderQuotasView;
+use yunta_protocol::views::{
+    GrantProposalView, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage,
+};
 use yunta_render::new_run;
 use yunta_render::run_window::{Action, Call, Focus, Opens, Reaction, RunWindow};
 
 use super::{DaemonConnection, WindowOrigin};
 use crate::preview;
-use crate::run_window::{Evidence, EvidenceRead, Goal, Pointed, RunPlace};
+use crate::run_window::{Evidence, EvidenceRead, Goal, Pointed, RecordSection, RunPlace};
 use crate::workspace::FactorySection;
 
 /// The clock the header and the box read moves once a second, as a person reads one.
@@ -369,6 +372,10 @@ impl DaemonConnection {
                 self.act_on_new_run(write, cx);
             }
             Opens::Runs => self.open_section(FactorySection::Runs, cx),
+            Opens::Usage => {
+                let usage = Evidence::Record(RecordSection::Usage);
+                self.show_run_evidence(&place.run, Some(usage), None, cx);
+            }
         }
     }
 
@@ -601,6 +608,39 @@ impl DaemonConnection {
                     if let Ok(providers) = answer {
                         conn.tell_run(place, cx, |window, _| window.providers_read(&providers));
                     }
+                },
+            ),
+            Call::ReadQuotas(params) => {
+                let refresh = params.refresh;
+                self.ask_for_run(
+                    place,
+                    Method::ProviderQuotas,
+                    params,
+                    cx,
+                    move |conn, place, answer: Result<ProviderQuotasView, _>, cx| {
+                        conn.tell_run(place, cx, |window, _| match answer {
+                            Ok(quotas) => window.quotas_read(refresh, quotas),
+                            Err(_) => {
+                                window.quotas_unread();
+                                Reaction::default()
+                            }
+                        });
+                    },
+                );
+            }
+            Call::PreviewGrant(ticket, params) => self.ask_for_run(
+                place,
+                Method::RunGrantPreview,
+                params,
+                cx,
+                move |conn, place, answer: Result<GrantProposalView, _>, cx| {
+                    conn.tell_run(place, cx, |window, now| {
+                        match answer {
+                            Ok(grant) => window.grant_previewed(ticket, grant, now),
+                            Err(error) => window.grant_unpreviewed(ticket, &error),
+                        }
+                        Reaction::default()
+                    });
                 },
             ),
             Call::ReadChat(params) => self.read_side_chat(place, params, cx),

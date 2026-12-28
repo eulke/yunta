@@ -1947,7 +1947,7 @@ fn unanswered_gateway(provider: &str) -> String {
 }
 
 /// Every check that reads the configuration runs whenever the configuration loads, beside an
-/// issue of a configuration that loads: the strict token budget no provider enforces, or a CA
+/// issue of a configuration that loads: the strict budget no provider enforces, or a CA
 /// bundle that does not load. Under a policy the server's run-start check refuses, the report
 /// holds the policy's issue too, the refusal speaks for it and the audit records its rule; and
 /// the gateway step dials a declared loopback gateway nothing answers at. A layer that does not
@@ -1956,8 +1956,10 @@ fn unanswered_gateway(provider: &str) -> String {
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
 async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
-    let strict_budget =
-        PROJECT_CONFIG.replace("limits:\n", "limits:\n  strict_token_budget: true\n");
+    let strict_budget = PROJECT_CONFIG.replace(
+        "limits:\n",
+        "limits:\n  strict_budget: true\n  cost_per_run: $5\n",
+    );
     let remote_only = OrgPolicy {
         execution: ExecutionMode::RemoteOnly,
         ..OrgPolicy::default()
@@ -1982,7 +1984,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
         ),
     );
     for (fx, key) in [
-        (&budget, "limits.strict_token_budget"),
+        (&budget, "limits.strict_budget"),
         (&ca_bundle, "network.ca_bundle"),
     ] {
         save_policy(fx, remote_only.clone()).await;
@@ -2006,7 +2008,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
     assert!(
         kinds(&report)
             .into_iter()
-            .any(says_key("limits.strict_token_budget")),
+            .any(says_key("limits.strict_budget")),
         "{report:#?}"
     );
     assert!(

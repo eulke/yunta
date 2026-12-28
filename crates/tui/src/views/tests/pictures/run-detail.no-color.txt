@@ -1,0 +1,171 @@
+== 80 columns, Nothing used yet
+^[[0;2mCost      ^[[0;1m$0.00^[[0;2m of $25^[[0m    ^[[0;2m$25 left^[[0m
+^[[0;2m          ^[[0m░░░░░░░░░░░░░░░░░░░░░░░░
+
+== 80 columns, Far from its limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0;2m of $25^[[0m
+^[[0;2m          ^[[0m████░░░░░░░░░░░░░░░░░░░░
+^[[0;2m          $21.05 left^[[0m
+
+== 80 columns, Agents at work
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m
+^[[0;2m          ^[[0m████████▓▓▓░░░░░░░░░░░░░
+^[[0;2m          $13.86 left^[[0m
+^[[0;2m          $8.40 spent, $2.74 in^[[0m
+^[[0;2m          progress^[[0m
+
+== 80 columns, A turn about to start
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m
+^[[0;2m          ^[[0m████████▓▓▓════░░░░░░░░░
+^[[0;2m          $9.86 left^[[0m
+^[[0;2m          $8.40 spent, $2.74 in^[[0m
+^[[0;2m          progress, $4 reserved^[[0m
+
+== 80 columns, Near its limit
+^[[0;2mCost      ^[[0;1m! $22.31^[[0;2m of $25^[[0m
+^[[0;2m          ^[[0m████████████████▓▓▓▓▓░░░
+^[[0;2m          $2.69 left^[[0m
+^[[0;2m          $16.75 spent, $5.56 in^[[0m
+^[[0;2m          progress^[[0m
+
+== 80 columns, Past its limit
+^[[0;2mCost      ^[[0;1m! $26.45^[[0;2m of $25^[[0m
+^[[0;2m          ^[[0m██████████████████████┃█
+^[[0;2m          $1.45 over^[[0m
+
+== 80 columns, No limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 80 columns, Finished
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 80 columns, A turn never said what it used
+^[[0;2mCost      ^[[0;1mat least $26.45^[[0m
+
+== 80 columns, A model with no price
+^[[0;2mUsed      ^[[0;1m4.10M tokens^[[0;2m · no price^[[0m
+
+== 80 columns, With and without a price
+^[[0;2mCost      ^[[0;1m$16.75^[[0;2m + 2.10M tokens^[[0m
+
+== 80 columns, Prices hidden by the organization
+^[[0;2mUsed      ^[[0;1m! 89%^[[0;2m of its limit^[[0m
+^[[0;2m          ^[[0m████████████████▓▓▓▓▓░░░
+^[[0;2m          8.68M tokens spent,^[[0m
+^[[0;2m          8.19M tokens in progress^[[0m
+
+== 80 columns, A limit in tokens
+^[[0;2mUsed      ^[[0;1m16.9M^[[0;2m of 40M tokens^[[0m
+^[[0;2m          ^[[0m█████▓▓▓▓▓░░░░░░░░░░░░░░
+^[[0;2m          23.1M left^[[0m
+^[[0;2m          $22.31^[[0m
+^[[0;2m          8.68M tokens spent,^[[0m
+^[[0;2m          8.19M tokens in progress^[[0m
+
+== 100 columns, Nothing used yet
+^[[0;2mCost      ^[[0;1m$0.00^[[0;2m of $25^[[0m               ^[[0;2m$25 left^[[0m
+^[[0;2m          ^[[0m░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+
+== 100 columns, Far from its limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0;2m of $25^[[0m            ^[[0;2m$21.05 left^[[0m
+^[[0;2m          ^[[0m██████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+
+== 100 columns, Agents at work
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m           ^[[0;2m$13.86 left^[[0m
+^[[0;2m          ^[[0m████████████▓▓▓▓░░░░░░░░░░░░░░░░░░░
+^[[0;2m          $8.40 spent, $2.74 in progress^[[0m
+
+== 100 columns, A turn about to start
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m            ^[[0;2m$9.86 left^[[0m
+^[[0;2m          ^[[0m████████████▓▓▓▓═════░░░░░░░░░░░░░░
+^[[0;2m          $8.40 spent, $2.74 in progress, $4^[[0m
+^[[0;2m          reserved^[[0m
+
+== 100 columns, Near its limit
+^[[0;2mCost      ^[[0;1m$22.31^[[0;2m of $25^[[0m          ^[[0;1m! $2.69 left^[[0m
+^[[0;2m          ^[[0m███████████████████████▓▓▓▓▓▓▓▓░░░░
+^[[0;2m          $16.75 spent, $5.56 in progress^[[0m
+
+== 100 columns, Past its limit
+^[[0;2mCost      ^[[0;1m$26.45^[[0;2m of $25^[[0m          ^[[0;1m! $1.45 over^[[0m
+^[[0;2m          ^[[0m█████████████████████████████████┃█
+
+== 100 columns, No limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 100 columns, Finished
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 100 columns, A turn never said what it used
+^[[0;2mCost      ^[[0;1mat least $26.45^[[0m
+
+== 100 columns, A model with no price
+^[[0;2mUsed      ^[[0;1m4.10M tokens^[[0;2m · no price^[[0m
+
+== 100 columns, With and without a price
+^[[0;2mCost      ^[[0;1m$16.75^[[0;2m + 2.10M tokens^[[0m
+
+== 100 columns, Prices hidden by the organization
+^[[0;2mUsed      ^[[0;1m! 89%^[[0;2m of its limit^[[0m
+^[[0;2m          ^[[0m███████████████████████▓▓▓▓▓▓▓▓░░░░
+^[[0;2m          8.68M tokens spent, 8.19M tokens in^[[0m
+^[[0;2m          progress^[[0m
+
+== 100 columns, A limit in tokens
+^[[0;2mUsed      ^[[0;1m16.9M^[[0;2m of 40M tokens · $22.31^[[0m
+^[[0;2m          ^[[0m████████▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░
+^[[0;2m          23.1M left^[[0m
+^[[0;2m          8.68M tokens spent, 8.19M tokens in^[[0m
+^[[0;2m          progress^[[0m
+
+== 140 columns, Nothing used yet
+^[[0;2mCost      ^[[0;1m$0.00^[[0;2m of $25^[[0m                                   ^[[0;2m$25 left^[[0m
+^[[0;2m          ^[[0m░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+
+== 140 columns, Far from its limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0;2m of $25^[[0m                                ^[[0;2m$21.05 left^[[0m
+^[[0;2m          ^[[0m█████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+
+== 140 columns, Agents at work
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m                               ^[[0;2m$13.86 left^[[0m
+^[[0;2m          ^[[0m██████████████████▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+^[[0;2m          $8.40 spent, $2.74 in progress^[[0m
+
+== 140 columns, A turn about to start
+^[[0;2mCost      ^[[0;1m$11.14^[[0;2m of $25^[[0m                                ^[[0;2m$9.86 left^[[0m
+^[[0;2m          ^[[0m██████████████████▓▓▓▓▓▓▓════════░░░░░░░░░░░░░░░░░░░░░░
+^[[0;2m          $8.40 spent, $2.74 in progress, $4 reserved^[[0m
+
+== 140 columns, Near its limit
+^[[0;2mCost      ^[[0;1m$22.31^[[0;2m of $25^[[0m                              ^[[0;1m! $2.69 left^[[0m
+^[[0;2m          ^[[0m█████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░
+^[[0;2m          $16.75 spent, $5.56 in progress^[[0m
+
+== 140 columns, Past its limit
+^[[0;2mCost      ^[[0;1m$26.45^[[0;2m of $25^[[0m                              ^[[0;1m! $1.45 over^[[0m
+^[[0;2m          ^[[0m███████████████████████████████████████████████████┃███
+
+== 140 columns, No limit
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 140 columns, Finished
+^[[0;2mCost      ^[[0;1m$3.95^[[0m
+
+== 140 columns, A turn never said what it used
+^[[0;2mCost      ^[[0;1mat least $26.45^[[0m
+
+== 140 columns, A model with no price
+^[[0;2mUsed      ^[[0;1m4.10M tokens^[[0;2m · no price^[[0m
+
+== 140 columns, With and without a price
+^[[0;2mCost      ^[[0;1m$16.75^[[0;2m + 2.10M tokens^[[0m
+
+== 140 columns, Prices hidden by the organization
+^[[0;2mUsed      ^[[0;1m! 89%^[[0;2m of its limit^[[0m
+^[[0;2m          ^[[0m█████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░
+^[[0;2m          8.68M tokens spent, 8.19M tokens in progress^[[0m
+
+== 140 columns, A limit in tokens
+^[[0;2mUsed      ^[[0;1m16.9M^[[0;2m of 40M tokens · $22.31^[[0m                 ^[[0;2m23.1M left^[[0m
+^[[0;2m          ^[[0m████████████▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+^[[0;2m          8.68M tokens spent, 8.19M tokens in progress^[[0m

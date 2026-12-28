@@ -22,7 +22,7 @@
 //! - `answering`: A question from the moment it is recorded until its end is.
 //! - `in_flight`: The answers this daemon is giving, and how they are told to stop.
 //! - `answerer`: Who answers, and every reason why nobody can.
-//! - `session`: The one turn, what it says and what it spends.
+//! - `session`: The one turn, what it says and what it uses.
 //! - `scratch`: The directory the CLI works in, and its box.
 //! - `files`: What Yunta reads for a CLI that may run nothing.
 //! - `gather`: The run, read from the engine.
@@ -31,7 +31,7 @@
 //! - `references`: What an answer can cite, and its words with the markers read out of them.
 //! - `rows`: The rows of the run's thread an answer can take its reader to.
 //! - `suggestions`: What is worth asking where the run is.
-//! - `spending`: What a question reserves, and a person's day.
+//! - `spending`: What a person's questions use in a day, and what the day allows.
 //! - `places`: The directories a text names, taken out of it.
 //!
 //! To let another CLI answer, give its profile a way to keep no conversation and a light choice

@@ -19,8 +19,10 @@ use serde_json::json;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    Method, ModelRefresh, ProjectParams, RunPreflightParams, RunStartParams, RunStartResult,
+    Method, ProjectParams, Refresh, RunPreflightParams, RunStartParams, RunStartResult,
+    WorkflowUsageParams,
 };
+use yunta_protocol::usage::WorkflowUsageView;
 use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 
@@ -139,16 +141,53 @@ impl DaemonConnection {
                 Call::ListModels(params) => {
                     self.list_new_run_models(place.clone(), params.refresh, cx);
                 }
+                Call::ReadUsage(params) => self.read_workflow_usage(place.clone(), params, cx),
             }
         }
     }
 
-    fn list_new_run_models(
+    fn read_workflow_usage(
         &self,
         place: NewRunPlace,
-        refresh: ModelRefresh,
+        params: WorkflowUsageParams,
         cx: &mut Context<Self>,
     ) {
+        let workflow = params.workflow.clone();
+        if self.store.read(cx).active_daemon.is_preview {
+            let usage = preview::new_run::usage(&workflow, self.store.read(cx).clock.now());
+            self.take_workflow_usage(&place, &workflow, Some(usage), cx);
+            return;
+        }
+        if !self.is_on_daemon(&place, cx) {
+            self.take_workflow_usage(&place, &workflow, None, cx);
+            return;
+        }
+        let answer = self.ask::<WorkflowUsageView, _>(Method::WorkflowUsage, params);
+        cx.spawn(async move |conn, cx| {
+            // The limit is written without it, and opening it asks again.
+            let usage = answer.await.ok();
+            // best-effort: the connection lives as long as the app.
+            let _ = conn.update(cx, |conn, cx| {
+                conn.take_workflow_usage(&place, &workflow, usage, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn take_workflow_usage(
+        &self,
+        place: &NewRunPlace,
+        workflow: &str,
+        usage: Option<WorkflowUsageView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |s, cx| {
+            s.new_run_usage_read(place, workflow, usage);
+            cx.notify();
+        });
+    }
+
+    fn list_new_run_models(&self, place: NewRunPlace, refresh: Refresh, cx: &mut Context<Self>) {
         if !self.is_on_daemon(&place, cx) {
             self.take_new_run_models(&place, refresh, None, cx);
             return;
@@ -165,7 +204,7 @@ impl DaemonConnection {
     fn take_new_run_models(
         &self,
         place: &NewRunPlace,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Option<Vec<ProviderModelsView>>,
         cx: &mut Context<Self>,
     ) {
@@ -190,7 +229,7 @@ impl DaemonConnection {
             return;
         }
         if store.active_daemon.is_preview {
-            let report = preview::new_run::report(&params);
+            let report = preview::new_run::report(&params, self.store.read(cx).clock.now());
             self.take_new_run_check(&place, question, Ok(report), cx);
             return;
         }

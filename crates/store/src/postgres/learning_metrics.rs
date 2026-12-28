@@ -3,11 +3,11 @@
 
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::metrics::{
-    EconomicsMetrics, FlakyTestRecord, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView,
-    QualityReworkMetrics,
+    FlakyTestRecord, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
 
 use crate::postgres::{get_client, pg_err, PostgresStore, POSTGRES_LEARNING_EVENTS_LOCK_KEY};
+use crate::spend::economics_of_runs;
 use crate::traits::StoreError;
 
 /// Default basis-points denominator representing 100.00% clean delivery rate.
@@ -418,11 +418,6 @@ impl PostgresStore {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
     ) -> Result<MetricsSummaryView, StoreError> {
-        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
-        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
-        /// One million tokens scaling divisor for cost estimation.
-        const ONE_MILLION_TOKENS: u64 = 1_000_000;
-
         let pool = self.pool();
         let project_owned = project_id.map(str::to_string);
         let since_floor = since_ms.unwrap_or(i64::MIN);
@@ -444,9 +439,12 @@ impl PostgresStore {
                             COALESCE(SUM(CASE WHEN r.confined THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN r.untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(r.engine_faults), 0)::BIGINT,
-                            COALESCE(SUM(r.weighted_tokens), 0)::BIGINT,
+                            COALESCE(SUM(r.cost_micros), 0)::BIGINT,
+                            COALESCE(SUM(r.tokens), 0)::BIGINT,
+                            COALESCE(SUM(r.unpriced_tokens), 0)::BIGINT,
+                            COALESCE(SUM(r.input_tokens), 0)::BIGINT,
                             COALESCE(SUM(r.cache_read_tokens), 0)::BIGINT,
-                            COALESCE(SUM(r.estimated_cost_cents), 0)::BIGINT
+                            COUNT(*) FILTER (WHERE r.cost_micros > 0 OR r.tokens > r.unpriced_tokens)
                          FROM runs r
                          LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                          WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1
@@ -470,9 +468,12 @@ impl PostgresStore {
                             COALESCE(SUM(CASE WHEN confined THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(CASE WHEN untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
                             COALESCE(SUM(engine_faults), 0)::BIGINT,
-                            COALESCE(SUM(weighted_tokens), 0)::BIGINT,
+                            COALESCE(SUM(cost_micros), 0)::BIGINT,
+                            COALESCE(SUM(tokens), 0)::BIGINT,
+                            COALESCE(SUM(unpriced_tokens), 0)::BIGINT,
+                            COALESCE(SUM(input_tokens), 0)::BIGINT,
                             COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
-                            COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
+                            COUNT(*) FILTER (WHERE cost_micros > 0 OR tokens > unpriced_tokens)
                          FROM runs
                          WHERE created_at_ms >= $1 AND created_at_ms < $2",
                         &[&since_floor, &end],
@@ -491,9 +492,8 @@ impl PostgresStore {
             let confined_runs: i64 = row.get(8);
             let untrusted_gated_runs: i64 = row.get(9);
             let engine_faults: i64 = row.get(10);
-            let total_weighted_tokens: i64 = row.get(11);
-            let total_cache_read_tokens: i64 = row.get(12);
-            let recorded_cost_cents: i64 = row.get(13);
+            let spent: [i64; 5] = [row.get(11), row.get(12), row.get(13), row.get(14), row.get(15)];
+            let priced_runs: i64 = row.get(16);
 
             let q_row = if let Some(ref proj) = project_owned {
                 client
@@ -532,17 +532,6 @@ impl PostgresStore {
             let total_u = u64::try_from(total_runs).unwrap_or(0);
             let finished_u = u64::try_from(finished_runs).unwrap_or(0);
             let delivered_u = u64::try_from(delivered_runs).unwrap_or(0);
-            let weighted_u = u64::try_from(total_weighted_tokens).unwrap_or(0);
-            let cache_u = u64::try_from(total_cache_read_tokens).unwrap_or(0);
-            let avg_tokens = weighted_u.checked_div(total_u).unwrap_or(0);
-            let recorded_cost_u = u64::try_from(recorded_cost_cents).unwrap_or(0);
-            let estimated_cost_cents = if recorded_cost_u > 0 {
-                recorded_cost_u
-            } else {
-                weighted_u
-                    .saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS)
-                    / ONE_MILLION_TOKENS
-            };
             let clean_bps = delivered_u
                 .saturating_mul(BASIS_POINTS_WHOLE)
                 .checked_div(finished_u)
@@ -571,17 +560,7 @@ impl PostgresStore {
                     policy_refusals: u64::try_from(policy_refusals).unwrap_or(0),
                     engine_faults: u64::try_from(engine_faults).unwrap_or(0),
                 }),
-                economics: Some(EconomicsMetrics {
-                cost_basis: Some(if recorded_cost_u>0 {
-                    yunta_domain::metrics::CostBasis::Recorded
-                } else {
-                    yunta_domain::metrics::CostBasis::WeightedTokens
-                }),
-                    total_weighted_tokens: weighted_u,
-                    total_cache_read_tokens: cache_u,
-                    avg_weighted_tokens_per_run: avg_tokens,
-                    estimated_cost_cents,
-                }),
+                economics: Some(economics_of_runs(spent, priced_runs)),
             })
         })
     }

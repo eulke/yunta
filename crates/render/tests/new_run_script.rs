@@ -9,17 +9,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use yunta_protocol::methods::{ModelRefresh, PreflightMode, RunRequest};
+use yunta_domain::spend::Measure;
+use yunta_protocol::methods::{PreflightMode, Refresh, RunRequest};
 use yunta_render::model_picker::PickerAction;
 use yunta_render::new_run::{
-    Action, BoxText, Call, Control, Field, FieldView, Focus, ModelPicker, ModelsAction, NewRun,
-    Pill, PillKind, PillState, Question, Reaction, RowModels, StepModels, StepRow, Target, TextBox,
-    WayOut,
+    Action, BoxText, Call, Control, Field, FieldView, Focus, LimitField, LimitPicker, ModelPicker,
+    ModelsAction, NewRun, PastRuns, Pill, PillKind, PillState, Question, Reaction, RowModels,
+    StepModels, StepRow, Target, TextBox, WayOut,
 };
 use yunta_testkit::model_picker::{CaseLists, ListChange};
 use yunta_testkit::new_run::{
-    NewRunScript, ScriptCase, Sent, ShownModelPill, ShownModels, ShownPill, ShownPillState,
-    ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, REQUEST_FIELD,
+    NewRunScript, ScriptCase, Sent, ShownLowPlan, ShownModelPill, ShownModels, ShownOnLine,
+    ShownPastRuns, ShownPill, ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step,
+    Verdict, COST_LIMIT_FIELD, REQUEST_FIELD, TOKEN_LIMIT_FIELD,
 };
 
 use shown::{
@@ -67,9 +69,9 @@ struct Screen<'a> {
     /// Every `run.preflight`, oldest first.
     asked: Vec<(Question, RunRequest)>,
     /// The `provider.models` no `models_asked` step took yet, oldest first.
-    models_asked: VecDeque<ModelRefresh>,
+    models_asked: VecDeque<Refresh>,
     /// The newest `provider.models`, until it is answered.
-    listing: Option<ModelRefresh>,
+    listing: Option<Refresh>,
     starting: Option<RunRequest>,
     focus: Option<Focus>,
 }
@@ -117,6 +119,14 @@ impl<'a> Screen<'a> {
                         self.models_asked.push_back(params.refresh);
                     } else {
                         self.list_models(&BTreeMap::new());
+                    }
+                    continue;
+                }
+                Call::ReadUsage(params) => {
+                    let workflow = self.script.workflow(&params.workflow);
+                    match workflow.and_then(|workflow| workflow.usage.clone()) {
+                        Some(usage) => self.model.usage_read(&params.workflow, usage),
+                        None => self.model.usage_unread(&params.workflow),
                     }
                     continue;
                 }
@@ -207,6 +217,10 @@ impl<'a> Screen<'a> {
                 });
             }
             Step::AskAtEveryGate { on } => self.act(Action::AskAtEveryGate(*on)),
+            Step::OpenLimit {} => {
+                self.limit()?;
+                self.act(Action::OpenLimit);
+            }
             Step::StartFrom { branch } => {
                 let picker = self.model.start_from_picker();
                 let mut rows = picker.iter().flat_map(|picker| &picker.branches);
@@ -328,6 +342,27 @@ impl<'a> Screen<'a> {
                     spoken: pill.spoken,
                 };
                 same(&shown, stated)
+            }
+            Step::LimitReads { spoken } => {
+                let mut pills = self.model.pills().into_iter();
+                let pill = pills.find(|pill| pill.kind == PillKind::Limit);
+                same(&pill.ok_or("no pill of the limit")?.spoken, spoken)
+            }
+            Step::LimitSetBy { cost, tokens } => {
+                let [of_cost, of_tokens] = self.limit()?.fields;
+                let set_by = (of_cost.set_by, of_tokens.set_by);
+                same(&set_by, &(cost.clone(), tokens.clone()))
+            }
+            Step::PastRunsShow { past } => same(&self.limit()?.past.map(shown_past), past),
+            Step::LowPlansShow { plans, text } => {
+                let low = self.model.low_plans(self.script.now);
+                let shown = low.iter().flat_map(|low| &low.plans);
+                let shown = shown.map(|plan| ShownLowPlan {
+                    says: plan.says.clone(),
+                    resets_at: plan.resets_at,
+                });
+                same(&shown.collect(), plans)?;
+                same(&low.map(|low| low.text), text)
             }
             Step::ModelsOpen { open } => {
                 let picker = self.model.model_picker(self.script.now);
@@ -520,8 +555,23 @@ impl<'a> Screen<'a> {
         field.ok_or_else(|| format!("the model paints no `{name}`"))
     }
 
+    fn limit(&self) -> Result<LimitPicker, String> {
+        let limit = self.model.limit_picker();
+        limit.ok_or_else(|| "the model offers no limit".to_string())
+    }
+
+    fn limit_field(&self, measure: Measure) -> Result<LimitField, String> {
+        let mut fields = self.limit()?.fields.into_iter();
+        let field = fields.find(|field| field.measure == measure);
+        field.ok_or_else(|| format!("the limit has no field for {measure:?}"))
+    }
+
     /// The text of a field and the words at it.
     fn at(&self, field: &str) -> Result<(String, Option<String>), String> {
+        if let Field::Limit(measure) = field_called(field) {
+            let field = self.limit_field(measure)?;
+            return Ok((field.text, field.words));
+        }
         if field == REQUEST_FIELD {
             let text = self.text_box().ok_or("the model paints no text")?;
             return Ok((text.text, text.words));
@@ -539,6 +589,19 @@ fn shown_state(pill: &Pill) -> ShownPillState {
     }
 }
 
+fn shown_past(past: PastRuns) -> ShownPastRuns {
+    let on_line = |at: u64, says: String| ShownOnLine { at, says };
+    ShownPastRuns {
+        says: past.says,
+        runs: (past.runs.into_iter())
+            .map(|run| on_line(run.amount, run.says))
+            .collect(),
+        limit: past.limit.map(|limit| on_line(limit.amount, limit.says)),
+        of: past.of,
+        reader: past.reader,
+    }
+}
+
 fn shown_step(row: StepRow) -> ShownStepRow {
     ShownStepRow {
         steps: row.label,
@@ -551,6 +614,8 @@ fn shown_step(row: StepRow) -> ShownStepRow {
 fn field_called(name: &str) -> Field {
     match name {
         REQUEST_FIELD => Field::Text,
+        COST_LIMIT_FIELD => Field::Limit(Measure::Cost),
+        TOKEN_LIMIT_FIELD => Field::Limit(Measure::Tokens),
         name => Field::Input(name.to_string()),
     }
 }

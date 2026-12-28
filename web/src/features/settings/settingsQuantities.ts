@@ -1,4 +1,8 @@
+import { type AmountKind, isAmount, writeAmount } from "../../lib/amounts";
 import type { ConfigQuantity, FieldRules } from "../../protocol/generated";
+
+/** What is written as a whole number and a unit. */
+export type MeasuredKind = Exclude<ConfigQuantity, AmountKind>;
 
 export function integerError(raw: string, rules?: FieldRules | null) {
   const min = rules?.min ?? 0;
@@ -9,19 +13,19 @@ export function integerError(raw: string, rules?: FieldRules | null) {
   return undefined;
 }
 
-export const units: Record<ConfigQuantity, Record<string, number>> = {
+export const units: Record<MeasuredKind, Record<string, number>> = {
   duration: { s: 1, m: 60, h: 3600, d: 86400 },
   bytes: { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3 },
 };
 
-export function splitQuantity(raw: string, kind: ConfigQuantity) {
+export function splitQuantity(raw: string, kind: MeasuredKind) {
   const match = /^(\d+)\s*([a-zA-Z]*)$/.exec(raw.trim());
   const unit = match?.[2] || (kind === "bytes" ? "B" : "");
   return match?.[1] && Object.hasOwn(units[kind], unit) ? { amount: match[1], unit } : undefined;
 }
 
 // Compare familiar spellings only. The daemon parses the full advanced syntax.
-export function magnitude(raw: string, kind: ConfigQuantity) {
+export function magnitude(raw: string, kind: MeasuredKind) {
   if (kind === "bytes") {
     const size = splitQuantity(raw, kind);
     const factor = size && units.bytes[size.unit];
@@ -44,6 +48,7 @@ export function magnitude(raw: string, kind: ConfigQuantity) {
 }
 
 export function formatQuantity(raw: string, kind: ConfigQuantity) {
+  if (isAmount(kind)) return writeAmount(raw, kind);
   const amount = magnitude(raw, kind);
   if (amount === undefined) return raw;
   const [unit, factor] = Object.entries(units[kind])

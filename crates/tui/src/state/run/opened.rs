@@ -7,8 +7,8 @@
 //! still take the answers to what they had asked, and ask for nothing.
 //!
 //! A window wants few things from the app, each one a [`Wants`]. What it reads of the app besides
-//! its own calls is the map of the run's workflow and the prices of its models, which other
-//! screens read too: [`TuiApp::read_beside_the_run`] asks for them while the record shows them.
+//! its own calls is the map of the run's workflow, which other screens read too:
+//! [`TuiApp::read_beside_the_run`] asks for it while the record shows it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -42,6 +42,8 @@ pub(crate) enum StartsAt {
     Receipt {
         verifies: bool,
     },
+    /// On the amount that raises the limit of the run.
+    RaiseLimit,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,7 +56,6 @@ pub(crate) struct RunScreens {
     link: Option<Link>,
     /// The run whose map was asked for, and the revision it had.
     map_asked: Option<(RunId, u64)>,
-    prices_asked: bool,
 }
 
 impl RunScreens {
@@ -66,7 +67,7 @@ impl RunScreens {
         self.opened.get_mut(self.shown.as_ref()?)
     }
 
-    fn shows(&self, run: &RunId) -> bool {
+    pub(crate) fn shows(&self, run: &RunId) -> bool {
         self.shown.as_ref() == Some(run)
     }
 
@@ -86,7 +87,6 @@ impl RunScreens {
         }
         self.shown = None;
         self.map_asked = None;
-        self.prices_asked = false;
     }
 }
 
@@ -468,27 +468,19 @@ impl TuiApp {
             return Vec::new();
         };
         let open = screen.evidence.as_ref().map(|open| &open.about);
-        match (open, screen.window.run()) {
-            (Some(About::Record(Section::Steps)), Some(run)) => {
-                let (id, revision) = (run.id.clone(), run.revision);
-                let workflow = run.workflow.clone();
-                let asked = Some((id.clone(), revision));
-                let here = self.run_graph_revisions.get(&id) == Some(&revision);
-                if here || self.run_screens.map_asked == asked {
-                    return Vec::new();
-                }
-                self.run_screens.map_asked = asked;
-                let map = self.request_run_graph_if_idle(&workflow, &id);
-                map.into_iter().collect()
-            }
-            (Some(About::Record(Section::Usage)), _)
-                if self.health.summary.is_none() && !self.run_screens.prices_asked =>
-            {
-                self.run_screens.prices_asked = true;
-                vec![Effect::GetMetricsSummary]
-            }
-            _ => Vec::new(),
+        let (Some(About::Record(Section::Steps)), Some(run)) = (open, screen.window.run()) else {
+            return Vec::new();
+        };
+        let (id, revision) = (run.id.clone(), run.revision);
+        let workflow = run.workflow.clone();
+        let asked = Some((id.clone(), revision));
+        let here = self.run_graph_revisions.get(&id) == Some(&revision);
+        if here || self.run_screens.map_asked == asked {
+            return Vec::new();
         }
+        self.run_screens.map_asked = asked;
+        let map = self.request_run_graph_if_idle(&workflow, &id);
+        map.into_iter().collect()
     }
 
     // What the windows read of the app.

@@ -62,6 +62,10 @@ pub struct TextInput {
     focus: FocusHandle,
     placeholder: String,
     form_label: Option<String>,
+    /// What stands beside the field about its text.
+    said: Option<String>,
+    /// Whether `said` is what is wrong with the text.
+    wrong: bool,
     multiline: bool,
     submit_on_enter: bool,
     disabled: bool,
@@ -84,9 +88,11 @@ pub struct TextInput {
     /// The caret moved after the last frame that showed it, so the next one scrolls to it.
     caret_to_show: bool,
     theme: DesktopTheme,
-    /// Emits [`TextInputEvent::Left`] when the focus leaves the field. A blur listener needs
-    /// the window, so the first render registers it.
-    blur_listener: Option<Subscription>,
+    /// Whether the focus selects the whole text, so what is written takes its place.
+    selects_on_focus: bool,
+    /// Hears the focus come and go, which emits [`TextInputEvent::Left`]. It needs the window, so
+    /// the first render registers it.
+    focus_listeners: Option<[Subscription; 2]>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -109,6 +115,8 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder: placeholder.into(),
             form_label: None,
+            said: None,
+            wrong: false,
             multiline,
             submit_on_enter: true,
             disabled: false,
@@ -135,7 +143,8 @@ impl TextInput {
             furthest_scroll: Point::default(),
             caret_to_show: false,
             theme,
-            blur_listener: None,
+            selects_on_focus: false,
+            focus_listeners: None,
         }
     }
 
@@ -152,6 +161,18 @@ impl TextInput {
             self.form_label = Some(label.to_string());
             cx.notify();
         }
+    }
+
+    /// What the field reads while it is empty.
+    pub(crate) fn set_placeholder(&mut self, placeholder: impl Into<String>) {
+        self.placeholder = placeholder.into();
+    }
+
+    /// Says `said`, which stands beside the field, to who hears it. When it is what is `wrong` with
+    /// the text, the frame shows it.
+    pub(crate) fn set_said(&mut self, said: Option<String>, wrong: bool) {
+        self.said = said;
+        self.wrong = wrong;
     }
 
     /// Shows the text in letters of `letter` pixels on rows of `line`, without a frame of its
@@ -183,6 +204,13 @@ impl TextInput {
     #[must_use]
     pub fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
         self.submit_on_enter = submit_on_enter;
+        self
+    }
+
+    /// Selects the whole text as the focus comes, for a value that a person writes anew.
+    #[must_use]
+    pub(crate) fn with_text_selected_on_focus(mut self) -> Self {
+        self.selects_on_focus = true;
         self
     }
 
@@ -905,11 +933,17 @@ impl EntityInputHandler for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.blur_listener.is_none() {
+        if self.focus_listeners.is_none() {
             let focus = self.focus.clone();
-            self.blur_listener = Some(cx.on_blur(&focus, window, |this, _, cx| {
+            let comes = cx.on_focus(&focus, window, |this, _, cx| {
+                if this.selects_on_focus {
+                    this.select_all(cx);
+                }
+            });
+            let goes = cx.on_blur(&focus, window, |this, _, cx| {
                 cx.emit(TextInputEvent::Left(this.text.clone()));
-            }));
+            });
+            self.focus_listeners = Some([comes, goes]);
         }
         let is_focused = self.focus.is_focused(window);
         let theme = self.theme;
@@ -959,6 +993,9 @@ impl Render for TextInput {
                     .aria_label(label)
                     .aria_value(self.text.clone())
                     .aria_placeholder(self.placeholder.clone())
+                    .when_some(self.said.clone(), |input, said| {
+                        input.aria_description(said)
+                    })
             })
             .flex()
             .w_full()
@@ -974,7 +1011,9 @@ impl Render for TextInput {
                         theme.surface_base()
                     })
                     .border_1()
-                    .border_color(if writes {
+                    .border_color(if self.wrong {
+                        theme.tone_danger_fg()
+                    } else if writes {
                         theme.border_focus()
                     } else {
                         theme.border_default()

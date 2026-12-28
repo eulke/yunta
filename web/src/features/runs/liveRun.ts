@@ -300,6 +300,14 @@ export class LiveRun {
           () => null,
         );
         break;
+      case "read_quotas":
+        this.ask(
+          "provider.quotas",
+          call.params,
+          (quotas) => model.quotasRead(call.refresh, quotas),
+          () => model.quotasUnread(),
+        );
+        break;
       case "read_voice": {
         const { session_id: session } = call.params;
         const paint = (reaction: Reaction) => {
@@ -373,6 +381,14 @@ export class LiveRun {
             return model.granted(result, Date.now());
           },
           refused,
+        );
+        break;
+      case "preview_grant":
+        this.ask(
+          "run.grant_preview",
+          call.params,
+          (preview) => model.grantPreviewed(call.ticket, preview, Date.now()),
+          (error) => model.grantUnpreviewed(call.ticket, error),
         );
         break;
       case "delete":

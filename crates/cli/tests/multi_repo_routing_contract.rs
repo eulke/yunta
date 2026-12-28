@@ -88,6 +88,8 @@ fn single_local_daemon_routes_multi_repo_cli_commands_and_guards_home_and_root()
     let home = tmp.path().join("home");
     let sock = tmp.path().join("daemon.sock");
     std::fs::create_dir_all(home.join(".yunta/data")).unwrap();
+    yunta_testkit::host::stay_offline(&home);
+    let person_config = std::fs::read(home.join(".yunta/config.yaml")).unwrap();
     let _cleanup = DaemonCleanupGuard {
         socket: sock.clone(),
         home: home.clone(),
@@ -264,8 +266,9 @@ fn single_local_daemon_routes_multi_repo_cli_commands_and_guards_home_and_root()
         !init_home.status.success(),
         "yunta init from $HOME must be refused"
     );
-    assert!(
-        !home.join(".yunta/config.yaml").exists(),
+    assert_eq!(
+        std::fs::read(home.join(".yunta/config.yaml")).unwrap(),
+        person_config,
         "yunta init from $HOME must never write $HOME/.yunta/config.yaml"
     );
 

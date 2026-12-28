@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../../components/usageCases";
 import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
@@ -87,7 +88,7 @@ function renderHistory(denied: string[] = [], retained = true) {
     if (method === "run.list") {
       const shared = {
         project: "api",
-        usage: { weighted_tokens: 50, tokens: { cache_read: 0 } },
+        usage: { meter: meterOf("no_limit"), models: [], steps: [] },
         route: { nodes: [] },
         findings: [],
       };
@@ -112,11 +113,12 @@ function renderHistory(denied: string[] = [], retained = true) {
           median_duration_ms: 1500,
         },
         economics: {
-          total_weighted_tokens: 100,
-          avg_weighted_tokens_per_run: 50,
-          total_cache_read_tokens: 0,
-          estimated_cost_cents: 10,
-          cost_basis: "weighted_tokens",
+          cost: "7.89",
+          avg_cost_per_run: "3.945",
+          tokens: 4_406_014,
+          unpriced_tokens: 0,
+          input_tokens: 4_000_000,
+          cache_read_tokens: 3_520_000,
         },
         quality_rework: {
           clean_delivery_rate_bps: 10000,
@@ -156,10 +158,18 @@ describe("HealthPage", () => {
     renderHistory(["economics", "quality_rework"]);
     await screen.findByRole("button", { name: "Volume" });
     expect(screen.queryByRole("button", { name: /Quality|Cost|Runs with rework/ })).toBeNull();
-    expect(screen.queryByText(/weighted tokens/i)).toBeNull();
+    expect(screen.queryByText(/tokens|\$/i)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "System snapshot" }));
-    expect(screen.queryByText(/flaky tests|weighted tokens|clean delivery/i)).toBeNull();
+    expect(screen.queryByText(/flaky tests|tokens|\$|clean delivery/i)).toBeNull();
     expect(screen.getByText("Total runs")).toBeTruthy();
+  });
+
+  it("says dollars, tokens and how much of the input came from a cache", async () => {
+    renderHistory();
+    fireEvent.click(await screen.findByRole("button", { name: "System snapshot" }));
+    expect(await screen.findByText("3.52M, 88% of input")).toBeTruthy();
+    expect(screen.getByText("$7.89")).toBeTruthy();
+    expect(screen.getByText("4.41M")).toBeTruthy();
   });
 
   it("limits a shortened current window to the daemon snapshot", async () => {
@@ -195,10 +205,12 @@ describe("HealthPage", () => {
             quarantined_flaky_tests: 0,
           },
           economics: {
-            total_weighted_tokens: 120_000,
-            avg_weighted_tokens_per_run: 30_000,
-            total_cache_read_tokens: 20_000,
-            estimated_cost_cents: 450,
+            cost: "4.5",
+            avg_cost_per_run: "1.125",
+            tokens: 120_000,
+            unpriced_tokens: 0,
+            input_tokens: 100_000,
+            cache_read_tokens: 20_000,
           },
         } as never;
       }

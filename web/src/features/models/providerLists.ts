@@ -2,7 +2,7 @@
 // by default, how old its list is and why it has none. `crates/render/src/views.rs` holds the twins
 // of the words about the default and of the families.
 
-import type { ModelRefresh, ProviderModelsView } from "../../protocol/generated";
+import type { ProviderModelsView, Refresh } from "../../protocol/generated";
 import { byFamily, nameOf } from "./model";
 import { ModelLists } from "./modelPicker";
 import { timeAgo } from "./words";
@@ -30,24 +30,21 @@ export class ProviderLists {
   private failed = false;
 
   /** The page comes on screen. Gives the `provider.models` to send. */
-  shown(): ModelRefresh | null {
+  shown(): Refresh | null {
     return this.lists.opened();
   }
 
   /** A person looks for new models. Gives the `provider.models` to send. */
-  lookForNew(): ModelRefresh | null {
+  lookForNew(): Refresh | null {
     return this.lists.lookForNew();
   }
 
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     this.failed = false;
     return this.lists.listed(refresh, lists);
   }
 
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.failed = true;
     this.lists.unanswered(refresh);
   }

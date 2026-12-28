@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use yunta_domain::id::RunId;
+use yunta_domain::spend::{SpendLimit, Used};
 use yunta_protocol::error::ProtocolError;
 use yunta_store::side_chat::SideChatKey;
 
@@ -21,6 +22,7 @@ use super::places::Places;
 use super::prompt::message;
 use super::references::{Answer, MarkerKey};
 use super::session::{Ask, Listener, Told};
+use super::spending::room_words;
 use super::Reader;
 use crate::engine::Engine;
 use crate::thread::RunReader;
@@ -36,7 +38,9 @@ pub(super) struct Asked {
     pub(super) answerer: Answerer,
     pub(super) ledger: RunId,
     pub(super) reader: Reader,
-    pub(super) reserved: u64,
+    /// What the person's day allows them, and the tokens it has left.
+    pub(super) day: SpendLimit,
+    pub(super) tokens_left: Option<u64>,
     pub(super) until: Instant,
 }
 
@@ -52,6 +56,7 @@ struct Keeper {
     chat: SideChatKey,
     id: u64,
     exchange: Exchange,
+    day: SpendLimit,
 }
 
 impl Keeper {
@@ -75,6 +80,18 @@ impl Listener for Keeper {
             .answering(said.clone(), reading.map(str::to_string));
         self.writes(&grown, true)
     }
+
+    fn charges(&mut self, used: &Used) -> Option<Failure> {
+        let store = self.engine.store_arc();
+        // best-effort: what this one cannot write, the next charge writes whole.
+        let _ = store.charge_side_exchange(&self.chat, self.id, used);
+        let room = self.engine.side_chat_room(&self.chat.person, self.day);
+        let at = room.ok().flatten()?;
+        Some(Failure::new(
+            "The answer stopped where your day reached its limit.",
+            room_words(at),
+        ))
+    }
 }
 
 impl Engine {
@@ -86,7 +103,8 @@ impl Engine {
             answerer,
             ledger,
             reader,
-            reserved,
+            day,
+            tokens_left,
             until,
         } = asked;
         let mut keeper = Keeper {
@@ -94,6 +112,7 @@ impl Engine {
             chat: chat.clone(),
             id,
             exchange: exchange.clone(),
+            day,
         };
         let engine = Arc::clone(&self);
         let (of, before) = (chat.clone(), id);
@@ -114,7 +133,7 @@ impl Engine {
                         message,
                         places,
                         ledger,
-                        reserved,
+                        tokens_left,
                         person: reader.person,
                         remote: reader.of_run.remote,
                         until,
@@ -130,10 +149,8 @@ impl Engine {
                 "Ask it again. If it repeats, run `yunta doctor`.",
             )),
         };
-        if let Some(charge) = told.charge {
-            // best-effort: a charge that cannot be written leaves the reservation in its place.
-            let _ = self.store_arc().charge_side_exchange(&chat, id, charge);
-        }
+        // best-effort: a charge that cannot be written leaves the question free of it.
+        let _ = self.store_arc().charge_side_exchange(&chat, id, &told.used);
         if let Some(end) = told.end {
             keeper.writes(&exchange.ended(end, told.said), false);
         }

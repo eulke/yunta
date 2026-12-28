@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
+use yunta_domain::spend::Prices;
+use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntryBody};
 use yunta_testkit::run_thread::RecordedRun;
@@ -34,6 +36,7 @@ impl Project {
             decision.can_resolve = Some(true);
         }
         let mut thread = self.thread(run);
+        self.keeps_prices_from_who_may_not_see_them(run);
         self.end_at_once(&mut thread);
         // Agents that start at once open in either order. The thread puts them in one.
         let order = sessions(&thread);
@@ -70,6 +73,19 @@ impl Project {
             run: view,
             thread,
         }
+    }
+
+    fn keeps_prices_from_who_may_not_see_them(&self, run: &RunId) {
+        let reader = RunReader {
+            may_answer: true,
+            may_message: true,
+            may_start: true,
+            prices: Prices::Hidden,
+            ..RunReader::default()
+        };
+        let told = self.engine.run_thread(run, &reader).unwrap();
+        let told = serde_json::to_string(&told).unwrap();
+        assert!(!told.contains('$'), "{told}");
     }
 
     /// Agents that work at once share one clock, so when each of them did something depends on

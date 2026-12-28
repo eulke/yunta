@@ -20,8 +20,8 @@ use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
 use yunta_render::run_window::{
-    Action, Button, ChatAct, MenuAct, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
-    RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
+    Action, Button, ChatAct, MenuAct, Press, UsageAct, UsageCard, Writing, WritingBox, ANSWER,
+    OPEN_USAGE, RAISE_THE_LIMIT, READ_AGAIN, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
 use super::evidence::{About, Evidence, ItemAct, Section};
@@ -65,6 +65,9 @@ const fn shift(code: KeyCode) -> Chord {
 
 /// Why an Enter did nothing. A terminal does not tell a key held down from one pressed twice.
 const TOO_SOON: &str = "Enter came too soon after the last one. Press it again.";
+
+/// Opens and closes the card of the header's meter: the sign its amounts start with.
+const USAGE: char = '$';
 
 /// The option of a failure that opens the session that stopped again.
 const RETRY: &str = "retry";
@@ -120,6 +123,9 @@ pub(crate) enum Does {
     TakeListItem,
     CloseList,
     CloseModels,
+    /// The next of the amounts to choose from, up for more.
+    Amount(isize),
+    Usage(UsageAct),
     Leave,
     Inbox,
     Palette,
@@ -252,8 +258,8 @@ impl Table {
         self.add(Shown::List, keys, chords, word, does);
     }
 
-    /// The keys that go over something from one end to the other: one step and a page each way by
-    /// `goes`, and to each end.
+    /// The keys that go over something from one end to the other: one step each way by `goes`, and
+    /// the [`Self::pages`].
     fn moves(&mut self, way: Way, page: isize, goes: fn(isize) -> Does) {
         if way.back {
             self.list("↑ k", &[key(KeyCode::Up), letter('k')], "Up", goes(-ONE));
@@ -261,6 +267,11 @@ impl Table {
         if way.on {
             self.list("↓ j", &[key(KeyCode::Down), letter('j')], "Down", goes(ONE));
         }
+        self.pages(way, page, goes);
+    }
+
+    /// A page each way, and to each end.
+    fn pages(&mut self, way: Way, page: isize, goes: fn(isize) -> Does) {
         if way.back {
             self.list("PgUp", &[key(KeyCode::PageUp)], "A page up", goes(-page));
         }
@@ -319,6 +330,10 @@ impl RunScreen {
             table.terminal(Some(Does::CloseModels));
             return table.0;
         }
+        if let Some(card) = self.usage_card() {
+            Self::card_keys(&mut table, &card);
+            return table.0;
+        }
         match (self.keyboard, self.field()) {
             (Keyboard::Chat, _) => self.chat_keys(&mut table),
             (Keyboard::Evidence, _) => self.evidence_keys(&mut table),
@@ -360,6 +375,53 @@ impl RunScreen {
         }
         table.row("Esc", &[key(KeyCode::Esc)], "Close", Does::CloseList);
         table.terminal(Some(Does::CloseList));
+    }
+
+    /// The keys of the card of the header's meter. What raises the limit has the letter it has
+    /// with the card closed.
+    fn card_keys(table: &mut Table, card: &UsageCard) {
+        let closes = Does::Usage(UsageAct::Close);
+        table.row(
+            "Enter",
+            &[key(KeyCode::Enter)],
+            OPEN_USAGE,
+            Does::Usage(UsageAct::OpenRecord),
+        );
+        if card.raises_the_limit {
+            let raises = Does::Usage(UsageAct::RaiseTheLimit);
+            table.row("g", &[letter('g')], RAISE_THE_LIMIT, raises);
+        }
+        let back = [key(KeyCode::Esc), letter(USAGE)];
+        table.row("Esc", &back, "Close", closes.clone());
+        table.terminal(Some(closes));
+        table.row("?", &[letter('?')], "Keys", Does::Keys);
+    }
+
+    /// The way to the card of the header's meter, once the run used something or has a limit.
+    fn usage_key(&self, table: &mut Table) {
+        let header = self.window.header(self.now);
+        if header.is_some_and(|header| header.meter.is_some()) {
+            let opens = Does::Usage(UsageAct::Open);
+            table.list(USAGE.to_string(), &[letter(USAGE)], "Usage", opens);
+        }
+    }
+
+    /// The arrows of a field with amounts to choose from. Whether they are taken.
+    fn amount_keys(&self, table: &mut Table) -> bool {
+        if self.amounts().is_empty() {
+            return false;
+        }
+        let ways = [
+            (ONE, "↑", KeyCode::Up, "More"),
+            (-ONE, "↓", KeyCode::Down, "Less"),
+        ];
+        for (by, name, code, word) in ways {
+            if self.amount_beside(by).is_some() {
+                table.list(name, &[key(code)], word, Does::Amount(by));
+            }
+        }
+        table.add(Shown::RowAlone, "↑↓", &[], "Amount", Does::Amount(ONE));
+        true
     }
 
     fn reading_keys(&self, table: &mut Table) {
@@ -415,7 +477,11 @@ impl RunScreen {
         } else {
             &self.laid.thread
         };
-        table.moves(Way::of(scrolled), self.page(), Does::Scroll);
+        if self.amount_keys(table) {
+            table.pages(Way::of(scrolled), self.page(), Does::Scroll);
+        } else {
+            table.moves(Way::of(scrolled), self.page(), Does::Scroll);
+        }
         self.decision_key(table);
         let tools = self.tools_of_the_step();
         if !tools.is_empty() {
@@ -426,6 +492,7 @@ impl RunScreen {
                 Does::TurnToolsOver,
             );
         }
+        self.usage_key(table);
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
@@ -602,6 +669,7 @@ impl RunScreen {
             }
             _ => {
                 table.row("Enter", &[key(KeyCode::Enter)], "Done", Does::Done);
+                self.amount_keys(table);
                 table.row("Tab", &[key(KeyCode::Tab)], "Next", Does::Next);
             }
         }
@@ -743,6 +811,7 @@ impl RunScreen {
             table.list("m", &[letter('m')], "Write", Does::Write);
         }
         self.decision_key(table);
+        self.usage_key(table);
         table.everywhere();
         table.terminal(Some(Does::CloseEvidence));
     }
@@ -1104,6 +1173,8 @@ impl RunScreen {
             Does::TakeListItem => return self.take_the_pick(),
             Does::CloseList => self.picking = None,
             Does::CloseModels => return self.close_the_models(),
+            Does::Amount(by) => return self.choose_the_amount_beside(by),
+            Does::Usage(act) => return self.act(Action::Usage(act)),
             Does::Leave => return Turn::wants(Wants::Out),
             Does::Inbox => return Turn::wants(Wants::Inbox),
             Does::Palette => return Turn::wants(Wants::Palette),

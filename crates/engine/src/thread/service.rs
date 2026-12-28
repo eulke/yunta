@@ -14,6 +14,7 @@ use yunta_domain::event::{EventBody, RunStatus};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::outline::Stage;
+use yunta_domain::spend::Prices;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::{ChangedFile, RunThread};
@@ -22,6 +23,7 @@ use yunta_store::traits::{EventStore, StoreError};
 
 use super::{Around, ReaderNow, Sources, Told};
 use crate::engine::{store_error_to_protocol, Engine};
+use crate::exec_loop::budget::TurnsUnderWay;
 use crate::follow::NextStart;
 
 /// Threads kept at once: the runs a team has on its screens, each a few hundred kilobytes at
@@ -46,6 +48,8 @@ pub struct RunReader {
     pub groups: Vec<String>,
     /// Whether they are on another machine.
     pub remote: bool,
+    /// Whether the organization lets them see what things cost.
+    pub prices: Prices,
     /// A decision, before what its gate says of who approves.
     pub may_answer: bool,
     /// An agent of the run.
@@ -69,11 +73,13 @@ type LastWords = BTreeMap<(SessionId, u64), Option<String>>;
 /// once.
 type Slot = Arc<Mutex<Option<Kept>>>;
 
-/// A thread tells less to readers on another machine, so a run has one for them.
+/// The thread of a run for the readers it tells the same to: one on another machine reads less,
+/// and one who may not see prices reads no dollars.
 #[derive(Clone, PartialEq, Eq)]
 struct ThreadOf {
     run: RunId,
     remote: bool,
+    prices: Prices,
 }
 
 #[derive(Default)]
@@ -125,7 +131,12 @@ impl Engine {
         run: &RunId,
         reader: &RunReader,
     ) -> Result<(RunThread, Stage), ProtocolError> {
-        let told = self.told(run, reader.remote)?;
+        let under_way = self.budgets.under_way(run);
+        let told = self.told(ThreadOf {
+            run: run.clone(),
+            remote: reader.remote,
+            prices: reader.prices,
+        })?;
         let state = told.state();
         let may_answer = |open: &&OpenDecision| {
             self.verify_open_decision_gate_approvers(run, open, &reader.actor, &reader.groups)
@@ -150,25 +161,23 @@ impl Engine {
             may_message: reader.may_message,
             may_start: reader.may_start,
         };
-        Ok(told.to(run, &now, self.around(run, &told)?))
+        Ok(told.to(run, &now, self.around(run, &told, under_way)?))
     }
 
-    fn told(&self, run: &RunId, remote: bool) -> Result<Arc<Told>, ProtocolError> {
+    fn told(&self, thread: ThreadOf) -> Result<Arc<Told>, ProtocolError> {
+        let run = &thread.run;
         let last = self
             .reads(|store| store.last_seq_for_run(run))?
             .ok_or_else(|| ProtocolError::not_found("run", run.as_str()))?
             .get();
-        let slot = self.threads.slot(ThreadOf {
-            run: run.clone(),
-            remote,
-        });
+        let slot = self.threads.slot(thread.clone());
         let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
         // Another reader may have built it from a longer log meanwhile.
         if let Some(kept) = kept.as_ref().filter(|kept| kept.upto >= last) {
             return Ok(Arc::clone(&kept.told));
         }
         let said = kept.take().map(|kept| kept.said).unwrap_or_default();
-        let built = self.tell(run, remote, said)?;
+        let built = self.tell(&thread, said)?;
         let told = Arc::clone(&built.told);
         *kept = Some(built);
         Ok(told)
@@ -187,9 +196,14 @@ impl Engine {
         read(&self.store_arc()).map_err(store_error_to_protocol)
     }
 
-    /// Reads the log of `run` once and tells it. `said` is what the closed sessions said last, as
-    /// the revision before knew it.
-    fn tell(&self, run: &RunId, remote: bool, said: LastWords) -> Result<Kept, ProtocolError> {
+    /// Reads the log of the run once and tells it. `said` is what the closed sessions said last,
+    /// as the revision before knew it.
+    fn tell(&self, thread: &ThreadOf, said: LastWords) -> Result<Kept, ProtocolError> {
+        let ThreadOf {
+            run,
+            remote,
+            prices,
+        } = thread;
         let mut events = self.reads(|store| store.events_for_run(run))?;
         let Some(upto) = events.last().map(|last| last.seq.get()) else {
             return Err(ProtocolError::not_found("run", run.as_str()));
@@ -201,7 +215,7 @@ impl Engine {
             )
         })?;
         let request = self.request_of(run, &events);
-        if remote {
+        if *remote {
             for event in &mut events {
                 event.body.redact_launch_for_remote();
             }
@@ -246,7 +260,8 @@ impl Engine {
                 Some(counted.collect())
             },
             redact: &redact,
-            remote,
+            remote: *remote,
+            prices: *prices,
         });
         Ok(Kept {
             upto,
@@ -270,7 +285,12 @@ impl Engine {
         messages.find(said).map(|message| message.text)
     }
 
-    fn around(self: &Arc<Self>, run: &RunId, told: &Told) -> Result<Around, ProtocolError> {
+    fn around(
+        self: &Arc<Self>,
+        run: &RunId,
+        told: &Told,
+        under_way: TurnsUnderWay,
+    ) -> Result<Around, ProtocolError> {
         let state = told.state();
         let followed_is_gone = match &state.follows {
             Some(follows) => self
@@ -302,6 +322,7 @@ impl Engine {
                 }
             },
             followed_is_gone,
+            live: under_way.still_open_in(state),
         })
     }
 
@@ -364,10 +385,10 @@ impl Engine {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use yunta_domain::document::TokenTotals;
     use yunta_domain::event::{Actor, Surface};
     use yunta_domain::id::{NodePath, StepId};
     use yunta_domain::launch::SessionLaunch;
+    use yunta_domain::spend::Spend;
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
 
@@ -416,7 +437,7 @@ mod tests {
             });
             events.push(EventBody::TurnFinished {
                 session: session.clone(),
-                usage: TokenTotals::default(),
+                spent: Spend::default(),
                 stop_reason: "end_turn".to_owned(),
                 metrics: None,
             });

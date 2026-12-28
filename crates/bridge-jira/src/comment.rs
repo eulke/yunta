@@ -7,10 +7,11 @@
 
 use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_bridge::domain::grant::who_reached;
 use yunta_bridge::protocol::views::{DecisionView, RunView};
-use yunta_bridge::render::plan::review_brief;
+use yunta_bridge::render::plan::{limit_to_raise, review_brief};
 use yunta_bridge::render::views::{
-    checks_failed, failure_summary, render_receipt, stop_reason_label,
+    checks_failed, failure_summary, render_receipt_comment, what_it_does,
 };
 use yunta_bridge::written_command::{code_items, run_name};
 
@@ -24,14 +25,16 @@ pub(crate) fn jira_review(
     review_link: Option<&str>,
 ) -> String {
     let failure = decision.kind == DecisionKind::Failure;
-    let title = if failure {
-        "Yunta check failed at"
+    let node = &decision.node;
+    let title = if let Some(grant) = limit_to_raise(decision) {
+        who_reached(grant.cap, node.as_str())
+    } else if failure {
+        format!("Yunta check failed at `{node}`")
     } else {
-        "Yunta gate waiting at"
+        format!("Yunta gate waiting at `{node}`")
     };
     let mut md = format!(
-        "### {title} `{}`\n\n- **Run** {}\n- **Decision** `{}`\n- **Run revision:** r{}\n",
-        decision.node,
+        "### {title}\n\n- **Run** {}\n- **Decision** `{}`\n- **Run revision:** r{}\n",
         run_name(run),
         decision.id,
         run.revision
@@ -52,6 +55,10 @@ pub(crate) fn jira_review(
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
         md.push_str(&code_items(&brief.choices));
+    }
+    if !brief.amounts.is_empty() {
+        md.push_str("\n**You can grant**, with the amount after `grant`\n\n");
+        md.push_str(&code_items(&brief.amounts));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
@@ -157,7 +164,7 @@ fn open_jira_code_fence_closer(md: &str) -> Option<String> {
 }
 
 pub(crate) fn receipt_markdown(receipt: &Receipt) -> String {
-    surco_markdown::description(&render_receipt(receipt), JIRA_COMMENT_LIMIT)
+    surco_markdown::description(&render_receipt_comment(receipt), JIRA_COMMENT_LIMIT)
 }
 
 /// Why an issue is not done although a run of it is: the other runs that are not over.
@@ -185,8 +192,8 @@ pub(crate) fn jira_status(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut text = format!(
-                "### Yunta run stopped\n\nRun {name} stopped because of {}.",
-                stop_reason_label(reason)
+                "### Yunta run stopped\n\nRun {name} · {}.",
+                what_it_does(run)
             );
             if let Some(detail) = failure_summary(run, None) {
                 text.push_str(&format!("\n\nLast failed step · {detail}"));
@@ -215,8 +222,8 @@ mod tests {
     use serde_json::json;
     use yunta_bridge::domain::document::QuestionsDocument;
     use yunta_bridge::domain::id::RunId;
-    use yunta_bridge::protocol::views::UsageView;
-    use yunta_bridge::render::stories::sample_plan_review_decision;
+    use yunta_bridge::protocol::usage::UsageView;
+    use yunta_bridge::render::stories::{sample_limit_decision, sample_plan_review_decision};
 
     fn run_of_an_issue() -> RunView {
         serde_json::from_value(json!({
@@ -261,6 +268,28 @@ mod tests {
         review.kind = DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         assert!(!asked(&review).contains("PRIVATE_ERROR"));
+    }
+
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_says_so_with_the_amounts_to_grant() {
+        let decision = sample_limit_decision();
+        let comment = jira_review(&decision, &run_of_an_issue(), None);
+        let says = [
+            "### The run reached its limit\n",
+            "$26.45, over the run's limit of $25.",
+            "- `1. Grant the run $7 more (grant) · New limit $32, $5.55 left`\n",
+            "**You can grant**, with the amount after `grant`\n\n- `$5: New limit $30, $3.55 left`\n",
+            "- `$25: New limit $50, $23.55 left`\n",
+            &format!("`/yunta decide --decision {} <option>`", decision.id),
+        ];
+        let mut rest = comment.as_str();
+        for words in says {
+            let Some((_, after)) = rest.split_once(words) else {
+                panic!("`{words}` is not next in:\n{comment}");
+            };
+            rest = after;
+        }
     }
 
     /// A linked failure exposes typed facts only and goes quiet on recovery.

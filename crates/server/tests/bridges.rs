@@ -715,7 +715,8 @@ async fn a_bridge_by_itself_ends_only_the_runs_its_references_name() {
     }
 
     let tokens = json!({ "run_id": own["id"], "cap": "tokens", "amount": "1000" });
-    let resumes_with_more = json!({ "run_id": own["id"], "grant_tokens": 1000 });
+    let more = json!({ "cap": "tokens", "amount": "1000" });
+    let resumes_with_more = json!({ "run_id": own["id"], "grant": more });
     for (method, params) in [("run.grant", tokens), ("run.resume", resumes_with_more)] {
         let (_, rule) = server.refuses(&tracker, method, params).await;
         assert_eq!(rule, "on_behalf_of_required", "{method}");
