@@ -75,7 +75,10 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta policy [status\|save <file>]` | Inspect or update signed organization policy ceilings |
 | `yunta schedule <list\|set\|fire\|remove>` | Manage restart-idempotent UTC cron schedules |
 | `yunta webhook <list\|set\|remove>` | Manage HMAC-SHA256 signed outbound webhooks |
-| `yunta bridge <github\|jira\|slack>` | Run an optional webhook relay bridge for issues, tickets, or chat |
+| `yunta bridge install <name\|path>`, `remove <name>` | Install a [bridge](../guides/bridges.md) of the release or a program of your own on this computer, or remove one |
+| `yunta bridge list`, `forget <name>` | List the bridges here and on the server, or have the server forget one with every account linked to it |
+| `yunta bridge <name> [options]` | Run a bridge with options of its own, which `--help` after its name lists |
+| `yunta identity link <bridge> <account> <person>`, `unlink`, `list` | Say whose an account of a bridge's tool is |
 | `yunta knowledge <sources\|resolve\|search\|get\|sync>` | Inspect, search, and sync federated knowledge sources |
 | `yunta learning <signals\|proposals\|trigger\|dismiss\|purge-run\|purge-actor>` | Manage outcome signals and draft PR learning proposals |
 | `yunta metrics <summary\|flaky\|export>` | Query Health metrics, flaky tests, and OpenMetrics output |
@@ -177,6 +180,7 @@ Yunta asks each installed Claude Code, Codex, and Antigravity for its own models
 | `YUNTA_CA_CERT` / `YUNTA_CLIENT_IDENTITY_PEM` | Client-side processes | Enterprise CA bundle trusted on top of the system's roots, and mTLS client identity. The daemon reads `network.ca_bundle` instead |
 | `YUNTA_ORG_CONFIG` | Daemon | Explicit path to the organization configuration layer |
 | `YUNTA_LOG` | Daemon | Structured JSON log filter for `<data_dir>/logs/daemon.log*` |
+| `YUNTA_RELEASES_URL` | `yunta bridge install` | Where a copy of the files of every release is, for a computer that does not reach GitHub: `<url>/v<version>/<file>`. It has to use HTTPS, unless it is on the same computer |
 | `YUNTA_NO_BROWSER` | `yunta open` | Print the loopback login URL without opening a browser |
 | `YUNTA_WEB_DIST` | Development daemon | Serve an unpacked web bundle directory |
 

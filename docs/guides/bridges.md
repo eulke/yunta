@@ -22,7 +22,7 @@ A bridge runs on macOS or Linux, on any computer that reaches your [server](serv
 yunta bridge install github
 ```
 
-The program comes from the release of your Yunta, and its checksum has to match. `yunta bridge list` shows what is installed and what the server knows. `yunta bridge github --help` has every option.
+The program comes from the release of your Yunta, and its checksum has to match. It runs as you and reads your environment, so install only a bridge you trust. `yunta bridge list` shows what is installed and what the server knows. `yunta bridge github --help` has every option.
 
 An administrator of the server creates a token for it. The name of the token is the name of the bridge, and its role lets it do what a bridge does and nothing else:
 
@@ -39,8 +39,8 @@ export YUNTA_TOKEN=…
 
 Then connect [GitHub](#connect-github), [Jira](#connect-jira) or [Slack](#connect-slack). The bridge listens on a local address. Expose its paths through your HTTPS ingress, and check `GET /healthz` before you send an event.
 
-- `--workflow` is the one a request gets when nobody names one and no rule decides it. Without the option it is `yunta/bugfix-repro`, on a server without workspaces. [Install its pack](writing-packs.md) or name another.
-- `--project` is where the work goes when nobody says and no rule decides it. On a server with workspaces, [leave both options out](#route-work-with-workspace-automations).
+- `--workflow` is the one a request gets when nobody names one and no rule says it. Without the option it is `yunta/bugfix-repro`, on a server without workspaces. [Install its pack](writing-packs.md) or name another.
+- `--project` is where the work goes when nobody names a project and no rule fits.
 - `--public-url` is where people open Yunta. With it, the bridge links each decision to its review, which people open with their own permissions.
 - To limit a bridge to one project, add `--project <id>` to `yunta token create`.
 - To run two programs of one bridge, such as one for each repository, use the same token name and give each its own `--reader`.
@@ -53,7 +53,7 @@ RUN yunta bridge install github
 CMD ["bridge", "github", "--listen", "0.0.0.0:8781"]
 ```
 
-`yunta bridge remove github` takes the program away and has the server forget the bridge. Revoke its token too.
+`yunta bridge remove github` takes the program away from this computer. When you stop using a bridge, take `bridge:github` out of the workspaces that give it access, revoke its token and run `yunta bridge forget github`. The server then forgets the bridge and every account linked to it.
 
 ## Link the accounts of people
 
@@ -63,7 +63,7 @@ An administrator of the server says once whose each account is:
 yunta identity link github octocat alice
 ```
 
-What comes from a linked account is that person's. They can do what they can do in Yunta, and the log names them and the bridge. `yunta bridge list` shows how each bridge writes an account, and `yunta identity list` whose each one is. You can also link them in **Settings → Organization** of the web or on Desktop.
+What comes from a linked account is that person's. They can do what they can do in Yunta, and the log names them and the bridge. `yunta bridge list` shows how each bridge writes an account, and `yunta identity list` whose each one is. You can also link them under **Linked accounts**, in **Settings → Organization** of the web or in **Workspaces** on Desktop.
 
 | Bridge | An account | Where to find it |
 | --- | --- | --- |
@@ -71,10 +71,10 @@ What comes from a linked account is that person's. They can do what they can do 
 | Jira | `5b10ac8d82e05b22cc7d4ef5` | The end of the address of the person's profile. |
 | Slack | `T012/U345` | The ID of the Slack workspace, a slash, and the member ID in the person's profile. |
 
-- A linked account is enough to start, stop, resume, close or grant a run, and to speak to its agent.
-- To approve a decision, add a note to it or accept another team's request from a tool, the signed [organization policy](organizations.md) also has to set `trusted_identity_mapping: true`. Without it, open the decision in Yunta.
+- A linked account is enough to start, stop, resume or close a run, and to speak to its agent. On a server without workspaces that is any run, so link only people who may do it.
+- To approve a decision, add a note to it, raise a limit or answer another team's request from a tool, the signed [organization policy](organizations.md) also has to set `trusted_identity_mapping: true`. Without it the bridge answers that it cannot take it, and you do it in Yunta.
 - Grant access to the person, or to a `team:<id>` they are in. A bridge does not know the groups of your identity provider, so access that comes only from a `group:<name>` does not count there.
-- Somebody without a link reads how to get one, where nobody else sees it. On a public issue they get no answer.
+- In Slack, somebody without a link who gives a command reads how to get one, and nobody else sees it. On an issue they get no answer.
 
 ## Connect GitHub
 
@@ -135,10 +135,12 @@ yunta bridge slack \
   --public-url https://yunta.example \
   --listen 127.0.0.1:8783 \
   --allowed-user U0123456789 \
-  --channel C0123456789
+  --channel T0123456789/C0123456789
 ```
 
-On a server with workspaces, tie each channel to its team with [a rule without a workflow](#give-a-channel-a-repository-or-a-board-its-project), and leave `--workflow` and `--channel` out. For direct runs on a server without workspaces, give the bot access to the channel where it posts decisions.
+On a server with workspaces, tie each channel to its team with [a rule without a workflow](#give-a-channel-a-repository-or-a-board-its-project), and leave `--workflow` and `--channel` out.
+
+On a server without workspaces, the bridge tells about each run in the channel where somebody asked for it, and in `--channel` about the runs that started anywhere else. Write that channel as the ID of the Slack workspace, a slash, and the ID of the channel. Give the bot access to every channel it writes in.
 
 In a linked thread, the review card summarizes the most serious open finding and where the available choices lead. Required answers move confirmation to Yunta. Use **Open in Yunta** when the public URL is configured, or find the run in **Inbox**. Compare the requested behavior with the proof before approving. A reply or approval alone does not verify an untested condition.
 
@@ -201,16 +203,18 @@ On a server with workspaces, rules say where work goes. Each [workspace](workspa
 
 - `source` is the name of a bridge, or `workspace` for what people ask in Yunta. Leave it out to take work from anywhere.
 - `pattern` is a word or a phrase of the text, such as `retry`. It can also be a label, or the item as people name it, such as `PAY-*`. `*` alone takes any.
-- `conditions` narrow it. The item needs every label and every fact you list. A fact can have `*`, as in `acme/*`, and capital letters do not count.
+- `conditions` narrow it. The item needs every label and every fact you list. A fact can have `*`, as in `acme/*`, and capital letters do not count. When an item has several values for a fact, one of them is enough.
 
 A rule with a workflow starts work by itself. It has to ask for something: a pattern, a label or a fact.
 
 - Every rule that matches an issue starts a run of its own, in its workspace, its project and with its workflow. Two rules that lead to the same place start one run. A rule that cannot start, for example because its workflow is not installed, does not stop the others.
-- A project or a workflow that a person names comes before the rules. A destination they may not use stops the request. It never goes to another project, and private names stay private.
+- A project or a workflow that a person names comes before the rules. When they name only a workflow, the project comes from a rule for that workflow, else from [a default](#give-a-channel-a-repository-or-a-board-its-project), and else from a rule for another one.
+- Where no rule fits, the work goes to the `--project` and the `--workflow` of the bridge, if it has them.
+- A destination that the person may not use stops the request. It never goes to another project, and private names stay private.
 - A request from a rule passes the same checks as any other: whose account it is, preflight, the approval gate of untrusted content and deduplication. The run records which rule brought it.
 - Unscoped server administrators and owners of the workspace's organization edit these rules. Delegated workspace administrators do not see them (see [authority boundaries](organizations.md#authority-boundaries)).
 
-Start the bridge without `--project` and `--workflow`, and with an empty `--trigger-label`, so that the rules choose among all the issues. Its token needs no `--project` when the rules lead to several.
+Start the bridge with an empty `--trigger-label`, so that the rules choose among all the issues. Its token needs no `--project` when the rules lead to several.
 
 ```sh
 yunta bridge github --repo owner/repo --trigger-label ""
@@ -261,11 +265,11 @@ If your own workflow depends on that operation, use `/yunta run yunta/fix --proj
 
 Open Yunta for live instructions and decisions. The bridge skips public updates, message shortcuts and thread replies while the server manages workspaces.
 
-On a server without workspaces, the bridge starts runs directly. Each run has a message of its own, and an authorized reply in its thread can steer a live session. A command in the channel goes to [the run it fits](#continue-a-run) among those that started there, or to the one you name with `--run <id>`. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
+On a server without workspaces, the bridge starts runs directly. Each run gets a message of its own in the channel, and the thread of that message belongs to that run alone. A reply there from a linked account goes to the agent at work. When several work at once, only you see the answer, which lists them, and you name one with `/yunta say --session`. When none does, the reply stays between the people in the thread. A command in the channel goes to [the run it fits](#continue-a-run) among those that started there, or to the one you name with `--run <id>`. Use a decision card, a thread message shortcut or the confirmation dialog for decisions.
 
 ## Continue a run
 
-This is for a server without workspaces. With workspaces the runs belong to teams, and a tool is read by people of no team, so there you go on in Yunta.
+This is for a server without workspaces. With workspaces the runs belong to teams, and a tool is read by people of no team, so there you go on in Yunta. The bridges for GitHub, Jira and Slack say nothing there of what happens in a run, also when a workspace gives one of them access.
 
 Check the run revision on a decision notification and open the linked review for the latest evidence. Review open findings before choosing an option. When a step fails, retry repeats that step on the same base. Stop preserves the run history.
 
@@ -294,7 +298,7 @@ An accepted command that changes none of that, such as a note, gets no message.
 
 A folder of the server reads `[REDACTED]` in the answer, because people from outside can see a ticket.
 
-The bridge answers a command once, also when the service delivers it again. To try again, write the command again. A person Yunta does not know, or who may not give that command, gets no answer on an issue. For `/yunta run`, it is enough that [the bridge knows them](#ask-for-work-in-several-apps). In Slack, whoever may not start work in a project reads **This request is unavailable here**, which does not say whether that project exists. A command that Yunta fails to handle gets no answer either: the webhook gets an error status, so the service can deliver it again.
+The bridge answers a command once, also when the service delivers it again. To try again, write the command again. A person Yunta does not know, or who may not give that command, gets no answer on an issue. For `/yunta run`, it is enough that [the bridge knows them](#ask-for-work-in-several-apps). In Slack, whoever may not do what a slash command asks for reads **This request is unavailable here**, which does not say whether that run or project exists. A command that Yunta fails to handle gets no answer either: the webhook gets an error status, so the service can deliver it again.
 
 ## Check an unconfirmed request
 
@@ -310,6 +314,6 @@ Use a test issue on a connected project, inspect the run ID and wait for a decis
 
 A bridge hears what happens from its first start on. What runs did before that stays in Yunta.
 
-When the server cannot take a change of a ticket for the moment, for example because as many runs as it allows are at work, the bridge answers `503` and does not count the delivery as seen. Work that did start is not started twice when the delivery comes again. Jira sends it again by itself, up to five times in about an hour and a half. On GitHub, open the webhook's recent deliveries and choose **Redeliver**. Whoever wrote a command reads in the answer that there is no room, and writes it again later.
+When the server cannot take a change of a ticket for the moment, for example because as many runs as it allows are at work, the bridge answers `503` and does not count the delivery as seen. Work that did start is not started twice when the delivery comes again. Jira sends it again by itself, up to five times, each five to fifteen minutes after the one before. On GitHub, open the webhook's recent deliveries and choose **Redeliver**. Whoever wrote a command reads in the answer that there is no room, and writes it again later.
 
 [Write your own bridge](writing-bridges.md) · [Manage organizations and access](organizations.md) · [Route a custom work item](ingestion-and-adoption.md)

@@ -3,10 +3,13 @@
 //! control MCP adapter, and internal session helpers.
 //!
 //! Its map:
+//! - `bridges`: The bridges installed on this computer, and how one runs.
 //! - `cli`: Complete `clap` command tree and `clap_complete` shell completions.
 //! - `help`: Grouped root help template and Surco-styled argument parsing.
 //! - `commands`: Protocol method routing and TTY-aware Surco terminal rendering.
 
+#[cfg(unix)]
+pub mod bridges;
 pub mod cli;
 pub mod commands;
 pub mod help;

@@ -4,6 +4,7 @@
 //! [`crate::cli`] so CLI and MCP share the exact same daemon protocol and event
 //! semantics.
 
+mod bridges;
 mod config;
 mod models;
 mod ops;
@@ -34,6 +35,8 @@ use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 
+#[cfg(unix)]
+pub use self::bridges::{install_bridge, remove_bridge, run_bridge};
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
 use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction};
@@ -427,6 +430,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::Unsubscribe
         | Method::DeliveryClaim
         | Method::BridgeRegister
+        | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -517,7 +521,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::WebhookSet => Some("webhook set"),
         Method::WebhookRemove => Some("webhook remove"),
         Method::BridgeList => Some("bridge list"),
-        Method::BridgeRemove => Some("bridge remove"),
+        Method::BridgeForget => Some("bridge forget"),
         Method::IdentityList => Some("identity list"),
         Method::IdentityLink => Some("identity link"),
         Method::IdentityUnlink => Some("identity unlink"),
@@ -947,6 +951,12 @@ pub async fn execute_parsed(
         }
         Command::Daemon { action } => ops::handle_daemon(&ctx, action).await,
         Command::Token { action } => ops::handle_token(&ctx, action).await,
+        Command::Identity { action } => bridges::handle_identity(&ctx, action).await,
+        #[cfg(unix)]
+        Command::Bridge { action } => {
+            let installed = crate::bridges::Installed::in_data(&crate::default_data_dir());
+            bridges::handle_bridge(&ctx, &installed, action).await
+        }
         Command::Schema { document } => {
             ctx.exec(Method::DocumentShape, json!({ "kind": document }))
                 .await
@@ -994,7 +1004,6 @@ pub async fn execute_parsed(
         ),
         #[cfg(unix)]
         Command::Restore { .. }
-        | Command::Bridge { .. }
         | Command::SessionBridge
         | Command::SandboxHelper { .. } => CliOutput::err(
             "host-local commands must be started via the `yunta` binary\n".into(),

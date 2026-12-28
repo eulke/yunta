@@ -114,6 +114,7 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
             "webhook",
             "policy",
             "token",
+            "identity",
             "daemon",
             "gc",
             "diagnose",
