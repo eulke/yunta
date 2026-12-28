@@ -4,7 +4,7 @@ When a single prompt asks a coding agent to analyze a bug, edit code, run tests,
 
 Yunta moves those obligations out of the prompt and into a checked **workflow** stored in Git. Each agent sees only its assigned phase and allowed files. The engine enforces order, confinement, external checks, and human decisions.
 
-![A workflow in Git confines the editing agent to src/**, runs invariant tests outside the agent, and routes passing diffs to review or failures to recovery.](assets/flow.svg)
+![A workflow in Git lets only changes to src/** pass, runs invariant tests outside the agent, and routes passing diffs to review or failures to recovery.](assets/flow.svg)
 
 ## What stays predictable across models
 
@@ -13,7 +13,7 @@ A **node** is a unit of work (an agent session, a shell command, a sub-workflow 
 | The team declares | The engine enforces | What can vary |
 | --- | --- | --- |
 | Phase order (`after`, `when`) | Downstream nodes wait for prerequisites and truthy predicates | Active branches follow evidence and gate choices |
-| Write boundaries (`permissions`, `scope`) | OS confinement restricts writes to the worktree and allowed globs | The agent chooses the implementation inside that scope |
+| Write boundaries (`permissions`, `scope`) | The OS sandbox keeps writes in the worktree of the run, and a step passes only when all its changes are in its `scope` | The agent chooses the implementation inside that scope |
 | Proof obligations (`invariant`, `criteria`) | The engine runs checks outside the editing session | Test outcomes and diffs differ per attempt |
 | Human checkpoints (`kind: gate`, `ask: always`) | Execution pauses until an authorized actor resolves an offered option | Reviewers accept, attach line notes, or route work back |
 
@@ -23,7 +23,7 @@ Multi-phase workflows separate **who analyzes**, **who writes proof**, **who edi
 
 1. **Analyze (`permissions: read`, `network: none`):** inspect the repository and emit a structured plan or diagnosis without changing files.
 2. **Prove (`scope: ["tests/**"]` or protected project tests):** establish a test that fails on the base commit before implementation starts.
-3. **Implement (`scope: ["src/**"]`):** edit only source files inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) with an allowlisted egress proxy. Protected paths (`.git`, `.yunta/`, tests outside scope) remain read-only.
+3. **Implement (`scope: ["src/**"]`):** edit source files inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) with an allowlisted egress proxy. A change outside `src/**` does not pass, and the [protected paths](explanation/security-and-sessions.md#who-holds-what-a-step-may-write) (`.git`, `.yunta/`, and the tests you name in `judges`) are read-only.
 4. **Judge (`invariant: true`):** run the project test command independently against the full candidate tree before any human sees a shipping decision.
 5. **Review (`kind: gate`, `shows: [changes]`):** inspect the diff, attach line notes, and either accept or route back to `fix` with a bounded `max` retry count.
 

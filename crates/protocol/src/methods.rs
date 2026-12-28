@@ -1476,6 +1476,9 @@ pub struct BoxRunResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// What the sandbox refused to a command that failed, where something says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     pub backend: String,
 }
 

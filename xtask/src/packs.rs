@@ -38,7 +38,7 @@ pub fn run() -> Result<(), String> {
         test_cmd,
         CommandSpec {
             cmd: "cargo test".to_string(),
-            network: Vec::new(),
+            network: None,
             secrets: Vec::new(),
             repeatable: true,
             flake_sensitive: false,

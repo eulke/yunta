@@ -16,9 +16,11 @@ use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
 use yunta_domain::id::{
     CommandName, DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
 };
+use yunta_domain::protected::OpenedSettings;
 use yunta_domain::workflow::OutputType;
 use yunta_store::traits::BlobStore;
 
+use crate::exec_loop::confinement::rules_that_grant_scope;
 use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
     self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
@@ -1031,9 +1033,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 ));
             }
             ScopeRequestMode::Rules => {
-                if self.rt.node_ask != Some(AskPolicy::Always)
-                    && self.rt.config.run.default_ask != AskPolicy::Always
-                {
+                let by_rule = rules_that_grant_scope(&self.rt.config.run, self.rt.node_ask);
+                if !by_rule.is_empty() {
                     let max_files =
                         usize::try_from(self.rt.config.run.permissions.scope_requests_max_files)
                             .unwrap_or(0);
@@ -1043,14 +1044,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         .lock()
                         .map(|st| st.granted_extra_scope.len())
                         .unwrap_or(0);
-                    let all_allowed = !self
-                        .rt
-                        .config
-                        .run
-                        .permissions
-                        .scope_requests_allow
-                        .is_empty()
-                        && already_granted.saturating_add(paths.len()) <= max_files
+                    // The box of the session has open the settings of tools that a rule names.
+                    // The others need another box, which the answer of a person starts.
+                    let settings = OpenedSettings::by(by_rule);
+                    let all_allowed = already_granted.saturating_add(paths.len()) <= max_files
                         && paths.iter().all(|p| {
                             let norm = p.trim().trim_start_matches("./");
                             !norm.contains('*')
@@ -1058,10 +1055,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                                 && !norm.contains('[')
                                 && !norm.contains('{')
                                 && !norm.contains('}')
-                                && path_matches_pattern_list(
-                                    norm,
-                                    &self.rt.config.run.permissions.scope_requests_allow,
-                                )
+                                && path_matches_pattern_list(norm, by_rule)
+                                && !settings.leave_closed(norm)
                         });
                     if all_allowed {
                         (self.rt.expand_scope)(&paths)
@@ -1863,14 +1858,15 @@ mod tests {
         assert_eq!(bad_assumes_err.rule, RuleId::Shape);
     }
 
-    #[test]
-    fn request_scope_under_rules_mode_opens_decision_when_config_default_ask_is_always() {
+    /// What `request_scope` answers for `path` where a rule grants requests: whether it waits for a
+    /// person, and whether the rule granted it.
+    fn asked_for_scope(ask: AskPolicy, allow: &[&str], path: &str) -> (bool, bool) {
         let tmp = tempfile::TempDir::new().unwrap();
         let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
         let mut cfg = Config::default();
-        cfg.run.default_ask = AskPolicy::Always;
+        cfg.run.default_ask = ask;
         cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-        cfg.run.permissions.scope_requests_allow = vec!["src/**".to_string()];
+        cfg.run.permissions.scope_requests_allow = allow.iter().map(ToString::to_string).collect();
         cfg.run.permissions.scope_requests_max_files = 5;
 
         let emitted = Arc::new(Mutex::new(Vec::<EventBody>::new()));
@@ -1923,39 +1919,59 @@ mod tests {
             }),
             live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
             list_findings: Arc::new(|_| Vec::new()),
-            expand_scope: Arc::new(|_| {
-                panic!("expand_scope must not auto-grant under ask: always")
-            }),
+            expand_scope: Arc::new(|_| Ok(())),
             state: Arc::new(Mutex::new(SessionToolState::default())),
         };
-        let handler = SessionRunToolHandler::new(rt);
-        let res = handler
+        let answer = SessionRunToolHandler::new(rt)
             .handle(
                 RunTool::RequestScope,
-                json!({ "paths": ["src/main.rs"], "reason": "need extra file" }),
+                json!({ "paths": [path], "reason": "need extra file" }),
             )
-            .expect("request_scope should open human decision cleanly");
-        assert!(
-            res.get("waiting").and_then(|v| v.as_str()).is_some(),
-            "request_scope under ask: always must park waiting on a human decision: {res:?}"
-        );
+            .expect("a request is granted or waits");
         let events = emitted.lock().unwrap();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                EventBody::DecisionOpened {
-                    decision_kind: DecisionKind::Scope,
-                    ..
-                }
-            )),
-            "defaults.ask=always must force a human Scope decision even under scope_requests.mode=rules"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, EventBody::ScopeDecided { granted: true, .. })),
-            "must never auto-grant ScopeDecided under defaults.ask=always"
-        );
+        let opened = events.iter().any(|event| {
+            let EventBody::DecisionOpened { decision_kind, .. } = event else {
+                return false;
+            };
+            *decision_kind == DecisionKind::Scope
+        });
+        let granted = events
+            .iter()
+            .any(|event| matches!(event, EventBody::ScopeDecided { granted: true, .. }));
+        assert_eq!(answer.get("waiting").is_some(), opened, "{answer:?}");
+        (opened, granted)
+    }
+
+    /// A rule grants what it covers, and two things still wait for a person: every request where
+    /// the configuration asks always, and one that opens the settings of a tool that the rule does
+    /// not name, which no wide pattern does.
+    /// Reached by: `crates/domain/src/protected.rs`
+    #[test]
+    fn a_rule_grants_a_request_for_scope_that_nothing_else_keeps_for_a_person() {
+        let (waits, granted) = ((true, false), (false, true));
+        for (ask, allow, path, answer) in [
+            (AskPolicy::WhenNeeded, "src/**", "src/main.rs", granted),
+            (AskPolicy::Always, "src/**", "src/main.rs", waits),
+            (AskPolicy::WhenNeeded, "**", ".vscode/launch.json", waits),
+            (
+                AskPolicy::WhenNeeded,
+                "web/**",
+                "web/.Claude/settings.json",
+                waits,
+            ),
+            (
+                AskPolicy::WhenNeeded,
+                ".vscode/**",
+                ".vscode/launch.json",
+                granted,
+            ),
+        ] {
+            assert_eq!(
+                asked_for_scope(ask, &[allow], path),
+                answer,
+                "{allow}: {path}"
+            );
+        }
     }
 
     #[test]

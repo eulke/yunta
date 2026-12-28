@@ -668,6 +668,16 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
             json!(entries),
         );
     }
+    if scope != ConfigScope::Project {
+        add(
+            "Permissions",
+            "permissions.system.allow",
+            "Services and devices",
+            List,
+            "Let the sandbox use these sockets, devices and system services of this machine.",
+            json!(c.host.system.allow),
+        );
+    }
     let w = &run.workspace;
     let shorthand = values
         .pointer("/workspace/branch")
@@ -723,7 +733,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
         "network.hosts",
         "Network hosts",
         List,
-        "Destinations sessions can reach.",
+        "Hosts that sessions can reach. Add localhost to let tests start servers here.",
         json!(run.network_hosts),
     );
     add(
@@ -1000,6 +1010,17 @@ mod tests {
 
         assert!(field(ConfigScope::Person, "side_chat.runner").is_some());
         assert!(field(ConfigScope::Project, "side_chat.runner").is_none());
+    }
+
+    #[test]
+    fn a_project_is_not_offered_what_opens_the_machine() {
+        let offers = |scope| {
+            let form = form("", scope, &[], Some(&Config::default())).unwrap();
+            let mut paths = form.fields.iter().map(|field| field.path.join("."));
+            paths.any(|path| path == "permissions.system.allow")
+        };
+        assert!(offers(ConfigScope::Person));
+        assert!(!offers(ConfigScope::Project));
     }
 
     #[test]

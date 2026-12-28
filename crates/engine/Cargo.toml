@@ -45,6 +45,7 @@ which.workspace = true
 yunta-blocking.workspace = true
 yunta-contract.workspace = true
 yunta-domain.workspace = true
+yunta-environments.workspace = true
 yunta-exec.workspace = true
 yunta-forge.workspace = true
 yunta-providers.workspace = true

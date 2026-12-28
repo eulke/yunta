@@ -18218,11 +18218,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -23935,6 +23938,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },
@@ -24610,6 +24614,11 @@
               "sandbox": {
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+              },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
               },
               "upstream_proxy": {
                 "type": "boolean"
@@ -25744,6 +25753,11 @@
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
               },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
+              },
               "upstream_proxy": {
                 "type": "boolean"
               }
@@ -26771,6 +26785,11 @@
               "sandbox": {
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+              },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
               },
               "upstream_proxy": {
                 "type": "boolean"
@@ -39968,11 +39987,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -40130,6 +40152,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },
@@ -40197,6 +40220,12 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "system": {
+                "$ref": "#/$defs/SystemPermissions",
+                "default": {
+                  "allow": []
+                }
               },
               "upstream_proxy": {
                 "default": null,
@@ -41294,6 +41323,20 @@
               "require_reapproval"
             ],
             "type": "string"
+          },
+          "SystemPermissions": {
+            "description": "What of this machine, outside the box, its programs may use: `permissions.system.allow`.",
+            "properties": {
+              "allow": {
+                "default": [],
+                "description": "Each is the path of a Unix socket or of a device, `~/...` or absolute, or the name of a\nservice or of a driver of macOS, where `*` at the end stands for any ending.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
           },
           "WorkItemPriority": {
             "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
@@ -42884,6 +42927,13 @@
             "format": "int32",
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "What the sandbox refused to a command that failed, where something says so.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -57279,11 +57329,14 @@
                 "type": "boolean"
               },
               "network": {
-                "default": [],
+                "description": "What it reaches. One that says nothing takes the `localhost` of the configuration, and an\nempty list takes nothing.",
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -62968,6 +63021,7 @@
               },
               "network_hosts": {
                 "default": [],
+                "description": "Hosts every agent session reaches beyond those of its provider. `localhost` among them\nopens the ports of this machine to every step and every check.",
                 "items": {
                   "type": "string"
                 },
@@ -63643,6 +63697,11 @@
               "sandbox": {
                 "$ref": "#/$defs/SandboxBackend",
                 "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
+              },
+              "system_allow": {
+                "default": false,
+                "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+                "type": "boolean"
               },
               "upstream_proxy": {
                 "type": "boolean"

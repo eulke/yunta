@@ -40,6 +40,7 @@ use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
+use crate::network::{parse_network_words, NetworkSpec};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -271,8 +272,11 @@ pub enum ScopeRequestMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CommandSpec {
     pub cmd: String,
-    #[serde(default)]
-    pub network: Vec<String>,
+    /// What it reaches. One that says nothing takes the `localhost` of the configuration, and an
+    /// empty list takes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<String>>")]
+    pub network: Option<NetworkSpec>,
     #[serde(default)]
     pub secrets: Vec<SecretName>,
     #[serde(default)]
@@ -745,6 +749,15 @@ pub struct ReadPermissions {
     pub deny: Vec<String>,
 }
 
+/// What of this machine, outside the box, its programs may use: `permissions.system.allow`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SystemPermissions {
+    /// Each is the path of a Unix socket or of a device, `~/...` or absolute, or the name of a
+    /// service or of a driver of macOS, where `*` at the end stands for any ending.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
 /// Edit, command and scope-request policy of the work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PermissionsConfig {
@@ -956,6 +969,8 @@ pub struct RunConfig {
     pub default_ask: AskPolicy,
     pub default_loads: LoadsPolicy,
     pub limits: LimitsConfig,
+    /// Hosts every agent session reaches beyond those of its provider. `localhost` among them
+    /// opens the ports of this machine to every step and every check.
     #[serde(default)]
     pub network_hosts: Vec<String>,
     #[serde(default)]
@@ -1083,6 +1098,8 @@ pub struct HostConfig {
     pub env_pass: Vec<String>,
     #[serde(default)]
     pub read: ReadPermissions,
+    #[serde(default)]
+    pub system: SystemPermissions,
     #[serde(default)]
     pub sandbox_external: bool,
     #[serde(default)]
@@ -1348,6 +1365,7 @@ pub struct ConfigLayer {
     pub explicit_network_hosts: bool,
     pub explicit_read_mode: bool,
     pub explicit_read_allow: bool,
+    pub explicit_system_allow: bool,
     pub explicit_commands_allow: bool,
     pub explicit_scope_requests_mode: bool,
     pub explicit_scope_requests_allow: bool,
@@ -1559,13 +1577,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         reject_unknown_keys(nmap, &["hosts", "upstream_proxy", "ca_bundle"], "network")?;
         if let Some((_, hosts)) = nmap.get("hosts") {
             layer.explicit_network_hosts = true;
-            for item in hosts.as_seq("network.hosts")? {
-                layer
-                    .config
-                    .run
-                    .network_hosts
-                    .push(item.as_str("network host")?.to_string());
-            }
+            layer.config.run.network_hosts = parse_network_words(hosts)?;
         }
         if let Some((key_span, proxy)) = nmap.get("upstream_proxy") {
             if scope == ConfigScope::Project {
@@ -1734,7 +1746,7 @@ fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
     match &node.value {
         YamlValue::String(cmd) => Ok(CommandSpec {
             cmd: cmd.clone(),
-            network: Vec::new(),
+            network: None,
             secrets: Vec::new(),
             repeatable: false,
             flake_sensitive: false,
@@ -1763,12 +1775,10 @@ fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
                 .1
                 .as_str("commands.<name>.cmd")?
                 .to_string();
-            let mut network = Vec::new();
-            if let Some((_, n)) = map.get("network") {
-                for item in n.as_seq("command network")? {
-                    network.push(item.as_str("network host")?.to_string());
-                }
-            }
+            let network = match map.get("network") {
+                Some((_, words)) => Some(parse_network_words(words)?.into()),
+                None => None,
+            };
             let mut secrets = Vec::new();
             if let Some((_, s)) = map.get("secrets") {
                 for item in s.as_seq("command secrets")? {
@@ -1883,9 +1893,13 @@ pub fn is_safe_provider_env_var(name: &str) -> bool {
             | "TMPDIR"
             | "TEMP"
             | "TMP"
+            | "TMPPREFIX"
+            | "CFFIXED_USER_HOME"
             | "CLAUDE_CODE_TMPDIR"
             | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+            | "CLAUDE_ENV_FILE"
             | "CODEX_HOME"
+            | "ZDOTDIR"
             | "NODE_EXTRA_CA_CERTS"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
@@ -2787,13 +2801,63 @@ fn check_read_deny_entry(entry: &str) -> Result<(), (String, String)> {
     Ok(())
 }
 
+/// An entry of `permissions.system.allow` that a box opens as written, and otherwise what to write
+/// instead.
+fn check_system_allow_entry(entry: &str) -> Result<(), (String, String)> {
+    let told = |what: &str| format!("`permissions.system.allow` entry `{entry}` {what}");
+    if entry.starts_with("~/") || entry.starts_with('/') {
+        let is_one = !entry.contains(['*', '?', '[', '{']) && !has_unsafe_path_components(entry);
+        return is_one.then_some(()).ok_or_else(|| {
+            let fix = "write one entry for each socket or device, with its own path";
+            (told("is not one path"), fix.to_string())
+        });
+    }
+    let name = entry.strip_suffix('*').unwrap_or(entry);
+    let is_name = name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "._-@:".contains(letter));
+    is_name.then_some(()).ok_or_else(|| {
+        let fix = "write the path of a socket or a device, or the name of a service of macOS";
+        (told("is neither a path nor a name"), fix.to_string())
+    })
+}
+
+/// Whether the entry `upper` of `permissions.system.allow` opens what `entry` does.
+fn opens_as_much(upper: &str, entry: &str) -> bool {
+    let of_its_start = |start: &str| !start.starts_with(['/', '~']) && entry.starts_with(start);
+    upper == entry || upper.strip_suffix('*').is_some_and(of_its_start)
+}
+
 fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
     let map = node.as_mapping("permissions")?;
     reject_unknown_keys(
         map,
-        &["read", "paths", "commands", "scope_requests"],
+        &["read", "system", "paths", "commands", "scope_requests"],
         "permissions",
     )?;
+    if let Some((key, system)) = map.get("system") {
+        if layer.scope == Some(ConfigScope::Project) {
+            return Err(YamlError::at(
+                "system-allow-scope",
+                *key,
+                "`permissions.system` opens this machine to every box, so a project does not set it",
+                Some("write it in your own configuration, or in that of the machine".to_string()),
+            ));
+        }
+        let system = system.as_mapping("permissions.system")?;
+        reject_unknown_keys(system, &["allow"], "permissions.system")?;
+        if let Some((_, entries)) = system.get("allow") {
+            layer.explicit_system_allow = true;
+            for item in entries.as_seq("permissions.system.allow")? {
+                let entry = item.as_str("socket, device or service")?.trim();
+                check_system_allow_entry(entry).map_err(|(message, fix)| {
+                    YamlError::at("system-allow-entry", item.span, message, Some(fix))
+                })?;
+                layer.config.host.system.allow.push(entry.to_string());
+            }
+        }
+    }
     if let Some((_, read)) = map.get("read") {
         let rmap = read.as_mapping("permissions.read")?;
         reject_unknown_keys(rmap, &["mode", "allow", "deny"], "permissions.read")?;
@@ -3840,8 +3904,11 @@ pub const KNOWN_PROJECT_TOOLCHAIN_READ_DIRS: &[&str] = &[
     "go",
     ".npm",
     ".pnpm-store",
+    ".local/share/pnpm",
+    "Library/pnpm",
     ".cache/uv",
     ".cache/pip",
+    "Library/Caches/pip",
     ".local/bin",
     ".m2",
     ".gradle",
@@ -4088,6 +4155,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_env_pass_ceiling = false;
     let mut had_read_mode_ceiling = false;
     let mut had_read_allow_ceiling = false;
+    let mut had_system_allow_ceiling = false;
     let mut had_commands_allow_ceiling = false;
     let mut had_scope_requests_mode_ceiling = false;
     let mut had_scope_requests_allow_ceiling = false;
@@ -4774,6 +4842,15 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
 
+        if layer.explicit_system_allow {
+            let ceiling = std::mem::take(&mut out.host.system.allow);
+            let opens = |entry: &&String| {
+                !had_system_allow_ceiling || ceiling.iter().any(|upper| opens_as_much(upper, entry))
+            };
+            let asked = c.host.system.allow.iter();
+            out.host.system.allow = asked.filter(opens).cloned().collect();
+            had_system_allow_ceiling = true;
+        }
         if layer.explicit_network_hosts {
             if had_network_ceiling {
                 out.run.network_hosts = c
@@ -5373,6 +5450,31 @@ mod tests {
         assert_eq!(resolved.run.default_ask, AskPolicy::Always);
         assert_eq!(resolved.run.limits.visits, 40);
         assert_eq!(resolved.run.network_hosts, vec!["crates.io"]);
+    }
+
+    /// A command that says nothing of the network takes the `localhost` of the configuration, so
+    /// an empty list has to stay apart from it, also in the record of a run.
+    #[test]
+    fn a_command_keeps_an_empty_network_apart_from_none_said() {
+        let text = "commands:\n  closed: { cmd: a, network: [] }\n  \
+                    servers: { cmd: b, network: [localhost] }\n  silent: { cmd: c }\n";
+        let commands = parse_config(text, ConfigScope::Project)
+            .unwrap()
+            .config
+            .run
+            .commands;
+        let networks: Vec<_> = commands
+            .values()
+            .map(|command| command.network.clone())
+            .collect();
+        let servers = NetworkSpec::from(vec!["localhost".to_string()]);
+        assert_eq!(
+            networks,
+            [Some(NetworkSpec::default()), Some(servers), None]
+        );
+        let kept = serde_json::to_string(&commands).unwrap();
+        let read: BTreeMap<CommandName, CommandSpec> = serde_json::from_str(&kept).unwrap();
+        assert_eq!(read, commands);
     }
 
     #[test]
@@ -6157,6 +6259,54 @@ runners:
         }
     }
 
+    /// What opens this machine to its boxes is written by whoever owns it, one entry for each
+    /// thing, and no layer opens more than the ones above it.
+    #[test]
+    fn a_trusted_layer_opens_the_parts_of_the_system_that_it_names() {
+        let layer = |scope, entries: &[&str]| {
+            let list = serde_json::to_string(entries).unwrap();
+            let text = format!("version: 1\npermissions: {{system: {{allow: {list}}}}}\n");
+            parse_config(&text, scope)
+        };
+        let parts = [
+            "/var/run/docker.sock",
+            "~/.colima/default/docker.sock",
+            "/dev/cu.usbserial-10",
+            "com.apple.MTLCompilerService",
+            "AGXDeviceUserClient",
+            "com.github.Electron.*",
+        ];
+        let of_a_person = layer(ConfigScope::Person, &parts).unwrap();
+        assert_eq!(of_a_person.config.host.system.allow, parts);
+        for entry in [
+            "",
+            "*",
+            "~",
+            "a b",
+            "x\") (allow default",
+            "com.*.service",
+            "/dev/*",
+            "/run/../etc/x",
+        ] {
+            let refused = layer(ConfigScope::Person, &[entry]).unwrap_err();
+            assert_eq!(refused.rule, "system-allow-entry", "{entry}");
+            assert!(refused.fix.is_some(), "{entry}");
+        }
+        let of_a_project = layer(ConfigScope::Project, &[]).unwrap_err();
+        assert_eq!(of_a_project.rule, "system-allow-scope");
+
+        let machine = layer(ConfigScope::Machine, &["com.apple.*", "/run/one.sock"]).unwrap();
+        let asked = [
+            "com.apple.tccd",
+            "com.other",
+            "/run/one.sock",
+            "/run/two.sock",
+        ];
+        let person = layer(ConfigScope::Person, &asked).unwrap();
+        let joined = resolve_layers(&[machine, person]).host.system.allow;
+        assert_eq!(joined, ["com.apple.tccd", "/run/one.sock"]);
+    }
+
     #[test]
     fn project_layer_cannot_loosen_security_posture_or_erase_positive_ceilings() {
         let upper = parse_config(
@@ -6443,6 +6593,10 @@ providers:
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_MANTLE",
             "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "CLAUDE_ENV_FILE",
+            "ZDOTDIR",
+            "CFFIXED_USER_HOME",
+            "TMPPREFIX",
             "NODE_EXTRA_CA_CERTS",
             "SSL_CERT_FILE",
             "GIT_CONFIG_PARAMETERS",

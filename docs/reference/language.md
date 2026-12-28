@@ -11,7 +11,7 @@ A workflow file declares `version: 1`, optional `inputs`, optional `defaults`, a
 | Order steps | `after: [node_a]` | Acyclic graph; downstream nodes wait for prerequisites. Declare `context` separately for data reads. |
 | Branch conditionally | `when: '<expr>'` | Every referenced gate choice or node output must be reachable on that route. |
 | Loop back for revision | Gate option `to: fix`, `max: 2` | Target node must be reachable and return loops stay bounded. |
-| Restrict file writes | `permissions: edit` + `scope: ["src/**"]` | Enforced by OS confinement and `PolicyBroker`; keep protected tests outside write scope. |
+| Restrict file writes | `permissions: edit` + `scope: ["src/**"]` | A file tool of the agent is refused outside `scope`, and a step that changed anything outside it does not pass. The OS sandbox opens the whole worktree except its [protected paths](../explanation/security-and-sessions.md#who-holds-what-a-step-may-write), so name in `judges` the tests that nobody should change. |
 | Require proof at delivery | `invariant: true` on `kind: command` | Invariants stand alone (no `after:` edge) and run automatically before delivery gates. |
 | Compose another workflow | `kind: call`, `workflow: <name>` | Validates typed inputs and gates, rejects cycles, and enforces `limits.call_depth`. |
 | Publish a pull request | `kind: pull_request` | Checks target base, forge credentials, and prior approval gates. |
@@ -110,6 +110,24 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 - **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
+
+## What a step reaches (`network`)
+
+`network` says what a step or a command may reach, besides the provider that the session of an agent talks to:
+
+| `network:` | What it opens |
+| --- | --- |
+| `none` | Nothing |
+| `[crates.io, "*.npmjs.org"]` | Those hosts, over HTTP and HTTPS |
+| `open` | Every public host |
+| `[localhost]` | The ports of this machine, for the servers that the step starts. It goes beside hosts too: `[localhost, crates.io]` |
+
+- **Where it goes:** on a step of kind `agent`, `tasks` or `command`, and on a command under `commands:`. `network.hosts` in the configuration speaks for all of them. Its hosts are open to every agent session, and its `localhost` to every step, command and check, except a step with `network: none` and a command with `network: []`.
+- **`localhost` is for tests that start a server:** a web application, a database, a browser. Some tools talk to themselves over a port and stop without it, as Gradle does. A check that runs one of the `commands:` gets what that command declares. A check written as a shell line gets `localhost` only from `network.hosts`.
+- **It opens no server of yours on macOS:** a port that a program has when the step starts stays closed, so a test never reaches the database you work with. A program that starts to listen later can be reached.
+- **A server of the step needs a free port on macOS:** on one that you already use it gets `Permission denied`, and not `Address already in use`. A tool that tries the next port only after the second message stops there, so give it another port, or port `0`, which takes any that is free.
+- **On Linux each step has ports of its own:** it starts servers with the word or without it, and never meets yours. Declare the word anyway, so that the workflow also runs on macOS.
+- **No port and no address:** write `localhost`, not `localhost:3000` nor `127.0.0.1`. The word opens every free port.
 
 ## Runner configuration (`model` and `effort`)
 
@@ -251,7 +269,7 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
 
 - Every transition appends to `events` ordered strictly by `(run_id, seq)` alongside outward `public_events`.
 - `RunCreated.config` freezes what the work is (commands, guards, judges, runners, limits, network hosts, write and scope permissions, workspace) and nothing about how this machine reaches a provider, so replay never depends on a host value. The event also pins the exact raw `.yunta/config.yaml` bytes as an immutable `project_config_blob` and records whether a remote caller started the run (`remote_caller`).
-- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration (gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and read permissions) from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change reaches the next launch without any event. Live edits to `.yunta/config.yaml` reach a running run only when a person applies a runner's new definition from a failure decision (`rebind`), which records it as `runner_rebound`.
+- Every launch of a run (agent and task sessions, command nodes, judges, proofs, environment seeds) resolves its host configuration (gateways, provider profiles, secret sources, CA bundles, the upstream proxy, `env.pass`, and the read and system permissions) from the live trusted layers (`machine`, `organization`, and `person` unless a remote caller started the run) over that `project_config_blob`, clamped by the active organization policy. A trusted-layer change reaches the next launch without any event. Live edits to `.yunta/config.yaml` reach a running run only when a person applies a runner's new definition from a failure decision (`rebind`), which records it as `runner_rebound`.
 - When any launch of a step cannot start, the step fails before anything runs with `launch_refused` and every issue that stopped it:
   - a layer no longer parses (`config_invalid`);
   - a secret it declares is not declared or gives no value (`secret_unavailable`);
