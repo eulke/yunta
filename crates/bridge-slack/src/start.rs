@@ -1,8 +1,8 @@
 //! What `/yunta run` starts from Slack on a server without workspaces.
 //!
-//! One command can start a run in each of several projects. Each run gets a message of its own that
-//! names it, and the thread of that message is where people talk to that run and to no other. A
-//! server with workspaces chooses the project with the person instead, in `workspaces`.
+//! One command can start a run in each of several projects. The answer to it says which, and each
+//! run gets its message and its thread from what happens in it, in `update`. A server with
+//! workspaces chooses the project with the person instead, in `workspaces`.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -16,10 +16,10 @@ use yunta_bridge::protocol::methods::IngestedRun;
 use yunta_bridge::refusal::Commander;
 use yunta_bridge::render::plan::lines_after_command;
 
-use super::{blocks::escape_slack_text, markdown_section_block, SlackCommand, SlackServerState};
+use super::{blocks::escape_slack_text, SlackCommand, SlackServerState};
 
-/// Submits what `commander` `asked` for with `sent` and introduces each run that starts in the
-/// channel. The error is why there is none.
+/// Submits what `commander` `asked` for with `sent`, and answers which runs have it. The error is why
+/// there is none.
 pub(super) async fn start_work(
     state: &SlackServerState,
     sent: &SlackCommand,
@@ -40,12 +40,6 @@ pub(super) async fn start_work(
     let answer = state.bridge.submit(envelope).await?;
 
     let started: Vec<_> = answer.runs.iter().filter(|run| run.started).collect();
-    // The thread of the command can hold one run. Several get a message each in the channel.
-    let channel = sent.place.channel();
-    let thread = sent.place.thread().filter(|_| started.len() == 1);
-    for run in &started {
-        introduce(state, channel, thread, run, &title).await;
-    }
     let refused =
         |command: &str, why: &ProtocolError| lines_after_command(command, Err(why)).join("\n");
     let rest = commander.rest_of(&work, words.as_deref(), &answer, refused);
@@ -78,7 +72,8 @@ fn envelope_of(
     title: &str,
     asked: AskedWork,
 ) -> WorkItemEnvelope {
-    let work = sent.place.named(&sent.name);
+    // The work of a command is its own, and not what a thread that it was typed in is about.
+    let work = sent.place.whole_channel().named(&sent.name);
     let payload = WorkItemPayload {
         title: title.to_owned(),
         facts: sent.place.facts(),
@@ -98,46 +93,5 @@ fn envelope_of(
         ..state
             .bridge
             .work_item(work, Some(&sent.name), &state.config.place, payload)
-    }
-}
-
-/// Introduces `run` in `thread`, or in the channel, where its message begins the run's own thread.
-/// Slack can send one command twice, and the server gives both the same answer: a run is introduced
-/// once, and again only when its message did not get through.
-async fn introduce(
-    state: &SlackServerState,
-    channel: &str,
-    thread: Option<&str>,
-    run: &IngestedRun,
-    title: &str,
-) {
-    // Before the message, so that an event of the run that comes meanwhile finds its channel.
-    let record =
-        state.record_submitted_run(channel.into(), thread.map(Into::into), run.run_id.clone());
-    if !record.await {
-        return;
-    }
-    let mut posted = None;
-    if let Some(api) = &state.api {
-        let IngestedRun {
-            run_id,
-            project,
-            workflow,
-            ..
-        } = run;
-        let intro = format!("Started Yunta run `{run_id}` (`{project}`, `{workflow}`): {title}");
-        let blocks = vec![markdown_section_block(intro.clone())];
-        posted = api
-            .post_message(channel, thread, &intro, &blocks)
-            .await
-            .ok();
-        if posted.is_none() {
-            state.record_not_introduced(run_id).await;
-        }
-    }
-    if thread.is_none() {
-        state
-            .attach_posted_thread_root(channel.into(), posted, run.run_id.clone())
-            .await;
     }
 }

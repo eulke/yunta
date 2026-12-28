@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -17,14 +17,16 @@ use yunta_bridge::{Bridge, DefaultPlace, RunningBridge};
 use yunta_bridge_slack::{description, SlackApiClient, SlackBridgeConfig, SlackClock};
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::Surface;
-use yunta_domain::id::{BridgeName, Timestamp};
+use yunta_domain::id::{BridgeName, RunId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{EventsSinceParams, Role, TokenCreateParams, TokenPurpose};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
+use yunta_server::outbox::Readers;
+use yunta_testkit::parity::until;
 
 /// What Slack and the bridge sign the requests with.
 const SECRET: &str = "slack-signing-secret";
@@ -170,7 +172,7 @@ impl Slack {
     }
 
     /// The `event` of what `by` writes, which Slack calls `name`.
-    async fn event(
+    pub async fn event(
         &self,
         bridge: &RunningBridge,
         by: At<'_>,
@@ -264,6 +266,12 @@ impl Slack {
     }
 }
 
+/// What Slack is answered about an event that was handled before: that it arrived, because Slack sends
+/// again whatever is answered with anything else.
+pub fn seen() -> (u16, Value) {
+    (200, json!({"ok": true, "ignored": "delivery_seen"}))
+}
+
 /// The id of the user the bridge writes as.
 const BOT: &str = "U_BOT";
 
@@ -278,8 +286,9 @@ pub fn told_in_the_dialog(answer: &Value) -> &str {
 #[derive(Debug, Clone, Default)]
 pub struct SlackApi {
     kept: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
-    /// Whether it refuses what it gets.
+    /// Whether it refuses what it gets, and how many times it did.
     down: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
 }
 
 impl SlackApi {
@@ -293,6 +302,10 @@ impl SlackApi {
 
     pub fn goes(&self, down: bool) {
         self.down.store(down, Ordering::SeqCst);
+    }
+
+    pub fn has_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst) > 0
     }
 
     /// What came to `method`, in order.
@@ -319,6 +332,7 @@ async fn keep(
     Json(sent): Json<Value>,
 ) -> Json<Value> {
     if api.down.load(Ordering::SeqCst) {
+        api.refused.fetch_add(1, Ordering::SeqCst);
         return Json(json!({"ok": false, "error": "fatal_error"}));
     }
     let mut kept = api.kept.lock().unwrap();
@@ -331,6 +345,31 @@ async fn keep(
 /// The time Slack gives the message at `place`, which names its thread.
 pub fn thread_of(place: usize) -> String {
     format!("1700000000.{place:06}")
+}
+
+/// Waits until the bridge is done with all that happened in the runs of `server`.
+pub async fn hears_all(server: &Dispatcher) {
+    let readers = Readers::of(Some(&BridgeName::parse("slack").unwrap()), None);
+    let next = EventsSinceParams {
+        since: None,
+        reader: Some(config().reader),
+        limit: None,
+    };
+    until("the bridge reading the events", || {
+        let left = server.outbox().since_filtered(&next, &readers, |_| true);
+        left.unwrap().events.is_empty()
+    })
+    .await;
+}
+
+/// Waits until `server` finds `run` by its `thread` in the channel `C1` of `T1`, as a reply there does.
+pub async fn leads_to(server: &Dispatcher, run: &RunId, thread: &str) {
+    let reference = format!("slack:T1/C1/{thread}");
+    until("the thread leading to its run", || {
+        let run = server.engine().get_run(run).unwrap();
+        run.external_refs.contains(&reference)
+    })
+    .await;
 }
 
 /// What the bridge writes to Slack through, when `routes` answer under `/api`.
@@ -443,13 +482,13 @@ pub fn config() -> SlackBridgeConfig {
         listen: ([127, 0, 0, 1], 0).into(),
         signing_secret: SECRET.into(),
         bot_user: BOT.into(),
-        default_channel: String::new(),
+        default_channel: None,
         allowed_users: BTreeSet::new(),
         place: DefaultPlace::default(),
         public_url: None,
         reader: "bridge-slack".into(),
         poll_interval: Duration::from_millis(25),
-        threads: None,
+        deliveries: None,
     }
 }
 

@@ -23,7 +23,8 @@ use yunta_testkit::parity::until;
 
 use crate::decisions::review_server;
 use crate::support::{
-    approves_from_a_bridge, client_of, config, connect, follow, link, relay, within, At, Slack,
+    approves_from_a_bridge, client_of, config, connect, follow, link, relay, seen, within, At,
+    Slack,
 };
 
 /// The thread the run belongs to.
@@ -96,14 +97,13 @@ impl RunInSlack {
         let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&dispatcher))
             .await
             .unwrap();
-        let threads = folder.path().join("threads.json");
-        let thread = json!([
-            { "channel": ALICE.channel, "thread_ts": RUN_THREAD, "run_id": run.id }
-        ]);
-        std::fs::write(&threads, thread.to_string()).unwrap();
+        let (thread, itself) = (
+            format!("slack:T1/C1/{RUN_THREAD}"),
+            Actor::person("slack", Surface::Bridge),
+        );
+        engine.link_run(&run.id, &thread, &itself).unwrap();
         let config = SlackBridgeConfig {
             allowed_users: ["U_ALICE", "U_NEW"].map(String::from).into(),
-            threads: Some(threads),
             ..config()
         };
         let takes = || async { Json(json!({ "ok": true, "ts": "1.1" })) };
@@ -153,6 +153,13 @@ impl RunInSlack {
         self.writes_as(ALICE.thread(RUN_THREAD), event, text).await
     }
 
+    /// Slack sends again what it takes for lost.
+    async fn writes_again(&self, event: &str, text: &str) {
+        let by = ALICE.thread(RUN_THREAD);
+        let answered = self.slack.writes(&self.bridge, by, event, text).await;
+        assert_eq!(answered, seen(), "{text}");
+    }
+
     /// As [`Self::writes`], `by` anybody in any thread.
     async fn writes_as(&self, by: At<'_>, event: &str, text: &str) -> u16 {
         self.slack.writes(&self.bridge, by, event, text).await.0
@@ -174,19 +181,28 @@ impl RunInSlack {
     }
 }
 
-/// The private message of `text` to the person, in the run's thread.
+/// The private message of `text` to alice, in the run's thread.
 fn told_in_thread(text: &str) -> Value {
-    told_in(RUN_THREAD, text)
+    told_to(ALICE.thread(RUN_THREAD), text)
 }
 
-/// The private message of `text` to the person, in `thread`.
-fn told_in(thread: &str, text: &str) -> Value {
+/// The private message of `text` to whoever is `there`.
+fn told_to(there: At<'_>, text: &str) -> Value {
     json!({
-        "channel": ALICE.channel,
-        "user": ALICE.user,
-        "thread_ts": thread,
+        "channel": there.channel,
+        "user": there.user,
+        "thread_ts": there.thread,
         "text": text,
     })
+}
+
+/// What somebody reads of their `command` while their account is linked to nobody.
+fn has_no_link(user: &str, command: &str) -> String {
+    format!(
+        "forbidden [account_not_linked]: {command}\n\
+         fix: nobody is linked to the account `T1/{user}` of `slack`; an administrator links it to \
+         a person with `yunta identity link`"
+    )
 }
 
 /// A person who gives a command from Slack reads there what the engine applied and what it warns
@@ -257,7 +273,7 @@ async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
         ))
     );
     slack.works().await;
-    assert_eq!(slack.writes("Ev-resume", resume).await, 409);
+    slack.writes_again("Ev-resume", resume).await;
     let grant = "/yunta grant 5 --cap visits";
     assert_eq!(slack.writes("Ev-grant", grant).await, 200);
     assert_eq!(
@@ -283,8 +299,11 @@ async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
 /// prints, for a command nobody can read, a model that is not there or that the organization
 /// forbids, a step that is not there, a thread with no run, and an answer that needs its dialog.
 /// The event counts as handled, so Slack does not send it again. The run keeps its log, and the
-/// same event again says nothing and runs nothing, even when the command would be taken by then. A
-/// person the bridge does not know is told nothing.
+/// same event again says nothing and runs nothing, even when the command would be taken by then.
+///
+/// Somebody linked to nobody reads how to be, also after a command nobody can read, and not after
+/// words that can be for the people of the thread. Whoever may not use the bridge reads no more than
+/// that it is not for them.
 ///
 /// Reached by: `crates/bridge/src/apply.rs`, `crates/bridge/src/refusal.rs`, `crates/bridge-slack/src/lib.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -341,7 +360,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
             within("Slack getting why a command is refused", told.recv()).await,
             Some(told_in_thread(text))
         );
-        assert_eq!(slack.writes(event, command).await, 409, "{command}");
+        slack.writes_again(event, command).await;
     }
     let elsewhere = "1700000000.000900";
     let stop = "/yunta stop";
@@ -349,8 +368,8 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     assert_eq!(no_run.await, 200);
     assert_eq!(
         within("Slack getting that no run is there", told.recv()).await,
-        Some(told_in(
-            elsewhere,
+        Some(told_to(
+            ALICE.thread(elsewhere),
             "not found [run_not_found]: /yunta stop\n\
              fix: no active Yunta run associated with this Slack message thread"
         ))
@@ -387,18 +406,38 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
             (status, reply),
             (200, json!({ "response_type": "ephemeral", "text": text }))
         );
-        let (status, _) = slack.slash_as(ALICE, trigger, command).await;
-        assert_eq!(status, 409, "{command}");
+        let again = slack.slash_as(ALICE, trigger, command).await;
+        assert_eq!(again, seen(), "{command}");
     }
 
-    let typo = slack.writes_as(NEW.thread(RUN_THREAD), "Ev-new-1", "/yunta stopp");
-    assert_eq!(typo.await, 400);
-    let stop = slack.writes_as(NEW.thread(RUN_THREAD), "Ev-new-2", "/yunta stop");
-    assert_eq!(stop.await, 403);
-    let intruder = slack.writes_as(INTRUDER.thread(RUN_THREAD), "Ev-in", "/yunta stopp");
-    assert_eq!(intruder.await, 403);
-    let (status, _) = slack.slash_as(NEW, "trig-new", "stopp").await;
-    assert_eq!(status, 400);
+    let new = NEW.thread(RUN_THREAD);
+    for (event, command) in [("Ev-new-1", "/yunta stopp"), ("Ev-new-2", "/yunta stop")] {
+        assert_eq!(slack.writes_as(new, event, command).await, 200);
+        assert_eq!(
+            within("Slack getting that the account has no link", told.recv()).await,
+            Some(told_to(new, &has_no_link(NEW.user, command)))
+        );
+    }
+    let ignored = |rule: &str| (200, json!({ "ok": true, "ignored": rule }));
+    let intruder = INTRUDER.thread(RUN_THREAD);
+    for (by, event, text, why) in [
+        (new, "Ev-new-3", "is it done?", "account_not_linked"),
+        (intruder, "Ev-in", "/yunta stop", "slack_user_not_allowed"),
+    ] {
+        let answer = slack.slack.writes(&slack.bridge, by, event, text).await;
+        assert_eq!(answer, ignored(why), "{text}");
+    }
+    let stop = format!("/yunta --run {} stop", slack.run);
+    let not_here =
+        "This request is unavailable here. Check the workspace, channel and your access in Yunta.";
+    for (by, trigger, text) in [
+        (NEW, "trig-new", has_no_link(NEW.user, &stop)),
+        (INTRUDER, "trig-in", not_here.into()),
+    ] {
+        let (status, reply) = slack.slash_as(by, trigger, "stop").await;
+        assert_eq!((status, &reply["text"]), (200, &json!(text)), "{reply}");
+        assert_eq!(reply["response_type"], "ephemeral");
+    }
     assert_eq!(log(), before, "a refused command changes nothing");
 
     let dialog = slack.dialog("retry --model claude/claude-haiku-5-5").await;
@@ -407,7 +446,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     slack.works().await;
     assert_eq!(slack.writes("Ev-stop", "/yunta stop").await, 200);
     let stopped = log();
-    assert_eq!(slack.writes("Ev-early", early).await, 409);
+    slack.writes_again("Ev-early", early).await;
     let no_provider = "/yunta resume --model acme/haiku";
     assert_eq!(slack.writes("Ev-model", no_provider).await, 200);
     assert_eq!(
@@ -416,7 +455,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
             "invalid [unknown_provider]: /yunta resume --model acme/haiku\n\
              fix: There is no provider `acme`. Use one of: claude, codex, antigravity."
         )),
-        "nothing was said of an event sent again, or to a person the bridge does not know"
+        "nothing was said of an event sent again, to an intruder, or of words without a command"
     );
     let forbidden = "/yunta resume --model claude/claude-opus-5-6";
     assert_eq!(slack.writes("Ev-policy", forbidden).await, 200);
@@ -434,6 +473,26 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         within("Slack getting what the grant applied", told.recv()).await,
         Some(told_in_thread("Granted the run 5 more visits"))
     );
+    slack.stop().await;
+}
+
+/// An app that hears the messages of a channel and the mentions of the bridge gets a mention in a
+/// thread as two events of one message. Its command counts once.
+#[tokio::test]
+async fn a_mention_in_a_thread_counts_once() {
+    let (slack, mut told) = RunInSlack::start().await;
+    let (by, sent_at) = (ALICE.thread(RUN_THREAD), "1700000009.000100");
+    let grant = "\n/yunta grant 5 --cap visits";
+    let mention = slack.slack.mentions(&slack.bridge, by, sent_at, grant);
+    let (status, answer) = mention.await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        within("Slack getting what the grant applied", told.recv()).await,
+        Some(told_in_thread("Granted the run 5 more visits"))
+    );
+    let message = json!({"type": "message", "ts": sent_at, "text": grant});
+    let message = slack.slack.event(&slack.bridge, by, "Ev-message", message);
+    assert_eq!(message.await, seen());
     slack.stop().await;
 }
 
@@ -458,9 +517,9 @@ async fn a_message_slack_refuses_changes_nothing_of_its_command() {
     assert_eq!(slack.writes("Ev-grant", grant).await, 200);
     let said = within("the bridge saying what the grant applied", tried.recv()).await;
     assert_eq!(said, Some("Granted the run 5 more visits".into()));
-    assert_eq!(slack.writes("Ev-grant", grant).await, 409);
+    slack.writes_again("Ev-grant", grant).await;
     refuses.notify_one();
-    assert_eq!(slack.writes("Ev-grant", grant).await, 409);
+    slack.writes_again("Ev-grant", grant).await;
     let events = slack.engine.events_for_run(&slack.run).unwrap();
     let granted = events
         .iter()
@@ -484,9 +543,9 @@ async fn a_message_slack_refuses_changes_nothing_of_its_command() {
                 fix: unknown cap `bananas`; expected one of tokens, session_tokens, wall_time, \
                 visits, memory, processes, disk";
     assert_eq!(said, Some(text.into()));
-    assert_eq!(slack.writes("Ev-refused", refused).await, 409);
+    slack.writes_again("Ev-refused", refused).await;
     refuses.notify_waiters();
-    assert_eq!(slack.writes("Ev-refused", refused).await, 409);
+    slack.writes_again("Ev-refused", refused).await;
     let after = slack.engine.events_for_run(&slack.run).unwrap().len();
     assert_eq!(after, log, "a refused command changes nothing");
     assert!(tried.try_recv().is_err(), "nothing else is said");

@@ -18,7 +18,7 @@ pub(crate) const CHANNEL: FactName = FactName::from_static("channel");
 
 /// `T012/C345`, or `T012/C345/1718.0042` in a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Place {
+pub struct Place {
     team: String,
     channel: String,
     /// The time of the first message of the thread, which is how Slack names one.
@@ -41,9 +41,24 @@ impl Place {
         })
     }
 
-    /// The place that `run` was asked for in, when this bridge brought it.
+    /// The channel that somebody writes as `T012/C345`.
+    #[must_use]
+    pub fn of_channel(written: &str) -> Option<Self> {
+        let (team, channel) = written.split_once('/')?;
+        Self::of_request(Some(team), Some(channel), None).ok()
+    }
+
+    /// Where `run` is told: its thread, or the channel it was asked for in while it has none. `None`
+    /// for a run that nobody asked for in Slack and nothing was said of here.
     pub(crate) fn of_run(bridge: &Bridge, run: &RunView) -> Option<Self> {
-        Self::read(bridge.thing(run.work_item_fingerprint.as_deref()?)?)
+        bridge.things_of(run).filter_map(Self::read).last()
+    }
+
+    /// The channel that `run` was asked for in. A run that is only told in Slack was asked for in
+    /// none: all it has here is its thread.
+    pub(crate) fn asked_in(bridge: &Bridge, run: &RunView) -> Option<Self> {
+        let first = bridge.things_of(run).find_map(Self::read);
+        first.filter(|first| first.thread.is_none())
     }
 
     /// Reads what [`named`](Self::named) writes. A request in no thread has its own name where the
@@ -69,9 +84,20 @@ impl Place {
         self.thread.as_deref()
     }
 
-    /// The channel and the thread, which is how the table of threads has them.
-    pub(crate) fn into_channel_and_thread(self) -> (String, Option<String>) {
-        (self.channel, self.thread)
+    /// The channel, also from a thread of it.
+    pub(crate) fn whole_channel(&self) -> Self {
+        Self {
+            thread: None,
+            ..self.clone()
+        }
+    }
+
+    /// The thread that begins at the message of this channel that has this `time`.
+    pub(crate) fn thread_from(&self, time: &str) -> Self {
+        Self {
+            thread: Some(time.to_owned()),
+            ..self.clone()
+        }
     }
 
     /// Whether both are in one channel, in a thread of it or not.
@@ -86,7 +112,7 @@ impl Place {
 
     /// What Yunta knows of whatever is asked for here.
     pub(crate) fn facts(&self) -> Facts {
-        Facts::from([(CHANNEL, self.channel_fact())])
+        Facts::from([(CHANNEL, self.channel_fact().into())])
     }
 
     /// How a `request` made here is named: by its thread, where everything else about it is said, or

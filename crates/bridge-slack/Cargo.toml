@@ -9,7 +9,7 @@ description = "Connects Slack with Yunta: commands and mentions ask for work, an
 
 [dependencies]
 axum.workspace = true
-backon.workspace = true
+backon = { workspace = true, features = ["tokio-sleep"] }
 clap.workspace = true
 jiff.workspace = true
 reqwest.workspace = true

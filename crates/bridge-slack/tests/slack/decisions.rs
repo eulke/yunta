@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_bridge::{DefaultPlace, RunningBridge};
-use yunta_bridge_slack::{start_with_clock, SlackApiClient, SlackBridgeConfig};
+use yunta_bridge_slack::{start_with_clock, Place, SlackApiClient, SlackBridgeConfig};
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
 use yunta_domain::event::{Actor, CapKind, Event, EventBody, RunStatus, Surface};
@@ -24,8 +24,8 @@ use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
 use crate::support::{
-    approves_from_a_bridge, commit_project, config, connect, follow, link, open_server, relay,
-    thread_of, token, told_in_the_dialog, At, Slack, SlackApi,
+    approves_from_a_bridge, commit_project, config, connect, follow, leads_to, link, open_server,
+    relay, thread_of, token, told_in_the_dialog, At, Slack, SlackApi,
 };
 
 const CONFIG: &str = "version: 1
@@ -334,7 +334,7 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     let slack = Slack::new();
     let (api, client) = SlackApi::start().await;
     let config = SlackBridgeConfig {
-        default_channel: ALICE.channel.into(),
+        default_channel: Place::of_channel("T1/C1"),
         ..config()
     };
     let bridge = review.bridge(&slack, &[ALICE, BOB], config, Some(client));
@@ -350,6 +350,7 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     let run: RunId = serde_json::from_value(runs[0].clone()).unwrap();
     assert_eq!(submit().await, runs, "Slack sent the command twice");
     assert_eq!(review.dispatcher.engine().list_runs().unwrap().len(), 1);
+    leads_to(&review.dispatcher, &run, &thread_of(0)).await;
     let introduces = |message: &Value| {
         let text = message["text"].as_str().unwrap();
         text.starts_with("Started Yunta run")
@@ -649,6 +650,28 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
     bridge.stop().await;
 }
 
+/// The server remembers by its name each confirmation that it took. One that a bridge opens after it
+/// started again is never taken for one of those.
+#[tokio::test]
+async fn a_dialog_of_a_bridge_that_started_again_is_a_new_one() {
+    let review = Review::with(approves_from_a_bridge(), &[("U_BOB", "bob")]).await;
+    let slack = Slack::new();
+    for trigger in ["trigger-1", "trigger-2"] {
+        let bridge = review.bridge(&slack, &[BOB], config(), None).await;
+        let alice = Actor::person("alice", Surface::Cli);
+        let engine = review.dispatcher.engine();
+        let run = engine.start_run(&asks_for("Ship"), alice).await.unwrap();
+        let command = format!("--run {} decide approve", run.id);
+        let (_, opened) = slack.command(&bridge, BOB, trigger, &command).await;
+        slack.waits_for_the_lock();
+        let answer = slack.confirms(&bridge, BOB, &opened["modal"]).await;
+        assert_eq!(answer, json!({"response_action": "clear"}), "{trigger}");
+        review.ends(&run.id).await;
+        bridge.stop().await;
+    }
+    review.remote.stop().await;
+}
+
 /// The same run, noted and approved from the terminal and from Slack, leaves the same log. The dialog
 /// counts what the person opened in the web and in Slack together, and names the rest.
 ///
@@ -801,32 +824,43 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     by_slack.remote.stop().await;
 }
 
-/// Somebody whose account is linked to nobody reads the decision and gets its dialog, and there,
-/// where only they read it, how to be linked. Their answer changes nothing.
+/// Somebody who cannot answer from Slack reads the decision and gets its dialog, and there, where only
+/// they read it, what to do: how to be linked when their account is nobody's, or where to answer when
+/// their organization takes no approval from a bridge. Their answer changes nothing.
 ///
-/// Reached by: `crates/server/src/dispatch/bridges.rs`
+/// Reached by: `crates/server/src/dispatch/bridges.rs`, `crates/server/src/auth.rs`
 #[tokio::test]
-async fn whoever_is_not_linked_learns_it_when_they_confirm() {
-    let review = Review::with(approves_from_a_bridge(), &[]).await;
+async fn whoever_cannot_answer_from_slack_learns_what_to_do_when_they_confirm() {
+    let review = Review::with(OrgPolicy::default(), &[("U_ALICE", "alice")]).await;
     let alice = Actor::person("alice", Surface::Cli);
     let engine = review.dispatcher.engine();
     let run = engine.start_run(&asks_for("Ship"), alice).await.unwrap();
     let slack = Slack::new();
-    let bridge = review.bridge(&slack, &[BOB], config(), None).await;
+    let bridge = review.bridge(&slack, &[ALICE, BOB], config(), None).await;
     let decision = waits_for(&run);
     let action = format!("yunta:decide:{decision}:approve");
     let value = format!("{}:{decision}:approve", run.id);
     let before = review.log(&run.id).len();
-    let clicked = slack.clicks(&bridge, BOB, "1700000001.0000", &action, &value);
-    let (status, opened) = clicked.await;
-    assert_eq!(status, 200, "{opened}");
-    slack.waits_for_the_lock();
-    let answer = slack.confirms(&bridge, BOB, &opened["modal"]).await;
-    let told = told_in_the_dialog(&answer);
-    assert!(
-        told.contains("T1/U_BOB") && told.contains("yunta identity link"),
-        "{told}"
-    );
+    let people = [
+        (BOB, "1700000001.0000", ["T1/U_BOB", "yunta identity link"]),
+        (
+            ALICE,
+            "1700000002.0000",
+            ["trusted_identity_mapping", "do it in Yunta"],
+        ),
+    ];
+    for (person, name, what_to_do) in people {
+        let clicked = slack.clicks(&bridge, person, name, &action, &value);
+        let (status, opened) = clicked.await;
+        assert_eq!(status, 200, "{opened}");
+        slack.waits_for_the_lock();
+        let answer = slack.confirms(&bridge, person, &opened["modal"]).await;
+        let told = told_in_the_dialog(&answer);
+        for words in what_to_do {
+            assert!(told.contains(words), "{words}: {told}");
+        }
+        assert!(!told.contains("eligible project approver"), "{told}");
+    }
     assert_eq!(review.log(&run.id).len(), before);
     bridge.stop().await;
     review.remote.stop().await;

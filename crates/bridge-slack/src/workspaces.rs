@@ -5,8 +5,8 @@
 //! their words is the fact of the channel, for the rules of the teams. So the bridge says nothing of
 //! a team that the server did not say to that person.
 //!
-//! Every reply is private: it never fills the table of channels and threads, and it never repeats
-//! the values of an operation's inputs or what the server says of its contract.
+//! Every reply is private, and it never repeats the values of an operation's inputs or what the
+//! server says of its contract.
 
 use std::collections::BTreeMap;
 

@@ -381,7 +381,8 @@ pub(crate) fn build_applied_modal(lines: &[String]) -> Value {
     })
 }
 
-fn truncate_mrkdwn_block(md: &mut String) {
+/// Cuts `md` to what one block of Slack takes.
+pub(crate) fn truncate_mrkdwn_block(md: &mut String) {
     if md.len() > SLACK_TEXT_LIMIT {
         let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
         while end > 0 && !md.is_char_boundary(end) {

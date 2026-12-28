@@ -6,19 +6,18 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_bridge::RunningBridge;
-use yunta_bridge_slack::{start_with_clock, SlackApiClient};
+use yunta_bridge_slack::{start_with_clock, Place, SlackApiClient};
 use yunta_domain::event::{RunStatus, Surface};
-use yunta_domain::id::{BridgeName, RunId};
-use yunta_protocol::methods::{EventsSinceParams, Role};
+use yunta_domain::id::RunId;
+use yunta_protocol::methods::Role;
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
-use yunta_server::outbox::Readers;
-use yunta_testkit::parity::until;
 
 use crate::support::{
-    admin, commit_project, config, connect, link, open_server, relay, At, Slack, SlackApi,
+    admin, commit_project, config, connect, hears_all, link, open_server, relay, At, Slack,
+    SlackApi,
 };
 
 const REVIEW_WF: &str = r#"version: 1
@@ -125,7 +124,7 @@ impl Teams {
         let remote = remote.await.unwrap();
         let connection = connect(&remote.local_addr().to_string(), &relay(&dispatcher)).await;
         let config = yunta_bridge_slack::SlackBridgeConfig {
-            default_channel: "C_PUBLIC".into(),
+            default_channel: Place::of_channel("T1/C_PUBLIC"),
             ..config()
         };
         let bridge = start_with_clock(config, connection, Some(client.clone()), slack.clock());
@@ -720,8 +719,8 @@ async fn signed_slack_source_continuity_persists_across_initiative_promotion_and
 
 /// A request from Slack goes only where the person who wrote it may run, whichever channel they
 /// write it in, and a project that they may not see reads like one that is not there. It starts when
-/// they confirm it, once. The bridge hears what the runs of teams do and says none of it, neither in
-/// the channel that hears of other runs.
+/// they confirm it, once. A team can let the bridge read its runs, and the bridge says nothing of
+/// them, neither in the channel that hears of other runs.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/domain/src/workspaces.rs`
 #[tokio::test]
@@ -740,6 +739,7 @@ async fn workspace_intake_confirms_privately_without_posting_to_the_default_chan
             "id": "store", "name": "Store", "projects": ["default", "billing", "restricted"],
             "members": [
                 member("alice", "default"), member("alice", "billing"), member("bob", "default"),
+                {"subject": "bridge:slack", "project": "default", "access": "read"},
             ],
         }))
         .await;
@@ -880,21 +880,10 @@ async fn workspace_intake_confirms_privately_without_posting_to_the_default_chan
     teams.stop().await;
 }
 
-/// Waits until the bridge read an event that `run` stopped.
+/// Has `run` stop as the bridge hears it, and waits until it did.
 async fn hears(teams: &Teams, run: &RunId) {
     let outbox = teams.dispatcher.outbox();
     let stopped = outbox.record_checked("run_stopped", run.clone(), json!({}));
-    let stopped = stopped.unwrap();
-    let bridge = BridgeName::parse("slack").unwrap();
-    let readers = Readers::of(Some(&bridge), None);
-    let reader = EventsSinceParams {
-        since: None,
-        reader: Some("bridge-slack".into()),
-        limit: None,
-    };
-    until("the bridge reading the event", || {
-        let left = outbox.since_filtered(&reader, &readers, |_| true).unwrap();
-        left.events.is_empty() && left.next_cursor >= stopped
-    })
-    .await;
+    stopped.unwrap();
+    hears_all(&teams.dispatcher).await;
 }

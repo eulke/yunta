@@ -8,7 +8,9 @@ use clap::Parser;
 use yunta_bridge::program::{self, said, BridgeOptions, NotStarted};
 use yunta_bridge::protocol::error::ErrorCode;
 use yunta_bridge::RunningBridge;
-use yunta_bridge_slack::{description, SlackApiClient, SlackBridgeConfig, DEFAULT_SLACK_API_URL};
+use yunta_bridge_slack::{
+    description, Place, SlackApiClient, SlackBridgeConfig, DEFAULT_SLACK_API_URL,
+};
 
 /// Connects Slack with Yunta. `/yunta` commands and mentions ask for work, and people answer what a
 /// run asks in its thread.
@@ -31,7 +33,8 @@ struct Options {
         value_name = "TOKEN"
     )]
     bot_token: Option<String>,
-    /// Channel that hears of the runs nobody asked for in Slack.
+    /// Channel that hears of the runs nobody asked for in Slack, with the workspace it is in:
+    /// `T012/C345`.
     #[arg(long, env = "YUNTA_SLACK_CHANNEL", value_name = "CHANNEL")]
     channel: Option<String>,
     /// Address of the Slack Web API, `https://slack.com/api` unless another is given.
@@ -53,11 +56,11 @@ async fn main() -> ExitCode {
 
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
     let api = api_of(&options).await?;
+    let default_channel = default_channel(&options)?;
     let Options {
         bridge: common,
         listen,
         signing_secret,
-        channel,
         bot_user,
         allowed_users,
         ..
@@ -67,15 +70,28 @@ async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
         listen,
         signing_secret,
         bot_user,
-        default_channel: said(channel).unwrap_or_default(),
+        default_channel,
         allowed_users: allowed_users.into_iter().collect(),
         public_url: common.public_url(),
         reader: common.reader(&bridge),
         poll_interval: common.poll_interval(),
-        threads: Some(common.file(&bridge, "threads.json")),
+        deliveries: Some(common.file(&bridge, "deliveries.log")),
         place: common.place,
     };
     Ok(yunta_bridge_slack::start(config, bridge, api).await?)
+}
+
+/// The channel that `--channel` names.
+fn default_channel(options: &Options) -> Result<Option<Place>, NotStarted> {
+    let Some(written) = said(options.channel.clone()) else {
+        return Ok(None);
+    };
+    let channel = Place::of_channel(&written).ok_or_else(|| {
+        NotStarted::option(format!(
+            "`--channel`: `{written}` needs the workspace and the channel, as `T012/C345`"
+        ))
+    })?;
+    Ok(Some(channel))
 }
 
 /// What writes in Slack, when `options` have a token for it.
@@ -107,6 +123,19 @@ mod tests {
         Options::try_parse_from(always.iter().chain(more))
     }
 
+    #[test]
+    fn it_starts_with_what_the_manual_says() {
+        let shown = yunta_testkit::manual::bridge_commands("slack").unwrap();
+        assert!(!shown.is_empty());
+        for command in shown {
+            // The manual keeps secrets in the environment.
+            let words = command.words.iter().map(String::as_str);
+            let words: Vec<_> = ["--signing-secret=s"].into_iter().chain(words).collect();
+            let read = options(&words);
+            assert!(read.is_ok(), "{}: {read:?}", command.place);
+        }
+    }
+
     /// An empty secret would take a request that anybody signs, so the program does not start.
     #[test]
     fn a_secret_that_says_nothing_is_none() {
@@ -129,6 +158,23 @@ mod tests {
         assert_eq!(given.bridge.place, yunta_bridge::DefaultPlace::default());
         assert_eq!(given.listen.port(), 8783);
         assert_eq!(given.bot_user, "yunta-bot");
+    }
+
+    /// A reply in the channel finds its run by the workspace too, so one that is left out is said
+    /// before anything is told there.
+    #[test]
+    fn a_channel_comes_with_its_workspace() {
+        let channel = |written: &str| {
+            let options = options(&["--signing-secret=s", "--channel", written]).unwrap();
+            default_channel(&options)
+        };
+        assert_eq!(channel("").unwrap(), None);
+        let known = channel("T012/C345").unwrap();
+        assert_eq!(known.unwrap().to_string(), "T012/C345");
+        for wrong in ["C345", "T012/", "/C345", "T012/C345/1718.0042"] {
+            let refused = channel(wrong).unwrap_err().to_string();
+            assert!(refused.starts_with("`--channel`: "), "{refused}");
+        }
     }
 
     /// The address is wrong before the server is asked for anything, and one that is empty is the
