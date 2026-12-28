@@ -3820,6 +3820,7 @@ async fn run_assigned_session(
             let built = build_session_box(&SessionBoxInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
+                git_folder: engine.workspace().git_folder(),
                 data_dir: engine.data_dir(),
                 session_dir: &sess_dir,
                 knowledge_ro_dir: &knowledge.ro_dir,

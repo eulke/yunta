@@ -852,6 +852,8 @@ async fn the_box_holds_the_run(world: &mut World) {
         );
     }
     for hidden in [
+        "checkout/.git/HEAD",
+        "checkout/retry.rs",
         "data/yunta.db",
         "elsewhere/note.txt",
         "home/.claude/settings.json",

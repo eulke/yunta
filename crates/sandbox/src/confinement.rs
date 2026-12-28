@@ -1232,19 +1232,25 @@ pub fn open_nofollow_regular_file(path: &Path) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
+/// Whether an entry of the configuration may open `candidate`: what [`may_be_shown`] says, and
+/// never a glob.
+#[must_use]
+pub fn is_safe_readable_override(candidate: &Path, home: &Path, data_dir: &Path) -> bool {
+    let is_glob = candidate
+        .to_string_lossy()
+        .contains(['?', '[', ']', '{', '}']);
+    !is_glob && may_be_shown(candidate, home, data_dir)
+}
+
 /// Whether a confined process may be granted read access to `candidate`: never `/`, the home,
-/// the data directory or any of their ancestors, anything inside the data directory, a glob, or a
-/// built-in credential directory or file.
+/// the data directory or any of their ancestors, anything inside the data directory, a built-in
+/// credential directory or file, or a place with a `*` in its name, which no backend can show.
 ///
 /// Enclosing trusted paths such as `~/.config` stay grantable because Seatbelt and bwrap
 /// re-apply nested `unreadable` entries (`~/.config/gh`) last.
 #[must_use]
-pub fn is_safe_readable_override(candidate: &Path, home: &Path, data_dir: &Path) -> bool {
-    if candidate
-        .to_string_lossy()
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-    {
+pub fn may_be_shown(candidate: &Path, home: &Path, data_dir: &Path) -> bool {
+    if has_wildcard(candidate) {
         return false;
     }
     let canon_cand = canonicalize_best_effort(candidate);
@@ -1363,6 +1369,13 @@ pub(crate) mod tests {
             &["~/.codex/*".into()],
             &host_paths
         ));
+    }
+
+    #[test]
+    fn a_folder_with_a_star_in_its_name_may_not_be_shown() {
+        let may = |folder| may_be_shown(folder, Path::new("/home/ana"), Path::new("/srv/yunta"));
+        assert!(may(Path::new("/home/ana/[shop] {a}?/.git")));
+        assert!(!may(Path::new("/home/ana/shop*/.git")));
     }
 
     #[test]

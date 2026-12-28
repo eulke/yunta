@@ -18,8 +18,8 @@ use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::launch::normalize_host;
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
-    canonicalize_best_effort, is_safe_readable_override, CacheTemplates, Confinement, Network,
-    ProxyEndpoint, ResourceLimits, SystemPart,
+    canonicalize_best_effort, is_safe_readable_override, matches_read_deny, may_be_shown,
+    CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits, SystemPart,
 };
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
@@ -29,6 +29,7 @@ use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
 use yunta_sandbox::tools_home::ToolsHome;
+use yunta_workspace::git_folder::GitFolder;
 
 use crate::refusal::LaunchFailure;
 
@@ -1060,6 +1061,7 @@ fn tools_home(
 pub struct CommandConfinementInput<'a> {
     pub tree: &'a Path,
     pub project_root: &'a Path,
+    pub git_folder: Option<GitFolder>,
     pub data_dir: &'a Path,
     pub session_dir: &'a Path,
     pub process_mark: &'a ProcessMark,
@@ -1120,12 +1122,17 @@ pub fn build_command_confinement(
     );
     let protected = held_by_the_box(protected, input.tree);
 
-    let (unreadable, mut readable) = build_read_boundaries(
+    let ReadBoundaries {
+        unreadable,
+        mut readable,
+        git_folder,
+    } = build_read_boundaries(
         input.config,
         input.host_paths,
         input.data_dir,
         input.project_root,
         input.tree,
+        input.git_folder.as_ref(),
     );
     let mut tools_home = tools_home(
         input.config,
@@ -1139,7 +1146,7 @@ pub fn build_command_confinement(
     }
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
-    readable.push(input.project_root.join(".git"));
+    readable.extend(git_folder);
     if let Some(helper) = &input.helper_binary {
         readable.push(helper.clone());
     }
@@ -1201,6 +1208,7 @@ pub fn build_command_confinement(
 pub struct SessionBoxInput<'a> {
     pub tree: &'a Path,
     pub project_root: &'a Path,
+    pub git_folder: Option<GitFolder>,
     pub data_dir: &'a Path,
     pub session_dir: &'a Path,
     pub knowledge_ro_dir: &'a Path,
@@ -1262,12 +1270,17 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
     let mut protected = held_by_the_box(protected, input.tree);
     protected.extend(input.spec_protected_files.iter().cloned());
 
-    let (unreadable, mut readable) = build_read_boundaries(
+    let ReadBoundaries {
+        unreadable,
+        mut readable,
+        git_folder,
+    } = build_read_boundaries(
         input.config,
         host_paths,
         input.data_dir,
         input.project_root,
         input.tree,
+        input.git_folder.as_ref(),
     );
     let tools_home = tools_home(
         input.config,
@@ -1279,7 +1292,7 @@ pub fn build_session_box(input: &SessionBoxInput<'_>) -> Result<Confinement, std
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
-    readable.push(input.project_root.join(".git"));
+    readable.extend(git_folder);
     if let Some(helper) = &input.helper_binary {
         readable.push(helper.clone());
     }
@@ -1420,13 +1433,24 @@ fn opened_of_the_system(config: &Config, host_paths: &HostPaths) -> Vec<SystemPa
     parts.collect()
 }
 
+struct ReadBoundaries {
+    unreadable: Vec<PathBuf>,
+    /// What `permissions.read.allow` opens, which the home of the tools has too.
+    readable: Vec<PathBuf>,
+    git_folder: Option<PathBuf>,
+}
+
+/// A `.git` file can name any folder, so the folder it leads to never opens inside the data of
+/// Yunta, a credential directory or what `permissions.read.deny` names. What is in it and is none
+/// of git's stays hidden, unless the person's configuration shows it.
 fn build_read_boundaries(
     config: &Config,
     host_paths: &HostPaths,
     data_dir: &Path,
     project_root: &Path,
     tree: &Path,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    git_folder: Option<&GitFolder>,
+) -> ReadBoundaries {
     let host_home = host_paths.home.as_path();
     let mut unreadable = vec![data_dir.to_path_buf()];
     // Unconditionally keep well-known credential directories and files unreadable across every
@@ -1499,7 +1523,28 @@ fn build_read_boundaries(
         }
     }
 
-    (unreadable, readable)
+    let git_folder = match git_folder {
+        Some(GitFolder::Own(path)) => Some(path),
+        Some(GitFolder::Apart { path, others })
+            if may_be_shown(path, host_home, data_dir)
+                && !matches_read_deny(path, &config.host.read.deny, host_paths) =>
+        {
+            if config.host.read.mode != ReadMode::Open {
+                let shown = readable.iter().map(|path| canonicalize_best_effort(path));
+                let shown: Vec<PathBuf> = shown.chain([canon_tree]).collect();
+                let is_shown = |other: &&PathBuf| shown.iter().any(|path| other.starts_with(path));
+                unreadable.extend(others.iter().filter(|other| !is_shown(other)).cloned());
+            }
+            Some(path)
+        }
+        Some(GitFolder::Apart { .. }) | None => None,
+    };
+
+    ReadBoundaries {
+        unreadable,
+        readable,
+        git_folder: git_folder.cloned(),
+    }
 }
 
 #[cfg(test)]
@@ -1670,6 +1715,7 @@ mod tests {
         let input = SessionBoxInput {
             tree: &tree,
             project_root: &tree,
+            git_folder: None,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
@@ -1744,6 +1790,7 @@ mod tests {
                 &SessionBoxInput {
                     tree: &tree,
                     project_root: &tree,
+                    git_folder: None,
                     data_dir: &data,
                     session_dir: &sess,
                     knowledge_ro_dir: &kb,
@@ -1813,6 +1860,7 @@ mod tests {
         let approved = build_session_box(&SessionBoxInput {
             tree: &tree,
             project_root: &tree,
+            git_folder: None,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
@@ -1856,6 +1904,7 @@ mod tests {
         let nested_conf = build_session_box(&SessionBoxInput {
             tree: &tree,
             project_root: &tree,
+            git_folder: None,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
@@ -1942,6 +1991,7 @@ mod tests {
         let input = SessionBoxInput {
             tree: &tree,
             project_root: &tree,
+            git_folder: None,
             data_dir: &data,
             session_dir: &sess,
             knowledge_ro_dir: &kb,
@@ -2277,6 +2327,7 @@ mod tests {
             let input = SessionBoxInput {
                 tree: &tree,
                 project_root: &tree,
+                git_folder: None,
                 data_dir: &data,
                 session_dir: &sess,
                 knowledge_ro_dir: &kb,
@@ -2360,12 +2411,17 @@ mod tests {
                 "~/.config".to_string(),
                 "~/.cargo".to_string(),
             ];
-            let (unreadable, readable) = build_read_boundaries(
+            let ReadBoundaries {
+                unreadable,
+                readable,
+                ..
+            } = build_read_boundaries(
                 &cfg,
                 &yunta_testkit::host::host_paths(home.clone()),
                 &data,
                 &project,
                 &project.join("worktree"),
+                None,
             );
             assert!(unreadable.contains(&home.join(".ssh")));
             assert!(unreadable.contains(&home.join(".yunta")));
@@ -2425,6 +2481,7 @@ mod tests {
             let conf = build_session_box(&SessionBoxInput {
                 tree: &tree,
                 project_root: &repo,
+                git_folder: Some(GitFolder::Own(repo.join(".git"))),
                 data_dir: &data_dir,
                 session_dir: &session,
                 knowledge_ro_dir: &knowledge_ro,
@@ -2565,12 +2622,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.host.read.mode = ReadMode::Allowlist;
-        let (unreadable, _) = build_read_boundaries(
+        let ReadBoundaries { unreadable, .. } = build_read_boundaries(
             &config,
             &yunta_testkit::host::host_paths(root.path().join("home")),
             &root.path().join("data"),
             &root.path().join("repo"),
             &root.path().join("tree"),
+            None,
         );
         for place in [
             "/Users", "/Volumes", "/cores", "/data", "/home", "/media", "/mnt", "/opt", "/root",
@@ -2613,6 +2671,7 @@ mod tests {
             let conf = build_command_confinement(&CommandConfinementInput {
                 tree: &external_repo,
                 project_root: &external_repo,
+                git_folder: None,
                 data_dir: &data_dir,
                 session_dir: &session,
                 process_mark: &ProcessMark::new(&data_dir, "box-run-ext"),
@@ -2697,6 +2756,7 @@ mod tests {
             let input = SessionBoxInput {
                 tree: &tree,
                 project_root: &repo,
+                git_folder: Some(GitFolder::Own(repo.join(".git"))),
                 data_dir: &data_dir,
                 session_dir: &session,
                 knowledge_ro_dir: &knowledge_ro,
@@ -2845,6 +2905,7 @@ mod tests {
                 &SessionBoxInput {
                     tree: &tree,
                     project_root: &tree,
+                    git_folder: None,
                     data_dir: &data,
                     session_dir: &session,
                     knowledge_ro_dir: &knowledge,
@@ -3039,6 +3100,7 @@ mod tests {
             let confinement = build_command_confinement(&CommandConfinementInput {
                 tree: td.path(),
                 project_root: td.path(),
+                git_folder: None,
                 data_dir: td.path(),
                 session_dir: &session_dir,
                 process_mark: &ProcessMark::new(td.path(), "localhost"),

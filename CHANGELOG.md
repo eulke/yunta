@@ -148,6 +148,7 @@ All notable product releases of Yunta are documented here.
 - `permissions.system.allow` opens Unix sockets, devices, and services and drivers of macOS to every sandbox: Docker, the Nix daemon, a serial port, the GPU of a Mac. You, the machine and the organization set it, and a project cannot. A receipt says which sessions had something open.
 - A pattern of `permissions.read.deny` that matches a folder hides what is in it on macOS too, and a hidden file cannot be renamed to read it. Before, a command that knew the name of such a file read it.
 - What is hidden in your home answers that it does not exist, so a tool that looks for an optional file goes on without it.
+- Git works in the sandbox of a project that is a linked worktree (`git worktree add`) or a submodule, or that keeps git's folder in another place. Only that folder opens, to read. Before, when the folder was in your home, `git status` answered `not a git repository` in every step, in the checks and in `yunta doctor --box`.
 - On Linux the variables of a sandbox, with the keys of your providers, no longer travel in the arguments of its processes. Before, any account of the machine could read them there while the sandbox ran.
 - A sandbox no longer opens the terminal where you started Yunta. Before, every command in it could, to read and to write.
 - A sandbox of Linux has devices of its own also in a container that covers parts of `/proc`, as Docker does. Before, it used there those of the container, the terminals of its other programs among them.

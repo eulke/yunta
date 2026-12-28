@@ -8934,6 +8934,7 @@ impl Engine {
             &crate::exec_loop::confinement::CommandConfinementInput {
                 tree: &self.project_root,
                 project_root: &self.project_root,
+                git_folder: self.workspace.git_folder(),
                 data_dir: &self.data_dir,
                 session_dir: &sess_dir,
                 process_mark: &process_mark,

@@ -107,6 +107,8 @@ impl Scratch {
         let mut confinement = build_session_box(&SessionBoxInput {
             tree: &desk,
             project_root: project,
+            // A step of the run reads the repository's history. A question has it in its files.
+            git_folder: None,
             data_dir: engine.data_dir(),
             session_dir: &session,
             knowledge_ro_dir: &knowledge,
@@ -125,10 +127,6 @@ impl Scratch {
             helper_binary: resolve_helper_binary(),
             host_paths: engine.host_paths(),
         })?;
-        // A step of the run reads the repository's history. A question has it in its files.
-        confinement
-            .readable
-            .retain(|path| !path.starts_with(project));
         if !confinement.unreadable.iter().any(|path| path == project) {
             confinement.unreadable.push(project.to_path_buf());
         }

@@ -119,6 +119,7 @@ impl CodexMachine {
         build_session_box(&SessionBoxInput {
             tree: &self.root.join("tree"),
             project_root: &self.root.join("tree"),
+            git_folder: None,
             data_dir: &self.data_dir,
             session_dir: &self.data_dir.join("r/run/s").join(session),
             knowledge_ro_dir: &self.root.join("knowledge"),
