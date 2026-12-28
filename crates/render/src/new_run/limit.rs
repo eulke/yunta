@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::spend::{Measure, SpendLimit, WrittenLimit, NO_LIMIT};
 use yunta_protocol::methods::WorkflowUsageParams;
@@ -403,7 +404,7 @@ fn past_words(
     };
     let which = match count {
         1 => "last run".to_string(),
-        count => format!("last {count} runs"),
+        count => format!("last {}", counted(count, "run", "runs")),
     };
     let finished = match going {
         0 => None,

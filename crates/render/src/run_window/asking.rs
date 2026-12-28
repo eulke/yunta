@@ -499,6 +499,7 @@ impl RunWindow {
             id: Some(exchange.id),
             about: exchange.about.as_ref().map(|about| about.label.clone()),
             question: exchange.question.clone(),
+            // by hand: what the one who answers looks at
             reading: match &exchange.state {
                 ExchangeState::Answering { reading } if exchange.answer.is_empty() => {
                     let what = reading.as_deref().unwrap_or("the run");

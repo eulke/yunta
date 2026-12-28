@@ -46,6 +46,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+use yunta_domain::breakdown::counted;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
@@ -2534,27 +2535,11 @@ impl Dispatcher {
                 let mut graph =
                     yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
                 if let Some(run) = run_opt {
-                    for n in &mut graph.nodes {
-                        let open_gate = run
-                            .decisions
-                            .iter()
-                            .any(|d| d.open && d.node.as_str() == n.id);
-                        if open_gate {
-                            n.status = Some("waiting".to_string());
-                        } else if let Some(rn) =
-                            run.route.nodes.iter().find(|r| r.path.as_str() == n.id)
-                        {
-                            let normalized = match rn.status.as_str() {
-                                "finished" => "done",
-                                "parked" => "stopped",
-                                "pending" if n.standby || !rn.in_walk => "standby",
-                                other => other,
-                            };
-                            n.status = Some(normalized.to_string());
-                        } else if n.standby {
-                            n.status = Some("standby".to_string());
-                        } else {
-                            n.status = Some("pending".to_string());
+                    for node in &mut graph.nodes {
+                        let mut steps = run.route.nodes.iter();
+                        if let Some(step) = steps.find(|step| step.path.as_str() == node.id) {
+                            node.standing = Some(step.standing);
+                            node.sign.clone_from(&step.sign);
                         }
                     }
                 }
@@ -5603,7 +5588,10 @@ impl Dispatcher {
                 let purged = self.engine.learning_purge_run(&p.run_id)?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(format!("purged {purged} learning signals")),
+                    detail: Some(format!(
+                        "purged {}",
+                        counted(purged, "learning signal", "learning signals")
+                    )),
                 })
             }
             "learning.purge_actor" => {
@@ -5611,7 +5599,10 @@ impl Dispatcher {
                 let purged = self.engine.learning_purge_actor(&p.actor_id)?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(format!("purged {purged} learning signals")),
+                    detail: Some(format!(
+                        "purged {}",
+                        counted(purged, "learning signal", "learning signals")
+                    )),
                 })
             }
             "merge_queue.enqueue" => {
@@ -6007,7 +5998,7 @@ impl Dispatcher {
                 }
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(format!("appended {count} events")),
+                    detail: Some(format!("appended {}", counted(count, "event", "events"))),
                 })
             }
             "worker.voice_stream" => {
@@ -7816,9 +7807,9 @@ impl Dispatcher {
                 let Some(stage_spec) = spec.stages.iter().find(|s| s.id == stage_rt.id) else {
                     continue;
                 };
-                let stage_attempt = stage_rt
-                    .attempt
-                    .max(yunta_domain::initiative::INITIAL_STAGE_ATTEMPT);
+                let stage_visit = stage_rt
+                    .visit
+                    .max(yunta_domain::initiative::FIRST_STAGE_VISIT);
                 if stage_spec.operation.is_some() {
                     match self
                         .advance_initiative_operation_stage(&spec, stage_spec, stage_rt, is_remote)
@@ -7871,7 +7862,7 @@ impl Dispatcher {
                     let mut completion = yunta_engine::engine::StageCompletion::new(
                         yunta_domain::initiative::InitiativeStageStatus::NoChanges,
                     );
-                    completion.expected_attempt = Some(stage_attempt);
+                    completion.expected_visit = Some(stage_visit);
                     completion.head_sha = Some(run_state.head_commit.clone());
                     match self
                         .engine
@@ -7951,7 +7942,7 @@ impl Dispatcher {
                     let mut completion = yunta_engine::engine::StageCompletion::new(
                         yunta_domain::initiative::InitiativeStageStatus::Succeeded,
                     );
-                    completion.expected_attempt = Some(stage_attempt);
+                    completion.expected_visit = Some(stage_visit);
                     completion.pr_url = pr_opened.map(|(_, url)| url);
                     completion.head_sha = head_sha;
                     completion.merge_sha = tracked_merge;
@@ -7978,7 +7969,7 @@ impl Dispatcher {
                     let mut completion = yunta_engine::engine::StageCompletion::new(
                         yunta_domain::initiative::InitiativeStageStatus::Failed,
                     );
-                    completion.expected_attempt = Some(stage_attempt);
+                    completion.expected_visit = Some(stage_visit);
                     completion.head_sha = head_sha;
                     completion.failure_reason = failure_reason;
                     match self
@@ -8662,19 +8653,18 @@ self.engine.person_root(),
             .map(|s| {
                 (
                     s.id.clone(),
-                    s.attempt
-                        .max(yunta_domain::initiative::INITIAL_STAGE_ATTEMPT),
+                    s.visit.max(yunta_domain::initiative::FIRST_STAGE_VISIT),
                 )
             })
             .collect();
 
         let mut first_refusal = None;
-        for (stage_id, attempt) in to_spawn {
+        for (stage_id, visit) in to_spawn {
             let Some(stage_spec) = spec.stages.iter().find(|s| s.id == stage_id) else {
                 continue;
             };
             let started = self
-                .start_initiative_stage(spec, &mut view, stage_spec, attempt, &actor, remote)
+                .start_initiative_stage(spec, &mut view, stage_spec, visit, &actor, remote)
                 .await;
             match started {
                 Ok(()) => {}
@@ -8682,7 +8672,7 @@ self.engine.person_root(),
                     let mut completion = yunta_engine::engine::StageCompletion::new(
                         yunta_domain::initiative::InitiativeStageStatus::Failed,
                     );
-                    completion.expected_attempt = Some(attempt);
+                    completion.expected_visit = Some(visit);
                     completion.failure_reason = Some(refusal.fix.clone());
                     view = self
                         .engine
@@ -8704,14 +8694,14 @@ self.engine.person_root(),
         }
     }
 
-    /// Starts `attempt` of the stage `stage_spec`: asks another team for its operation, or sets
+    /// Starts `visit` of the stage `stage_spec`: asks another team for its operation, or sets
     /// its run going and records it on `view`. Whoever follows the initiatives hears of each.
     async fn start_initiative_stage(
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
         view: &mut yunta_domain::initiative::InitiativeView,
         stage_spec: &yunta_domain::initiative::InitiativeStageSpec,
-        attempt: u32,
+        visit: u32,
         actor: &Actor,
         remote: bool,
     ) -> Result<(), ProtocolError> {
@@ -8725,10 +8715,10 @@ self.engine.person_root(),
         let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, view)
             .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
         let request_text = rendered_inputs.get("request").cloned();
-        let idem_key = if attempt <= yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+        let idem_key = if visit <= yunta_domain::initiative::FIRST_STAGE_VISIT {
             format!("initiative:{}:{}", spec.id, stage_spec.id)
         } else {
-            format!("initiative:{}:{}:{attempt}", spec.id, stage_spec.id)
+            format!("initiative:{}:{}:{visit}", spec.id, stage_spec.id)
         };
         let mut req = RunRequest {
             workspace: None,
@@ -8757,7 +8747,7 @@ self.engine.person_root(),
         .await?;
         let mut stage_actor = actor.clone();
         let reserved =
-            self.stage_admission(spec, &stage_spec.id, attempt, &mut req, &mut stage_actor)?;
+            self.stage_admission(spec, &stage_spec.id, visit, &mut req, &mut stage_actor)?;
         let params = RunStartParams {
             run: req,
             ..RunStartParams::default()
@@ -8786,7 +8776,7 @@ self.engine.person_root(),
         };
         let catalog = self.catalog()?;
         if catalog.revision > 0 {
-            let relation = if attempt > yunta_domain::initiative::INITIAL_STAGE_ATTEMPT {
+            let relation = if visit > yunta_domain::initiative::FIRST_STAGE_VISIT {
                 "retry"
             } else {
                 "initiative_stage"
@@ -8797,7 +8787,7 @@ self.engine.person_root(),
                     status: yunta_domain::workspaces::WorkStatus::Running,
                     kind: "stage_started",
                     stage_id: Some(stage_spec.id.clone()),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     operation: None,
                     run_link: Some(work::RelatedRunLink {
                         run_id: child_run.id.clone(),
@@ -8805,12 +8795,14 @@ self.engine.person_root(),
                         workflow: stage_spec.workflow.clone(),
                         relation: relation.to_string(),
                         stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         audience: work::HistoryAudience::Requester,
                     }),
                     summary: Some(format!(
-                        "Started stage `{}` in `{}` (attempt {attempt}).",
-                        stage_spec.id, stage_spec.project_id
+                        "Started stage `{}` in `{}`{}.",
+                        stage_spec.id,
+                        stage_spec.project_id,
+                        initiative_ops::in_visit(visit)
                     )),
                     catalog_revision: catalog.revision,
                 },
@@ -10110,6 +10102,7 @@ mod run_change_tests {
             head_commit: "abc123".into(),
             branch: None,
             route: RouteView::default(),
+            repeat_visits: Default::default(),
             tasks: Vec::new(),
             decisions: if gate_open { vec![gate] } else { Vec::new() },
             failures: Vec::new(),

@@ -17,7 +17,7 @@ use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{ConfigEditParams, Method, Role, RunPreflightParams};
 use yunta_protocol::side_chat::SideChat;
-use yunta_protocol::thread::RunThread;
+use yunta_protocol::thread::{RunThread, TaskState};
 use yunta_protocol::usage::ProviderPricesView;
 use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
@@ -711,9 +711,9 @@ fn thread_with_parts(thread: RunThread, at_the_task: Option<&SessionId>) -> Valu
             continue;
         }
         let state = if body["standing"] == "proposed" {
-            "proposed"
+            TaskState::Proposed
         } else {
-            "waiting"
+            TaskState::Pending
         };
         let tasks = TASKS.map(|(id, title, path)| {
             json!({
@@ -727,7 +727,7 @@ fn thread_with_parts(thread: RunThread, at_the_task: Option<&SessionId>) -> Valu
         });
         body["tasks"] = json!(tasks);
         if let Some(session) = at_the_task {
-            body["tasks"][0]["state"] = json!("working");
+            body["tasks"][0]["state"] = json!(TaskState::Running);
             body["tasks"][0]["sessions"] = json!([session]);
         }
         body["choices"] = choices();

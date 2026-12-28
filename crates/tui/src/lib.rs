@@ -267,10 +267,10 @@ mod tests {
         app.apply_news(News::RunsLoaded(runs.clone()));
         let initial = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            initial.contains("Inbox") && initial.contains("Needs you: 2"),
+            initial.contains("Inbox") && initial.contains("2 cases need your attention"),
             "{initial}"
         );
-        assert!(initial.contains("Paused or stopped"));
+        assert!(initial.contains("Stopped by a person"));
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         runs[0].decisions[1].expires_at = Some(Timestamp::from_millis(100));
         runs[0].revision += 1;
@@ -289,7 +289,7 @@ mod tests {
         app.apply_news(News::ConnectedRole(Some(Role::Viewer)));
         let view = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            view.contains("Read only") && view.contains("Nothing needs your action"),
+            view.contains("Waiting for an operator") && view.contains("Nothing needs your action"),
             "{view}"
         );
     }
@@ -511,13 +511,13 @@ mod tests {
         app.screen = ScreenId::Runs;
         let work = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
         assert!(
-            work.contains("Read only") && !work.contains("Needs you"),
+            work.contains("Waiting for an approver 1") && !work.contains("Needs you"),
             "{work}"
         );
     }
 
     #[test]
-    fn failure_inbox_distinguishes_an_automatic_retry_a_decision_and_a_deliberate_stop() {
+    fn a_failure_needs_you_only_while_its_decision_is_open() {
         use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
         use yunta_domain::id::Timestamp;
         use yunta_protocol::views::NodeFailureView;
@@ -531,8 +531,8 @@ mod tests {
         run.failures.push(NodeFailureView {
             node: decision.node.clone(),
             visit: 1,
+            sign: None,
             at: Timestamp::from_millis(0),
-            retry_at: Some(Timestamp::from_millis(1234)),
             kind: FailureKind::Command,
             exit_code: Some(7),
         });
@@ -542,18 +542,20 @@ mod tests {
             text.contains("In progress") && text.contains("Nothing needs your action"),
             "{text}"
         );
-        assert!(text.contains("Retry scheduled after 1234 ms"), "{text}");
         run.status = RunStatus::Waiting;
         run.revision += 1;
-        let mut last = run.failures[0].clone();
-        last.visit = 2;
-        last.retry_at = None;
-        run.failures.push(last);
         run.decisions.push(decision);
         app.apply_news(News::RunsLoaded(vec![run.clone(), run.clone()]));
         let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
         assert!(
-            text.contains("Needs you: 1") && text.contains("Attempt 2 failed  Exit 7"),
+            text.contains("1 case needs your attention · ✕ 1 failed")
+                && text.contains("approve-plan · Command failed  "),
+            "{text}"
+        );
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &theme);
+        assert!(
+            text.contains("approve-plan · Command fai… █")
+                && text.contains("Command failed · Exit 7"),
             "{text}"
         );
         run.revision += 1;
@@ -562,17 +564,70 @@ mod tests {
         run.decisions[0].open = false;
         app.screen = ScreenId::Inbox;
         app.apply_news(News::RunsLoaded(vec![run.clone()]));
-        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &theme);
         assert!(
-            text.contains("Nothing needs your action") && text.contains("1 stopped"),
+            text.contains("Nothing needs your action    1 run stopped by a person"),
             "{text}"
         );
+        let narrow = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(narrow.contains("Stopped by a person"), "{narrow}");
         run.revision += 1;
         run.stop_reason = Some(StopReason::EngineFault {
             fault_id: "f1".into(),
         });
         app.apply_news(News::RunUpdated(run));
-        assert_eq!(app.inbox().needs_you, 1);
+        assert_eq!(app.inbox().cases.total(), 1);
+        assert_eq!(app.inbox().stopped_by_a_person, 0, "it is counted once");
+        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
+        assert!(
+            text.contains("1 case needs your attention") && !text.contains("by a person"),
+            "{text}"
+        );
+    }
+
+    /// Reached by: `crates/render/src/views.rs`, `crates/domain/src/mark.rs`, `crates/domain/src/breakdown.rs`
+    #[test]
+    fn runs_stand_in_groups_that_count_what_failed() {
+        use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+        use yunta_domain::id::RunId;
+        let mut app = seeded_app();
+        let waiting = app.runs[0].clone();
+        let at = |nth: u64, change: &dyn Fn(&mut yunta_protocol::views::RunView)| {
+            let mut run = waiting.clone();
+            run.id = RunId::from_parts(1_700_000_000_000 + nth, u128::from(nth));
+            run.request = None;
+            change(&mut run);
+            run
+        };
+        let runs = vec![
+            at(1, &|run| {
+                run.status = RunStatus::Stopped;
+                run.stop_reason = Some(StopReason::Person);
+                run.decisions.clear();
+            }),
+            at(2, &|_| {}),
+            at(3, &|run| run.decisions[0].kind = DecisionKind::Failure),
+            at(4, &|run| run.decisions[0].can_resolve = Some(false)),
+        ];
+        app.runs.clear();
+        app.apply_news(News::RunsLoaded(runs));
+        app.screen = ScreenId::Runs;
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &TuiTheme::plain_unicode());
+        let mut rest = text.as_str();
+        for title in [
+            "Needs you 2  ✕ 1 failed",
+            "Waiting for an approver 1",
+            "Stopped 1",
+        ] {
+            let at = rest.find(title);
+            let at = at.unwrap_or_else(|| panic!("{title} is not next in\n{text}"));
+            rest = &rest[at + title.len()..];
+        }
+        app.screen = ScreenId::Inbox;
+        let text = assert_exact_grid_geometry(&mut app, 120, 35, &TuiTheme::plain_unicode());
+        assert!(text.contains("1 run stopped by a person"), "{text}");
+        let said = text.matches("stopped").count();
+        assert_eq!(said, 1, "a row repeats the word of its heading\n{text}");
     }
 
     #[test]
@@ -1800,6 +1855,10 @@ nodes:
             issues: vec![route_issue.clone()],
         }]));
         let listed = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            listed.contains("▸ claude      Not ready") && listed.contains("claude [Not ready]"),
+            "{listed}"
+        );
         assert!(
             listed.contains("is not declared") && listed.contains("p probes how this provider"),
             "the provider's issue and the probe key show before any probe:\n{listed}"

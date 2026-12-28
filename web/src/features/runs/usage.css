@@ -154,6 +154,10 @@
 .run-step-used > [aria-hidden] {
   display: inline-flex;
 }
+.run-earlier-line > .run-step-used {
+  grid-column: 3;
+  color: inherit;
+}
 
 /* What the rest of a plan may use, and the amounts that raise a limit. */
 .run-fits,

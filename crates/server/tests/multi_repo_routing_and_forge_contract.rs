@@ -550,7 +550,6 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 visit: 1,
                 base_commit: head_b.clone(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         })
@@ -1552,7 +1551,6 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     visit: 1,
                     base_commit: head_a.clone(),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             })

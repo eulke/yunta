@@ -44,6 +44,7 @@ const choices: Record<string, Record<string, Choice>> = {
     run: { label: "Run", effect: "Keep personal CLI settings out of the session." },
     person: { label: "Person", effect: "Load the user's CLI settings." },
   },
+  // by hand: the ways to read of a setting, one of which is named as a state is
   "permissions.read.mode": {
     "private-home": {
       label: "Private home",

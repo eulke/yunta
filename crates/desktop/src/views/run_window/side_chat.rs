@@ -3,6 +3,7 @@
 use gpui::{
     div, prelude::*, AnyElement, Context, Div, KeyDownEvent, Role, SharedString, Stateful, Window,
 };
+use yunta_domain::mark::Mark;
 use yunta_protocol::side_chat::ReferenceTarget;
 use yunta_render::run_window::{
     Action, ChatAct, ChatBox, ChatCost, ChatRow, ExchangeView, Header, SIDE_CHAT_INTRO,
@@ -10,7 +11,7 @@ use yunta_render::run_window::{
 
 use super::fields::Field;
 use super::header::{sentences, status};
-use super::piece::{Does, Mark, Piece, Telling, Voice};
+use super::piece::{Does, Piece, Telling, Voice};
 use super::roll::Row;
 use super::text::{Spot, Words};
 use super::writing::{chip, keeps_the_focus};
@@ -101,7 +102,7 @@ fn exchange(tell: &mut Telling, it: &ExchangeView, copied: Option<&str>) {
     }
     if let Some(used) = it.used {
         let fact = Piece::Fact {
-            mark: Mark::Done,
+            mark: Some(Mark::Done),
             name: SharedString::default(),
             text: used.into(),
         };
@@ -159,7 +160,7 @@ impl RunWindowView {
             div()
                 .id("run-chat-strip")
                 .role(Role::Status)
-                .aria_label(sentences(&[header.standing.words(), &header.calm]))
+                .aria_label(sentences(&[&header.standing.words(), &header.calm]))
                 .flex_shrink_0()
                 .flex()
                 .gap(t.scaled(8.))

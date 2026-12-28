@@ -13,18 +13,23 @@ use gpui::{
     ClickEvent, Context, Div, FontWeight, HighlightStyle, Hsla, Role, SharedString, Stateful,
     StyledText, Transformation,
 };
+use yunta_domain::breakdown::{counted, Breakdown};
 use yunta_domain::document::FindingSeverity;
-use yunta_protocol::thread::StepState;
-use yunta_render::run_window::{span, LineTone, ToolRow};
-use yunta_render::voice::CallStatus;
+use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::visits::VisitsSign;
+use yunta_render::run_window::{span, LineTone, ToolRow, TOOLS};
 
-use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, StepUsed, Voice};
+use super::piece::{
+    Aside, Does, EarlierLine, EventLine, NamedValue, Piece, Stands, StepUsed, VisitOfStep, Voice,
+    WorkLine,
+};
 use super::roll::{Frame, Row};
 use super::text::{End, Spot, Words};
 use super::{RunWindowView, Side, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
+use crate::views::signs::{self, exceptions, name_with_visits, sign, sign_in, visits_in, SIGN};
 use crate::views::usage_meter::meter_line;
 use crate::views::writing_box::COLUMN_WIDTH;
 
@@ -44,8 +49,15 @@ const NAMES_WIDTH: f32 = 118.;
 /// How round a card is: a little less than the box a person writes in, which stands out more.
 const CARD_CORNER: f32 = 10.;
 
-/// The steps of one turn of a mark that turns.
-pub(super) const TURN: usize = 10;
+/// The sign that opens a row, taller than the ones beside words so the eye goes down them.
+const OPENS_A_ROW: f32 = 16.;
+
+/// Where `10th` and its air fit, so what each visit came to starts at one place.
+pub(super) const ORDINAL: f32 = 40.;
+
+/// What the total and the visits beside a name are called among the parts of its row.
+pub(super) const FILLED: &str = "filled";
+pub(super) const VISITED: &str = "visited";
 
 /// How bad a finding is, in a word, and whether it stops what it is about.
 pub(super) const fn severity(of: FindingSeverity) -> (&'static str, bool) {
@@ -63,20 +75,6 @@ pub(super) fn ink_of(tone: LineTone, t: &DesktopTheme) -> Hsla {
         LineTone::Good => t.tone_success_fg(),
         LineTone::Caution => t.tone_warning_fg(),
         LineTone::Bad => t.tone_danger_fg(),
-    }
-}
-
-impl Mark {
-    /// The word for it, for a row that does not say it otherwise.
-    const fn words(self) -> &'static str {
-        match self {
-            Self::Working => "working",
-            Self::Waiting => "waiting",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Stopped => "stopped",
-            Self::Quiet => "",
-        }
     }
 }
 
@@ -107,6 +105,13 @@ impl RunWindowView {
         let piece = self.piece(side, &row, &t, cx);
         let line = t.border_subtle();
         let framed = div().w_full().min_w_0();
+        // The line of a card goes down one place, however far in its rows stand.
+        let in_card = matches!(row.frame, Frame::Card { .. });
+        let (outside, within) = if in_card {
+            (0., row.inset)
+        } else {
+            (row.inset, 0.)
+        };
         let framed = match row.frame {
             Frame::None => framed.child(piece),
             Frame::Chosen => framed
@@ -126,6 +131,7 @@ impl RunWindowView {
                     card.border_b_1().rounded_b(t.scaled(CARD_CORNER))
                 })
                 .pb(t.scaled(row.below))
+                .pl(t.scaled(within))
                 .child(piece),
         };
         let marked = self.marked_now(side, &row.of, cx);
@@ -149,7 +155,7 @@ impl RunWindowView {
                     .when(side == Side::Thread, |inner| {
                         inner.max_w(t.scaled(COLUMN_WIDTH))
                     })
-                    .pl(t.scaled(row.inset))
+                    .pl(t.scaled(outside))
                     .relative()
                     .top(t.scaled(rise))
                     .opacity(seen)
@@ -217,7 +223,14 @@ impl RunWindowView {
             } => self
                 .printed(spot, words, (*first, *last), row.frame, t, cx)
                 .into_any_element(),
-            Piece::Heading(words) => padded(in_card, heading(&row.key, words, t), t),
+            Piece::Heading { words, stands } => {
+                let beside = stands
+                    .as_ref()
+                    .map(|stands| self.stands(&row.key, stands, t, cx));
+                let line = div().flex().items_center().gap(t.scaled(8.));
+                let line = line.child(heading(&row.key, words, t)).children(beside);
+                padded(in_card, line, t)
+            }
             Piece::Item { words, mono } => padded(in_card, item(&row.key, words, *mono, t), t),
             Piece::Link { label, does } => {
                 let link = self.link(&row.key, label, does, 13., t, cx);
@@ -235,27 +248,42 @@ impl RunWindowView {
                 let line = div().flex().flex_wrap().gap(t.scaled(6.));
                 padded(in_card, line.children(buttons), t)
             }
-            Piece::Fold { label, open } => padded(
-                in_card,
-                div().flex().child(self.fold(&row.key, label, *open, t, cx)),
-                t,
-            ),
+            Piece::Fold { label, open } => {
+                let fold = self.fold(&row.key, label, *open, t, cx);
+                let fold = fold.child(chevron(*open, t)).child(label.clone());
+                padded(in_card, div().flex().child(fold), t)
+            }
+            Piece::Tools { calls, open } => {
+                let fold = self.tools(&row.key, calls, *open, t, cx);
+                padded(in_card, div().flex().child(fold), t)
+            }
+            Piece::Visits { says, open } => {
+                let fold = self.fold(&row.key, says, *open, t, cx);
+                let fold = fold
+                    .text_color(t.ink_body())
+                    .child(div().min_w_0().child(says.clone()))
+                    .child(chevron(*open, t));
+                padded(in_card, div().flex().child(fold), t)
+            }
+            Piece::Earlier(line) => {
+                let line = self.earlier(&row.key, line, t, cx);
+                padded(in_card, line, t)
+            }
+            Piece::VisitOfStep(visit) => visit_of_step(&row.key, visit, t).into_any_element(),
+            Piece::StepOfRecord {
+                label,
+                does,
+                visits,
+            } => self.step_of_record(row, label, does.as_ref(), visits.as_ref(), t, cx),
             Piece::Folded(says) => self.folded(&row.key, says, t, cx),
-            Piece::Rule { heading, beside } => card::rule(&row.key, heading, beside, t),
+            Piece::Rule { heading, beside } => card::rule(&row.key, heading, beside, in_card, t),
             Piece::Noted { words, says, tone } => {
                 padded(in_card, noted(&row.key, words, says, *tone, t), t)
             }
             Piece::End(air) => div().h(t.scaled(*air)).into_any_element(),
-            Piece::Step(line) => self.step(row, line, t, cx),
+            Piece::Work(line) => self.work(&row.key, line, t, cx),
             Piece::Fact { mark, name, text } => {
-                let sign = self.mark(*mark, 15., t);
-                padded(in_card, fact(&row.key, *mark, sign, name, text, t), t)
-            }
-            Piece::Checking { name, text, since } => {
-                let sign = self.mark(Mark::Working, 15., t);
-                let took = self.elapsed(*since, None, cx);
-                let line = fact(&row.key, Mark::Working, sign, name, text, t);
-                padded(in_card, line.child(div().flex_1()).child(took), t)
+                padded(in_card, fact(&row.key, *mark, name, text, t), t)
             }
             Piece::Live(session) => padded(
                 in_card,
@@ -274,7 +302,7 @@ impl RunWindowView {
             Piece::Rest { document, says } => self.rest(row, document, says, t, cx),
             Piece::File(file) => self.file(row, file, t, cx),
             Piece::Finding(finding) => self.finding(row, finding, in_card, t, cx),
-            Piece::Waits(waits) => self.waits(row, waits, t, cx),
+            Piece::Waits { waits, mark } => self.waits(row, waits, *mark, t, cx),
             Piece::Question {
                 decision,
                 row: question,
@@ -293,7 +321,7 @@ impl RunWindowView {
             } => self.pointable(&row.key, words, *chosen, does, t, cx),
             Piece::Event { line, open } => self.event(&row.key, line, *open, t, cx),
             Piece::Verdict { mark, words } => {
-                let sign = mark.map(|mark| self.mark(mark, 16., t));
+                let sign = mark.map(|mark| sign(mark, OPENS_A_ROW, t));
                 div()
                     .id(row.key.clone())
                     .role(Role::Status)
@@ -353,7 +381,7 @@ impl RunWindowView {
                 .gap(t.scaled(8.))
                 .text_size(t.scaled(13.))
                 .text_color(t.ink_muted())
-                .child(self.mark(Mark::Working, 14., t))
+                .child(sign(Mark::Running, SIGN, t))
                 .child(words.clone())
                 .into_any_element(),
             Piece::Cites(cites) => self.cites(row, cites, t, cx),
@@ -462,26 +490,52 @@ impl RunWindowView {
             .text_size(t.scaled(13.))
             .text_color(t.ink_muted())
             .hover(|fold| fold.bg(t.control_highlight()))
-            .child(chevron(open, t))
-            .child(label.clone())
     }
 
-    /// One that works turns, unless the person asked their system for less motion.
-    pub(super) fn mark(&self, mark: Mark, size: f32, t: &DesktopTheme) -> AnyElement {
-        let (icon, ink) = match mark {
-            Mark::Working => {
-                let turned = (self.turn % TURN) as f32 / TURN as f32;
-                return Icon::Spinner
-                    .draw(t, size, t.tone_accent_fg())
-                    .with_transformation(Transformation::rotate(percentage(turned)))
-                    .into_any_element();
+    /// `7 tools · ✕ 1 failed`, which is quiet: the agent went on after them.
+    fn tools(
+        &mut self,
+        id: &SharedString,
+        calls: &Breakdown,
+        open: bool,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (one, many) = TOOLS;
+        let total = usize::try_from(calls.total()).unwrap_or(usize::MAX);
+        let beside = exceptions(calls, Some(t.ink_muted()), t);
+        let beside = (beside.into_iter()).flat_map(|part| [div().child("·"), part]);
+        let label = calls.total_says(TOOLS).into();
+        self.fold(id, &label, open, t, cx)
+            .child(chevron(open, t))
+            .child(SharedString::from(counted(total, one, many)))
+            .children(beside)
+    }
+
+    /// How what a title names stands, beside it.
+    pub(super) fn stands(
+        &mut self,
+        id: &SharedString,
+        stands: &Stands,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match stands {
+            Stands::Filled { of, things } => {
+                let id = SharedString::from(format!("{id}/{FILLED}"));
+                let focus = self.handle(&id, cx);
+                let filled = signs::filled(id, of, *things, Some(focus), t);
+                div()
+                    .flex_shrink_0()
+                    .text_size(t.scaled(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(filled)
+                    .into_any_element()
             }
-            Mark::Waiting => (Icon::Waiting, t.tone_warning_fg()),
-            Mark::Done => (Icon::Check, t.tone_success_fg()),
-            Mark::Failed => (Icon::Close, t.tone_danger_fg()),
-            Mark::Stopped | Mark::Quiet => (Icon::Minus, t.ink_muted()),
-        };
-        icon.draw(t, size, ink).into_any_element()
+            Stands::Alone { mark, word } => signs::said(*mark, word.clone(), t)
+                .text_size(t.scaled(13.))
+                .into_any_element(),
+        }
     }
 
     fn elapsed(
@@ -655,13 +709,19 @@ impl RunWindowView {
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.));
         for (at, value) in values.iter().enumerate() {
-            let shown = match &value.opens {
-                Some(does) => {
+            let shown = match (&value.opens, &value.filled) {
+                (_, Some((of, things))) => {
+                    let id = SharedString::from(format!("{key}/{at}"));
+                    let focus = self.handle(&id, cx);
+                    let filled = signs::filled(id, of, *things, Some(focus), t);
+                    div().flex().child(filled)
+                }
+                (Some(does), None) => {
                     let id = format!("{key}/{at}").into();
                     let link = self.link(&id, &value.value, does, 13., t, cx);
                     div().flex().child(link)
                 }
-                None => {
+                (None, None) => {
                     let spot = Spot::whole(format!("{key}/{at}"));
                     let words = Words::plain(value.value.clone());
                     div()
@@ -697,44 +757,73 @@ impl RunWindowView {
 
     // The thread.
 
-    fn step(
+    fn work(
         &mut self,
-        row: &Row<Piece>,
-        line: &StepLine,
+        key: &SharedString,
+        line: &WorkLine,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        // A step that stopped before its end took no known time.
-        let runs = line.state == StepState::Working;
+        // What stopped before its end took no known time.
+        let runs = line.mark == Mark::Running;
         let took = if runs || line.ended.is_some() {
             self.elapsed(line.began, line.ended, cx)
         } else {
             SharedString::default()
         };
-        let turn = Does::Turn {
-            row: row.key.clone(),
-            open: !line.open,
-        };
-        let state = Mark::from(line.state);
-        let sign = self.mark(state, 16., t);
-        let says_why = line.state == StepState::Failed && !line.says_who;
         let who = line.changed.as_deref().unwrap_or_default();
-        let used = line.used.as_ref();
-        let used_says = used.map(StepUsed::heard).unwrap_or_default();
+        let used_says = line.used.as_ref().map(StepUsed::heard).unwrap_or_default();
+        let said = [&*line.says, who, used_says, &*took];
+        let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
+        let said = said.join(", ");
+        let alone = [&*line.label, &*line.word];
+        let alone: Vec<&str> = alone.into_iter().filter(|part| !part.is_empty()).collect();
+        let alone = alone.join(", ");
+        let name = name_with_visits(&alone, line.visits.as_ref());
+        let (drawn, strong) = if line.over {
+            (
+                sign_in(line.mark, OPENS_A_ROW, t.ink_muted(), t),
+                t.ink_muted(),
+            )
+        } else {
+            (sign(line.mark, OPENS_A_ROW, t), t.ink_primary())
+        };
+        let went_wrong = matches!(line.mark, Mark::Failed | Mark::FailedNeedsYou);
+        let says_why = went_wrong && !line.over && !line.says_who;
+        let counts = SharedString::from(format!("{key}/{VISITED}"));
+        let (row, visits) = match line.open {
+            Some(open) => {
+                let turn = Does::Turn {
+                    row: key.clone(),
+                    open: !open,
+                };
+                let row = self.control(key, Role::Button, name, &turn, t, cx);
+                let row = row
+                    .aria_expanded(open)
+                    .hover(|row| row.bg(t.control_highlight()));
+                let focus = self.handle(key, cx);
+                let visits = |sign: &VisitsSign| visits_in(counts, sign, focus, t);
+                (row, line.visits.as_ref().map(visits))
+            }
+            None => {
+                let row = div().id(key.clone()).role(Role::Label).aria_label(alone);
+                let pill = line.visits.as_ref().map(|sign| {
+                    let focus = self.handle(&counts, cx);
+                    signs::visits(counts, sign, Some(focus), t)
+                });
+                (row, pill)
+            }
+        };
         // Against a limit of its own the amount has a bar, which a narrow row has no room for.
-        let has_a_bar = matches!(used, Some(StepUsed::OfItsLimit(_)));
+        let has_a_bar = matches!(line.used, Some(StepUsed::OfItsLimit(_)));
         let goes_under = has_a_bar && self.shares.talk < NARROW_TALK;
-        let selector = format!("{}/used", row.key);
-        let used = used.map(|used| {
-            let name = selector.clone();
-            let drawn = div()
-                .debug_selector(move || name)
-                .flex_shrink_0()
-                .text_color(t.ink_primary());
+        let used = line.used.as_ref().map(|used| {
+            let of = format!("{key}/used");
+            let drawn = used_of(&of, strong);
             match used {
                 StepUsed::Cost(cost) => drawn.child(cost.clone()),
                 StepUsed::OfItsLimit(meter) => {
-                    drawn.child(meter_line(&selector, meter, t.surface_base(), t))
+                    drawn.child(meter_line(&of, meter, t.surface_base(), t))
                 }
             }
         });
@@ -743,33 +832,29 @@ impl RunWindowView {
         } else {
             (used, None)
         };
-        let said = [state.words(), &*line.says, who, used_says, &*took];
-        let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
-        self.control(&row.key, Role::Button, line.label.clone(), &turn, t, cx)
-            .aria_description(said.join(", "))
-            .aria_expanded(line.open)
+        row.aria_description(said)
             .px(t.scaled(6.))
             .mx(t.scaled(-6.))
             .rounded(t.scaled(6.))
             .text_size(t.scaled(13.))
             .text_color(t.ink_muted())
-            .hover(|row| row.bg(t.control_highlight()))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(t.scaled(8.))
                     .min_h(t.scaled(30.))
-                    .child(sign)
+                    .child(drawn)
                     .child(
                         div()
                             .flex_shrink_0()
                             .max_w(relative(0.5))
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink_primary())
+                            .text_color(strong)
                             .child(line.label.clone()),
                     )
+                    .children(visits)
                     .child(
                         div()
                             .flex_1()
@@ -778,18 +863,126 @@ impl RunWindowView {
                             .when(says_why, |says| says.text_color(t.tone_danger_fg()))
                             .child(line.says.clone()),
                     )
-                    .children((line.changed.clone()).map(|who| relay::changed(&row.key, who, t)))
+                    .children((line.changed.clone()).map(|who| relay::changed(key, who, t)))
                     .children(beside)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .min_w(t.scaled(TIME_WIDTH))
-                            .text_right()
-                            .child(took),
-                    )
-                    .child(chevron(line.open, t)),
+                    .child(time_taken(took, t))
+                    .children(line.open.map(|open| chevron(open, t))),
             )
             .children(under.map(|used| used.pl(t.scaled(24.)).pb(t.scaled(5.))))
+            .into_any_element()
+    }
+
+    /// `2nd  failed 1 of 4 waits are in the table  0 s`.
+    fn earlier(
+        &mut self,
+        key: &SharedString,
+        line: &EarlierLine,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let took = match line.ended {
+            Some(_) => self.elapsed(line.began, line.ended, cx),
+            None => SharedString::default(),
+        };
+        let said = |parts: &[&SharedString], between| {
+            let parts: Vec<&str> = parts.iter().map(|part| &***part).collect();
+            let parts = parts.into_iter().filter(|part| !part.is_empty());
+            parts.collect::<Vec<_>>().join(between)
+        };
+        let row = match line.open {
+            Some(open) => {
+                let turn = Does::Turn {
+                    row: key.clone(),
+                    open: !open,
+                };
+                let name = said(&[&line.nth, &line.says], " ");
+                let cost = line.cost.clone().unwrap_or_default();
+                self.control(key, Role::Button, name, &turn, t, cx)
+                    .aria_description(said(&[&line.came, &cost, &took], ", "))
+                    .aria_expanded(open)
+                    .hover(|row| row.bg(t.control_highlight()))
+            }
+            None => div()
+                .id(key.clone())
+                .role(Role::Label)
+                .aria_label(said(&[&line.nth, &line.says, &line.came], " ")),
+        };
+        row.w_full()
+            .flex()
+            .items_center()
+            .min_h(t.scaled(26.))
+            .px(t.scaled(6.))
+            .mx(t.scaled(-6.))
+            .rounded(t.scaled(6.))
+            .text_size(t.scaled(13.))
+            .text_color(t.ink_muted())
+            .child(ordinal(&line.nth, t))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap(t.scaled(5.))
+                    .when(!line.says.is_empty(), |words| {
+                        words.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(relative(0.6))
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_body())
+                                .child(line.says.clone()),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(line.came.clone())),
+            )
+            .children(line.cost.clone().map(|cost| {
+                let cost = used_of(&format!("{key}/used"), t.ink_muted()).child(cost);
+                cost.ml(t.scaled(8.))
+            }))
+            .child(time_taken(took, t).ml(t.scaled(8.)))
+            .children(line.open.map(|open| {
+                let chevron = chevron(open, t);
+                div().flex_shrink_0().ml(t.scaled(8.)).child(chevron)
+            }))
+    }
+
+    /// The name of a step in the record, with how many times the run came to it.
+    fn step_of_record(
+        &mut self,
+        row: &Row<Piece>,
+        label: &SharedString,
+        does: Option<&Does>,
+        visits: Option<&VisitsSign>,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let name = match does {
+            Some(does) => self
+                .link(&row.key, label, does, 13., t, cx)
+                .into_any_element(),
+            None => div()
+                .id(row.key.clone())
+                .role(Role::Label)
+                .aria_label(label.clone())
+                .min_w_0()
+                .text_size(t.scaled(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.ink_primary())
+                .child(label.clone())
+                .into_any_element(),
+        };
+        let visits = visits.map(|sign| {
+            let id = SharedString::from(format!("{}/{VISITED}", row.key));
+            let focus = self.handle(&id, cx);
+            signs::visits(id, sign, Some(focus), t)
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(9.))
+            .child(name)
+            .children(visits)
             .into_any_element()
     }
 
@@ -837,18 +1030,12 @@ impl RunWindowView {
             row: row.key.clone(),
             open: !open,
         };
-        let mark = match call.status {
-            CallStatus::Running => Mark::Working,
-            CallStatus::Failed => Mark::Failed,
-            CallStatus::Finished => Mark::Done,
-            CallStatus::Incomplete => Mark::Stopped,
-        };
         let beside = call.says();
         let name = SharedString::from(call.call.name.clone());
         let took = call.took.as_deref().unwrap_or_default();
-        let said = [&*call.about, call.status.words(), took];
+        let said = [&*call.about, call.status.word(), took];
         let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
-        let sign = self.mark(mark, 14., t);
+        let sign = sign(call.status.mark(), SIGN, t);
         self.control(&row.key, Role::Button, name.clone(), &turn, t, cx)
             .aria_description(said.join(", "))
             .aria_expanded(open)
@@ -1050,6 +1237,24 @@ fn padded(in_card: bool, piece: impl IntoElement, t: &DesktopTheme) -> AnyElemen
         .into_any_element()
 }
 
+/// What something used, beside its time.
+fn used_of(of: &str, ink: Hsla) -> Div {
+    let name = of.to_string();
+    div()
+        .debug_selector(move || name)
+        .flex_shrink_0()
+        .text_color(ink)
+}
+
+/// How long something took, as wide in every row, so that the amounts before it line up.
+fn time_taken(took: SharedString, t: &DesktopTheme) -> Div {
+    div()
+        .flex_shrink_0()
+        .min_w(t.scaled(TIME_WIDTH))
+        .text_right()
+        .child(took)
+}
+
 pub(super) fn chevron(open: bool, t: &DesktopTheme) -> AnyElement {
     let turned = if open { 0.5 } else { 0. };
     Icon::Down
@@ -1132,10 +1337,10 @@ fn noted(
     )
 }
 
+/// What happened. With no mark it has the sign of what nobody has to do, and no word for it.
 fn fact(
     key: &SharedString,
-    mark: Mark,
-    sign: AnyElement,
+    mark: Option<Mark>,
     name: &SharedString,
     text: &SharedString,
     t: &DesktopTheme,
@@ -1151,15 +1356,59 @@ fn fact(
         .id(key.clone())
         .role(Role::Label)
         .aria_label(text.clone())
-        .when(mark == Mark::Failed, |line| line.aria_description("failed"))
+        .when_some(mark, |line, mark| line.aria_description(mark.word()))
         .flex()
         .items_center()
         .gap(t.scaled(8.))
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .text_color(t.ink_muted())
-        .child(sign)
+        .child(sign(mark.unwrap_or(Mark::NotNeeded), SIGN, t))
         .child(div().min_w_0().child(words))
+}
+
+/// The column of which visit it was, which stays where there is nothing to say in it.
+fn ordinal(nth: &SharedString, t: &DesktopTheme) -> Div {
+    div()
+        .flex_shrink_0()
+        .w(t.scaled(ORDINAL))
+        .child(nth.clone())
+}
+
+fn visit_of_step(key: &SharedString, visit: &VisitOfStep, t: &DesktopTheme) -> Stateful<Div> {
+    let VisitOfStep {
+        nth,
+        ended,
+        rest,
+        at,
+    } = visit;
+    div()
+        .id(key.clone())
+        .role(Role::ListItem)
+        .aria_label(format!("{nth} {ended}{rest}"))
+        .aria_description(at.clone())
+        .w_full()
+        .flex()
+        .items_baseline()
+        .text_size(t.scaled(12.5))
+        .line_height(t.scaled(20.))
+        .text_color(t.ink_muted())
+        .child(ordinal(nth, t))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.ink_body())
+                        .child(ended.clone()),
+                )
+                .child(rest.clone()),
+        )
+        .child(div().flex_shrink_0().ml(t.scaled(8.)).child(at.clone()))
 }
 
 fn moment(key: &SharedString, words: &SharedString, t: &DesktopTheme) -> AnyElement {

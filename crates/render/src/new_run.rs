@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::{RunOutcome, RunStatus};
 use yunta_domain::id::{
@@ -65,7 +66,7 @@ use crate::model_picker::{
     OtherReviewer, PickerAction, Provider, Starts, Taken, CHOOSE_A_MODEL, FALLBACK_CANNOT_LAUNCH,
     NOT_ALLOWED, NOT_IN_EVERY_STEP,
 };
-use crate::words::{capital, counted, listed, sentence, time_ago};
+use crate::words::{capital, listed, sentence, time_ago};
 
 pub use limit::{
     LimitField, LimitPicker, LowPlan, LowPlans, PastLimit, PastRun, PastRuns, IT_RESETS,

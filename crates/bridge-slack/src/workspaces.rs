@@ -16,6 +16,8 @@ use clap::{ArgAction, Parser, Subcommand};
 use serde_json::json;
 use yunta_bridge::command_words;
 use yunta_bridge::domain::id::InputName;
+use yunta_bridge::domain::mark::Marked;
+use yunta_bridge::domain::model::capital;
 use yunta_bridge::domain::routing::{
     WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
 };
@@ -307,11 +309,10 @@ pub(super) fn receipt_text(item: &WorkItem) -> String {
             format!("{preview}Confirm with /yunta start {id}.")
         }
         WorkStatus::Requested => "The owning team can review this request in Yunta.".into(),
-        WorkStatus::Running => "Running.".into(),
-        WorkStatus::Finished => "Finished.".into(),
         WorkStatus::Declined => "The owning team declined this request.".into(),
-        WorkStatus::Stopped => "Stopped.".into(),
-        WorkStatus::Closed => "Closed.".into(),
+        WorkStatus::Running | WorkStatus::Finished | WorkStatus::Stopped | WorkStatus::Closed => {
+            format!("{}.", capital(item.status.word()))
+        }
     };
     let project = item.project.as_ref().map_or_else(String::new, |project| {
         if item.workflow.trim().is_empty() {
@@ -697,10 +698,7 @@ mod tests {
     fn receipt_text_shows_initiative_continuity_and_never_echoes_secrets() {
         for (status, expected_summary) in [
             (WorkStatus::Running, "Running. Initiative checkout-review."),
-            (
-                WorkStatus::Finished,
-                "Finished. Initiative checkout-review.",
-            ),
+            (WorkStatus::Finished, "Done. Initiative checkout-review."),
             (WorkStatus::Stopped, "Stopped. Initiative checkout-review."),
             (WorkStatus::Closed, "Closed. Initiative checkout-review."),
         ] {

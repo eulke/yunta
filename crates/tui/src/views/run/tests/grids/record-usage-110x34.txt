@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
-      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+      ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ↻ 2 ── ✓ ship ── ✓ pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Record 3 of 5                                                                            Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────

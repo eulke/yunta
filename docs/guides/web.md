@@ -25,7 +25,7 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and defaults; they cannot elevate their own access, view or edit the rules that start work, or remove the workspace.
 - **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit [workspace automations](bridges.md#route-work-with-workspace-automations), with the labels and facts of each bridge the server knows; automations stay hidden from delegated workspace administrators and regular members.
 - **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces. **Linked accounts**, in the same place, is where a server administrator says [whose each account of a tool is](bridges.md#link-the-accounts-of-people).
-- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **New run** keeps a separate draft for each person, workspace and project.
+- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project, and says beside the total how many of them failed. A run that a person stopped stands apart. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **New run** keeps a separate draft for each person, workspace and project.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
 - **Delivery → Work items** Submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
 - **Delivery → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
@@ -104,7 +104,36 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
 
-The words of the agents stay with the run, so an earlier attempt still opens after you restart Yunta.
+The words of the agents stay with the run, so an earlier visit to a step still opens after you restart Yunta.
+
+### What each sign means
+
+Every step, check, task and run has one sign for how it stands. The sign is the same in the line of steps, the thread, the lists, the map and the counts. A solid sign waits for a person's answer, and every other sign is an outline.
+
+| Sign | State |
+| --- | --- |
+| Solid **?** | It **needs you**. When you cannot answer it, it is **waiting for an approver**. |
+| Solid **✕** | It **failed**, and somebody must say how to go on. |
+| **✕** in a ring | It **failed**, and nobody is asked: the run takes care of it, or it is over. |
+| An arc that turns | It is **running**. |
+| **■** in a ring | It **stopped** before its work was done. |
+| Dashed ring | It has **not started**. |
+| **−** in a ring | It is **not needed** in this run. |
+| **✓** in a ring | It is **done**. |
+
+Two more signs belong to a visit that is over. **←** says that a decision sent its work back. **?** in a ring says that its agent asked something and the next visit has the answer.
+
+- A step that has not started shows the icon of its kind in the line of steps, such as the diamond of a gate.
+- A count says its total first and then only what is wrong or waits: **7 tools · ✕ 1 failed**. The tasks and the checks fill up instead: **✓ 2/3** says that two of three are done. Point at a count, reach it with **Tab** or tap it to read every part.
+- What goes on now has color. What is over is grey, such as a check that failed before a repair.
+
+### When a run comes back to a step
+
+An arrow and a number beside the name of a step, such as **↻ 4**, say that the run had to come back to it: an earlier visit failed, or a decision sent the work back. The number counts every visit to the step. Point at it, reach it with **Tab** or tap it to read how they ended, as in **Visited 4 times: failed 3 times, then done**. A step that ran again for another reason, such as an answered question, has no number.
+
+Open the row of the step and press that line to list the earlier visits, with the repair that followed each one. Each opens what it printed or what its agent said. When somebody answered in between, the earlier rows stay in their place in the thread, closed and grey. A visit that comes while you read above the last line has a row of its own, so nothing you read moves. The rows join again once you are back there and the run goes on.
+
+`limits.visits` counts the visits to all the steps of the run. [Grant more](#answer-a-failure-or-a-limit) when the run reaches it.
 
 ### When another model answers
 
@@ -146,13 +175,13 @@ If the run changes while you read, nothing is signed. Choose **Read again** to s
 
 ### Answer a failure or a limit
 
-A step that failed stays open in the thread with its output, its attempts and its exit code. The box says why it failed and asks how the run goes on. Once you answer, the last line of the step keeps saying why. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
+A step that failed stays open in the thread with its output, its exit code and [how many times the run came to it](#when-a-run-comes-back-to-a-step). The box says why it failed and asks how the run goes on. Once you answer, the last line of the step keeps saying why. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
 
 | Option | What it does |
 | --- | --- |
 | **Retry step** or **Retry as it was** | Runs the step again from the same commit. |
 | **Apply the new runner from here** | Goes on with the runner that your edited configuration names. The box lists it once you change that runner. |
-| **Grant the run $7 more** or **Grant 1 more visit** | Raises the limit that stopped the run or the step, and goes on. |
+| **Grant the run $7 more** or **Grant the run 1 more visit** | Raises the limit that stopped the run or the step, and goes on. |
 | **Stop run** | Stops the run and keeps its branch and its record. |
 
 - An option that is not available says why beside its name. Edit the configuration in another window and come back: the box reads it again.
@@ -162,7 +191,7 @@ A step that failed stays open in the thread with its output, its attempts and it
 - What you write with a retry goes to the agent that runs the step again.
 - When the engine refuses an answer, its reason shows in the box and your text stays.
 
-The alert **Review failures** in the header opens a run that failed while you work somewhere else. When several failed, it lists them. What you wrote in the first run waits in its box.
+While you work somewhere else, a bell in the header says how many runs wait on a failure, such as **3 failed**, and how many of them a limit or a provider stopped. Press it to open the run, or to choose one when there are several. What you wrote in the first run waits in its box.
 
 ### Go on with another model
 
@@ -223,7 +252,7 @@ Choose **Record** for everything the run wrote down. Questions in the side chat 
 - **Events** lists each recorded event. Filter it by step or type, and open an event to read it whole.
 - **Receipt** checks the evidence when you open it, and lets you download it. A mismatch can also mean that another version of Yunta wrote the run. Keep the original and choose **Copy diagnostic** for the owner of the project.
 - **Usage** shows what the run cost, by model, by step and by session, with the tokens of each kind: read from the cache, written to it, new input and output.
-- **Steps** lists every step, including those the run left out, with its visits and decisions. **Show the map** draws them.
+- **Steps** lists every step, including those the run left out, with its decisions and one line for each visit: how it ended, why the run came, when, and its event. **Show the map** draws them.
 - **Details** says where the run works, what it can read and write, and which commit it started from.
 
 ## Use the keyboard in a run

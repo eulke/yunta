@@ -96,7 +96,7 @@ With `config options`, `--tsv` prints one candidate per line. `--json` includes 
 
 ## Recover from a failed step
 
-Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
+Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed step and its exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
 
 The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 
@@ -121,7 +121,7 @@ yunta decide <run-id> adjust --text "Keep the first five delays" --note task:cap
 The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.
 
 - `yunta say <run-id> "<message>"` writes to the agent at work, and `--interrupt` ends its turn. When several work at once, name one with `--session` and an ID from `yunta status <run-id> --json`.
-- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
+- `yunta read <run-id> --step <node>` shows what the agents of one step said and did in its last visit, or what a command printed and how it ended. Add `--visit 1` for the first one. With `--plan` it shows the plan written in that visit.
 
 ## Ask about a run
 

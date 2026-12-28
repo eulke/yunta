@@ -8,9 +8,10 @@
 //! - Neither the tray menu nor any OS notification ever approves a decision in one click:
 //!   every decision action brings the workstation forward, to the window of the run that asks.
 
-use crate::inbox::{Alert, InboxTarget};
+use crate::inbox::{cases_in_words, Alert, InboxTarget};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use yunta_domain::breakdown::Breakdown;
 
 /// Environment flag disabling OS tray creation for headless smoke tests.
 pub const DISABLE_TRAY_ENV: &str = "YUNTA_DESKTOP_DISABLE_TRAY";
@@ -36,7 +37,7 @@ pub struct TrayHandle {
     pending_id: MenuId,
     palette_id: MenuId,
     quit_id: MenuId,
-    last_pending: usize,
+    shows: Breakdown,
 }
 
 impl TrayHandle {
@@ -54,7 +55,7 @@ impl TrayHandle {
         let icon = build_tray_icon(false)?;
         let menu = Menu::new();
         let show_item = MenuItem::new("Show Yunta Workstation", true, None);
-        let pending_item = MenuItem::new("Inbox (0)", true, None);
+        let pending_item = MenuItem::new("Inbox", true, None);
         let palette_item = MenuItem::new("Switch Session...", true, None);
         let quit_item = MenuItem::new("Quit Yunta", true, None);
 
@@ -94,7 +95,7 @@ impl TrayHandle {
                 pending_id,
                 palette_id,
                 quit_id,
-                last_pending: 0,
+                shows: Breakdown::default(),
             }),
             Err(err) => {
                 eprintln!("yunta-desktop: system tray unavailable in this session ({err}); continuing without tray");
@@ -103,29 +104,28 @@ impl TrayHandle {
         }
     }
 
-    /// Updates tray tooltip, icon attention dot, and pending decision count when `count` changes.
-    pub fn update_pending(&mut self, count: usize) {
-        if count == self.last_pending {
+    /// Says in the menu, in the tooltip and with a dot how many cases need the person.
+    pub fn show(&mut self, needs_you: &Breakdown) {
+        if self.shows == *needs_you {
             return;
         }
-        self.last_pending = count;
-        let label = format!("Inbox ({count})");
-        self.pending_item.set_text(label);
-        let tip = if count == 0 {
-            "Yunta Workstation".to_string()
-        } else if count == 1 {
-            "Yunta Workstation: 1 action waiting".to_string()
+        self.shows = needs_you.clone();
+        let is_idle = needs_you.total() == 0;
+        let (label, tip) = if is_idle {
+            ("Inbox".to_owned(), "Yunta Workstation".to_owned())
         } else {
-            format!("Yunta Workstation: {count} actions waiting")
+            let tip = format!("Yunta Workstation · {}", cases_in_words(needs_you));
+            (format!("Inbox {}", needs_you.total()), tip)
         };
+        self.pending_item.set_text(label);
         // best-effort: tray daemon may restart independently of the workstation.
         let _ = self.tray.set_tooltip(Some(tip));
-        if let Some(icon) = build_tray_icon(count > 0) {
+        if let Some(icon) = build_tray_icon(!is_idle) {
             #[cfg(target_os = "macos")]
             {
                 // Preserve template rendering when idle so macOS auto-tints for light/dark bars;
                 // disable template only when showing the colored amber pending dot.
-                if count == 0 {
+                if is_idle {
                     // best-effort: icon update is purely cosmetic.
                     let _ = self.tray.set_icon_templated(Some(icon));
                 } else {

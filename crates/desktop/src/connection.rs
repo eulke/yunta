@@ -52,11 +52,13 @@ use yunta_protocol::views::{
     PackSummary, Page, ProjectInitView, ProviderStatusView, RunView, RunViewSurface,
     SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::run_window::record::ReceiptStanding;
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice, TabKind,
-    WindowOrigin, WorkflowEditorState,
+    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WindowOrigin,
+    WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -2416,10 +2418,7 @@ impl DaemonConnection {
             || !s
                 .connected_role
                 .is_some_and(|role| role.can_invoke(Method::RunVerify))
-            || matches!(
-                s.inbox.check(run),
-                Some(crate::inbox::ReceiptCheck::Checking)
-            )
+            || s.inbox.receipt_of(run).0 == ReceiptStanding::Checking
         {
             return;
         }

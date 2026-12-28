@@ -14,8 +14,10 @@ import { fetchCodeReader } from "../../lib/codeReader";
 import { useKeyboardInset } from "../../lib/keyboardInset";
 import { settleAfterPress } from "../../lib/settleAfterPress";
 import { isShown } from "../../lib/ui-helpers";
+import type { ThreadEntry } from "../../protocol/generated";
 import { Box, writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
+import { isVisit } from "./earlier";
 import { CLOSE_EVIDENCE, EvidencePane } from "./evidence/EvidencePane";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { Header, SIDE_CHAT_BUTTON } from "./Header";
@@ -23,10 +25,11 @@ import { comeBackTo, entryOf, placeAt } from "./leftPlace";
 import type { GivenFocus, LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
 import { relayId } from "./ModelRelay";
+import { entryId, visitsId } from "./rowIds";
 import { OpenRows, type RunScreen, RunScreenContext } from "./runScreen";
 import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
-import { entryId, Thread } from "./thread/Thread";
+import { Thread } from "./thread/Thread";
 import { USAGE_BUTTON } from "./UsageCard";
 import { useEvidence, useMarkOpened } from "./useEvidence";
 import { useOfWindow, useOnScreen, useWindow } from "./useLiveRun";
@@ -128,12 +131,10 @@ export function RunWindowScreen({
       askAbout: (place: Quoted) => inTheChat({ kind: "about", place }),
       goTo: (entry) => {
         uncover();
-        const isStep = model.thread?.entries.some(
-          ({ id, body }) => id === entry && body.kind === "step",
-        );
+        const opens = opensFor(entry, model.rowOf(entry));
         flushSync(() => {
           if (!isShown(pane.current)) hide();
-          if (isStep) setRows((held) => new Map(held).set(entry, true));
+          setRows((held) => new Map([...held, ...opens.map((id) => [id, true] as const)]));
           setMarked({ entry });
         });
         const at = document.getElementById(entryId(entry));
@@ -144,7 +145,7 @@ export function RunWindowScreen({
       fold: (id, row, open) => {
         const change = () => flushSync(() => setRows((held) => new Map(held).set(id, open)));
         // What the evidence shows is in a pane of its own, which stays where it is.
-        if (pane.current?.contains(row)) scroll.fold(row, change);
+        if (pane.current?.contains(row)) scroll.fold(row, open, change);
         else change();
       },
       leavesBy: (id) => {
@@ -194,6 +195,12 @@ export function RunWindowScreen({
       </OpenRows>
     </RunScreenContext>
   );
+}
+
+/** The rows to open so that `entry`, which `row` is or holds, shows with what it has inside. */
+function opensFor(entry: string, row: ThreadEntry | null): readonly string[] {
+  if (!row || !isVisit(row.body)) return [];
+  return row.id === entry ? [entry] : [row.id, visitsId(row.id), entry];
 }
 
 function focusOn(element: Element | null): void {

@@ -1,7 +1,10 @@
 import { ArrowRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
 import { formatCount } from "../../lib/format";
-import type { RunView } from "../../protocol/generated";
+import { wordOf } from "../../lib/marks";
+import { counted } from "../../lib/words";
+import type { RunOutcome, RunStatus, RunView } from "../../protocol/generated";
+import { capital } from "../models/words";
 import type { Inspection } from "./HealthRuns";
 import { Change, HealthTrends } from "./HealthTrends";
 import { extractProjectName, type HealthDerivedData } from "./healthData";
@@ -47,20 +50,22 @@ function groupRuns(runs: RunView[], key: (run: RunView) => string) {
 
 function OutcomeBar({ runs, inspect }: { runs: RunView[]; inspect: Inspect }) {
   const grouping = groupRuns(runs, (r) => r.outcome ?? r.status);
-  const labels = {
-    delivered: "Delivered",
-    no_changes: "No changes",
-    closed: "Closed",
-    waiting: "Waiting",
-    running: "Running",
-    stopped: "Stopped",
-    finished: "Finished",
-  };
-  const groups = Object.entries(labels).flatMap(([key, label], index) => {
+  const ended = (it: RunOutcome) => [it, wordOf("RunOutcome", it)] as const;
+  // Nobody knows who reads these, so a run waits for an answer and not for the reader.
+  const stands = (it: RunStatus) => [it, wordOf("RunStatus", it, "unknown")] as const;
+  const kinds = [
+    ended("delivered"),
+    ended("no_changes"),
+    stands("closed"),
+    stands("waiting"),
+    stands("running"),
+    stands("stopped"),
+    stands("finished"),
+  ];
+  const groups = kinds.flatMap(([key, word], index) => {
     const items = grouping[key];
-    return items
-      ? [{ label, items, color: `var(--s-dataviz-${[1, 0, 3, 2, 4, 6, 5][index]})` }]
-      : [];
+    const color = `var(--s-dataviz-${[1, 0, 3, 2, 4, 6, 5][index]})`;
+    return items ? [{ label: capital(word), items, color }] : [];
   });
   return (
     <section className="health-results" aria-label="Outcome summary">
@@ -365,7 +370,8 @@ export function HealthOverview({
       <OutcomeBar runs={runs} inspect={inspect} />
       <div className="health-row">
         <button type="button" onClick={() => inspect({ title: "Contributing runs", runs })}>
-          Inspect all {runs.length} runs · {days} days <ArrowRight size={14} />
+          Inspect {counted(runs.length, "run", "runs")} · {counted(days, "day", "days")}{" "}
+          <ArrowRight size={14} />
         </button>
         <div className="health-actions health-work">
           {stats.running > 0 && (
@@ -375,7 +381,7 @@ export function HealthOverview({
           )}
           {stats.waiting > 0 && (
             <button type="button" onClick={() => openWork("waiting", data.selectedRepo)}>
-              Waiting in Work
+              Waiting for an answer in Work
             </button>
           )}
           {stats.stopped > 0 && (
@@ -398,7 +404,7 @@ export function HealthOverview({
                   <th scope="col">Project</th>
                   <th scope="col">Runs</th>
                   <th scope="col">Delivered</th>
-                  <th scope="col">Waiting</th>
+                  <th scope="col">Waiting for an answer</th>
                   {!denied.has("economics") && <th scope="col">Tokens</th>}
                 </tr>
               </thead>
@@ -418,7 +424,7 @@ export function HealthOverview({
                       <td>
                         <button
                           type="button"
-                          aria-label={`${row.waiting} waiting runs in ${name}`}
+                          aria-label={`${counted(row.waiting, "run", "runs")} waiting for an answer in ${name}`}
                           onClick={() => openWork("waiting", name)}
                         >
                           {row.waiting}

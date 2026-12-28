@@ -1,11 +1,18 @@
 //! One selectable case per open decision, or one row for a run without an open decision.
 //! A new deadline can move a row without moving keyboard focus to a different case.
+//!
+//! What it counts is cases: each open decision that the reader may answer, and each run that
+//! something other than a person stopped and that the reader may resume. A run that a person
+//! stopped is no case, so it is counted apart.
 
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::event::{RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, RunId, Timestamp};
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_protocol::methods::Method;
 use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionSummaryView, RunView, VerifyReport};
+use yunta_render::views::{run_mark, run_word};
 
 use crate::intent::fuzzy_rank_fields;
 use crate::state::TuiApp;
@@ -19,13 +26,30 @@ pub(crate) struct Selection {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Section {
+    /// A decision for the reader.
     NeedsYou,
+    /// A run that something other than a person stopped, for the reader to resume.
     Recovery,
+    /// What only somebody else may answer or resume.
     ReadOnly,
     Receipt,
     Active,
-    Stopped,
+    StoppedByAPerson,
     History,
+}
+
+impl Section {
+    /// The heading over its rows.
+    pub const fn says(self) -> &'static str {
+        match self {
+            Self::NeedsYou | Self::Recovery => "Needs you",
+            Self::ReadOnly => "Waiting for an operator",
+            Self::Receipt => "Verify receipts",
+            Self::Active => "In progress",
+            Self::StoppedByAPerson => "Stopped by a person",
+            Self::History => "History",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +57,9 @@ pub(crate) struct Row<'a> {
     pub run: &'a RunView,
     pub decision: Option<&'a DecisionSummaryView>,
     pub section: Section,
+    pub mark: Mark,
+    /// How it stands, for its reader.
+    pub word: &'static str,
 }
 
 impl<'a> Row<'a> {
@@ -55,8 +82,9 @@ impl<'a> Row<'a> {
 pub(crate) struct Inbox<'a> {
     pub rows: Vec<Row<'a>>,
     pub selected: usize,
-    pub needs_you: usize,
-    pub stopped: usize,
+    /// The cases that need the reader, by the sign of each.
+    pub cases: Breakdown,
+    pub stopped_by_a_person: usize,
 }
 
 pub(crate) fn carry_permissions(before: &[DecisionSummaryView], after: &mut [DecisionSummaryView]) {
@@ -80,15 +108,13 @@ impl TuiApp {
             .filter(|report| report.receipt_digest == run.receipt)
     }
 
+    /// The row of a run in a list of runs, which stands for all of its decisions.
     pub(crate) fn run_row<'a>(&self, run: &'a RunView) -> Row<'a> {
-        let decision = run.decisions.iter().filter(|d| d.open).min_by_key(|d| {
-            (
-                d.can_resolve == Some(false),
-                d.expires_at.is_none(),
-                d.expires_at,
-            )
-        });
-        self.case_row(run, decision)
+        Row {
+            mark: run_mark(run),
+            word: run_word(run),
+            ..self.case_row(run, run.named_decision())
+        }
     }
 
     fn case_row<'a>(&self, run: &'a RunView, decision: Option<&'a DecisionSummaryView>) -> Row<'a> {
@@ -102,12 +128,12 @@ impl TuiApp {
             match run.status {
                 RunStatus::Waiting | RunStatus::Running => Section::Active,
                 RunStatus::Stopped
-                    if matches!(run.stop_reason, Some(ref reason) if *reason != StopReason::Person)
-                        && self.can(Method::RunResume) =>
+                    if matches!(run.stop_reason, None | Some(StopReason::Person)) =>
                 {
-                    Section::Recovery
+                    Section::StoppedByAPerson
                 }
-                RunStatus::Stopped => Section::Stopped,
+                RunStatus::Stopped if self.can(Method::RunResume) => Section::Recovery,
+                RunStatus::Stopped => Section::ReadOnly,
                 RunStatus::Finished
                     if run.receipt.is_some()
                         && self.can(Method::RunVerify)
@@ -118,16 +144,25 @@ impl TuiApp {
                 RunStatus::Finished | RunStatus::Closed => Section::History,
             }
         };
+        let answerer = match section {
+            Section::ReadOnly => Answerer::Approver,
+            _ => Answerer::Reader,
+        };
+        let (mark, word) = match decision {
+            Some(held) => (held.kind.mark(), answerer.word_of(&held.kind)),
+            None => (run_mark(run), run_word(run)),
+        };
         Row {
             run,
             decision,
             section,
+            mark,
+            word,
         }
     }
 
     pub(crate) fn inbox(&self) -> Inbox<'_> {
-        let mut rows = Vec::new();
-        let mut stopped = 0;
+        let mut rows: Vec<Row<'_>> = Vec::new();
         for run in &self.runs {
             let start = rows.len();
             for decision in run.decisions.iter().filter(|d| d.open) {
@@ -135,7 +170,6 @@ impl TuiApp {
             }
             if rows.len() == start {
                 let row = self.case_row(run, None);
-                stopped += usize::from(run.status == RunStatus::Stopped);
                 if row.section != Section::History {
                     rows.push(row);
                 }
@@ -150,10 +184,12 @@ impl TuiApp {
                 row.decision.map_or(row.run.id.as_str(), |d| d.id.as_str()),
             )
         });
-        let needs_you = rows
-            .iter()
-            .take_while(|row| matches!(row.section, Section::NeedsYou | Section::Recovery))
-            .count();
+        let of = |sections: &[Section]| {
+            let held = rows.iter().filter(|row| sections.contains(&row.section));
+            held.map(|row| row.mark).collect::<Vec<_>>()
+        };
+        let cases = Breakdown::of(of(&[Section::NeedsYou, Section::Recovery]));
+        let stopped_by_a_person = of(&[Section::StoppedByAPerson]).len();
         let query = self.run_filter.as_str().trim();
         if !query.is_empty() {
             let hits = fuzzy_rank_fields(query, &rows, |row| {
@@ -177,8 +213,8 @@ impl TuiApp {
         Inbox {
             rows,
             selected,
-            needs_you,
-            stopped,
+            cases,
+            stopped_by_a_person,
         }
     }
 }
@@ -212,18 +248,6 @@ pub(crate) fn limit_notice(before: &RunView, run: &RunView, now: Timestamp) -> O
         run.id.short_id(),
         limit.in_a_line()
     ))
-}
-
-pub(crate) fn failure_summary(failure: &yunta_protocol::views::NodeFailureView) -> String {
-    let exit = failure
-        .exit_code
-        .map_or_else(String::new, |code| format!("  Exit {code}"));
-    format!(
-        "{}  {}  Attempt {} failed{exit}",
-        failure.node,
-        failure.kind.as_str(),
-        failure.visit
-    )
 }
 
 #[cfg(test)]

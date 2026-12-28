@@ -3,27 +3,34 @@
 
 use surco_core::{Block, Document, KeyValueRow, ListItem, RichText, TextRun};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::PlanChoice;
 use yunta_domain::grant::Notation;
-use yunta_domain::id::Timestamp;
+use yunta_domain::id::{NodePath, Timestamp};
+use yunta_domain::mark::{Answerer, Mark, Marked};
+use yunta_domain::visits::{ordinal, VisitsSign};
 use yunta_protocol::thread::{
-    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, RunThread,
-    StepState, ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, CheckFailure, DecisionState, PlanStanding, RunThread, ThreadEntry,
+    ThreadEntryBody, ThreadTask,
 };
-use yunta_protocol::views::{DeliveryView, FindingView};
+use yunta_protocol::views::{DeliveryView, FindingView, NodeRouteView, RunView};
 
 use super::core::format_utc_timestamp_ms;
 use super::reading::files_table;
 use crate::blocks::{
     code_block, headline_doc, kv, kv_block, kv_code, list_block, note, prose, section,
-    section_toned,
+    section_toned, titled_doc,
 };
+use crate::mark::tone_of;
 use crate::plan::finding_severity_label;
 use crate::run_window::evidence::short_commit;
-use crate::views::whose_change;
+use crate::run_window::record::step_says;
+use crate::run_window::{checks_say, plan_says};
+use crate::views::{checks_came_to, whose_change};
+use crate::words::capital;
 
 /// Renders the thread of a run: where it is, every row in order, and who takes the reader's
-/// words.
+/// words. Text opens nothing, so what a screen keeps inside a row stands before it.
 #[must_use]
 pub fn render_run_thread(thread: &RunThread) -> Document {
     let title = format!("run {}", thread.run.short_id());
@@ -33,7 +40,7 @@ pub fn render_run_thread(thread: &RunThread) -> Document {
         let when = when.unwrap_or_default();
         doc = doc.with(prose(format!("{}{when}", thread.outlook.text)));
     }
-    doc = thread.entries.iter().map(row).fold(doc, Document::with);
+    doc = thread.every_row().map(row).fold(doc, Document::with);
     if thread.addressees.is_empty() {
         return doc;
     }
@@ -49,6 +56,24 @@ pub fn render_run_thread(thread: &RunThread) -> Document {
         "Who takes your words",
         vec![list_block(false, takes)],
     ))
+}
+
+/// Renders a visit of a step where no agent worked: how it ended and what it printed.
+#[must_use]
+pub fn render_run_visit(thread: &RunThread, step: &NodePath, visit: u32) -> Document {
+    let doc = titled_doc(format!("{step}, {} visit", ordinal(visit)));
+    let is_it = |entry: &&ThreadEntry| matches!(&entry.body, ThreadEntryBody::Step { node, visit: nth, .. } if node == step && *nth == visit);
+    let told: Vec<Block> = thread.every_row().filter(is_it).map(row).collect();
+    if told.is_empty() {
+        return doc.with(prose("Nothing was said here."));
+    }
+    told.into_iter().fold(doc, Document::with)
+}
+
+/// Renders a step that no visit has: whether the run has yet to come to it, or why it does not.
+#[must_use]
+pub fn render_step_with_no_visit(run: &RunView, step: &NodeRouteView) -> Document {
+    titled_doc(step.path.as_str()).with(prose(capital(&step_says(run, step))))
 }
 
 fn time(at: Timestamp) -> String {
@@ -87,9 +112,9 @@ fn row(entry: &ThreadEntry) -> Block {
             output,
             findings,
             cost,
+            sign,
             ..
         } => {
-            let (word, tone) = step_state(*state);
             let mut says: Vec<Block> = prose_of(summary).collect();
             says.extend(
                 output
@@ -99,12 +124,11 @@ fn row(entry: &ThreadEntry) -> Block {
             if !findings.is_empty() {
                 says.push(list_block(false, findings.iter().map(finding).collect()));
             }
-            says.push(note(line([
-                by.as_deref().unwrap_or_default(),
-                cost.as_deref().unwrap_or_default(),
-                &at,
-            ])));
-            section_toned(tone, line([label, word]), says)
+            let by = by.as_deref().unwrap_or_default();
+            let cost = cost.as_deref().unwrap_or_default();
+            says.push(note(line([by, cost, &visits(sign.as_ref()), &at])));
+            let word = Answerer::Unknown.word_of(state);
+            section_toned(tone_of(state.mark()), line([label, word]), says)
         }
         ThreadEntryBody::Message {
             to,
@@ -131,14 +155,13 @@ fn row(entry: &ThreadEntry) -> Block {
             choices,
             ..
         } => {
-            let title = match standing {
-                PlanStanding::Proposed => "Plan".to_owned(),
-                PlanStanding::Building => "Building the plan".to_owned(),
-                PlanStanding::Built => "Plan built".to_owned(),
-                PlanStanding::Replaced => format!("Plan, round {round}"),
-            };
+            let title = plan_says(*standing, *round);
             let mut says = Vec::new();
-            if *standing != PlanStanding::Replaced {
+            // The title of one that was replaced says so, and nothing else is said of it.
+            let mut headline = headline.as_str();
+            if *standing == PlanStanding::Replaced {
+                headline = "";
+            } else {
                 says.extend(prose_of(summary));
                 says.push(tasks_list(tasks));
                 if !choices.is_empty() {
@@ -150,7 +173,7 @@ fn row(entry: &ThreadEntry) -> Block {
                 }
             }
             says.push(note(at));
-            section(line([&title, headline]), says)
+            section(line([title.as_str(), headline]), says)
         }
         ThreadEntryBody::Checks {
             commit,
@@ -158,28 +181,18 @@ fn row(entry: &ThreadEntry) -> Block {
             state,
             passed,
             failed,
-            attempt,
             failures,
+            sign,
+            ..
         } => {
-            let checks = |n: &usize| if *n == 1 { "check" } else { "checks" };
-            let (word, tone) = match state {
-                ChecksState::Working => ("working".to_owned(), Tone::Info),
-                ChecksState::Passed => {
-                    (format!("{passed} {} passed", checks(passed)), Tone::Success)
-                }
-                ChecksState::Failed => (
-                    format!("{failed} {} failed, {passed} passed", checks(failed)),
-                    Tone::Danger,
-                ),
-            };
             let mut says: Vec<Block> = failures.iter().map(failure).collect();
-            let tried = format!("attempt {attempt}");
             says.push(note(line([
                 &format!("commit {}", short_commit(commit)),
-                &tried,
+                &visits(sign.as_ref()),
                 &at,
             ])));
-            section_toned(tone, line([label, &word]), says)
+            let title = checks_say(label, *state, *passed, *failed);
+            section_toned(tone_of(state.mark()), title, says)
         }
         ThreadEntryBody::Decision {
             question,
@@ -201,20 +214,14 @@ fn row(entry: &ThreadEntry) -> Block {
             says.push(note(at));
             let count = |of: fn(&ChangedFile) -> usize| files.iter().map(of).sum::<usize>();
             let (added, removed) = (count(|file| file.added), count(|file| file.removed));
-            let noun = if files.len() == 1 { "file" } else { "files" };
-            let changed = format!("{} {noun}", files.len());
+            let changed = counted(files.len(), "file", "files");
             section(
                 line(["Changes", &changed, &format!("+{added} -{removed}")]),
                 says,
             )
         }
-        ThreadEntryBody::Fact { text, tone } => {
-            let tone = match tone {
-                FactTone::Neutral => Tone::Muted,
-                FactTone::Good => Tone::Success,
-                FactTone::Bad => Tone::Danger,
-            };
-            section_toned(tone, text, vec![note(at)])
+        ThreadEntryBody::Fact { text, mark } => {
+            section_toned(mark.map_or(Tone::Muted, tone_of), text, vec![note(at)])
         }
         ThreadEntryBody::Outcome { headline, .. } => {
             let mut says = vec![kv_block(outcome(&entry.body))];
@@ -227,14 +234,8 @@ fn row(entry: &ThreadEntry) -> Block {
     }
 }
 
-fn step_state(state: StepState) -> (&'static str, Tone) {
-    match state {
-        StepState::Working => ("working", Tone::Info),
-        StepState::Waiting => ("waiting", Tone::Warning),
-        StepState::Done => ("done", Tone::Success),
-        StepState::Failed => ("failed", Tone::Danger),
-        StepState::Stopped => ("stopped", Tone::Muted),
-    }
+fn visits(sign: Option<&VisitsSign>) -> String {
+    sign.map(VisitsSign::clause).unwrap_or_default()
 }
 
 fn finding(finding: &FindingView) -> String {
@@ -253,17 +254,11 @@ fn finding(finding: &FindingView) -> String {
 /// files it changes. A table would cut the second one short on a narrow screen.
 fn tasks_list(tasks: &[ThreadTask]) -> Block {
     let items = tasks.iter().map(|task| {
-        let (word, tone) = match task.state {
-            ThreadTaskState::Proposed => ("proposed", Tone::Muted),
-            ThreadTaskState::Waiting => ("waiting", Tone::Muted),
-            ThreadTaskState::Working => ("working", Tone::Info),
-            ThreadTaskState::Done => ("done", Tone::Success),
-            ThreadTaskState::Failed => ("failed", Tone::Danger),
-        };
+        let word = Answerer::Unknown.word_of(&task.state);
         let says = RichText::new()
             .push_run(TextRun::plain(task.id.as_str()).strong())
             .push_plain(format!(" · {} · ", task.title))
-            .push_tone(tone, word);
+            .push_tone(tone_of(task.state.mark()), word);
         let commit = task.commit.as_deref().map(short_commit);
         ListItem::new(says).child(note(line([
             task.proof.words(),
@@ -303,8 +298,9 @@ fn decision(
 ) -> Block {
     let mut says: Vec<Block> = prose_of(detail).collect();
     says.extend(caution.into_iter().flat_map(prose_of));
+    // by hand: the title is the question, and what somebody answered goes under it
     let title = match state {
-        DecisionState::Open { deadline } => {
+        DecisionState::Open { deadline, .. } => {
             if let Some(deadline) = deadline {
                 let due = time(deadline.at);
                 says.push(note(match &deadline.takes {
@@ -312,7 +308,9 @@ fn decision(
                     None => format!("Due at {due}"),
                 }));
             }
-            line([question, "open"])
+            // Text has no solid sign, so an open question says that it waits, also one about a
+            // failure.
+            line([question, Answerer::Unknown.word(Mark::NeedsYou)])
         }
         DecisionState::Answered {
             answer,
@@ -328,7 +326,7 @@ fn decision(
             }
             question.to_owned()
         }
-        DecisionState::Closed => line([question, "not answered"]),
+        DecisionState::Closed => line([question, state.word()]),
     };
     says.push(note(at));
     section(title, says)
@@ -362,8 +360,7 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
     }) = delivery
     {
         facts.push(kv_code("commit", commit));
-        let checks = format!("{passed_checks} passed, {failed_checks} failed");
-        facts.push(kv("checks", checks));
+        facts.push(kv("checks", checks_came_to(*passed_checks, *failed_checks)));
     }
     facts.push(kv("took", Notation::Duration.write(*took_ms)));
     facts.extend(cost.as_ref().map(|cost| kv("cost", cost)));
@@ -385,6 +382,13 @@ mod tests {
 
     use super::*;
 
+    fn counted_visits(sign: &VisitsSign) -> impl Iterator<Item = &str> {
+        let count = sign.title.split_once(' ').map(|(_, count)| count);
+        count
+            .into_iter()
+            .chain(sign.parts.iter().map(|part| part.said.as_str()))
+    }
+
     /// What a person must find of an entry in the text.
     fn words(entry: &ThreadEntry) -> Vec<&str> {
         match &entry.body {
@@ -395,10 +399,12 @@ mod tests {
                 summary,
                 output,
                 findings,
+                sign,
                 ..
             } => {
                 let mut words = vec![label.as_str(), summary];
                 words.extend(by.as_deref());
+                words.extend(sign.iter().flat_map(counted_visits));
                 words.extend(output.iter().flat_map(|output| output.lines()));
                 words.extend(findings.iter().map(|finding| finding.summary.as_str()));
                 words.extend(
@@ -432,9 +438,13 @@ mod tests {
                 words
             }
             ThreadEntryBody::Checks {
-                label, failures, ..
+                label,
+                failures,
+                sign,
+                ..
             } => {
                 let mut words = vec![label.as_str()];
+                words.extend(sign.iter().flat_map(counted_visits));
                 for failure in failures {
                     words.push(&failure.name);
                     words.extend(failure.output.lines());
@@ -451,8 +461,8 @@ mod tests {
                 let mut words = vec![question.as_str(), detail];
                 words.extend(caution.as_deref());
                 match state {
-                    DecisionState::Open { deadline } => {
-                        words.push("open");
+                    DecisionState::Open { deadline, .. } => {
+                        words.push("waiting for an answer");
                         words.extend(deadline.iter().filter_map(|due| due.takes.as_deref()));
                     }
                     DecisionState::Answered {
@@ -467,7 +477,7 @@ mod tests {
                             words.extend([note.place.as_str(), &note.text]);
                         }
                     }
-                    DecisionState::Closed => words.push("not answered"),
+                    DecisionState::Closed => words.push("closed"),
                 }
                 words
             }
@@ -505,7 +515,7 @@ mod tests {
                 assert!(text.contains(said), "{state}: {said:?} is missing:\n{text}");
             }
             let mut rest = text.as_str();
-            for entry in &thread.entries {
+            for entry in thread.every_row() {
                 let first = words(entry).into_iter().next().unwrap_or_default();
                 let at = rest.find(first);
                 assert!(

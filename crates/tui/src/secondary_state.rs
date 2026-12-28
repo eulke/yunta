@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
@@ -335,7 +336,7 @@ impl HealthState {
                 p95_label: if harness_denied {
                     "-".to_string()
                 } else {
-                    format!("{faults} faults")
+                    counted(faults as usize, "fault", "faults")
                 },
                 scale_label: format!("0-{max_faults:.0}"),
                 min_val: 0.0,

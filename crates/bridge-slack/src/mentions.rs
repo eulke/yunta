@@ -33,7 +33,7 @@ pub(super) fn format_workflows_private(result: &WorkspaceWorkflowsResult) -> Str
         );
     }
     let mut lines = vec![format!(
-        "Workspace {} available workflows:",
+        "Available workflows of workspace {}:",
         result.workspace
     )];
     for item in &result.items {

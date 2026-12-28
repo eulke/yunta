@@ -265,35 +265,13 @@
   transform: rotate(180deg);
 }
 
-/* The sign of how something goes, always beside the word for it. */
+/* The sign of how something goes, beside the word for it. */
 .run-mark {
   display: inline-flex;
-  color: var(--s-ink-muted);
 }
 .run-mark > svg {
   width: 16px;
   height: 16px;
-}
-.run-mark:is([data-state="done"], [data-state="good"]) {
-  color: var(--s-tone-success-fg);
-}
-.run-mark[data-state="working"] {
-  color: var(--s-tone-accent-fg);
-}
-.run-mark[data-state="waiting"] {
-  color: var(--s-tone-warning-fg);
-}
-.run-mark:is([data-state="failed"], [data-state="bad"]) {
-  color: var(--s-tone-danger-fg);
-}
-.run-mark[data-state="working"] > svg,
-.run-reading > svg {
-  animation: run-turns 900ms linear infinite;
-}
-@keyframes run-turns {
-  to {
-    transform: rotate(1turn);
-  }
 }
 
 /* The header. */
@@ -355,18 +333,6 @@
 .run-status {
   font-weight: 600;
   white-space: nowrap;
-}
-.run-status[data-tone="accent"] {
-  color: var(--s-tone-accent-fg);
-}
-.run-status[data-tone="caution"] {
-  color: var(--s-tone-warning-fg);
-}
-.run-status[data-tone="good"] {
-  color: var(--s-tone-success-fg);
-}
-.run-status[data-tone="bad"] {
-  color: var(--s-tone-danger-fg);
 }
 .run-calm {
   flex: 1;
@@ -467,7 +433,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-block: 18px 20px;
+  padding-block: 18px calc(20px + var(--run-room, 0px));
 }
 .run-entry {
   content-visibility: auto;
@@ -561,9 +527,6 @@
   font-size: 12px;
   color: var(--s-ink-muted);
 }
-.run-under[data-tone="bad"] {
-  color: var(--s-tone-danger-fg);
-}
 .run-fact {
   display: flex;
   align-items: flex-start;
@@ -584,6 +547,11 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* A visit that another one made part of the past. */
+[data-over="true"] > button :is(b, .run-step-says, .run-step-used),
+.run-fact[data-over="true"] b {
+  color: var(--s-ink-muted);
+}
 .run-step > button {
   display: grid;
   /* The time is as wide as most of them are, so what each step cost is one column down the run. */
@@ -602,7 +570,12 @@
 .run-step > button:hover {
   background: var(--hover);
 }
-.run-step b {
+.run-step-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.run-step-name > b {
   font-weight: 600;
   color: var(--s-ink-primary);
 }
@@ -617,6 +590,13 @@
 }
 .run-step > button > .run-chevron {
   grid-column: 6;
+}
+.run-earlier-line > .run-time {
+  grid-column: 4;
+  text-align: right;
+}
+.run-earlier-line > .run-chevron {
+  grid-column: 5;
 }
 .run-model-changed > svg {
   width: 14px;
@@ -634,6 +614,79 @@
 }
 .run-inside > :is(.run-output, .run-findings, div) {
   width: 100%;
+}
+.run-inside h3 {
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-ink-body);
+}
+.run-inside h3 > span {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+
+/* The visits before the one a row tells: which one it was, how it went and what came of it. */
+.run-visits {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border-radius: var(--s-radius-sm);
+  text-align: left;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.run-visits:hover,
+.run-visits[aria-expanded="true"] {
+  color: var(--s-ink-body);
+}
+.run-earlier {
+  width: 100%;
+}
+.run-earlier-line {
+  display: grid;
+  grid-template-columns: 4ch minmax(0, 1fr) auto minmax(62px, auto) 14px;
+  gap: 0 8px;
+  align-items: center;
+  width: calc(100% + 12px);
+  min-height: 30px;
+  margin-inline: -6px;
+  padding: 3px 6px;
+  border-radius: var(--s-radius-sm);
+  text-align: left;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+button.run-earlier-line:hover {
+  background: var(--hover);
+}
+.run-earlier-line b {
+  font-weight: 500;
+  color: var(--s-ink-body);
+}
+.run-nth {
+  font-variant-numeric: tabular-nums;
+}
+.run-earlier .run-inside {
+  padding: 3px 0 8px calc(4ch + 8px);
+}
+.run-card > .run-visits {
+  margin: 6px 10px 8px;
+}
+.run-card > .run-earlier {
+  padding: 0 14px 10px;
+}
+/* What a pointer and the keyboard ask of a count. */
+.run-for-a-finger {
+  display: none;
+}
+@media (hover: none) {
+  .run-for-a-finger {
+    display: block;
+  }
 }
 /* What a session said. In the air at its left, where the mark of a step has its middle, stand the
    sign of another model that comes in and the line along what that one says and does. */
@@ -884,17 +937,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.run-attempts {
-  display: grid;
-  gap: 4px;
-}
-.run-attempts > li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  font-size: 13px;
-  color: var(--s-ink-muted);
-}
 .run-guide {
   font-size: 13px;
   color: var(--s-ink-muted);
@@ -942,6 +984,13 @@
 .run-card > header > span {
   font-size: 13px;
   color: var(--s-ink-muted);
+}
+.run-card > header > .count-filled {
+  color: var(--s-ink-body);
+}
+.run-card > header .count-signed {
+  font-size: 13px;
+  font-weight: 600;
 }
 .run-card > header > .run-link {
   margin-block: -3px;
@@ -1077,10 +1126,11 @@
 .run-removed {
   color: var(--s-tone-danger-fg);
 }
+/* Five pixels between two lines leave each count the twenty-four a press needs. */
 .run-facts {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 18px;
+  gap: 5px 18px;
   font-size: 13px;
 }
 .run-card > .run-facts {
@@ -1230,27 +1280,18 @@
   align-items: flex-start;
   padding: 11px 14px 10px;
   border-bottom: 1px solid var(--line);
+  background: var(--calm);
 }
-.run-asked[data-tone="caution"] {
+.run-asked[data-mark="needs_you"] {
   background: var(--asks);
 }
-.run-asked[data-tone="bad"] {
+.run-asked[data-mark="failed_needs_you"] {
   background: var(--fails);
-}
-.run-asked[data-tone="plain"] {
-  background: var(--calm);
 }
 .run-asked > svg {
   width: 16px;
   height: 16px;
   margin-top: 3px;
-  color: var(--s-ink-muted);
-}
-.run-asked[data-tone="caution"] > svg {
-  color: var(--s-tone-warning-fg);
-}
-.run-asked[data-tone="bad"] > svg {
-  color: var(--s-tone-danger-fg);
 }
 .run-asked > div {
   flex: 1;
@@ -1753,21 +1794,6 @@
 .run-side-body > .run-facts {
   margin-bottom: 14px;
 }
-.run-verdict {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.run-verdict > svg {
-  width: 16px;
-  height: 16px;
-}
-.run-verdict[data-holds="true"] {
-  color: var(--s-tone-success-fg);
-}
-.run-verdict[data-holds="false"] {
-  color: var(--s-tone-danger-fg);
-}
 .run-by-hand {
   flex: 1 0 100%;
   font-size: 13px;
@@ -1787,10 +1813,34 @@
   border-top: 1px solid var(--line);
   font-size: 13px;
 }
+.run-steps > li > p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .run-steps small {
   display: block;
   font-size: 12.5px;
   color: var(--s-ink-muted);
+}
+/* Every visit of a step: which one, how it went and when it began. */
+.run-record-times {
+  display: grid;
+  gap: 3px;
+  margin: 4px 0 2px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.run-record-times > li {
+  display: grid;
+  grid-template-columns: 4ch minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+}
+.run-record-times b {
+  font-weight: 500;
+  color: var(--s-ink-body);
 }
 .run-steps .run-step-agent {
   display: flex;
@@ -1817,7 +1867,7 @@
   position: relative;
   transform-origin: 0 0;
 }
-.run-map svg {
+.run-map > div > div > svg {
   position: absolute;
   inset: 0;
   color: var(--s-border-strong);
@@ -1846,7 +1896,13 @@
 .run-map button[data-far="true"] {
   opacity: 0.35;
 }
-.run-map button > b {
+.run-map-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.run-map-name > b {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1898,10 +1954,6 @@
   gap: 8px;
   font-size: 13px;
   color: var(--s-ink-muted);
-}
-.run-reading > svg {
-  width: 14px;
-  height: 14px;
 }
 .run-cites {
   display: flex;
@@ -2139,7 +2191,9 @@
   .run-foot .run-bar {
     min-height: 60px;
   }
-  .run-step > button {
+  .run-step > button,
+  .run-visits,
+  .run-earlier-line {
     min-height: 44px;
   }
   .run-menu-button,

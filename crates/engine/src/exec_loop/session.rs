@@ -438,7 +438,6 @@ pub async fn execute_run_agent(
                     failure: Failure::Session {
                         cause: DomainSessionFailureCause::RefusedFinal { detail },
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -542,7 +541,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure: Failure::Infra { detail, retries: 0 },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -577,7 +575,6 @@ pub async fn execute_run_agent(
                     detail: "Review requires a clean checkout of the recorded candidate".into(),
                     retries: 0,
                 },
-                retry_at: None,
             },
         )?;
         return Ok(false);
@@ -588,8 +585,7 @@ pub async fn execute_run_agent(
                 return Ok(true);
             }
             engine.append_next_event(run_id,Actor::engine(),EventBody::NodeFailed {
-                node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0},
-                retry_at:None
+                node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0}
             })?;
             Ok(false)
         };
@@ -635,7 +631,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure,
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -664,7 +659,7 @@ pub async fn execute_run_agent(
                 ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
             })?,
         );
-        // A completed visit consumes its reports. A failed or interrupted attempt keeps
+        // A completed visit consumes its reports. A failed or interrupted one keeps
         // independently judged reports on the exact same inputs.
         let reviews_that_count = |events| {
             let mut reviews = reviews_of(events, &node, Some(visit));
@@ -693,7 +688,6 @@ pub async fn execute_run_agent(
                     failure: Failure::Independence {
                         reason: problem.message,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -716,7 +710,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure,
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -816,7 +809,6 @@ pub async fn execute_run_agent(
                         node,
                         visit,
                         failure,
-                        retry_at: None,
                     },
                 )?;
                 return Ok(false);
@@ -834,7 +826,6 @@ pub async fn execute_run_agent(
                     node,
                     visit,
                     failure: Failure::Independence { reason: alike },
-                    retry_at: None,
                 },
             )?;
             return Ok(false);
@@ -972,7 +963,6 @@ pub async fn execute_run_agent(
                     node,
                     visit,
                     failure,
-                    retry_at: None,
                 },
             )?;
             Ok(false)
@@ -2768,7 +2758,6 @@ pub(super) fn fail_visit_on_host_config(
             failure: Failure::LaunchRefused {
                 issues: vec![layer.into()],
             },
-            retry_at: None,
         },
     )?;
     Ok(false)

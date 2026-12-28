@@ -971,7 +971,7 @@ nodes:
             read_only["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("read only"),
+                .contains("waiting for an approver"),
             "{read_only}"
         );
         let refusal = viewer_mcp.call_tool(json!("viewer-preview"), "decision_resolve", json!({

@@ -39,6 +39,7 @@
 
 import type { ProjectChoice } from "../../components/projectChoices";
 import { shortRunId } from "../../lib/format";
+import { counted } from "../../lib/words";
 import {
   type EarlyAnswer,
   type EarlyDecision,
@@ -94,7 +95,7 @@ import {
   sameModel,
   wordsOfStop,
 } from "../models/modelPicker";
-import { capital, counted, listed, sentence, timeAgo } from "../models/words";
+import { capital, listed, sentence, timeAgo } from "../models/words";
 import {
   amountIn,
   asWritten,

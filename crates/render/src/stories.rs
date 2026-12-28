@@ -8,18 +8,21 @@ use yunta_domain::config::ConfigScope;
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
 };
-use yunta_domain::event::{CapKind, DecisionKind, LimitStop, RunStatus};
+use yunta_domain::event::{CapKind, DecisionKind, Failure, FailureKind, LimitStop, RunStatus};
 use yunta_domain::grant::{at_cap, cap_question, GrantProposal};
-use yunta_domain::id::{CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, TaskId};
+use yunta_domain::id::{
+    CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, Seq, TaskId, Timestamp,
+};
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::spend::{CostSource, Measure, Prices, SpendLimit, TokenTotals, Usd, Used};
+use yunta_domain::visits::{LogPoint, StepOutcome, StepVisit, VisitEnd, VisitTarget, VisitsSign};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::usage::{ModelUsageView, StatsView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DaemonStatusView, DecisionMenuEntry, DecisionView,
     DocumentDelivererView, FindingView, GrantProposalView, GraphEdgeView, GraphNodeView,
-    NodeRouteView, NoteDestination, NoteState, NoteView, RouteView, RunView, RunnerChangeView,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
+    NodeFailureView, NodeRouteView, NoteDestination, NoteState, NoteView, RouteView, RunView,
+    RunnerChangeView, StepStanding, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
 };
 
 use crate::plan::render_decision;
@@ -115,6 +118,38 @@ pub fn sample_limit_decision() -> DecisionView {
 pub struct Story {
     pub name: &'static str,
     pub doc: Document,
+}
+
+/// What a run says once the command of `node` exited with 7 for the second time.
+#[must_use]
+pub fn sample_second_failure(node: &NodePath) -> NodeFailureView {
+    let point = LogPoint {
+        seq: Seq::FIRST,
+        at: Timestamp::from_millis(0),
+    };
+    let failed = |number| StepVisit {
+        number,
+        reason: None,
+        started: point,
+        end: Some(VisitEnd {
+            how: StepOutcome::Failed {
+                failure: Failure::Command {
+                    exit_code: Some(7),
+                    output: None,
+                },
+            },
+            at: point,
+        }),
+    };
+    let step = VisitTarget::Step { node: node.clone() };
+    NodeFailureView {
+        node: node.clone(),
+        visit: 2,
+        sign: VisitsSign::of(&step, &[failed(1), failed(2)]),
+        at: point.at,
+        kind: FailureKind::Command,
+        exit_code: Some(7),
+    }
 }
 
 /// Builds a rich plan-review [`DecisionView`] fixture covering tasks, choices,
@@ -429,8 +464,9 @@ pub fn all_stories() -> Vec<Story> {
                     kind: "agent".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".into(),
+                    standing: StepStanding::Done,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -440,14 +476,18 @@ pub fn all_stories() -> Vec<Story> {
                     kind: "gate".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "waiting".into(),
+                    standing: StepStanding::Waiting {
+                        on: DecisionKind::Gate,
+                    },
                     visits: 1,
+                    sign: None,
                     parked_by: Some(
                         DecisionId::parse("D-001").unwrap_or_else(|_| DecisionId::example()),
                     ),
                 },
             ],
         },
+        repeat_visits: Default::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         findings: Vec::new(),
@@ -474,13 +514,17 @@ pub fn all_stories() -> Vec<Story> {
                 id: "plan".into(),
                 kind: "agent".into(),
                 standby: false,
-                status: Some("done".into()),
+                standing: Some(StepStanding::Done),
+                sign: None,
             },
             GraphNodeView {
                 id: "approve-plan".into(),
                 kind: "gate".into(),
                 standby: false,
-                status: Some("waiting".into()),
+                standing: Some(StepStanding::Waiting {
+                    on: DecisionKind::Gate,
+                }),
+                sign: None,
             },
         ],
         edges: vec![GraphEdgeView {

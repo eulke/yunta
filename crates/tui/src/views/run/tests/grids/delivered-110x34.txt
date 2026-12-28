@@ -1,13 +1,13 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
-      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
-───────────────────────────────────────────────────────────────────────────────────────────── 39 more above ──
-      could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
-      test result: FAILED. 213 passed; 1 failed
-
+      ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ↻ 2 ── ✓ ship ── ✓ pr
+───────────────────────────────────────────────────────────────────────────────────────────── 32 more above ──
+      ✓ review · reviewer No major findings, 1 minor                                       $0.03  24 s ▾
+      ✓ review · reviewer-alt No findings                                                  $0.02  24 s ▾
+      ✕ tests · 1 of 8 failed                                                                          ▾
       ✓ Retry the checks · you chose it
-      ✓ tests · 8 checks passed
+      ✓ tests ↻ 2 · 8 checks passed                                                                    ▾
       ✓ Ship pull request · you signed
       ✓ tests · 8 checks passed
       ✓ pr Opened pull request #1                                                                  0 s ▾

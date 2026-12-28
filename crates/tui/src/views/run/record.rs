@@ -4,25 +4,28 @@
 use surco_core::{Bars, BarsPart, BarsRow};
 use surco_tokens::Tone;
 use yunta_domain::id::Timestamp;
+use yunta_domain::mark::Marked;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
+use yunta_render::mark::tone_of;
 use yunta_render::method_views::format_utc_timestamp_ms;
 use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
     accepted_says, at_event, by_session, decision_came, details_facts, diagnostic_of,
-    failed_attempt, failed_attempts_title, how_it_failed, receipt_covers, show_all, step_says,
-    steps_facts, steps_in_order, task_says, tasks_title, visits_say, Fact, ReceiptStanding,
-    NOTHING_USED, NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING, RECEIPT_COMES, RECORD,
-    SESSIONS_SHOWN, VERIFYING,
+    receipt_covers, show_all, step_says, steps_facts, steps_in_order, task_says, visits_of, Fact,
+    FactValue, ReceiptStanding, NOTHING_USED, NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING,
+    RECEIPT_COMES, RECORD, SESSIONS_SHOWN, TASKS, VERIFYING,
 };
 use yunta_render::run_window::{reading_says, unread_says, WritingBox};
 use yunta_render::usage::{
     by_model, by_step, notes, surco_row, ModelRow, StepRow, TokenKind, BY_PROVIDER, BY_SESSION,
     BY_STEP,
 };
+use yunta_render::views::tasks_of;
 
 use super::super::render_canonical_dag_lines;
 use super::super::usage::{self, BarColumns};
 use super::evidence::{Around, Tells};
+use super::pen::SIDES_GAP;
 use super::writing_box::line_tone;
 use crate::state::run::evidence::{ItemAct, Recorded, Section};
 use crate::state::run::laid::Stop;
@@ -42,6 +45,10 @@ const EVERY_SESSION: &str = "every session";
 
 /// The cells what an event says starts at, after its number.
 const EVENT_NUMBER: usize = 6;
+
+/// The cells the time of a visit starts at where it has a line of its own: under the words that
+/// follow `1st · `.
+const VISIT_AT: usize = 6;
 
 /// Milliseconds in a second: the record tells its moments to the second.
 const SECOND_MS: i64 = 1_000;
@@ -72,6 +79,13 @@ fn moment(at: Timestamp) -> String {
         .replace('Z', " UTC")
 }
 
+/// The time of day of a moment, for a line with no room for its date: `14:03:05 UTC`.
+fn clock(at: Timestamp) -> String {
+    let moment = moment(at);
+    let time = moment.split_once(' ').map(|(_, time)| time.to_string());
+    time.unwrap_or(moment)
+}
+
 impl Tells<'_> {
     /// The sections, with the one on display in bold.
     fn sections(&mut self, on: Section) {
@@ -97,11 +111,18 @@ impl Tells<'_> {
 
     /// Names with what each says, under one another.
     fn facts(&mut self, facts: &[Fact]) {
-        for Fact { name, value, .. } in facts {
+        for Fact { name, value } in facts {
             let theme = self.pen.theme;
             let name = ratatui::text::Span::styled(format!("{name:NAMES$}"), theme.muted());
-            let lines = self.pen.narrower(NAMES).body(value);
-            let rows = super::pen::after(name, lines);
+            let pen = self.pen.narrower(NAMES);
+            let rows = match value {
+                FactValue::Words(words) | FactValue::Code(words) => {
+                    super::pen::after(name, pen.body(words))
+                }
+                FactValue::Filled(total) => {
+                    vec![super::pen::behind(name, pen.end(pen.filled(total)))]
+                }
+            };
             self.lines(rows.into_iter().map(|row| row.line).collect(), None);
         }
     }
@@ -200,7 +221,7 @@ impl Tells<'_> {
             Some(report) if report.ok => ReceiptStanding::Verified,
             Some(_) => ReceiptStanding::Failed,
         };
-        self.toned(standing.says(), tone_of(standing));
+        self.toned(standing.says(), tone_of(standing.mark()));
         let held = self.read(Some(&reads.receipt), "the receipt");
         if let Some(receipt) = held {
             let covers = receipt_covers(receipt);
@@ -425,32 +446,31 @@ impl Tells<'_> {
         for node in steps_in_order(run) {
             self.one_step(run, node);
         }
-        if let Some(title) = tasks_title(run) {
-            self.heading(&title);
+        let tasks = tasks_of(run);
+        if tasks.total() > 0 {
+            self.space();
+            let title = self.pen.row().say(TASKS, self.pen.theme.primary()).gap(1);
+            self.still(self.pen.end(title.then(self.pen.filled(&tasks))).line);
         }
         for task in &run.tasks {
             self.say(&task.title);
-            self.quiet(&task_says(task));
-        }
-        if let Some(title) = failed_attempts_title(run) {
-            self.heading(&title);
-        }
-        for failure in &run.failures {
-            self.say(&failed_attempt(failure));
-            let how = how_it_failed(failure);
-            self.quiet(&format!("{} · {how}", moment(failure.at)));
+            self.quiet(&task_says(run, task));
         }
     }
 
     fn one_step(&mut self, run: &RunView, node: &NodeRouteView) {
         let theme = self.pen.theme;
         let path = self.pen.clean(node.path.as_str());
-        let entry = self.screen.window.entry_of(&node.path).map(str::to_string);
+        let entry = self.screen.window.row_of(&node.path).map(str::to_string);
         let style = match entry {
             Some(_) => theme.tone(Tone::Accent),
             None => theme.primary(),
         };
-        let name = self.pen.end(self.pen.row().say(path, style)).line;
+        let mut name = self.pen.row().say(path, style);
+        if let Some(sign) = &node.sign {
+            name = name.gap(1).say(theme.visits(sign.total), theme.body());
+        }
+        let name = self.pen.end(name).line;
         match entry {
             Some(entry) => self.press(vec![name], ItemAct::Entry(entry)),
             None => self.lines(vec![name], None),
@@ -460,15 +480,21 @@ impl Tells<'_> {
             let role = role.map(|role| format!("{role}: "));
             self.quiet(&format!("{}{figure}", role.unwrap_or_default()));
         }
-        let events = &self.screen.reads.events.held;
-        let began: Vec<(u64, u64)> = (events.iter())
-            .filter(|event| {
-                event.kind == "node_started" && event.node.as_deref() == Some(node.path.as_str())
-            })
-            .map(|event| (event.visit.unwrap_or(1), event.seq))
-            .collect();
-        if let Some(visits) = visits_say(&began) {
-            self.quiet(&visits);
+        let thread = self.screen.window.thread();
+        for visit in thread.map_or(&[][..], |thread| visits_of(thread, &node.path)) {
+            let started = visit.started;
+            let at = format!("{} · event {}", clock(started.at), started.seq.get());
+            let line = self
+                .pen
+                .row()
+                .say(self.pen.clean(&visit.line()), theme.muted());
+            let at = self.pen.row().say(self.pen.clean(&at), theme.muted());
+            if line.used + SIDES_GAP + at.used <= self.pen.cells {
+                self.still(self.pen.between(line, at).line);
+            } else {
+                self.still(self.pen.end(line).line);
+                self.still(self.pen.end(self.pen.row().gap(VISIT_AT).then(at)).line);
+            }
         }
         for decision in run.decisions.iter().filter(|held| held.node == node.path) {
             self.one_decision(decision);
@@ -528,15 +554,6 @@ fn kinds_in<'a>(rows: impl Iterator<Item = &'a BarsRow>) -> BarsRow {
     });
     let row = BarsRow::new("", "");
     kinds.into_iter().fold(row, BarsRow::part)
-}
-
-const fn tone_of(standing: ReceiptStanding) -> Tone {
-    match standing {
-        ReceiptStanding::NotVerified => Tone::Muted,
-        ReceiptStanding::Checking => Tone::Accent,
-        ReceiptStanding::Verified => Tone::Success,
-        ReceiptStanding::Unavailable | ReceiptStanding::Failed => Tone::Danger,
-    }
 }
 
 #[cfg(test)]

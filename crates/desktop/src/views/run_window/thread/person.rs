@@ -2,6 +2,7 @@
 
 use gpui::SharedString;
 use yunta_domain::event::RunFollows;
+use yunta_domain::mark::Marked;
 use yunta_protocol::thread::DecisionState;
 use yunta_render::run_window::{
     decision_says, follows_say, message_says, Action, LineTone, MessageState, OutgoingMessage,
@@ -9,7 +10,7 @@ use yunta_render::run_window::{
 };
 
 use super::ENTRY;
-use crate::views::run_window::piece::{Aside, Does, Piece, Telling};
+use crate::views::run_window::piece::{tone_of_telling, Aside, Does, Piece, Telling};
 use crate::views::run_window::text::{Spot, Words};
 
 /// A request longer than this opens on demand: it is a document, and the thread is about the run.
@@ -135,13 +136,11 @@ pub(super) fn outgoing(tell: &mut Telling, message: &OutgoingMessage) {
         let does = Does::Act(Action::SendAgain(message.ticket));
         says.push(press(SEND_AGAIN, does));
     }
-    let lost = matches!(message.state, MessageState::NotSent { .. });
-    if lost {
+    if matches!(message.state, MessageState::NotSent { .. }) {
         let does = Does::Act(Action::TakeBack(message.ticket));
         says.push(press(TAKE_BACK, does));
     }
-    let tone = if lost { LineTone::Bad } else { LineTone::Plain };
-    under(tell, tone, says);
+    under(tell, tone_of_telling(message.state.mark()), says);
 }
 
 /// An answer with words of its own: they are the person's, so they read as such.

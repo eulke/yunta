@@ -23,6 +23,7 @@
 // while they move between models that have it and models that do not, so passing over one that
 // lacks it loses nothing.
 
+import { counted } from "../../lib/words";
 import type {
   Distinct,
   ExactModel,
@@ -43,7 +44,7 @@ import {
   providerName,
   takesLevel,
 } from "./model";
-import { counted, HOUR_MS, sentence, timeAgo } from "./words";
+import { HOUR_MS, sentence, timeAgo } from "./words";
 
 /** What the search of a picker reads while it is empty. */
 export const SEARCH_MODELS = "Search models";
@@ -425,20 +426,23 @@ export interface OtherReviewer {
   readonly mustDifferIn: Distinct;
 }
 
+/** The name of a launch issue that has one. */
+const NAME_OF_STOP: Partial<Record<string, string>> = {
+  provider_binary_not_found: "Not installed",
+  provider_login_missing: "Not signed in",
+  policy_provider_denied: NOT_ALLOWED,
+  [FALLBACK_CANNOT_LAUNCH]: "Fallback not available",
+};
+
 /** What a launch issue says in two or three words, or its own message. */
-export function wordsOfStop(issue: LaunchIssueView): string {
-  switch (issue.code) {
-    case "provider_binary_not_found":
-      return "Not installed";
-    case "provider_login_missing":
-      return "Not signed in";
-    case "policy_provider_denied":
-      return NOT_ALLOWED;
-    case FALLBACK_CANNOT_LAUNCH:
-      return "Fallback not available";
-    default:
-      return sentence(issue.message);
-  }
+export const wordsOfStop = ({ code, message }: LaunchIssueView): string =>
+  NAME_OF_STOP[code] ?? sentence(message);
+
+/** Whether a provider can be used, beside its name in a list of them. An issue with no name of its
+ *  own is `Not ready`, because whoever lists the provider tells its issues in full. */
+export function wordsOfProvider({ issues }: ProviderStatusView): string {
+  const [issue] = issues ?? [];
+  return issue ? (NAME_OF_STOP[issue.code] ?? "Not ready") : "Available";
 }
 
 /** Why no session starts on each provider `provider.status` says has something to fix. */

@@ -20,6 +20,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::split_lines;
 use yunta_providers::port::ReadingTool;
 use yunta_workspace::git::HermeticGit;
@@ -157,12 +158,13 @@ impl Files {
             next += 1;
         }
         if next == start {
-            return Err(format!("`{}` has {} lines.", file.name, lines.len()));
+            let all = counted(lines.len(), "line", "lines");
+            return Err(format!("`{}` has {all}.", file.name));
         }
         if next <= lines.len() {
             read.push_str(&format!(
-                "It has {} lines. Go on with `start_line` {next}.",
-                lines.len()
+                "It has {}. Go on with `start_line` {next}.",
+                counted(lines.len(), "line", "lines")
             ));
         }
         Ok(read)
@@ -228,12 +230,13 @@ impl Files {
             .into_iter()
             .take(LISTED)
             .map(|(entry, count)| match entry.strip_suffix('/') {
-                Some(_) => format!("{entry} ({count} files)"),
+                Some(_) => format!("{entry} ({})", counted(count, "file", "files")),
                 None => entry.to_string(),
             })
             .collect();
         if left_out > 0 {
-            told.push(format!("{left_out} more are not in this list."));
+            let more = counted(left_out, "more is", "more are");
+            told.push(format!("{more} not in this list."));
         }
         Ok(told.join("\n"))
     }
@@ -484,7 +487,7 @@ mod tests {
         let read = place.call("read_file", json!({ "path": "long.txt" }));
         assert_eq!(
             last_of(&read.unwrap()),
-            "It has 1000 lines. Go on with `start_line` 401."
+            "It has 1,000 lines. Go on with `start_line` 401."
         );
         let end = json!({ "path": "long.txt", "start_line": 999 });
         assert_eq!(
@@ -494,7 +497,7 @@ mod tests {
         for (arguments, why) in [
             (
                 json!({ "path": "long.txt", "start_line": 1_001 }),
-                "`long.txt` has 1000 lines.",
+                "`long.txt` has 1,000 lines.",
             ),
             (json!({ "path": "logo.png" }), "`logo.png` is not text."),
             (

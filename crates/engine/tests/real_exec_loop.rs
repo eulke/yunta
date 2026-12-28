@@ -32,7 +32,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::model::ModelPick;
-use yunta_domain::outline::{RouteStopMark, RunOutline};
+use yunta_domain::outline::{RunOutline, SessionStanding, StepStanding};
 use yunta_domain::spend::{Measure, Prices, SpendLimit};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
@@ -47,6 +47,7 @@ use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, GrantAmount, RunRequest, RunResumeParams,
     SessionMessageParams,
 };
+use yunta_protocol::thread::TaskState;
 use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WrittenAmount};
 use yunta_providers::port::{DefaultPolicyBroker, PermissionDecision, PolicyBroker};
 use yunta_store::blobs::LocalBlobStore;
@@ -1981,6 +1982,18 @@ nodes:
     assert_eq!(quoted, vec![(2, "    assert_eq!(2 + 2, 4);".to_string())]);
 }
 
+/// How many sessions of `run` wait for a person, and how many of its tasks.
+fn asking(run: &RunView) -> (usize, usize) {
+    let waits = |standing| standing == SessionStanding::Waiting;
+    let sessions = run
+        .sessions
+        .iter()
+        .filter(|session| waits(session.standing));
+    let asks = |state| matches!(state, TaskState::Waiting { .. });
+    let tasks = run.tasks.iter().filter(|task| asks(task.state));
+    (sessions.count(), tasks.count())
+}
+
 /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
@@ -2559,15 +2572,7 @@ nodes:
             .unwrap();
         let count = if finish_b { 1 } else { 2 };
         assert_eq!(waiting.decisions.iter().filter(|d| d.open).count(), 2);
-        assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), count);
-        assert_eq!(
-            waiting
-                .tasks
-                .iter()
-                .filter(|t| t.status == "waiting")
-                .count(),
-            count
-        );
+        assert_eq!(asking(&waiting), (count, count));
         let prefix = format!("run-{}-task-", waiting.id);
         let tree = std::fs::read_dir(engine.workspace().worktrees_root())
             .unwrap()
@@ -2630,15 +2635,7 @@ nodes:
             };
             if left == 1 {
                 assert_eq!(waiting.status, RunStatus::Waiting);
-                assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), 1);
-                assert_eq!(
-                    waiting
-                        .tasks
-                        .iter()
-                        .filter(|t| t.status == "waiting")
-                        .count(),
-                    1
-                );
+                assert_eq!(asking(&waiting), (1, 1));
             }
             assert_eq!(
                 waiting.decisions.iter().filter(|d| d.open).count(),
@@ -2647,7 +2644,7 @@ nodes:
             );
         }
         assert_eq!(waiting.status, RunStatus::Finished, "{waiting:?}");
-        assert!(waiting.tasks.iter().all(|t| t.status == "passed"));
+        assert!(waiting.tasks.iter().all(|t| t.state == TaskState::Done));
     }
     let paused = engine
         .start_run(
@@ -5142,7 +5139,7 @@ nodes:
             EventBody::NodeRouted { from, to, rule, .. }
                 if from.as_str() == "review-pr"
                 && to.as_str() == "fix"
-                && rule == "gate:changes_requested"
+                && rule.to_string() == "gate:changes_requested"
         )),
         "expected NodeRouted from review-pr to fix: {evs:#?}"
     );
@@ -7106,8 +7103,8 @@ nodes:
     let evs2 = engine.events_for_run(&run2.id).unwrap();
     assert_eq!(run2.tasks.len(), 1);
     assert_eq!(
-        (&*run2.tasks[0].id, &*run2.tasks[0].status),
-        ("self1", "passed")
+        (&*run2.tasks[0].id, run2.tasks[0].state),
+        ("self1", TaskState::Done)
     );
     assert_eq!(
         run2.status,
@@ -7835,8 +7832,9 @@ fn called_workflows(node_yaml: &str) -> [(&'static str, String); 2] {
     ]
 }
 
-/// A cap decision on a node inside a called workflow grants that node: once the grant is
-/// recorded the node runs, and the decision does not open again.
+/// The visits limit is the run's, so a node inside a called workflow that meets it asks for more
+/// visits of the run: once the grant is recorded the node runs, and the decision does not open
+/// again.
 ///
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -7872,7 +7870,7 @@ async fn a_grant_from_a_cap_decision_inside_a_called_workflow_lets_its_node_run(
     let proposal = grant_entry(view).grant.unwrap();
     assert_eq!(
         (proposal.cap, proposal.node.as_ref().map(NodePath::as_str)),
-        (CapKind::Visits, Some("sub/x"))
+        (CapKind::Visits, None)
     );
 
     let done = engine
@@ -9024,10 +9022,10 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         outline
             .stops
             .iter()
-            .map(|stop| (stop.label.clone(), stop.mark))
+            .map(|stop| (stop.label.clone(), stop.standing))
             .collect::<Vec<_>>()
     };
-    let ahead = |label: &str| (label.to_owned(), RouteStopMark::Ahead);
+    let ahead = |label: &str| (label.to_owned(), StepStanding::Ahead);
 
     let asked = outline(&fix);
     assert_eq!(
@@ -9039,7 +9037,7 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         vec![
             ahead("fix"),
             ahead("tests"),
-            ("ship".into(), RouteStopMark::Asks),
+            ("ship".into(), StepStanding::Asks),
             ahead("pr"),
         ]
     );
@@ -9082,7 +9080,7 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
         vec![
             ahead("fix"),
             ahead("tests"),
-            ("ship: Keep on local branch".into(), RouteStopMark::Answered),
+            ("ship: Keep on local branch".into(), StepStanding::Answered),
         ]
     );
     assert_eq!(answered.decisions, asked.decisions);
@@ -10039,7 +10037,7 @@ nodes:
         resumed
             .tasks
             .iter()
-            .filter(|t| t.status == "passed")
+            .filter(|t| t.state == TaskState::Done)
             .count(),
         2
     );
@@ -10143,7 +10141,7 @@ nodes:
     assert!(held
         .tasks
         .iter()
-        .any(|t| t.id == "t2" && t.status == "pending"));
+        .any(|t| t.id == "t2" && t.state == TaskState::Pending));
     let asks = held
         .decisions
         .iter()
@@ -11372,7 +11370,7 @@ nodes:
         assert!(
             run.tasks
                 .iter()
-                .all(|t| t.status == "passed" && t.commit.is_some()),
+                .all(|t| t.state == TaskState::Done && t.commit.is_some()),
             "{run:?}"
         );
         assert_eq!(run.review_progress(), (1, 2), "{run:?}");

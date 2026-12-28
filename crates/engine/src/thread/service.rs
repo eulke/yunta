@@ -408,7 +408,6 @@ mod tests {
                 visit: nth,
                 base_commit: "a".repeat(40),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             },
             EventBody::SessionOpened {
@@ -517,7 +516,7 @@ nodes:
         let agents = VISITS as usize;
         let (thread, first) = read();
         assert_eq!(thread.revision, long);
-        assert!(thread.entries.len() > agents);
+        assert!(thread.every_row().count() > agents);
         assert_eq!(
             first,
             2 + agents,
@@ -536,7 +535,7 @@ nodes:
             )
             .unwrap();
         let (moved, third) = read();
-        assert_eq!(moved.entries.len(), thread.entries.len() + 1);
+        assert_eq!(moved.every_row().count(), thread.every_row().count() + 1);
         assert_eq!(
             third, 3,
             "its length, its log, and the words of the agent that ended"

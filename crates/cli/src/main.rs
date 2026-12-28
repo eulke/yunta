@@ -978,6 +978,7 @@ async fn run_migrate_postgres(
     dsn: String,
     schema: String,
 ) -> ExitCode {
+    use yunta_domain::breakdown::counted;
     use yunta_engine::engine::store_error_to_protocol;
     use yunta_protocol::error::{ErrorCode, ProtocolError};
     use yunta_protocol::methods::Method;
@@ -1056,12 +1057,13 @@ async fn run_migrate_postgres(
                 risk: MigrationRisk::DerivedRebuild,
                 target: format!("postgres:{schema}"),
                 summary: format!(
-                    "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({} events)",
-                    report.projection_version, report.event_count
+                    "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({})",
+                    report.projection_version,
+                    counted(report.event_count as usize, "event", "events")
                 ),
                 preview: format!(
-                    "Replay {} events in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
-                    report.event_count
+                    "Replay {} in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
+                    counted(report.event_count as usize, "event", "events")
                 ),
                 backup_path: None,
                 reversible: true,
@@ -1153,8 +1155,9 @@ async fn run_migrate_postgres(
             domain: MigrationDomain::StoreProjections,
             backup_path: None,
             detail: format!(
-                "Rebuilt PostgreSQL projections ({} events) to version {}",
-                after.event_count, after.projection_version
+                "Rebuilt PostgreSQL projections ({}) to version {}",
+                counted(after.event_count as usize, "event", "events"),
+                after.projection_version
             ),
         });
     }
@@ -1186,12 +1189,13 @@ async fn run_migrate_postgres(
             risk: MigrationRisk::DerivedRebuild,
             target: format!("postgres:{schema}"),
             summary: format!(
-                "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({} events)",
-                after.projection_version, after.event_count
+                "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({})",
+                after.projection_version,
+                counted(after.event_count as usize, "event", "events")
             ),
             preview: format!(
-                "Replay {} events in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
-                after.event_count
+                "Replay {} in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
+                counted(after.event_count as usize, "event", "events")
             ),
             backup_path: None,
             reversible: true,
@@ -1219,6 +1223,7 @@ async fn run_migrate_sqlite_offline(
     include_advisory: bool,
     ids: Vec<String>,
 ) -> ExitCode {
+    use yunta_domain::breakdown::counted;
     use yunta_engine::engine::store_error_to_protocol;
     use yunta_protocol::error::{ErrorCode, ProtocolError};
     use yunta_protocol::methods::Method;
@@ -1350,8 +1355,8 @@ async fn run_migrate_sqlite_offline(
                         format!("Repaired and verified SQLite schema at version {SCHEMA_VERSION}")
                     }
                     MigrationDomain::StoreProjections => format!(
-                        "Rebuilt derived projections ({} events) at version {PROJECTION_VERSION}",
-                        outcome.rebuilt_events.unwrap_or(0)
+                        "Rebuilt derived projections ({}) at version {PROJECTION_VERSION}",
+                        counted(outcome.rebuilt_events.unwrap_or(0), "event", "events")
                     ),
                     MigrationDomain::PolicyState => {
                         "Cleared orphaned policy_state and ensured local signing.key".to_string()

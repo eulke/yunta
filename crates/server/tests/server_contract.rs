@@ -35,8 +35,8 @@ use yunta_protocol::methods::{
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::thread::{RunThread, ThreadEntryBody};
 use yunta_protocol::views::{
-    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
-    WorkflowSourceView,
+    ExpectedRevision, PreflightIssueKind, PreflightReport, RunView, SessionStanding, SessionView,
+    WorkflowPlace, WorkflowSourceView,
 };
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -193,7 +193,6 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             visit: 1,
             base_commit: "a".repeat(40),
             reads: vec![],
-            owed_by_route: None,
             run_changed_digest: None,
         },
         EventBody::SessionOpened {
@@ -344,7 +343,8 @@ async fn restart_releases_a_dead_process_without_answering_its_question_or_waivi
         (Usd::from_dollars(6.0), 600)
     );
     let view = engine.get_run(&id).unwrap();
-    assert!(view.sessions.iter().any(|s| s.parked && !s.active));
+    let waits = |s: &SessionView| s.standing == SessionStanding::Waiting && !s.active;
+    assert!(view.sessions.iter().any(waits));
     dispatcher.resume_interrupted_runs().await;
     assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
 }

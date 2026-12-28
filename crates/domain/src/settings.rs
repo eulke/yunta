@@ -777,7 +777,11 @@ fn fields(
             "Runs per repository",
             "Limit parallel work in the same repository.",
         ),
-        ("visits", "Step visits", "Limit repeated visits to a step."),
+        (
+            "visits",
+            "Step visits",
+            "Limit the visits a run makes to all its steps.",
+        ),
         (
             "call_depth",
             "Workflow depth",

@@ -4,6 +4,7 @@
 //! a temporary checkout (verifying `pack.yaml`, content audit, and `packs.lock`)
 //! and validates every bundled workflow file against static checks.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::check::{check_workflow, CheckContext};
 use yunta_domain::config::{CommandReportFormat, CommandSpec, Config, RunnerConfig};
 use yunta_domain::id::{CommandName, ProviderId, RunnerName};
@@ -126,7 +127,9 @@ pub fn run() -> Result<(), String> {
     if checked_packs == 0 {
         return Err("no bundled packs found under `packs/`".to_string());
     }
-    println!("packs: {checked_packs} bundled packs and {checked_workflows} workflows verified");
+    let packs = counted(checked_packs, "bundled pack", "bundled packs");
+    let workflows = counted(checked_workflows, "workflow", "workflows");
+    println!("packs: {packs} and {workflows} verified");
     Ok(())
 }
 

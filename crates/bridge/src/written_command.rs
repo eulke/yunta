@@ -10,8 +10,10 @@
 //! the runs some other way gives them to [`Person::choose_among`]. Either way it is the bridge that
 //! sends the command and gives the question.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, RunRef, RunRefMatch};
+use yunta_domain::mark::Answerer;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::RunView;
 
@@ -156,10 +158,8 @@ impl WrittenCommand {
             [] => RunChoice::Run(newest.id.clone()),
             [only] => RunChoice::Run(only.id.clone()),
             several => {
-                let opening = format!(
-                    "{} runs can take this command, so nothing was sent.",
-                    several.len()
-                );
+                let fit = counted(several.len(), "run", "runs");
+                let opening = format!("{fit} can take this command, so nothing was sent.");
                 RunChoice::Ask(RunQuestion {
                     reason: "several_runs",
                     text: self.question(&opening, several),
@@ -192,9 +192,12 @@ impl WrittenCommand {
     fn question(&self, opening: &str, runs: &[&RunView]) -> String {
         let offered: Vec<_> = runs
             .iter()
-            .map(|run| Offered {
-                name: format!("{} is {}", run_name(run), run.status.as_str()),
-                flag: format!("{RUN_FLAG} {}", run.id.short_id()),
+            .map(|run| {
+                let state = Answerer::Unknown.word_of(&run.status);
+                Offered {
+                    name: format!("{} is {state}", run_name(run)),
+                    flag: format!("{RUN_FLAG} {}", run.id.short_id()),
+                }
             })
             .collect();
         once_for_each(opening, "run", "/yunta", self.line.as_deref(), &offered)
@@ -302,6 +305,7 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use yunta_domain::id::DecisionId;
+    use yunta_domain::visits::RepeatVisits;
     use yunta_protocol::usage::UsageView;
 
     /// A run of an item: its project, its status and its decisions, each with whether it is open.
@@ -316,7 +320,7 @@ pub(crate) mod tests {
                 "id": id(place), "revision": 1, "workflow": "yunta/fix", "status": status,
                 "base_sha": "", "head_commit": "", "route": {"nodes": []}, "tasks": [],
                 "decisions": decisions, "findings": [], "sessions": [], "trees": [],
-                "usage": UsageView::default(),
+                "usage": UsageView::default(), "repeat_visits": RepeatVisits::default(),
                 "delivery": [], "project": project,
             }))
             .unwrap()
@@ -502,7 +506,7 @@ pub(crate) mod tests {
             question.text,
             "2 runs can take this command, so nothing was sent. \
              Send it again for the run you mean:\n\
-             \n- `QA0001` (`mobile`, `yunta/fix`) is waiting: `/yunta --run QA0001 stop`\
+             \n- `QA0001` (`mobile`, `yunta/fix`) is waiting for an answer: `/yunta --run QA0001 stop`\
              \n- `QA0000` (`shop`, `yunta/fix`) is running: `/yunta --run QA0000 stop`"
         );
         assert_eq!(written_command(&question.text), None);

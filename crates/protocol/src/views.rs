@@ -23,15 +23,19 @@ use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
 use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
 use yunta_domain::spend::{LimitRefusal, Measure, Prices, SpendLimit, TokenTotals};
+use yunta_domain::visits::VisitsSign;
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
+use crate::thread::TaskState;
 use crate::usage::{LimitOrigin, LimitReachedView, LowQuotaView, PlanFitView, UsageView};
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 pub use yunta_domain::outline::{
-    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
+    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RunOutline, SessionStanding,
+    StepStanding,
 };
+pub use yunta_domain::visits::RepeatVisits;
 
 /// Paged list response carrying an opaque continuation cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -41,17 +45,18 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
-/// One recorded attempt. Only the command status is public, never its log or rule.
+/// A visit that failed. Only the command status is public, never its log or rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeFailureView {
     pub node: NodePath,
     pub visit: u32,
+    /// The visits of the step up to this one, once the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
     pub at: Timestamp,
     pub kind: FailureKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at: Option<Timestamp>,
 }
 
 /// Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.
@@ -78,9 +83,11 @@ pub struct RunView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub route: RouteView,
+    /// How many times the run had to come back to a step or a delivery check.
+    pub repeat_visits: RepeatVisits,
     pub tasks: Vec<TaskView>,
     pub decisions: Vec<DecisionSummaryView>,
-    /// Attempts in event order, including steps that recover on retry.
+    /// In the order they happened, also those of a step that worked out later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<NodeFailureView>,
     /// The earlier run this one was started to follow, while it still exists.
@@ -144,6 +151,15 @@ impl RunView {
             .filter(|d| !self.head_commit.is_empty() && d.commit == self.head_commit)
     }
 
+    /// The open decision a list names for the run: of the ones its reader may answer, the first to
+    /// expire, and one that somebody else must answer when there is no other.
+    pub fn named_decision(&self) -> Option<&DecisionSummaryView> {
+        let open = self.decisions.iter().filter(|held| held.open);
+        open.min_by_key(|held| {
+            let somebody_else = held.can_resolve == Some(false);
+            (somebody_else, held.expires_at.is_none(), held.expires_at)
+        })
+    }
     /// Counts reports on the current candidate separately from task completion.
     pub fn review_progress(&self) -> (usize, usize) {
         self.route
@@ -194,14 +210,22 @@ pub struct RouteView {
 }
 
 impl RouteView {
+    /// The steps of the run. One that it may enter later, such as a repair, is none of them until
+    /// it does.
+    pub fn steps(&self) -> impl DoubleEndedIterator<Item = &NodeRouteView> {
+        self.nodes
+            .iter()
+            .filter(|node| node.in_walk || node.visits > 0)
+    }
+
     /// The stops as a run on its way shows them. Where the run is stands out, so a gate it has
     /// yet to reach reads like every other stop ahead.
     #[must_use]
     pub fn rail(&self) -> Vec<RouteStop> {
         let mut stops = self.stops.clone();
         for stop in &mut stops {
-            if matches!(stop.mark, RouteStopMark::Asks | RouteStopMark::Answered) {
-                stop.mark = RouteStopMark::Ahead;
+            if matches!(stop.standing, StepStanding::Asks | StepStanding::Answered) {
+                stop.standing = StepStanding::Ahead;
             }
         }
         stops
@@ -211,17 +235,18 @@ impl RouteView {
     /// runs may have its own.
     #[must_use]
     pub fn next_agent(&self) -> Option<&RouteStop> {
-        let at = |mark| {
+        let at = |standing| {
             let mut stops = self.stops.iter();
             stops.find(move |stop| {
-                stop.mark == mark && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
+                stop.standing == standing
+                    && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
             })
         };
-        at(RouteStopMark::Running).or_else(|| at(RouteStopMark::Ahead))
+        at(StepStanding::Running).or_else(|| at(StepStanding::Ahead))
     }
 }
 
-/// Status of one node in the run's route.
+/// One node in the run's route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeRouteView {
     /// Independent review roles and the sessions with evidence for this candidate.
@@ -233,10 +258,14 @@ pub struct NodeRouteView {
     pub path: NodePath,
     pub kind: String,
     pub in_walk: bool,
+    /// Why the run did not enter it. Absent for a node that ran, whatever the walk says of it now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_reason: Option<String>,
-    pub status: String,
+    pub standing: StepStanding,
     pub visits: u32,
+    /// Absent until the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<DecisionId>,
 }
@@ -263,7 +292,7 @@ pub struct SeatView {
 pub struct TaskView {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub state: TaskState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -491,7 +520,7 @@ pub struct GrantChoice {
 pub enum WrittenAmount {
     /// It would do what the [`GrantChoice`] of that amount does.
     Grants {
-        /// The name of the option with that amount: `Grant 7 more visits`.
+        /// The name of the option with that amount: `Grant the run 7 more visits`.
         label: String,
         /// Where it leaves the limit: `New limit $32, $5.55 left`.
         line: String,
@@ -960,8 +989,9 @@ pub struct SessionView {
     /// The others that its CLI put there and that answered part of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_stand_ins: Vec<StandInView>,
+    /// Whether its process lives. Not whether anybody waits for it, which `standing` says.
     pub active: bool,
-    pub parked: bool,
+    pub standing: SessionStanding,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
 }
@@ -1463,8 +1493,12 @@ pub struct GraphNodeView {
     pub id: String,
     pub kind: String,
     pub standby: bool,
+    /// Absent in a graph of a workflow that no run follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
+    pub standing: Option<StepStanding>,
+    /// Absent until the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
 }
 
 /// One directed edge in [`WorkflowGraphView`].
@@ -2955,7 +2989,7 @@ mod tests {
             "id": RunId::example(), "revision": 1, "workflow": "ship", "status": "running",
             "base_sha": "", "head_commit": "", "route": { "nodes": [] }, "tasks": [],
             "decisions": [], "findings": [], "sessions": [], "trees": [], "delivery": [],
-            "usage": { "models": [], "steps": [] },
+            "usage": { "models": [], "steps": [] }, "repeat_visits": RepeatVisits::default(),
         }))
         .unwrap();
         run.usage.meter = Meter::read(now);
@@ -2979,7 +3013,7 @@ mod tests {
             stand_in: None,
             earlier_stand_ins: Vec::new(),
             active: true,
-            parked: false,
+            standing: SessionStanding::Running,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
         });
         let shown = SubscriptionEvent::RunChanged {

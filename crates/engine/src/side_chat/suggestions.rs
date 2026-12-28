@@ -3,10 +3,11 @@
 //! They come by rule from its thread, never from a model: they cost nothing, and each is one the
 //! page about the run can answer there.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::id::DecisionId;
 use yunta_domain::outline::Stage;
 use yunta_domain::spend::Prices;
-use yunta_protocol::thread::{DecisionState, RunThread, StepDoes, StepState, ThreadEntryBody};
+use yunta_protocol::thread::{DecisionState, RunThread, StepDoes, ThreadEntryBody, VisitState};
 
 /// 3 questions: they fit in two lines under the box of a narrow window.
 const SUGGESTED: usize = 3;
@@ -46,7 +47,10 @@ fn questions(stage: Stage, thread: &RunThread, prices: Prices) -> Vec<String> {
             match agents_at_work(thread) {
                 0 | 1 => {}
                 2 => questions.push("Why two agents at once?".to_string()),
-                many => questions.push(format!("Why {many} agents at once?")),
+                many => {
+                    let agents = counted(many, "agent", "agents");
+                    questions.push(format!("Why {agents} at once?"));
+                }
             }
             questions.extend([
                 "When will it need me?".to_string(),
@@ -96,7 +100,7 @@ fn agents_at_work(thread: &RunThread) -> usize {
             body,
             ThreadEntryBody::Step {
                 does: StepDoes::Agent,
-                state: StepState::Working,
+                state: VisitState::Running,
                 ..
             }
         )

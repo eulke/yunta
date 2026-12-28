@@ -11,6 +11,7 @@ import {
 import { ModalDialog } from "../../components/ui";
 
 import { parseProjectEntry, useActiveProject } from "../../lib/project";
+import { counted } from "../../lib/words";
 
 import { isFeatureDisabledError } from "../../protocol/client";
 import {
@@ -431,14 +432,17 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           )}
           {historical && !complete(data) && (
             <p role="status">
-              Trends cover {data.contributors.length} visible runs. The system snapshot covers{" "}
-              {data.flow?.total_runs} starts. Changes require matching totals.
+              Trends cover {counted(data.contributors.length, "visible run", "visible runs")}. The
+              system snapshot covers {counted(data.flow?.total_runs ?? 0, "start", "starts")}.
+              Changes require matching totals.
             </p>
           )}
           {page === "System snapshot" ? (
             <>
               <HealthSnapshot data={data} inspect={inspect} flakyAvailable={flakyQuery.isSuccess} />
-              {data.flow && <p>n = {data.flow.total_runs} runs · All workflows</p>}
+              {data.flow && (
+                <p>n = {counted(data.flow.total_runs, "run", "runs")} · All workflows</p>
+              )}
               {flakyQuery.isError && !data.denied.has("quality_rework") && (
                 <ErrorBanner error={flakyQuery.error} onRetry={() => void flakyQuery.refetch()} />
               )}

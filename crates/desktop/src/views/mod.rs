@@ -24,6 +24,7 @@ pub(crate) mod picker;
 pub(crate) mod project_setup;
 pub(crate) mod route_rail;
 pub mod run_window;
+pub mod signs;
 pub mod text_input;
 pub(crate) mod usage_meter;
 pub(crate) mod when;

@@ -14,13 +14,15 @@ use super::workspaces::{conflict, denied, effective_access, permitted, storage_e
 use super::*;
 use serde::Deserialize;
 use std::sync::OnceLock;
-use yunta_domain::event::{CriterionVerdict, DecisionKind, EventBody, RunOutcome, RunStatus};
+use yunta_domain::event::{CriterionVerdict, DecisionKind, EventBody, RunStatus};
 use yunta_domain::id::Digest;
 use yunta_domain::ingestion::WorkItemSource;
 use yunta_domain::initiative::{
     extract_stage_refs, render_stage_inputs, InitiativeSpec, InitiativeStageRuntime,
-    InitiativeStageSpec, InitiativeStageStatus, InitiativeView, INITIAL_STAGE_ATTEMPT,
+    InitiativeStageSpec, InitiativeStageStatus, InitiativeView, FIRST_STAGE_VISIT,
 };
+use yunta_domain::mark::Marked;
+use yunta_domain::visits::visited_again;
 use yunta_domain::workspaces::*;
 use yunta_engine::engine::{OperationContractCheck, StageCompletion};
 
@@ -34,7 +36,7 @@ pub(super) struct ParentInitiativeEvent {
     pub(super) status: WorkStatus,
     pub(super) kind: &'static str,
     pub(super) stage_id: Option<String>,
-    pub(super) attempt: Option<u32>,
+    pub(super) visit: Option<u32>,
     pub(super) operation: Option<String>,
     pub(super) run_link: Option<RelatedRunLink>,
     pub(super) summary: Option<String>,
@@ -44,7 +46,7 @@ pub(super) struct ParentInitiativeEvent {
 struct FailedOperationHandoff<'a> {
     spec: &'a InitiativeSpec,
     stage_spec: &'a InitiativeStageSpec,
-    attempt: u32,
+    visit: u32,
     op_name: &'a str,
     owner_run_id: &'a RunId,
     reason: &'a str,
@@ -67,25 +69,30 @@ pub(super) enum DirectHandoffOutcome {
     },
 }
 
-/// Computes a deterministic work-item identifier for one `(initiative, stage, attempt)` operation
+/// Computes a deterministic work-item identifier for one `(initiative, stage, visit)` operation
 /// handoff so ticks, retries, and daemon restarts never duplicate owner requests.
 pub(super) fn initiative_operation_work_id(
     initiative_id: &str,
     stage_id: &str,
-    attempt: u32,
+    visit: u32,
 ) -> Result<String, ProtocolError> {
-    let bytes = serde_json::to_vec(&("initiative_op", initiative_id, stage_id, attempt))
+    let bytes = serde_json::to_vec(&("initiative_op", initiative_id, stage_id, visit))
         .map_err(storage_error)?;
     Ok(Digest::of_bytes(&bytes).hex().to_string())
 }
 
-/// Computes the storage key inside `InitiativeAdmission.reserved` for one stage attempt.
-pub(super) fn stage_reservation_key(stage_id: &str, attempt: u32) -> String {
-    if attempt <= INITIAL_STAGE_ATTEMPT {
+/// Computes the storage key inside `InitiativeAdmission.reserved` for one stage visit.
+pub(super) fn stage_reservation_key(stage_id: &str, visit: u32) -> String {
+    if visit <= FIRST_STAGE_VISIT {
         stage_id.to_string()
     } else {
-        format!("{stage_id}#{attempt}")
+        format!("{stage_id}#{visit}")
     }
+}
+
+/// ` (2nd visit)`, after what a stage did, once the initiative came back to the stage.
+pub(super) fn in_visit(visit: u32) -> String {
+    visited_again(visit).map_or_else(String::new, |again| format!(" ({again})"))
 }
 
 fn operation_succeeded_summary(op_name: &str, outputs: &BTreeMap<String, String>) -> String {
@@ -421,7 +428,7 @@ impl Dispatcher {
         if stage_rt.work_item_id.is_some() {
             return Ok(());
         }
-        let attempt = stage_rt.attempt.max(INITIAL_STAGE_ATTEMPT);
+        let visit = stage_rt.visit.max(FIRST_STAGE_VISIT);
         let catalog = self.catalog()?;
         if catalog.revision == 0 {
             return Err(denied());
@@ -452,7 +459,7 @@ impl Dispatcher {
                     status: WorkStatus::Closed,
                     kind: "operation_revoked",
                     stage_id: Some(stage_spec.id.clone()),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     operation: Some(op_name.to_string()),
                     run_link: None,
                     summary: Some(reason.clone()),
@@ -460,7 +467,7 @@ impl Dispatcher {
                 },
             )?;
             let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-            completion.expected_attempt = Some(attempt);
+            completion.expected_visit = Some(visit);
             completion.operation_status = Some(WorkStatus::Closed);
             completion.failure_reason = Some(reason);
             let updated =
@@ -503,14 +510,14 @@ impl Dispatcher {
                     format!("{} (stage `{}`)", spec.description, stage_spec.id)
                 }
             });
-        let handoff_id = initiative_operation_work_id(&spec.id, &stage_spec.id, attempt)?;
+        let handoff_id = initiative_operation_work_id(&spec.id, &stage_spec.id, visit)?;
         let now_ms = self.engine.initiative_now_ms();
         let matches_handoff = |existing: &Record| {
             existing.item.operation.as_deref() == Some(op_name)
                 && existing.handoff.as_ref().is_some_and(|h| {
                     h.initiative_id.as_deref() == Some(spec.id.as_str())
                         && h.stage_id.as_deref() == Some(stage_spec.id.as_str())
-                        && h.attempt == attempt
+                        && h.visit == visit
                 })
         };
         if let Some(existing) = self.record(&handoff_id)? {
@@ -550,10 +557,7 @@ impl Dispatcher {
                     project: Some(stage_spec.project_id.clone()),
                     workflow: String::new(),
                     request: request_text,
-                    idempotency_key: format!(
-                        "initiative:{}:{}:{}",
-                        spec.id, stage_spec.id, attempt
-                    ),
+                    idempotency_key: format!("initiative:{}:{}:{}", spec.id, stage_spec.id, visit),
                     operation: Some(op_name.to_string()),
                     inputs: validated_inputs.clone(),
                     ..Default::default()
@@ -570,7 +574,7 @@ impl Dispatcher {
                     outputs: BTreeMap::new(),
                     initiative_id: Some(spec.id.clone()),
                     stage_id: Some(stage_spec.id.clone()),
-                    attempt,
+                    visit,
                 }),
                 admission: None,
                 events: vec![],
@@ -579,13 +583,14 @@ impl Dispatcher {
             handoff_record.push_event(NewHistoryEvent {
                 actor: Some(admission.principal.actor_id.clone()),
                 summary: Some(format!(
-                    "Requested published operation `{op_name}` for stage `{}` (attempt {attempt}).",
-                    stage_spec.id
+                    "Requested published operation `{op_name}` for stage `{}`{}.",
+                    stage_spec.id,
+                    in_visit(visit)
                 )),
                 project: Some(stage_spec.project_id.clone()),
                 operation: Some(op_name.to_string()),
                 stage_id: Some(stage_spec.id.clone()),
-                attempt: Some(attempt),
+                visit: Some(visit),
                 initiative_id: Some(spec.id.clone()),
                 ..NewHistoryEvent::new(
                     now_ms,
@@ -603,7 +608,7 @@ impl Dispatcher {
                 project: Some(op.project.clone()),
                 workflow: Some(op.workflow.clone()),
                 operation: Some(op_name.to_string()),
-                attempt: Some(attempt),
+                visit: Some(visit),
                 ..NewHistoryEvent::new(
                     now_ms,
                     WorkStatus::Requested,
@@ -629,12 +634,13 @@ impl Dispatcher {
                 status: WorkStatus::Running,
                 kind: "operation_requested",
                 stage_id: Some(stage_spec.id.clone()),
-                attempt: Some(attempt),
+                visit: Some(visit),
                 operation: Some(op_name.to_string()),
                 run_link: None,
                 summary: Some(format!(
-                    "Stage `{}` requested published operation `{op_name}` (attempt {attempt}).",
-                    stage_spec.id
+                    "Stage `{}` requested published operation `{op_name}`{}.",
+                    stage_spec.id,
+                    in_visit(visit)
                 )),
                 catalog_revision: catalog.revision,
             },
@@ -665,7 +671,7 @@ impl Dispatcher {
                 project: Some(failure.stage_spec.project_id.clone()),
                 operation: Some(failure.op_name.to_string()),
                 stage_id: Some(failure.stage_spec.id.clone()),
-                attempt: Some(failure.attempt),
+                visit: Some(failure.visit),
                 initiative_id: Some(failure.spec.id.clone()),
                 ..NewHistoryEvent::new(
                     now_ms,
@@ -681,7 +687,7 @@ impl Dispatcher {
                     project: Some(h.project.clone()),
                     workflow: Some(h.workflow.clone()),
                     operation: Some(failure.op_name.to_string()),
-                    attempt: Some(failure.attempt),
+                    visit: Some(failure.visit),
                     run_id: Some(failure.owner_run_id.clone()),
                     ..NewHistoryEvent::new(
                         now_ms,
@@ -729,7 +735,7 @@ impl Dispatcher {
         };
         let (handoff_ws, handoff_project, handoff_workflow, handoff_run, handoff_declared_outputs) =
             handoff_snapshot;
-        let attempt = stage_rt.attempt.max(INITIAL_STAGE_ATTEMPT);
+        let visit = stage_rt.visit.max(FIRST_STAGE_VISIT);
         let catalog = self.catalog()?;
         let now_ms = self.engine.initiative_now_ms();
 
@@ -741,7 +747,7 @@ impl Dispatcher {
                     status: WorkStatus::Closed,
                     kind: "operation_declined",
                     stage_id: Some(stage_spec.id.clone()),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     operation: Some(op_name.to_string()),
                     run_link: None,
                     summary: Some(reason.clone()),
@@ -749,7 +755,7 @@ impl Dispatcher {
                 },
             )?;
             let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-            completion.expected_attempt = Some(attempt);
+            completion.expected_visit = Some(visit);
             completion.operation_status = Some(WorkStatus::Declined);
             completion.failure_reason = Some(reason);
             let updated =
@@ -776,7 +782,7 @@ impl Dispatcher {
                 changed |= rec.push_event_once(NewHistoryEvent {
                     summary: Some(format!("Published operation `{op_name}` was revoked.")),
                     operation: Some(op_name.to_string()),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     ..NewHistoryEvent::new(
                         now_ms,
                         WorkStatus::Closed,
@@ -794,7 +800,7 @@ impl Dispatcher {
                     status: WorkStatus::Closed,
                     kind: "operation_revoked",
                     stage_id: Some(stage_spec.id.clone()),
-                    attempt: Some(attempt),
+                    visit: Some(visit),
                     operation: Some(op_name.to_string()),
                     run_link: None,
                     summary: Some(reason.clone()),
@@ -802,7 +808,7 @@ impl Dispatcher {
                 },
             )?;
             let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-            completion.expected_attempt = Some(attempt);
+            completion.expected_visit = Some(visit);
             completion.operation_status = Some(WorkStatus::Closed);
             completion.failure_reason = Some(reason);
             let updated =
@@ -833,7 +839,7 @@ impl Dispatcher {
                         status: WorkStatus::Running,
                         kind: "operation_accepted",
                         stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         operation: Some(op_name.to_string()),
                         run_link: None,
                         summary: Some(format!(
@@ -866,7 +872,7 @@ impl Dispatcher {
                     FailedOperationHandoff {
                         spec,
                         stage_spec,
-                        attempt,
+                        visit,
                         op_name,
                         owner_run_id: &owner_run_id,
                         reason: &reason,
@@ -880,7 +886,7 @@ impl Dispatcher {
                         status: WorkStatus::Closed,
                         kind: "operation_failed",
                         stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         operation: Some(op_name.to_string()),
                         run_link: None,
                         summary: Some(reason.clone()),
@@ -888,7 +894,7 @@ impl Dispatcher {
                     },
                 )?;
                 let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-                completion.expected_attempt = Some(attempt);
+                completion.expected_visit = Some(visit);
                 completion.operation_status = Some(WorkStatus::Closed);
                 completion.failure_reason = Some(reason);
                 let updated =
@@ -911,7 +917,7 @@ impl Dispatcher {
                         FailedOperationHandoff {
                             spec,
                             stage_spec,
-                            attempt,
+                            visit,
                             op_name,
                             owner_run_id: &owner_run_id,
                             reason: &reason,
@@ -925,7 +931,7 @@ impl Dispatcher {
                             status: WorkStatus::Closed,
                             kind: "operation_failed",
                             stage_id: Some(stage_spec.id.clone()),
-                            attempt: Some(attempt),
+                            visit: Some(visit),
                             operation: Some(op_name.to_string()),
                             run_link: None,
                             summary: Some(reason.clone()),
@@ -933,7 +939,7 @@ impl Dispatcher {
                         },
                     )?;
                     let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-                    completion.expected_attempt = Some(attempt);
+                    completion.expected_visit = Some(visit);
                     completion.operation_status = Some(WorkStatus::Closed);
                     completion.failure_reason = Some(reason);
                     let updated = self.engine.initiative_complete_stage(
@@ -958,7 +964,7 @@ impl Dispatcher {
                             FailedOperationHandoff {
                                 spec,
                                 stage_spec,
-                                attempt,
+                                visit,
                                 op_name,
                                 owner_run_id: &owner_run_id,
                                 reason: &reason,
@@ -972,7 +978,7 @@ impl Dispatcher {
                                 status: WorkStatus::Closed,
                                 kind: "operation_failed",
                                 stage_id: Some(stage_spec.id.clone()),
-                                attempt: Some(attempt),
+                                visit: Some(visit),
                                 operation: Some(op_name.to_string()),
                                 run_link: None,
                                 summary: Some(reason.clone()),
@@ -980,7 +986,7 @@ impl Dispatcher {
                             },
                         )?;
                         let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-                        completion.expected_attempt = Some(attempt);
+                        completion.expected_visit = Some(visit);
                         completion.operation_status = Some(WorkStatus::Closed);
                         completion.failure_reason = Some(reason);
                         let updated = self.engine.initiative_complete_stage(
@@ -1013,7 +1019,7 @@ impl Dispatcher {
                         project: Some(stage_spec.project_id.clone()),
                         operation: Some(op_name.to_string()),
                         stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         initiative_id: Some(spec.id.clone()),
                         ..NewHistoryEvent::new(
                             now_ms,
@@ -1030,7 +1036,7 @@ impl Dispatcher {
                             project: Some(h.project.clone()),
                             workflow: Some(h.workflow.clone()),
                             operation: Some(op_name.to_string()),
-                            attempt: Some(attempt),
+                            visit: Some(visit),
                             run_id: Some(owner_run_id.clone()),
                             ..NewHistoryEvent::new(
                                 now_ms,
@@ -1049,7 +1055,7 @@ impl Dispatcher {
                         status: WorkStatus::Running,
                         kind: "operation_succeeded",
                         stage_id: Some(stage_spec.id.clone()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         operation: Some(op_name.to_string()),
                         run_link: None,
                         summary: Some(exported_summary),
@@ -1057,7 +1063,7 @@ impl Dispatcher {
                     },
                 )?;
                 let mut completion = StageCompletion::new(InitiativeStageStatus::Succeeded);
-                completion.expected_attempt = Some(attempt);
+                completion.expected_visit = Some(visit);
                 completion.outputs = safe_outputs;
                 completion.operation_status = Some(WorkStatus::Finished);
                 let updated =
@@ -1086,12 +1092,12 @@ impl Dispatcher {
         };
         let lock = self.initiative_mutex(init_id);
         let _guard = lock.lock().await;
-        let attempt = handoff.attempt.max(INITIAL_STAGE_ATTEMPT);
+        let visit = handoff.visit.max(FIRST_STAGE_VISIT);
         let current = self.engine.initiative_get(init_id)?;
         let Some(stage_rt) = current.stages.iter().find(|s| s.id == stage_id) else {
             return Ok(());
         };
-        if stage_rt.attempt.max(INITIAL_STAGE_ATTEMPT) != attempt
+        if stage_rt.visit.max(FIRST_STAGE_VISIT) != visit
             || stage_rt.status != InitiativeStageStatus::Running
         {
             return Ok(());
@@ -1106,7 +1112,7 @@ impl Dispatcher {
                         status: WorkStatus::Closed,
                         kind: "operation_declined",
                         stage_id: Some(stage_id.to_string()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         operation: Some(op_name.to_string()),
                         run_link: None,
                         summary: Some(reason.clone()),
@@ -1114,7 +1120,7 @@ impl Dispatcher {
                     },
                 )?;
                 let mut completion = StageCompletion::new(InitiativeStageStatus::Failed);
-                completion.expected_attempt = Some(attempt);
+                completion.expected_visit = Some(visit);
                 completion.operation_status = Some(WorkStatus::Declined);
                 completion.failure_reason = Some(reason);
                 let updated = self
@@ -1129,7 +1135,7 @@ impl Dispatcher {
                         status: WorkStatus::Running,
                         kind: "operation_accepted",
                         stage_id: Some(stage_id.to_string()),
-                        attempt: Some(attempt),
+                        visit: Some(visit),
                         operation: Some(op_name.to_string()),
                         run_link: None,
                         summary: Some(format!(
@@ -1166,13 +1172,13 @@ impl Dispatcher {
         let parent_id = self.initiative_work_item_id(&spec.id)?;
         let spec_digest = Digest::of_bytes(&serde_json::to_vec(spec).map_err(storage_error)?);
         let now_ms = self.engine.initiative_now_ms();
-        let max_next_attempt = view
+        let max_next_visit = view
             .stages
             .iter()
             .filter(|s| s.status == InitiativeStageStatus::Failed)
-            .map(|s| s.attempt.saturating_add(1))
+            .map(|s| s.visit.saturating_add(1))
             .max()
-            .unwrap_or(INITIAL_STAGE_ATTEMPT.saturating_add(1));
+            .unwrap_or(FIRST_STAGE_VISIT.saturating_add(1));
 
         self.update_record_with_retry(&parent_id, |record| {
             let Some(admission) = record.initiative.as_mut() else {
@@ -1220,8 +1226,8 @@ impl Dispatcher {
                         })
                         .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
                 } else {
-                    let next_attempt = stage_rt.attempt.saturating_add(1);
-                    let key = stage_reservation_key(&stage_spec.id, next_attempt);
+                    let next_visit = stage_rt.visit.saturating_add(1);
+                    let key = stage_reservation_key(&stage_spec.id, next_visit);
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         admission.reserved.entry(key)
                     {
@@ -1233,7 +1239,7 @@ impl Dispatcher {
             changed |= record.push_event_once(NewHistoryEvent {
                 actor: Some(auth.actor_id.clone()),
                 summary: Some(format!("Resumed initiative `{}`.", spec.id)),
-                attempt: Some(max_next_attempt),
+                visit: Some(max_next_visit),
                 initiative_id: Some(spec.id.clone()),
                 ..NewHistoryEvent::new(
                     now_ms,
@@ -1275,7 +1281,7 @@ impl Dispatcher {
                 workflow,
                 operation: event.operation.clone(),
                 stage_id: event.stage_id.clone(),
-                attempt: event.attempt,
+                visit: event.visit,
                 run_id,
                 initiative_id: Some(initiative_id.to_string()),
                 ..NewHistoryEvent::new(
@@ -1292,7 +1298,7 @@ impl Dispatcher {
     }
 
     /// Enriches a projected `WorkItem` with chronological `history`, audience-authorized `runs`
-    /// (with PR, merge SHA, receipt, verification status, stage ID, and attempt), and an
+    /// (with PR, merge SHA, receipt, verification status, stage ID, and visit), and an
     /// audience-safe `explanation` grounded in live grants.
     pub(super) fn enrich_work_detail(
         &self,
@@ -1331,7 +1337,7 @@ impl Dispatcher {
                         workflow: h.workflow.clone(),
                         relation: "handoff".to_string(),
                         stage_id: None,
-                        attempt: Some(h.attempt.max(INITIAL_STAGE_ATTEMPT)),
+                        visit: Some(h.visit.max(FIRST_STAGE_VISIT)),
                         audience: HistoryAudience::Owner,
                     });
                 }
@@ -1345,7 +1351,7 @@ impl Dispatcher {
                         workflow: record.item.workflow.clone(),
                         relation: "primary".to_string(),
                         stage_id: None,
-                        attempt: Some(INITIAL_STAGE_ATTEMPT),
+                        visit: Some(FIRST_STAGE_VISIT),
                         audience: HistoryAudience::Requester,
                     });
                 }
@@ -1365,7 +1371,7 @@ impl Dispatcher {
                                         workflow: stage.workflow.clone(),
                                         relation: "initiative_stage".to_string(),
                                         stage_id: Some(stage.id.clone()),
-                                        attempt: Some(stage.attempt.max(INITIAL_STAGE_ATTEMPT)),
+                                        visit: Some(stage.visit.max(FIRST_STAGE_VISIT)),
                                         audience: HistoryAudience::Requester,
                                     });
                                 }
@@ -1692,9 +1698,9 @@ impl Dispatcher {
                 }
                 EventBody::RunFinished { outcome, receipt } => {
                     let status = WorkStatus::Finished;
-                    let outcome_label = run_outcome_label(*outcome);
                     let summary = format!(
-                        "Run finished ({outcome_label}) with receipt {}.",
+                        "Run finished ({}) with receipt {}.",
+                        outcome.word(),
                         receipt.hex()
                     );
                     milestones.push(WorkHistoryEntry {
@@ -1750,7 +1756,7 @@ impl Dispatcher {
             outcome: run_view.outcome,
             relation: Some(link.relation.clone()),
             stage_id: link.stage_id.clone(),
-            attempt: link.attempt,
+            visit: link.visit,
             pr_url,
             pr_number,
             merge_sha,
@@ -1974,13 +1980,6 @@ fn decision_kind_label(kind: DecisionKind) -> &'static str {
     }
 }
 
-fn run_outcome_label(outcome: RunOutcome) -> &'static str {
-    match outcome {
-        RunOutcome::Delivered => "delivered",
-        RunOutcome::NoChanges => "no changes",
-    }
-}
-
 pub(super) fn initiative_binding_stream(initiative_id: &str) -> String {
     format!("init:{initiative_id}")
 }
@@ -2044,8 +2043,30 @@ mod tests {
     /// Parallel writers contending on the same parent record to exercise real SQLite CAS retries.
     const CONCURRENT_PARENT_WRITERS: usize = 6;
 
+    /// An older daemon had the number of a visit under another name. A record that lost it would
+    /// take the second visit of a stage for its first.
+    /// Reached by: `crates/server/src/dispatch/work.rs`
     #[test]
-    fn concurrent_parent_events_recover_cas_conflicts_and_dedup_by_attempt(
+    fn what_an_older_daemon_wrote_keeps_its_visit() -> Result<(), serde_json::Error> {
+        let event: StoredHistoryEvent = serde_json::from_value(json!({
+            "revision": 4, "at_ms": UNIT_TEST_CLOCK_MS, "status": "running",
+            "kind": "stage_started", "audience": "requester", "attempt": 2,
+        }))?;
+        let link: RelatedRunLink = serde_json::from_value(json!({
+            "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "project": "shop", "workflow": "review",
+            "relation": "retry", "audience": "requester", "attempt": 2,
+        }))?;
+        let handoff: Handoff = serde_json::from_value(json!({
+            "workspace": "checkout", "project": "shop", "workflow": "review",
+            "responder": null, "run": null, "attempt": 2,
+        }))?;
+        let visits = (event.visit, link.visit, handoff.visit);
+        assert_eq!(visits, (Some(2), Some(2), 2));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_parent_events_recover_cas_conflicts_and_dedup_by_visit(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let data = tmp.path().join("data");
@@ -2132,7 +2153,7 @@ mod tests {
                             status: WorkStatus::Running,
                             kind: "stage_started",
                             stage_id: Some(stage.clone()),
-                            attempt: Some(INITIAL_STAGE_ATTEMPT),
+                            visit: Some(FIRST_STAGE_VISIT),
                             operation: None,
                             run_link: Some(RelatedRunLink {
                                 run_id: rid,
@@ -2140,7 +2161,7 @@ mod tests {
                                 workflow: "review".to_string(),
                                 relation: "initiative_stage".to_string(),
                                 stage_id: Some(stage),
-                                attempt: Some(INITIAL_STAGE_ATTEMPT),
+                                visit: Some(FIRST_STAGE_VISIT),
                                 audience: HistoryAudience::Requester,
                             }),
                             summary: Some(format!("Started stage-{idx}.")),
@@ -2158,7 +2179,7 @@ mod tests {
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
 
-        // Replaying attempt 1 deduplicates; attempt 2 for the same stage is preserved as distinct.
+        // Replaying visit 1 deduplicates; visit 2 for the same stage is preserved as distinct.
         let Some(first_run) = run_ids.first().cloned() else {
             return Err("expected at least one run id".into());
         };
@@ -2168,7 +2189,7 @@ mod tests {
                 status: WorkStatus::Running,
                 kind: "stage_started",
                 stage_id: Some("stage-0".to_string()),
-                attempt: Some(INITIAL_STAGE_ATTEMPT),
+                visit: Some(FIRST_STAGE_VISIT),
                 operation: None,
                 run_link: Some(RelatedRunLink {
                     run_id: first_run,
@@ -2176,10 +2197,10 @@ mod tests {
                     workflow: "review".to_string(),
                     relation: "initiative_stage".to_string(),
                     stage_id: Some("stage-0".to_string()),
-                    attempt: Some(INITIAL_STAGE_ATTEMPT),
+                    visit: Some(FIRST_STAGE_VISIT),
                     audience: HistoryAudience::Requester,
                 }),
-                summary: Some("Duplicate attempt 1".to_string()),
+                summary: Some("Duplicate visit 1".to_string()),
                 catalog_revision: 1,
             },
         )?;
@@ -2190,7 +2211,7 @@ mod tests {
                 status: WorkStatus::Running,
                 kind: "stage_started",
                 stage_id: Some("stage-0".to_string()),
-                attempt: Some(INITIAL_STAGE_ATTEMPT + 1),
+                visit: Some(FIRST_STAGE_VISIT + 1),
                 operation: None,
                 run_link: Some(RelatedRunLink {
                     run_id: retry_run.clone(),
@@ -2198,10 +2219,10 @@ mod tests {
                     workflow: "review".to_string(),
                     relation: "retry".to_string(),
                     stage_id: Some("stage-0".to_string()),
-                    attempt: Some(INITIAL_STAGE_ATTEMPT + 1),
+                    visit: Some(FIRST_STAGE_VISIT + 1),
                     audience: HistoryAudience::Requester,
                 }),
-                summary: Some("Retry attempt 2".to_string()),
+                summary: Some("Retry visit 2".to_string()),
                 catalog_revision: 1,
             },
         )?;
@@ -2217,7 +2238,7 @@ mod tests {
         assert_eq!(
             started_events.len(),
             CONCURRENT_PARENT_WRITERS + 1,
-            "all concurrent stage milestones plus attempt 2 retry must survive without drops or duplicates"
+            "all concurrent stage milestones plus visit 2 retry must survive without drops or duplicates"
         );
         assert_eq!(saved.related_runs.len(), CONCURRENT_PARENT_WRITERS + 1);
         for run_id in &run_ids {

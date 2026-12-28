@@ -13,7 +13,7 @@
 
 
 
-┌ ^[[0;1m◆ Let overflow write src/clock.rs?^[[0m ──────────────────────────────────────────┐
+┌ ^[[0;1;7m?^[[0m ^[[0;1mLet overflow write src/clock.rs?^[[0m ──────────────────────────────────────────┐
 │   It needs the clock of the tests.                                           │
 │ ^[[0;1m! The rest of the plan may not fit in the limit^[[0m                              │
 │   $9.40 left. At the average so far, the task that did not start may use     │
@@ -40,7 +40,7 @@
 
 
 
-┌ ^[[0;1m◆ Let overflow write src/clock.rs?^[[0m ──────────────────────────────────────────────────────────────┐
+┌ ^[[0;1;7m?^[[0m ^[[0;1mLet overflow write src/clock.rs?^[[0m ──────────────────────────────────────────────────────────────┐
 │   It needs the clock of the tests.                                                               │
 │ ^[[0;1m! The rest of the plan may not fit in the limit^[[0m                                                  │
 │   $9.40 left. At the average so far, the task that did not start may use about $11.20.           │
@@ -72,7 +72,7 @@
 
 
 
-                    ┌ ^[[0;1m◆ Let overflow write src/clock.rs?^[[0m ──────────────────────────────────────────────────────────────┐
+                    ┌ ^[[0;1;7m?^[[0m ^[[0;1mLet overflow write src/clock.rs?^[[0m ──────────────────────────────────────────────────────────────┐
                     │   It needs the clock of the tests.                                                               │
                     │ ^[[0;1m! The rest of the plan may not fit in the limit^[[0m                                                  │
                     │   $9.40 left. At the average so far, the task that did not start may use about $11.20.           │

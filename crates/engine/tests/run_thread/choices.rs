@@ -301,7 +301,7 @@ async fn an_option_of_the_engine_says_what_it_does_and_which_step_goes_on() {
     at.settles().await;
     assert_eq!(
         choices(&at, &run),
-        ["Grant 1 more visit -> report", "Stop run -> "]
+        ["Grant the run 1 more visit -> report", "Stop run -> "]
     );
 
     let asks = at.runs("brief", Some(SMALL_REQUEST)).await;
@@ -340,6 +340,6 @@ async fn a_run_stopped_by_a_limit_of_its_provider_waits_for_somebody_to_resume_i
     assert_eq!(view.status, RunStatus::Stopped);
     assert_eq!(
         lines(&at.thread(&run)).last().unwrap(),
-        "neutral: The provider's limit was reached"
+        "stopped: The provider's limit was reached"
     );
 }

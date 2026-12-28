@@ -52,7 +52,7 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 
 ## Follow and answer a run
 
-A run opens in one window, with the same thread, box and side chat as [in the browser](web.md#follow-a-run). It opens at what it asks. **Stop**, **Resume** and **Delete** on a row of **Runs** open the run and ask there.
+A run opens in one window, with the same thread, box and side chat as [in the browser](web.md#follow-a-run), and the same [signs](web.md#what-each-sign-means) for how each thing stands. It opens at what it asks. **Stop**, **Resume** and **Delete** on a row of **Runs** open the run and ask there.
 
 1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open its run. Desktop alerts, where supported, open the run only when you select them.
 2. Read what the run asks. A task, a file or a finding opens beside the thread, or over it in a narrow window.

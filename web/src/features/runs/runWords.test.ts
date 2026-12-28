@@ -9,11 +9,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { codeReaderFromDisk } from "../../lib/codeReaderFromDisk";
+import { type Marked, marked, markWord, SCREEN_MARKS, type StateSet } from "../../lib/marks";
+import { ordinal } from "../../lib/visits";
 import type {
   BaseCriterionView,
   ChangedLine,
   DecisionView,
   Event,
+  Mark,
   RunPlan,
   RunTarget,
   RunThread,
@@ -22,10 +25,12 @@ import type {
   ThreadEntry,
   ThreadTask,
 } from "../../protocol/generated";
-import { caseTitle } from "../inbox/inbox";
 import { alone, figureOf, plainFigure, stepAgents } from "../models/relay";
+import { earlierRow, isVisit, visitsSay } from "./earlier";
 import * as evidence from "./evidenceWords";
 import * as record from "./recordWords";
+import { checksFailed, namedDecision, runGroup, runGroupSays, runStands } from "./runView";
+import { RunWindow } from "./runWindow";
 import { TOKEN_KINDS } from "./usageWords";
 
 interface State {
@@ -64,6 +69,9 @@ interface Words {
   readonly events: readonly { readonly event: Event["body"]; readonly says: string }[];
   readonly failures: readonly { readonly run: RunView; readonly says: string }[];
   readonly sentences: Readonly<Record<string, string>>;
+  readonly marks: readonly { readonly mark: Mark; readonly word: string; readonly tone: string }[];
+  /** The states that a screen works out for itself, by the name of their type. */
+  readonly states: Readonly<Record<keyof typeof SCREEN_MARKS, Readonly<Record<string, Marked>>>>;
   readonly code: readonly CodeCase[];
 }
 type CodeCase = { readonly name: string; readonly in_sight: readonly number[] } & {
@@ -125,6 +133,11 @@ function findingsSay(entries: readonly ThreadEntry[]) {
   });
 }
 
+/** The facts as every screen has them. What a total counts is how the web names its button. */
+function factsSay(facts: readonly record.RecordFact[]) {
+  return facts.map((fact) => ("filled" in fact ? { name: fact.name, filled: fact.filled } : fact));
+}
+
 function usageSays(run: RunView) {
   const sessions = record.bySession(run);
   return {
@@ -142,24 +155,67 @@ function usageSays(run: RunView) {
   };
 }
 
-function stepsSay(run: RunView, entries: readonly ThreadEntry[]) {
+/** Where each step of the rail goes: its last row, and the entry that shows it. */
+function stopsGoTo(run: RunView, thread: RunThread) {
+  const window = new RunWindow(run.id, "approver", "screen");
+  window.runRead(run, 0);
+  window.threadRead(thread);
+  return Object.fromEntries(
+    run.route.nodes.map(({ path }) => {
+      const row = window.entryOf(path);
+      return [path, { row, in: row === null ? null : (window.rowOf(row)?.id ?? null) }];
+    }),
+  );
+}
+
+/** What each row says of the visits before it, and the rows it opens. */
+function rowsSay(entries: readonly ThreadEntry[]) {
+  return entries.flatMap(({ id, body }) => {
+    const says = isVisit(body) ? visitsSay(body) : null;
+    if (!isVisit(body) || says === null) return [];
+    const inside = body.inside ?? [];
+    return [
+      {
+        row: id,
+        says,
+        inside: inside.map((held) => ({ row: held.id, ...earlierRow(held.body, body) })),
+      },
+    ];
+  });
+}
+
+/** What a list of runs says of this one, and the decision it is named by. */
+function listed(run: RunView) {
+  return {
+    group: runGroupSays(runGroup(run)),
+    ...runStands(run),
+    named_by: namedDecision(run)?.id ?? null,
+  };
+}
+
+function stepsSay(run: RunView, thread: Pick<RunThread, "entries" | "visits">) {
   return record.stepsInOrder(run).map((step) => ({
     step: step.path,
     says: record.stepSays(run, step),
+    visits: record
+      .visitsOf(thread, step.path)
+      .map(({ number, went, more }) => [ordinal(number), went, ...more].join(" · ")),
     agents: stepAgents(run.sessions, step).map(({ role, figure }) => ({
       role,
       figure: plainFigure(figure),
     })),
     decisions: run.decisions
       .filter(({ node }) => node === step.path)
-      .map((one) => ({ decision: one.id, says: record.decisionCame(one, entries) })),
+      .map((one) => ({ decision: one.id, says: record.decisionCame(one, thread.entries) })),
   }));
 }
 
+/** What a list says of each open decision about the checks. */
 function failuresSay(run: RunView) {
-  return run.decisions
-    .filter(({ open, kind }) => open && kind === "failure")
-    .map((decision) => ({ decision: decision.id, says: caseTitle({ run, decision, key: "" }) }));
+  return run.decisions.flatMap((decision) => {
+    const says = decision.open ? checksFailed(decision) : null;
+    return says === null ? [] : [{ decision: decision.id, says }];
+  });
 }
 
 describe("the words of a recorded run", () => {
@@ -181,9 +237,12 @@ describe("the words of a recorded run", () => {
           .find(({ length }) => length > 0) ?? [],
       failures: failuresSay(run),
       usage: usageSays(run),
-      progress: record.stepsFacts(run),
-      steps: stepsSay(run, entries),
-      failed_attempts: (run.failures ?? []).map(record.failedAttempt),
+      progress: factsSay(record.stepsFacts(run)),
+      stops: stopsGoTo(run, thread),
+      visits: rowsSay(entries),
+      steps: stepsSay(run, thread),
+      tasks: run.tasks.map((task) => record.taskSays(run, task)),
+      listed: listed(run),
       details: {
         writes: record.detailsFacts(run, false),
         reads: record.detailsFacts(run, true),
@@ -215,7 +274,9 @@ describe("the words no recorded run reaches", () => {
   });
 
   it("tell how each step stands and who did it", () => {
-    for (const { run, steps } of words.steps) expect(stepsSay(run, [])).toEqual(steps);
+    for (const { run, steps } of words.steps) {
+      expect(stepsSay(run, { entries: [], visits: [] })).toEqual(steps);
+    }
   });
 
   it.each(words.receipts)("tell a receipt: $says", ({ standing, says, explains }) => {
@@ -234,6 +295,20 @@ describe("the words no recorded run reaches", () => {
 
   it.each(words.failures)("tell in a list what failed: $says", ({ run, says }) => {
     expect(failuresSay(run).map((one) => one.says)).toEqual([says]);
+  });
+
+  it.each(words.marks)("give $mark the word every screen gives it: $word", ({ mark, word }) => {
+    expect(markWord(mark)).toBe(word);
+  });
+
+  it("say how what only a screen has stands", () => {
+    const states = Object.entries(SCREEN_MARKS).map(([set, marks]) => [
+      set,
+      Object.fromEntries(
+        Object.keys(marks).map((state) => [state, marked(set as StateSet, state as never)]),
+      ),
+    ]);
+    expect(Object.fromEntries(states)).toEqual(words.states);
   });
 
   it("are the same sentences", () => {

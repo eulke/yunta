@@ -1,11 +1,11 @@
- yunta / Runs / D3NFER                                                                              Connected
+ yunta / Runs / ZD8SRW                                                                              Connected
       wording
       Closed  Closed without a pull request                                        r Record  a Side chat
-      ‖ copy
+      ■ copy
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Run wording
 
-      · Closed without a decision
+      − Closed without a decision
 
       Closed
       Took          1 m 30 s

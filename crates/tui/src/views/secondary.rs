@@ -10,21 +10,24 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::knowledge::KnowledgeSourceKind;
-use yunta_domain::learning::LearningProposalStatus;
+use yunta_domain::mark::Marked;
 use yunta_domain::spend::{write_tokens, Billing, CostSource, Rate};
-use yunta_protocol::methods::{ProbeRowTone, ProbeStepState, ProviderProbeResult};
+use yunta_protocol::methods::{ProbeRowTone, ProviderProbeResult};
 use yunta_protocol::usage::ModelPriceView;
 use yunta_protocol::views::{
     DaemonNoticeTone, ModelListSource, ProviderModelsView, ProviderStatusView, RunnerModelView,
 };
+use yunta_render::model_picker::words_of_provider;
+use yunta_render::provider_probe::ProviderProbe;
 use yunta_render::usage::PRICES_HIDDEN;
 use yunta_render::views::{by_family, default_model_words, runner_model_words};
 use yunta_render::words::time_ago;
 
 use crate::editor::format_diagnostic_snippet;
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
-use crate::state::{HealthMetricRow, KnowledgeTab, ProviderProbe, TuiApp};
+use crate::state::{HealthMetricRow, KnowledgeTab, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::popup::flow;
 use crate::views::runs::compute_cursor_span;
@@ -384,9 +387,14 @@ fn render_health_table(
         "Waiting for daemon metrics.summary...".to_string()
     } else {
         format!(
-            "Samples: {total_samples} populated, {total_gaps} gaps {} {} quarantined flaky tests",
+            "Samples: {total_samples} populated, {} {} {}",
+            counted(total_gaps, "gap", "gaps"),
             theme.sep(),
-            app.health.flaky.iter().filter(|f| f.quarantined).count()
+            counted(
+                app.health.flaky.iter().filter(|f| f.quarantined).count(),
+                "quarantined flaky test",
+                "quarantined flaky tests"
+            )
         )
     };
     flat.push((None, Line::default()));
@@ -461,7 +469,11 @@ fn render_health_inspector(
         )),
         Line::from(Span::styled(
             truncate_to_width(
-                &format!("Sparkline: {spark}  ({present} samples, {gaps} gaps)"),
+                &format!(
+                    "Sparkline: {spark}  ({}, {})",
+                    counted(present, "sample", "samples"),
+                    counted(gaps, "gap", "gaps")
+                ),
                 w,
                 theme.ellipsis(),
             ),
@@ -761,33 +773,34 @@ fn render_knowledge_proposals(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, t
     {
         let is_sel = idx == sel;
         let cursor = if is_sel { theme.cursor_glyph() } else { " " };
-        let status = match prop.status {
-            LearningProposalStatus::DraftPrOpen => "open",
-            LearningProposalStatus::Merged => "merged",
-            LearningProposalStatus::Dismissed => "dismissed",
-            LearningProposalStatus::EvaluatedEffective => "effective",
-            LearningProposalStatus::EvaluatedConfounded => "confounded",
-            LearningProposalStatus::Reverted => "reverted",
-        };
+        let mark = prop.status.mark();
         let judge_flag = if prop.requires_human_judge_review {
             " [judge-review]"
         } else {
             ""
         };
         let row = format!(
-            "{cursor} [{status}] {} -> {}:{}{judge_flag}",
-            prop.title, prop.target_source_id, prop.target_path
+            " {}  {} -> {}:{}{judge_flag}",
+            prop.status.word(),
+            prop.title,
+            prop.target_source_id,
+            prop.target_path
         );
-        lines.push(Line::from(Span::styled(
-            pad_to_width(&row, w, theme.ellipsis()),
-            if is_sel {
-                theme.selected()
-            } else if prop.requires_human_judge_review {
-                theme.tone(Tone::Warning)
-            } else {
-                theme.body()
-            },
-        )));
+        let before = format!("{cursor} ");
+        let sign = theme.glyph(mark);
+        let room = w.saturating_sub(display_width(&before) + display_width(sign));
+        let style = if is_sel {
+            theme.selected()
+        } else if prop.requires_human_judge_review {
+            theme.tone(Tone::Warning)
+        } else {
+            theme.body()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(before, style),
+            Span::styled(sign, style.patch(theme.sign(mark))),
+            Span::styled(pad_to_width(&row, room, theme.ellipsis()), style),
+        ]));
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -946,14 +959,15 @@ fn render_pack_detail(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         lines.push(Line::from(Span::styled(chunk, theme.body())));
     }
     lines.push(Line::default());
+    let contents = &pack.manifest.contents;
     lines.push(Line::from(Span::styled(
         truncate_to_width(
             &format!(
-                "Contents: {} workflows, {} prompts, {} skills, {} docs",
-                pack.manifest.contents.workflows.len(),
-                pack.manifest.contents.prompts.len(),
-                pack.manifest.contents.skills.len(),
-                pack.manifest.contents.docs.len(),
+                "Contents: {}, {}, {}, {}",
+                counted(contents.workflows.len(), "workflow", "workflows"),
+                counted(contents.prompts.len(), "prompt", "prompts"),
+                counted(contents.skills.len(), "skill", "skills"),
+                counted(contents.docs.len(), "doc", "docs"),
             ),
             w,
             theme.ellipsis(),
@@ -1067,26 +1081,22 @@ fn render_providers_list(
             let is_sel = idx == sel;
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let status: Option<&ProviderStatusView> = app.providers.iter().find(|p| &p.id == id);
-            let avail_tag = match status {
-                Some(p) if p.available => "ready",
-                Some(_) => "missing",
-                None => "catalog",
+            let starts = status.is_some_and(|provider| provider.issues.is_empty());
+            // What it offers says that it can be used.
+            let offers = models_of(app, id).filter(|_| starts);
+            let says = match offers.map(|list| (list.models.len(), list.out_of_quota_at)) {
+                Some((_, Some(_))) => "out of quota".to_owned(),
+                Some((0, None)) => "no list of models".to_owned(),
+                Some((count, None)) => counted(count, "model", "models"),
+                None => status.map_or("catalog", words_of_provider).to_owned(),
             };
-            let models = models_of(app, id).map_or_else(String::new, |list| {
-                match (list.models.len(), list.out_of_quota_at) {
-                    (_, Some(_)) => "out of quota".to_owned(),
-                    (0, None) => "no list of models".to_owned(),
-                    (1, None) => "1 model".to_owned(),
-                    (count, None) => format!("{count} models"),
-                }
-            });
             let row = format!(
-                "{cursor} {:<11} [{avail_tag:<7}] {models}",
+                "{cursor} {:<11} {says}",
                 truncate_to_width(id, 11, theme.ellipsis()),
             );
             let style = if is_sel {
                 theme.selected()
-            } else if status.is_some_and(|p| p.available) {
+            } else if starts {
                 theme.tone(Tone::Success)
             } else if status.is_some() {
                 theme.tone(Tone::Warning)
@@ -1152,13 +1162,7 @@ fn probe_result_rows(
                 ProbeRowTone::Muted => theme.muted(),
                 ProbeRowTone::Ready => theme.tone(Tone::Success),
             };
-            let text = row.text(|state| {
-                theme.node_glyph(match state {
-                    ProbeStepState::Passed => "done",
-                    ProbeStepState::Failed => "failed",
-                    ProbeStepState::NotRun => "not_run",
-                })
-            });
+            let text = row.text(|state| theme.glyph(state.mark()));
             (text, style)
         })
         .collect()
@@ -1201,11 +1205,15 @@ fn render_provider_detail(
     let status = app.providers.iter().find(|p| &p.id == id);
 
     if let Some(p) = status {
-        let avail = if p.available { "ready" } else { "missing" };
         let ipc = if p.loopback_ipc { "loopback" } else { "egress" };
         lines.push(Line::from(Span::styled(
             truncate_to_width(
-                &format!("{} [{avail}] binary: {} ({ipc})", p.id, p.binary),
+                &format!(
+                    "{} [{}] binary: {} ({ipc})",
+                    p.id,
+                    words_of_provider(p),
+                    p.binary
+                ),
                 inner_w,
                 theme.ellipsis(),
             ),
@@ -1661,7 +1669,7 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
             ("Uptime", format!("{}s", d.uptime_secs)),
             ("Sandbox", d.sandbox_backend.clone()),
             ("Live runs", d.live_runs.to_string()),
-            ("Waiting runs", d.waiting_runs.to_string()),
+            ("Waiting for an answer", d.waiting_runs.to_string()),
             ("Active clients", d.active_clients.to_string()),
             ("Failed deliveries", d.failed_deliveries.to_string()),
             ("Socket", d.socket_path.clone()),
@@ -1701,7 +1709,7 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
         ];
         for (k, v) in pairs {
             lines.push(Line::from(Span::styled(
-                truncate_to_width(&format!("{k:<18} {v}"), w, theme.ellipsis()),
+                truncate_to_width(&format!("{k:<21} {v}"), w, theme.ellipsis()),
                 theme.body(),
             )));
         }

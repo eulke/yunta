@@ -11,7 +11,7 @@ use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::spend::Prices;
 use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::RunVoiceParams;
-use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntryBody};
+use yunta_protocol::thread::{RunChanges, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_testkit::run_thread::RecordedRun;
 
 use crate::project::Project;
@@ -43,12 +43,12 @@ impl Project {
         (view.sessions).sort_by_key(|session| order.iter().position(|named| **named == session.id));
         let open = view.decisions.iter().find(|decision| decision.open);
         let decision = open.map(|open| self.engine.get_decision(run, &open.id).unwrap());
-        let entries = || thread.entries.iter().rev().map(|entry| &entry.body);
-        let plan = entries().find_map(|body| match body {
+        let rows = || thread.every_row().rev().map(|entry| &entry.body);
+        let plan = rows().find_map(|body| match body {
             ThreadEntryBody::Plan { document, .. } => Some(document),
             _ => None,
         });
-        let shows_changes = entries().any(|body| matches!(body, ThreadEntryBody::Changes { .. }));
+        let shows_changes = rows().any(|body| matches!(body, ThreadEntryBody::Changes { .. }));
         let starts = self.starts_of_agents(run);
         let voice = view.sessions.iter().map(|session| {
             let page = self.engine.run_voice(&RunVoiceParams {
@@ -108,7 +108,7 @@ impl Project {
     /// The reviewers of one change end with the last of them.
     fn end_at_once(&self, thread: &mut RunThread) {
         let mut last = BTreeMap::new();
-        for entry in &thread.entries {
+        for entry in thread.every_row() {
             if let ThreadEntryBody::Step {
                 node,
                 visit,
@@ -120,7 +120,7 @@ impl Project {
                 *end = (*end).max(*ended_at);
             }
         }
-        for entry in &mut thread.entries {
+        let end = |entry: &mut ThreadEntry| {
             if let ThreadEntryBody::Step {
                 node,
                 visit,
@@ -130,6 +130,14 @@ impl Project {
             {
                 *ended_at = last[&(node.clone(), *visit)].unwrap_or(*ended_at);
             }
+        };
+        for entry in &mut thread.entries {
+            if let ThreadEntryBody::Step { inside, .. } | ThreadEntryBody::Checks { inside, .. } =
+                &mut entry.body
+            {
+                inside.iter_mut().for_each(end);
+            }
+            end(entry);
         }
     }
 
@@ -149,7 +157,7 @@ impl Project {
 
 /// The sessions of every row, in the order of the thread.
 fn sessions(thread: &RunThread) -> Vec<&SessionId> {
-    let named = thread.entries.iter().map(|entry| match &entry.body {
+    let named = thread.every_row().map(|entry| match &entry.body {
         ThreadEntryBody::Step { sessions, .. } => sessions.iter().collect(),
         ThreadEntryBody::Plan { tasks, .. } => {
             tasks.iter().flat_map(|task| &task.sessions).collect()
@@ -209,7 +217,11 @@ async fn records_the_story() -> Vec<Value> {
 async fn records_the_rest() -> Vec<Value> {
     let mut at = Project::with(SMALL, small);
     let mut states = Vec::new();
-    for (state, workflow) in [("questions", "brief"), ("scope_request", "guide")] {
+    for (state, workflow) in [
+        ("questions", "brief"),
+        ("scope_request", "guide"),
+        ("repaired", "waits"),
+    ] {
         let run = at.runs(workflow, Some(SMALL_REQUEST)).await;
         states.push(at.record(state, &run));
     }
@@ -326,7 +338,7 @@ fn stable(at: &Project, states: Vec<RecordedRun>) -> Vec<Value> {
     };
     for state in &states {
         // Agents that start at once do it in either order. The thread puts them in one.
-        for entry in &state.thread.entries {
+        for entry in state.thread.every_row() {
             if let ThreadEntryBody::Step { sessions, .. } = &entry.body {
                 sessions.iter().for_each(|session: &SessionId| {
                     names.of_id(session.as_str());

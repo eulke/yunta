@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use indexmap::IndexMap;
 use serde::Serialize;
 
+use crate::breakdown::counted;
 use crate::config::{AskPolicy, Config, HostConfig, RunConfig};
 use crate::document::{DocumentKind, PackManifest};
 use crate::event::FailureKind;
@@ -3507,7 +3508,8 @@ fn check_walks(
             span: SourceSpan::default(),
             node: None,
             message: format!(
-                "longest automatic walk needs {max_walk_visits} visits, exceeding `limits.visits` ({})",
+                "longest automatic walk needs {}, exceeding `limits.visits` ({})",
+                counted(max_walk_visits as usize, "visit", "visits"),
                 config.limits.visits
             ),
             fix: "lower failure route `max` bounds or raise `limits.visits`".to_string(),

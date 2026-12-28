@@ -7,13 +7,16 @@ import type {
   MethodResult,
   ProtocolError,
   RunStartParams,
+  RunThread,
   RunView,
   SideChatGetParams,
+  ThreadEntry,
   VoiceMessage,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { latest } from "../../protocol/toldRuns";
 import type { LeftPlace } from "./leftPlace";
+import { heldOpen, rowsKept } from "./rowsKept";
 import type { Action, Call, Focus, Link, Opens, Reaction, RunWindow, Written } from "./runWindow";
 
 /** A place nobody recorded as opened is told to the daemon again this many times: 2, 4 and 8 s. */
@@ -62,6 +65,10 @@ class Painted {
 export class LiveRun {
   /** Where the person left by a link, until they are back. */
   left: LeftPlace | null = null;
+  /** Whether whoever reads the thread keeps a row of it as it is. */
+  keeps: (row: ThreadEntry) => boolean = () => false;
+  /** The rows that are over and stay open, because the person reads them. */
+  heldOpen: ReadonlySet<string> = new Set();
   readonly window = new Painted();
   readonly clock = new Painted();
   private readonly voices = new Map<string, Painted>();
@@ -234,6 +241,15 @@ export class LiveRun {
     if (open) for (const opener of this.openers) opener(open);
   }
 
+  private threadRead(thread: RunThread): Reaction {
+    const { model, keeps } = this;
+    const before = model.thread;
+    const kept = rowsKept(before, thread, keeps);
+    this.heldOpen = heldOpen(before, this.heldOpen, kept, keeps);
+    // An entry that says the same stays the same object, and its row does not paint again.
+    return model.threadRead(replaceEqualDeep(before, kept));
+  }
+
   private changed(): void {
     const written = this.model.written();
     const held = JSON.stringify(written);
@@ -267,8 +283,7 @@ export class LiveRun {
         this.ask(
           "run.thread",
           call.params,
-          // An entry that says the same stays the same object, and its row does not paint again.
-          (thread) => model.threadRead(replaceEqualDeep(model.thread, thread)),
+          (thread) => this.threadRead(thread),
           (error) => model.threadUnread(error),
         );
         break;

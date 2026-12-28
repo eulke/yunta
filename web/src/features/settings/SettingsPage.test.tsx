@@ -115,7 +115,7 @@ const VISITS: ConfigField = {
   path: ["limits", "visits"],
   section: "Limits",
   kind: "number",
-  description: "Limit repeated visits to a step.",
+  description: "Limit the visits a run makes to all its steps.",
   options: [],
   effective: "3",
   rules: { min: 0, max: 4294967295, inherited: "100", zero: "Zero prevents every visit." },

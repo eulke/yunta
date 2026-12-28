@@ -11,7 +11,7 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunId, RunnerName, Timestamp};
 use yunta_domain::model::{ExactModel, Fallback, ModelPick};
 use yunta_domain::outline::{
-    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
+    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RunOutline, StepStanding,
 };
 use yunta_domain::quota::QuotaWindow;
 use yunta_domain::spend::{ChosenLimit, LimitChoice, Measure, SpendLimit, WrittenLimit};
@@ -374,10 +374,11 @@ fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
                     None => label.to_string(),
                 },
                 node: NodePath::parse(label).ok(),
-                mark: match (kind, given) {
-                    (Kind::Gate, Some(_)) => Mark::Answered,
-                    (Kind::Gate, None) if run.ask_always || !recommended => Mark::Asks,
-                    _ => Mark::Ahead,
+                sign: None,
+                standing: match (kind, given) {
+                    (Kind::Gate, Some(_)) => StepStanding::Answered,
+                    (Kind::Gate, None) if run.ask_always || !recommended => StepStanding::Asks,
+                    _ => StepStanding::Ahead,
                 },
                 runners: runners(label),
             }

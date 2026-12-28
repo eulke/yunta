@@ -8,7 +8,7 @@
 use yunta_domain::meter::Meter;
 use yunta_domain::spend::Measure;
 use yunta_protocol::methods::ProviderQuotasParams;
-use yunta_protocol::thread::StepState;
+use yunta_protocol::thread::VisitState;
 use yunta_protocol::usage::ProviderQuotasView;
 
 use super::confirming::closest_limit;
@@ -182,7 +182,7 @@ impl RunWindow {
         };
         let at_work = sessions
             .last()
-            .filter(|_| *state == StepState::Working)
+            .filter(|_| *state == VisitState::Running)
             .and_then(|session| self.session_meter(session))
             .filter(|meter| meter.bar.is_some());
         at_work

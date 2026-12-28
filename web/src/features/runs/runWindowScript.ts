@@ -30,6 +30,7 @@ import type {
   RunView,
   SideChat,
   ThreadEntry,
+  Visited,
   VoiceMessage,
   WrittenAmount,
 } from "../../protocol/generated";
@@ -445,6 +446,7 @@ interface Script {
   /** What `provider.quotas` answers. */
   quotas: ProviderQuotasView;
   entries: Record<string, ThreadEntry>;
+  visits: Record<string, Visited>;
   addressees: Record<string, Addressee>;
   /** What `decision.get` answers, but for the revision it is read at, which a moment says. */
   decisions: Record<string, Omit<DecisionView, "revision">>;
@@ -455,6 +457,7 @@ interface Script {
       outlook: Outlook;
       says: string;
       entries: string[];
+      visits?: string[];
       addressees: string[];
       decisions?: string[];
       /** The provider whose account has no quota left. */
@@ -564,6 +567,7 @@ export function momentCalled(name: string): Moment {
       outlook: moment.outlook,
       moment: moment.says,
       entries: moment.entries.map((entry) => named(SCRIPT.entries, entry)),
+      visits: (moment.visits ?? []).map((visited) => named(SCRIPT.visits, visited)),
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },
     decisions: (moment.decisions ?? []).map((decision) => ({

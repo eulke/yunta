@@ -39,6 +39,7 @@ use crate::id::{
 };
 use crate::meter::{beside_limit, Metered};
 use crate::spend::{parse_tokens, share, tokens_reading, write_tokens, Measure, Prices, Usd};
+use crate::visits::Visits;
 use crate::workflow::{Node, NodeKind};
 
 /// Milliseconds in a second: wall time is stored in milliseconds and written in whole seconds.
@@ -60,6 +61,18 @@ const DOLLAR: u64 = 10 * TEN_CENTS;
 pub struct GrantScope {
     pub cap: CapKind,
     pub node: Option<NodePath>,
+}
+
+impl GrantScope {
+    /// What a grant of `cap` that names `node` raises. The run alone has some limits, and a grant of
+    /// one raises the run's, whatever node it was asked for.
+    #[must_use]
+    pub fn of(cap: CapKind, node: Option<&NodePath>) -> Self {
+        Self {
+            cap,
+            node: node.filter(|_| !cap.belongs_to_run()).cloned(),
+        }
+    }
 }
 
 impl CapKind {
@@ -124,7 +137,7 @@ impl CapKind {
             Self::SessionCost => "cost of one session",
             Self::SessionTokens => "tokens in one session",
             Self::WallTime => "wall time",
-            Self::Visits => "step visits",
+            Self::Visits => "visits",
             Self::Memory => "memory",
             Self::Processes => "processes",
             Self::Disk => "disk space",
@@ -476,13 +489,13 @@ impl GrantProposal {
         taken.saturating_add(more).saturating_sub(self.allowed)
     }
 
-    /// The least that lets the run go on: what it went over by, with room for the turn that could
-    /// not start, or for a first bit of one where nobody said how much it needs.
+    /// The least that lets the run go on: what it went over by, with room for the turn or the visit
+    /// that could not start, or for a first bit of a turn where nobody said how much it needs.
     fn needed(&self) -> u64 {
         let least = match (self.cap.measure(), self.moment) {
             (Some(_), GrantMoment::AtStop { wanted, .. }) => wanted.unwrap_or(1),
             (Some(_), GrantMoment::Ahead) => 1,
-            (None, _) => 0,
+            (None, _) => u64::from(self.cap == CapKind::Visits),
         };
         self.past_with(least).max(1)
     }
@@ -513,10 +526,10 @@ impl GrantProposal {
             .collect()
     }
 
-    /// The option's words, which say what it gives: `Grant 1 more visit`, `Grant 7m 30s more`. The
-    /// step that stopped is the one the decision is about, so a limit of the whole run alone says
-    /// whose it is: `Grant the run $7 more`. With no decision around it, it always does: `Grant
-    /// sort $0.20 more`, `Grant each session $2 more`.
+    /// The option's words, which say what it gives: `Grant 1 more process`, `Grant 7m 30s more`.
+    /// The step that stopped is the one the decision is about, so a limit of the whole run alone
+    /// says whose it is: `Grant the run $7 more`, `Grant the run 1 more visit`. With no decision
+    /// around it, it always does: `Grant sort $0.20 more`, `Grant each session $2 more`.
     #[must_use]
     pub fn label(&self, prices: Prices) -> String {
         let whose = match (self.moment, &self.node) {
@@ -598,7 +611,8 @@ fn ladder(measure: Measure) -> impl Iterator<Item = u64> {
 }
 
 /// Who reached a limit, as a decision about it is called: `The run reached its limit`,
-/// `sort reached its limit`.
+/// `sort reached its limit of wall time`. A meter stands beside a limit of what agents use, and
+/// nothing beside these words shows the other ones, so those say what they limit.
 #[must_use]
 pub fn who_reached(cap: CapKind, step: &str) -> String {
     let who = if cap.belongs_to_run() {
@@ -606,7 +620,10 @@ pub fn who_reached(cap: CapKind, step: &str) -> String {
     } else {
         step
     };
-    format!("{who} reached its limit")
+    match cap.measure() {
+        Some(_) => format!("{who} reached its limit"),
+        None => format!("{who} reached its limit of {}", cap.noun()),
+    }
 }
 
 /// What a decision about a limit asks: `The run reached its limit. How should it go on?`,
@@ -622,18 +639,37 @@ pub fn cap_question(cap: CapKind, step: &str) -> String {
 }
 
 /// What stopped `node` at a cap, in one line. A limit of what agents use says who reached it:
-/// `The run reached its limit: $26.45, over the run's limit of $25`. The others say what stopped:
-/// `sort stopped: 30m 1s of wall time, over its limit of 30m`.
+/// `The run reached its limit: $26.45, over the run's limit of $25`. The visits stop the run and not
+/// the step, which did not start: `The run reached its limit of visits. 3 visits, at the run's limit
+/// of 3: 3 to report`. The others say what stopped: `sort stopped: 30m 1s of wall time, over its
+/// limit of 30m`. `visits` are those of the run until then, for whoever has them.
 #[must_use]
-pub fn cap_stop(node: &NodePath, stop: &LimitStop, prices: Prices) -> String {
-    let at = at_cap(stop, prices);
-    match stop.cap.measure() {
-        Some(_) => format!("{}: {at}", who_reached(stop.cap, node.as_str())),
-        None => format!("{node} stopped: {at}"),
+pub fn cap_stop(
+    node: &NodePath,
+    stop: &LimitStop,
+    prices: Prices,
+    visits: Option<&Visits>,
+) -> String {
+    let who = who_reached(stop.cap, node.as_str());
+    match (stop.cap, stop.cap.measure()) {
+        (_, Some(_)) => format!("{who}: {}", at_cap(stop, prices)),
+        (CapKind::Visits, None) => format!("{who}. {}", at_cap_by_step(stop, prices, visits)),
+        (_, None) => format!("{node} stopped: {}", at_cap(stop, prices)),
     }
 }
 
-/// How far something got: `3 visits, at its limit of 3`, `$26.45, over the run's limit of $25`. A
+/// [`at_cap`] with who used it, where the run counts that: `4 visits, at the run's limit of 4: 1 to
+/// fetch, 1 to clean and 2 to report`. `visits` are those of the run until then.
+#[must_use]
+pub fn at_cap_by_step(stop: &LimitStop, prices: Prices, visits: Option<&Visits>) -> String {
+    let at_cap = at_cap(stop, prices);
+    match visits.and_then(Visits::by_step) {
+        Some(by_step) if stop.cap == CapKind::Visits => format!("{at_cap}: {by_step}"),
+        _ => at_cap,
+    }
+}
+
+/// How far something got: `9 processes, over its limit of 8`, `$26.45, over the run's limit of $25`. A
 /// measured amount rounds up to the cap's grain, so a step over its limit reads over it. Under the
 /// limit it says what did not fit: `$22.31 used of the run's $25, and the next session sets aside
 /// $5`, `$10.60 used of the run's $12, which keeps $4 for the steps after the tasks`. One whose
@@ -655,13 +691,18 @@ pub fn at_cap(stop: &LimitStop, prices: Prices) -> String {
         Ordering::Equal => "at",
         Ordering::Greater => "over",
     };
+    let whose = if cap.belongs_to_run() {
+        "the run's"
+    } else {
+        "its"
+    };
     let used = notation.round_up(used);
     let unit = cap
         .unit(used)
         .map(|unit| format!(" {unit}"))
         .unwrap_or_default();
     format!(
-        "{}{unit}, {relation} its limit of {}",
+        "{}{unit}, {relation} {whose} limit of {}",
         notation.whole(used),
         notation.whole(allowed)
     )
@@ -860,8 +901,8 @@ mod tests {
                 CapKind::Visits,
                 13,
                 12,
-                "sort stopped: 13 visits, over its limit of 12",
-                "Grant 3 more visits",
+                "The run reached its limit of visits. 13 visits, over the run's limit of 12",
+                "Grant the run 3 more visits",
                 "3",
             ),
             (
@@ -892,7 +933,7 @@ mod tests {
         assert_eq!(cases.map(|case| case.0), CapKind::ALL);
         for (cap, used, allowed, stop, label, written) in cases {
             let stopped = LimitStop::at(cap, used, allowed);
-            assert_eq!(cap_stop(&sort, &stopped, Prices::Shown), stop);
+            assert_eq!(cap_stop(&sort, &stopped, Prices::Shown, None), stop);
             let proposal = GrantProposal::for_cap(&stopped, &sort);
             assert_eq!(proposal.label(Prices::Shown), label);
             let notation = cap.notation();
@@ -919,7 +960,11 @@ mod tests {
             ),
             (
                 CapKind::Visits,
-                "sort reached its limit. How should the run go on?",
+                "The run reached its limit of visits. How should it go on?",
+            ),
+            (
+                CapKind::WallTime,
+                "sort reached its limit of wall time. How should the run go on?",
             ),
         ] {
             assert_eq!(cap_question(cap, "sort"), question, "{cap}");
@@ -1023,7 +1068,7 @@ mod tests {
         let (used, allowed) = (dollars("26.445347"), dollars("25"));
         let stop = |cap, used, wanted| {
             let stop = LimitStop::at(cap, used, allowed);
-            cap_stop(&sort, &LimitStop { wanted, ..stop }, Prices::Hidden)
+            cap_stop(&sort, &LimitStop { wanted, ..stop }, Prices::Hidden, None)
         };
         assert_eq!(
             stop(CapKind::Cost, used, None),
@@ -1065,7 +1110,8 @@ mod tests {
         );
         let memory = proposal(CapKind::Memory, GIB + 300 * MIB + 5, GIB);
         assert_eq!(memory.label(Prices::Shown), "Grant 301MiB more");
-        assert_eq!(proposal(CapKind::Visits, 9, 4).amount, 5);
+        // Gates took the run past its limit, and the step that asks needs a visit of its own.
+        assert_eq!(proposal(CapKind::Visits, 9, 4).amount, 6);
         assert_eq!(proposal(CapKind::Processes, 0, 0).amount, 1);
         assert_eq!(
             proposal(CapKind::Disk, 0, 0).label(Prices::Shown),
@@ -1400,7 +1446,7 @@ mod tests {
                 None,
                 "Grant the run 10M more tokens",
             ),
-            (CapKind::Visits, 1, 3, sort, "Grant sort 1 more visit"),
+            (CapKind::Visits, 1, 3, sort, "Grant the run 1 more visit"),
         ] {
             let proposal = ahead(cap, used, allowed, node);
             assert_eq!(proposal.label(Prices::Shown), label);
@@ -1412,18 +1458,18 @@ mod tests {
         let sort = NodePath::parse("sort").unwrap();
         let stop = |visits| LimitStop::at(CapKind::Visits, visits, visits);
         let proposal = GrantProposal::for_cap(&stop(1), &sort);
-        assert_eq!(proposal.label(Prices::Shown), "Grant 1 more visit");
+        assert_eq!(proposal.label(Prices::Shown), "Grant the run 1 more visit");
         assert_eq!(
-            granted(CapKind::Visits, 1, Some(&sort), Prices::Shown),
-            "Granted sort 1 more visit"
+            granted(CapKind::Visits, 1, None, Prices::Shown),
+            "Granted the run 1 more visit"
         );
         assert_eq!(
             at_cap(&stop(1), Prices::Shown),
-            "1 visit, at its limit of 1"
+            "1 visit, at the run's limit of 1"
         );
         assert_eq!(
-            cap_stop(&sort, &stop(3), Prices::Shown),
-            "sort stopped: 3 visits, at its limit of 3"
+            cap_stop(&sort, &stop(3), Prices::Shown, None),
+            "The run reached its limit of visits. 3 visits, at the run's limit of 3"
         );
     }
 

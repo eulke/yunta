@@ -1,10 +1,12 @@
 //! What a run used, in each state its usage can be in, for the tests of what paints it.
 
-use yunta_domain::event::RunStatus;
+use serde_json::json;
+use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::outline::StepStanding;
 use yunta_domain::spend::{CostSource, Measure, SpendLimit, TokenTotals, Usd, Used};
 use yunta_protocol::usage::{ModelUsageView, UsageView};
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{RepeatVisits, RunView};
 
 pub(crate) fn dollars(amount: &str) -> Usd {
     Usd::parse(amount).expect("an amount of dollars")
@@ -112,17 +114,27 @@ pub(crate) fn usage(models: Vec<ModelUsageView>, more: Metered) -> UsageView {
 
 /// A run `short` that is at `status` and used `usage`.
 pub(crate) fn run(short: &str, status: RunStatus, request: &str, usage: UsageView) -> RunView {
-    let run = serde_json::json!({
+    let last = match status {
+        RunStatus::Running => StepStanding::Running,
+        RunStatus::Waiting => StepStanding::Waiting {
+            on: DecisionKind::Cap,
+        },
+        RunStatus::Finished => StepStanding::Done,
+        RunStatus::Stopped | RunStatus::Closed => StepStanding::Stopped,
+    };
+    let run = json!({
         "id": format!("01JABCDEFGHJKMNPQRST{short}"), "revision": 214, "workflow": "fragua",
         "status": status, "stop_reason": null, "outcome": null, "request": request,
         "project": "shop", "base_sha": "4f1c2ab", "head_commit": "9be0d31", "branch": null,
         "route": { "nodes": [
-            { "path": "plan", "kind": "agent", "in_walk": true, "status": "done", "visits": 1 },
-            { "path": "implement", "kind": "agent", "in_walk": true, "status": "running",
+            { "path": "plan", "kind": "agent", "in_walk": true, "standing": { "kind": "done" },
+              "visits": 1 },
+            { "path": "implement", "kind": "agent", "in_walk": true, "standing": last,
               "visits": 1 },
         ] },
         "tasks": [], "decisions": [], "findings": [], "sessions": [], "usage": usage,
-        "trees": [], "delivery": [], "pull_request": null, "receipt": null,
+        "repeat_visits": RepeatVisits::default(), "trees": [], "delivery": [],
+        "pull_request": null, "receipt": null,
     });
     serde_json::from_value(run).expect("a run")
 }

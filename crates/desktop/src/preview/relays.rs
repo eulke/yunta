@@ -3,6 +3,7 @@
 
 use yunta_domain::config::KnownCli;
 use yunta_domain::id::{NodePath, SessionId};
+use yunta_domain::outline::SessionStanding;
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
 use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, ThreadTask};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
@@ -34,7 +35,7 @@ pub(crate) fn session(
         stand_in: None,
         earlier_stand_ins: Vec::new(),
         active: true,
-        parked: false,
+        standing: SessionStanding::Running,
         backend: yunta_domain::launch::SandboxBackend::Seatbelt,
     }
 }
@@ -46,6 +47,7 @@ pub(crate) fn takes_over(
     next: SessionView,
 ) -> SessionView {
     before.active = false;
+    before.standing = SessionStanding::Closed;
     let from = before.stand_in.as_ref().map(|it| &it.model_name);
     SessionView {
         goes_on_from: Some(before.id.clone()),

@@ -381,6 +381,7 @@ function othersOf<T extends SessionRecord>(conversation: Conversation<T>): Speak
 }
 
 /** Why a model stopped: beside the two models, and after the name of the one that stopped. */
+// by hand: why a model stopped, which is no state of anything
 const CAUSES: Readonly<Record<RelayCause, { label: string; words: string }>> = {
   flagged: { label: "flagged request", words: "does not take requests flagged as unsafe" },
   unavailable: { label: "not available", words: "is not available on this account" },
@@ -755,17 +756,17 @@ export function stepAgents(
   {
     path,
     visits,
-    status,
+    standing,
     seats = [],
     review_roles = {},
-  }: Pick<NodeRouteView, "path" | "visits" | "status" | "seats" | "review_roles">,
+  }: Pick<NodeRouteView, "path" | "visits" | "standing" | "seats" | "review_roles">,
 ): StepAgent[] {
   const ofTheStep = conversations(sessions).filter((it) => lastOf(it).node === path);
   const isOfThisVisit = (it: Conversation<SessionView>) => lastOf(it).visit === visits;
   const starts = ({ model, cli }: SeatView) => modelFigure(model, cli ?? null);
   if (seats.length > 1) {
     return seats.map((seat) => {
-      const opensNoMore = status === "finished" || review_roles[seat.role] != null;
+      const opensNoMore = standing.kind === "done" || review_roles[seat.role] != null;
       // One that had to start again works in the last of its conversations.
       const own = ofTheStep.findLast(
         (it) => roleOf(it) === seat.role && (opensNoMore || isOfThisVisit(it)),

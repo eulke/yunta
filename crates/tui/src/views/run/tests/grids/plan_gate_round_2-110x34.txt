@@ -1,12 +1,12 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Needs you  Nothing is written until you answer                       $0.12   r Record  a Side chat
-      ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
+      ✓ plan ↻ 2 ── ✓ spec ── ? approve-plan ── implement ── review ── tests ── ◆ ship ── pr
 ────────────────────────────────────────────────────────────────────────────────────────────── 8 more above ──
       › Add a proof that attempts 0 to 4 keep today's delays.
         Ask for changes · you chose it
 
-      ✓ plan Answered your 2 notes                                                         $0.03  14 s ▾
+      ✓ plan ↻ 2 Answered your 2 notes                                                     $0.03  14 s ▾
       ✓ spec Proofs for 3 tasks                                                            $0.03  10 s ▾
 
       Plan round 2 · 1 task changed
@@ -26,7 +26,7 @@
 
          How it works · 1 risk · 1 left out
 
-     ┌ ◆ Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐
+     ┌ ? Approve the plan and its proofs before anyone writes code? ────────────────────────────────────┐
      │   Round 2. One task changed with your notes.                                                     │
      │ What should change in the plan?                                                                  │
      │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │

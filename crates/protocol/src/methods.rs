@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::bridges::{AccountLink, BridgeDescription, KnownBridge};
 use yunta_domain::cluster::{
     DeploymentOutcome, DeploymentStatusRecord, WorkerCapabilities, WorkerLeaseRecord,
@@ -59,11 +60,11 @@ use crate::views::{
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `7` because a version `6`
-/// peer reads what a run used as one weighted count, and this protocol says it in the tokens and
-/// dollars of each model; a breaking wire change increments it, so such a peer fails at
-/// `initialize`, not on the first run it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// Current wire protocol version negotiated during `initialize`. It is `8` because a version `7`
+/// peer reads how a step, a task or a session stands from fields that this protocol does not send,
+/// and counts attempts where this one numbers the visits of a run; a breaking wire change
+/// increments it, so such a peer fails at `initialize`, not on the first run it cannot decode.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -3182,14 +3183,8 @@ pub struct MergeQueueStatusView {
 impl MergeQueueStatusView {
     #[must_use]
     pub fn new(mode: MergeQueueMode, items: Vec<MergeQueueItem>) -> Self {
-        let over = |state| {
-            matches!(
-                state,
-                MergeQueueItemState::Merged | MergeQueueItemState::Evicted
-            )
-        };
         let states = items.iter().map(|item| item.state);
-        let mut to_merge = states.filter(|state| !over(*state)).peekable();
+        let mut to_merge = states.filter(|state| !state.is_over()).peekable();
         let paused =
             to_merge.peek().is_some() && to_merge.all(|state| state == MergeQueueItemState::Paused);
         Self {
@@ -3197,6 +3192,13 @@ impl MergeQueueStatusView {
             paused,
             items,
         }
+    }
+
+    /// Everything that is still to merge, by how each one stands.
+    #[must_use]
+    pub fn to_merge(&self) -> Breakdown {
+        let states = self.items.iter().map(|item| item.state);
+        Breakdown::of(states.filter(|state| !state.is_over()))
     }
 
     /// The queue of every project once the one of `project` is `now`.
@@ -3456,7 +3458,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_queue_is_paused_while_all_it_has_to_merge_is() {
+    fn a_queue_holds_what_is_still_to_merge_and_is_paused_while_all_of_it_is() {
         use MergeQueueItemState::{Evicted, Merged, Paused, Queued};
         let item = |state| MergeQueueItem {
             item_id: "mq-build-pr7".into(),
@@ -3478,14 +3480,15 @@ mod tests {
             repair_expected_sha: None,
             updated_at_ms: 1,
         };
-        for (states, paused) in [
-            (vec![], false),
-            (vec![Merged, Evicted], false),
-            (vec![Merged, Paused], true),
-            (vec![Queued, Paused], false),
+        for (states, to_merge, paused) in [
+            (vec![], 0, false),
+            (vec![Merged, Evicted], 0, false),
+            (vec![Merged, Paused], 1, true),
+            (vec![Queued, Paused], 2, false),
         ] {
             let items = states.iter().copied().map(item).collect();
             let queue = MergeQueueStatusView::new(MergeQueueMode::default(), items);
+            assert_eq!(queue.to_merge().total(), to_merge, "{states:?}");
             assert_eq!(queue.paused, paused, "{states:?}");
         }
     }

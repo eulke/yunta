@@ -18,7 +18,7 @@ use yunta_domain::code_folds::{self, Fold, LineKind};
 use yunta_domain::document::{split_lines, Part, TaskItem};
 use yunta_domain::id::{DecisionId, Digest, FindingId, TaskId};
 use yunta_protocol::thread::{
-    ChangedLine, ChangedLineKind, RunPlan, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedLine, ChangedLineKind, RunPlan, TaskState, ThreadEntryBody, ThreadTask,
 };
 use yunta_protocol::views::{FindingView, WorkflowGraphView};
 use yunta_render::plan::finding_severity_label;
@@ -77,7 +77,7 @@ pub(super) fn sheet(
     // What an agent says at this time has a clock of its own.
     let live = match &open.about {
         About::Task { document, task } => task_of(screen, document, task)
-            .filter(|task| task.state == ThreadTaskState::Working)
+            .filter(|task| task.state == TaskState::Running)
             .map(|_| (screen.now, screen.talk)),
         _ => None,
     };
@@ -504,7 +504,7 @@ impl<'a> Tells<'a> {
         self.heading("What its agent said");
         let last = task.sessions.last();
         for session in &task.sessions {
-            let works = task.state == ThreadTaskState::Working && Some(session) == last;
+            let works = task.state == TaskState::Running && Some(session) == last;
             let row = &task.sessions;
             let pieces = thread::talk(self.screen, memo, self.pen, row, session, works);
             for piece in pieces {
@@ -550,7 +550,7 @@ impl<'a> Tells<'a> {
                 }
             }
         }
-        let about: Vec<&FindingView> = (findings_of(self.screen.entries()).into_iter())
+        let about: Vec<&FindingView> = (self.found().into_iter())
             .filter(|finding| !finding.settled && finding_is_about(finding, task))
             .collect();
         for (at, finding) in about.into_iter().enumerate() {
@@ -685,7 +685,8 @@ impl<'a> Tells<'a> {
         self.list("Risks", &plan.risks, Some((&Part::Risks, document)));
         self.heading("Its proofs");
         self.say(&proofs_say(read));
-        if let Some(by) = prepared_by(self.screen.entries(), document) {
+        let thread = self.screen.window.thread();
+        if let Some(by) = thread.and_then(|thread| prepared_by(thread, document)) {
             self.space();
             self.quiet(&prepared_says(by));
         }
@@ -729,8 +730,13 @@ impl<'a> Tells<'a> {
 
     // What the reviewers found.
 
+    fn found(&self) -> Vec<&'a FindingView> {
+        let thread = self.screen.window.thread();
+        thread.map(findings_of).unwrap_or_default()
+    }
+
     fn findings(&mut self) {
-        let findings = findings_of(self.screen.entries());
+        let findings = self.found();
         if findings.is_empty() {
             self.quiet(NO_FINDINGS);
             return;

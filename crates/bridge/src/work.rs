@@ -18,6 +18,7 @@ use std::future::Future;
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemTarget, WorkItemTriggerActor,
 };
+use yunta_domain::mark::Answerer;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult};
 use yunta_protocol::views::RunView;
@@ -221,7 +222,8 @@ fn to_send_again(answer: &IngestionSubmitResult, told: bool) -> Option<ProtocolE
 /// What `run`, which already had the work, keeps from starting, and how to start again when the
 /// person who asked `can_act` on it.
 fn already_there(run: &RunView, can_act: bool) -> String {
-    let (name, state) = (run_name(run), run.status.as_str());
+    let name = run_name(run);
+    let state = Answerer::Unknown.word_of(&run.status);
     if run.status.is_final() {
         // It ended after the server gave it the command.
         return format!("Run {name} had this work and is {state} by now, so nothing new started. Send your command again to start a new run.");

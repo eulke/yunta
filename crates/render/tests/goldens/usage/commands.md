@@ -1,7 +1,7 @@
 <!-- yunta status 000A40 -->
 # run 000A40 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
@@ -16,7 +16,6 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 - **base**: `4f1c2ab`
 - **head**: `9be0d31`
 - **revision**: 214
-- **tasks**: 0/0 passed
 
 ## Sessions
 
@@ -29,14 +28,14 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 ## Route
 
 | Node | State | Visits |
-| :--- | :--- | ---: |
-| **plan** | done | visit 1 |
-| **implement** | running | visit 1 |
+| :--- | :--- | :--- |
+| **plan** | done | 1 |
+| **implement** | running | 1 |
 
 <!-- yunta status 000A40 --full -->
 # run 000A40 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
@@ -51,7 +50,6 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 - **base**: `4f1c2ab`
 - **head**: `9be0d31`
 - **revision**: 214
-- **tasks**: 0/0 passed
 
 ## Sessions
 
@@ -72,14 +70,14 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 ## Route
 
 | Node | State | Visits |
-| :--- | :--- | ---: |
-| **plan** | done | visit 1 |
-| **implement** | running | visit 1 |
+| :--- | :--- | :--- |
+| **plan** | done | 1 |
+| **implement** | running | 1 |
 
 <!-- yunta status 000A40 --full, with prices hidden -->
 # run 000A40 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
@@ -94,7 +92,6 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 - **base**: `4f1c2ab`
 - **head**: `9be0d31`
 - **revision**: 214
-- **tasks**: 0/0 passed
 
 ## Sessions
 
@@ -115,14 +112,14 @@ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 ## Route
 
 | Node | State | Visits |
-| :--- | :--- | ---: |
-| **plan** | done | visit 1 |
-| **implement** | running | visit 1 |
+| :--- | :--- | :--- |
+| **plan** | done | 1 |
+| **implement** | running | 1 |
 
 <!-- yunta status 0013PC, which its project's limit stopped -->
 # run 0013PC (fragua)
 
-`stopped` `1/2`
+`stopped` `1 of 2 steps done`
 
 Keep the retry queue after a restart
 
@@ -136,16 +133,15 @@ Keep the retry queue after a restart
 - **base**: `4f1c2ab`
 - **head**: `9be0d31`
 - **revision**: 214
-- **tasks**: 0/0 passed
 - **stopped**: The project reached its daily limit: $100.40, over the project's limit of $100 a day
 - **starts again**: 2026-12-28 00:00 UTC
 
 ## Route
 
 | Node | State | Visits |
-| :--- | :--- | ---: |
-| **plan** | done | visit 1 |
-| **implement** | running | visit 1 |
+| :--- | :--- | :--- |
+| **plan** | done | 1 |
+| **implement** | stopped | 1 |
 
 <!-- yunta run fragua, while it goes on -->
 **000A40  fragua  implement**: `█████████████▓▓▓▓▓░░` $22.31 of $25
@@ -153,19 +149,19 @@ Keep the retry queue after a restart
 <!-- yunta list --runs -->
 # Runs
 
-## needs you
+## Needs you 1
 
 | Run | State | Workflow | Summary | Cost |
 | :--- | :--- | :--- | :--- | ---: |
-| 0013PC | waiting | fragua | Keep the retry queue after a restart | ! $3.15 |
+| 0013PC | needs you | fragua | Keep the retry queue after a restart | ! $3.15 |
 
-## running
+## Running 1
 
 | Run | State | Workflow | Summary | Cost |
 | :--- | :--- | :--- | :--- | ---: |
 | 000A40 | running | fragua | Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow | ! $22.31 |
 
-## finished / closed
+## Finished and closed 1
 
 | Run | State | Workflow | Summary | Cost |
 | :--- | :--- | :--- | :--- | ---: |
@@ -369,7 +365,7 @@ Wall clock: 7h 2m
 No usage recorded in 0 runs, 0 sessions.
 
 <!-- a run that reached its limit -->
-# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, open, node implement)
+# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, waiting for an answer, node implement)
 
 The run reached its limit. How should it go on?
 $26.45, over the run's limit of $25.
@@ -386,7 +382,7 @@ $26.45, over the run's limit of $25.
 2. Stop run (stop)
 
 <!-- a plan that may not fit -->
-# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, open, node implement)
+# Decision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node implement)
 
 Task retry-cap wants to change src/worker.rs. Allow it?
 

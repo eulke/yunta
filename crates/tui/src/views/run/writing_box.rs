@@ -12,16 +12,18 @@ use std::sync::Arc;
 use ratatui::style::Modifier;
 use ratatui::text::Span;
 use surco_tokens::Tone;
+use yunta_domain::mark::{Mark, Marked};
+use yunta_render::mark::tone_of;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
-    Acknowledge, AmountField, Asks, Button, Confirmation, Granted, KeptNote, LimitForm, LineTone,
+    Acknowledge, AmountField, Button, Confirmation, Granted, KeptNote, LimitForm, LineTone,
     NoteGoing, NoteStanding, PlanFit, Press, TonedLine, Writing, WritingBox, READ_AGAIN,
     UNCHECKED_INPUTS,
 };
 
 use super::super::text_box::written_text;
 use super::super::usage;
-use super::pen::{after, indented, rows, Pen, RowInk};
+use super::pen::{after, indented, rows, Pen, RowInk, SIGN_CELLS};
 use super::thread::shifted_by;
 use crate::geometry::display_width;
 use crate::intent::TextEditBuffer;
@@ -114,31 +116,33 @@ impl Paints<'_> {
         toned(self.pen, lines)
     }
 
-    /// Puts what the box is about on the frame, or in its first rows when it is too long.
-    fn about(&self, desk: &mut Desk, sign: &str, tone: Tone, words: &str) {
+    /// Puts what the box is about on the frame, or in its first rows when it is too long, after the
+    /// sign of `mark`.
+    fn about(&self, desk: &mut Desk, mark: Option<Mark>, words: &str) {
         let theme = self.pen.theme;
         let corner = desk.corner.as_ref().map_or(0, |row| row.line.width() + 3);
         let words = words.trim();
-        let style = match tone {
-            Tone::Default | Tone::Muted => theme.primary(),
-            tone => theme.tone(tone).add_modifier(Modifier::BOLD),
+        let style = match mark.map(tone_of) {
+            None | Some(Tone::Muted) => theme.primary(),
+            Some(tone) => theme.tone(tone).add_modifier(Modifier::BOLD),
         };
-        let sign = if sign.is_empty() {
-            String::new()
-        } else {
-            format!("{sign} ")
+        let row = self.pen.row();
+        let row = match mark {
+            Some(mark) => row.say(theme.glyph(mark), theme.sign(mark)).gap(1),
+            None => row,
         };
-        let title = (self.pen.row())
-            .say(sign.clone(), theme.tone(tone))
-            .all(self.pen.line(words, style));
+        let title = row.all(self.pen.line(words, style));
         if title.used + corner <= self.pen.cells && !words.contains('\n') {
             desk.title = Some(self.pen.end(title));
             return;
         }
-        let pen = self.pen.narrower(display_width(&sign));
-        let lines = pen.prose(words, style);
+        let sign = if mark.is_some() { SIGN_CELLS } else { 0 };
+        let lines = self.pen.narrower(sign).prose(words, style);
         let is_short = lines.len() <= QUESTION_ROWS;
-        let lines = after(Span::styled(sign, theme.tone(tone)), lines);
+        let lines = match mark {
+            Some(mark) => self.pen.with_sign(mark, lines),
+            None => rows(lines),
+        };
         if is_short {
             desk.top = lines;
         } else {
@@ -148,10 +152,10 @@ impl Paints<'_> {
 
     /// What the box says about its heading, in line with the words after the sign.
     fn under_the_heading(&self, writing: &Writing) -> Vec<Row> {
-        let (sign, _) = self.sign_of(writing.asks);
-        let by = match &writing.heading {
-            Some(_) if !sign.is_empty() => display_width(sign) + 1,
-            _ => 0,
+        let by = if writing.heading.is_some() {
+            SIGN_CELLS
+        } else {
+            0
         };
         shifted_by(by, toned(self.pen.narrower(by), &writing.details))
     }
@@ -169,8 +173,7 @@ impl Paints<'_> {
             desk.corner = Some(self.pen.end(row));
         }
         if let Some(heading) = &writing.heading {
-            let (sign, tone) = self.sign_of(writing.asks);
-            self.about(&mut desk, sign, tone, heading);
+            self.about(&mut desk, Some(writing.asks.mark()), heading);
         }
         desk.scroll("done", self.toned(&writing.done));
         desk.scroll("details", self.under_the_heading(writing));
@@ -291,16 +294,6 @@ impl Paints<'_> {
         }
     }
 
-    fn sign_of(&self, asks: Asks) -> (&'static str, Tone) {
-        let theme = self.pen.theme;
-        match asks {
-            Asks::Nothing => (theme.node_glyph("stopped"), Tone::Muted),
-            Asks::Decision => (theme.node_glyph("waiting"), Tone::Warning),
-            Asks::Questions => ("?", Tone::Warning),
-            Asks::Failure => ("!", Tone::Danger),
-        }
-    }
-
     fn unchecked(&self, inputs: &BTreeMap<String, String>) -> Vec<Row> {
         if inputs.is_empty() {
             return Vec::new();
@@ -334,6 +327,7 @@ impl Paints<'_> {
         let mut painted = vec![self.pen.between(left, right)];
         let pen = self.pen.narrower(2);
         painted.extend(indented(2, pen.body(&note.words)));
+        // by hand: whose the note is, which no word of a mark says
         let tone = match note.standing {
             NoteStanding::NotKept { .. } => Tone::Danger,
             _ => Tone::Muted,
@@ -496,7 +490,7 @@ impl Paints<'_> {
             framed: true,
             ..Desk::default()
         };
-        self.about(&mut desk, "", Tone::Default, &open.title);
+        self.about(&mut desk, None, &open.title);
         desk.scroll("lines", self.toned(&open.lines));
         if let Some(granted) = &open.granted {
             desk.scroll("granted", vec![self.granted(granted)]);

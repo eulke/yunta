@@ -1,6 +1,9 @@
 import { ChevronDown } from "lucide-react";
 import { useRef } from "react";
+import { Filled } from "../../../components/count/Total";
+import { breakdownOf, TASKS } from "../../../lib/breakdown";
 import { shortCommit } from "../../../lib/format";
+import { type Marked, marked, markOf } from "../../../lib/marks";
 import type { PlanChoice, ThreadEntry, ThreadTask } from "../../../protocol/generated";
 import { useRunPlan } from "../../../protocol/queries";
 import { ChoiceWords } from "../evidence/ChoiceWords";
@@ -8,7 +11,9 @@ import { proofsOf } from "../evidence/evidence";
 import { type Plan, restSays } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
+import { taskStands } from "../runView";
 import { planSays } from "../runWindow";
+import { useRun } from "../useLiveRun";
 import { Fact } from "./Fact";
 import { Mark } from "./Mark";
 
@@ -27,25 +32,40 @@ export function PlanCard({
   rows: ReadonlyMap<string, boolean>;
   stays: boolean;
 }) {
-  const { open } = useRunScreen();
+  const { live, open } = useRunScreen();
+  const run = useRun(live);
   const { standing, round, headline, document, decision } = plan;
   const title = planSays(standing, round);
-  if (standing === "replaced" && !stays) return <Fact text={title} tone="neutral" />;
+  if (standing === "replaced" && !stays) {
+    return <Fact mark={markOf("PlanStanding", standing)}>{title}</Fact>;
+  }
+  const tasks = plan.tasks.map((task) => ({
+    task,
+    stands: run ? taskStands(run, task.state) : marked("TaskState", task.state),
+  }));
+  const cameBefore = standing !== "replaced" && round > 1 ? decision : null;
+  // Once it is being built, how it goes says more than how it reads. What changed in this round
+  // stays one press away.
+  const isCounted = standing === "building" || standing === "built";
+  const says = isCounted ? (cameBefore ? `round ${round}` : null) : headline;
   return (
     <section className="run-card" aria-label={title}>
       <header>
         <h2>{title}</h2>
-        {standing === "replaced" ? null : round > 1 && decision ? (
+        {isCounted ? (
+          <Filled counts={breakdownOf(tasks.map(({ stands }) => stands))} noun={TASKS} />
+        ) : null}
+        {standing === "replaced" || says === null ? null : cameBefore ? (
           <button
             type="button"
             className="run-link"
             title="What changed since the round before"
-            onClick={() => open({ kind: "round", decision })}
+            onClick={() => open({ kind: "round", decision: cameBefore })}
           >
-            {headline}
+            {says}
           </button>
         ) : (
-          <span>{headline}</span>
+          <span>{says}</span>
         )}
       </header>
       {plan.summary ? (
@@ -53,8 +73,8 @@ export function PlanCard({
           <PlainText text={plan.summary} />
         </p>
       ) : null}
-      {plan.tasks.map((task, at) => (
-        <TaskRow key={task.id} document={document} task={task} number={at + 1} />
+      {tasks.map(({ task, stands }, at) => (
+        <TaskRow key={task.id} document={document} task={task} of={stands} number={at + 1} />
       ))}
       {plan.choices.length > 0 ? <h3>Choices made for you</h3> : null}
       {plan.choices.map((choice) => (
@@ -74,15 +94,17 @@ export function PlanCard({
 function TaskRow({
   document,
   task,
+  of,
   number,
 }: {
   document: string;
   task: ThreadTask;
+  of: Marked;
   number: number;
 }) {
   const { open } = useRunScreen();
   const { state, change } = task;
-  const worker = state === "working" ? (task.by ?? null) : null;
+  const worker = state.kind === "running" ? (task.by ?? null) : null;
   const at = task.commit ? shortCommit(task.commit) : worker;
   // `changed` stands where the eye goes for what is new; the rest of what a round did reads after.
   const covers = change && change !== "changed" ? change : null;
@@ -92,11 +114,7 @@ function TaskRow({
       className="run-row"
       onClick={() => open({ kind: "task", document, task: task.id })}
     >
-      {state === "proposed" || state === "waiting" ? (
-        <span className="run-number">{number}</span>
-      ) : (
-        <Mark state={state} />
-      )}
+      {of.mark === "not_started" ? <span className="run-number">{number}</span> : <Mark of={of} />}
       <strong>{task.title}</strong>
       <em data-changed={at === null && Boolean(change)}>
         {at === null ? (change ? "changed" : "") : at}

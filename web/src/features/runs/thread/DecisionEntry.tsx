@@ -1,4 +1,7 @@
 import { useState } from "react";
+import { Filled } from "../../../components/count/Total";
+import type { Noun } from "../../../lib/breakdown";
+import { markOf, wordOf } from "../../../lib/marks";
 import { type Decision, recoverySays } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
@@ -17,12 +20,13 @@ export function DecisionEntry({ decision }: { decision: Decision }) {
     return <AnswerBubble state={state} />;
   }
   if (state.kind !== "open") {
+    const says = decisionSays(state) ?? "";
+    const answer = state.kind === "answered" ? state.answer : "";
     return (
-      <Fact
-        text={decisionSays(state) ?? ""}
-        tone={state.kind === "answered" ? "good" : "neutral"}
-        {...(state.kind === "answered" ? { name: state.answer } : {})}
-      />
+      <Fact mark={markOf("DecisionState", state)}>
+        <b>{answer}</b>
+        {says.slice(answer.length)}
+      </Fact>
     );
   }
   return (
@@ -84,6 +88,8 @@ function WaitingRow({ decision: { decision } }: { decision: Decision }) {
   );
 }
 
+const QUESTIONS: Noun = ["question", "questions"];
+
 /** What the run asks before it goes on, answered here and sent from the box. */
 function Questions({ decision }: { decision: string }) {
   const { live } = useRunScreen();
@@ -95,7 +101,12 @@ function Questions({ decision }: { decision: string }) {
     <section className="run-card run-questions" aria-label="Questions">
       <header>
         <h2>Questions</h2>
-        <span>{card.answered}</span>
+        <Filled
+          alone
+          counts={card.answered}
+          noun={QUESTIONS}
+          done={wordOf("DecisionState", "answered")}
+        />
       </header>
       {card.rows.map((row) => (
         <Question key={row.id} decision={decision} row={row} onAnswer={answer} />

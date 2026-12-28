@@ -8,6 +8,7 @@ export const views = ["Overview", "Volume", "Quality", "Cost", "System snapshot"
 export type View = (typeof views)[number];
 export type Report = Exclude<View, "System snapshot">;
 
+// by hand: the names of the metrics, one of which is a state too
 export const metrics = {
   rate: ["Delivery rate", "Delivered ÷ finished", 1],
   median: ["Median duration", "Finished runs only", -1],

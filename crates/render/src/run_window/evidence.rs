@@ -9,23 +9,21 @@
 //! The web says the same from `web/src/features/runs/evidenceWords.ts`. What both say of every
 //! recorded run is in `crates/testkit/data/run_words.json`.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::code_folds::{self, Fold, LineKind};
 use yunta_domain::document::{Part, Passage, PlanChoice, TaskCriterion, TaskItem, TasksDocument};
-use yunta_domain::event::FailureKind;
-use yunta_domain::id::{Digest, NodePath};
+use yunta_domain::id::Digest;
 use yunta_domain::outline::{BaseStatus, TaskProof};
 use yunta_protocol::thread::{
-    ChangedLine, ChangedLineKind, DecisionState, RunPlan, StepDoes, StepState, ThreadEntry,
-    ThreadEntryBody, ThreadTask,
+    ChangedLine, ChangedLineKind, DecisionState, RunPlan, RunThread, StepDoes, ThreadEntry,
+    ThreadEntryBody, ThreadTask, VisitState,
 };
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionView, FindingView, NodeFailureView, NoteState, NoteView,
-    PartDiffState, RunView,
+    BaseCriterionView, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
 };
 
 use super::writing::place_label;
 use super::{DecisionKind, TonedLine};
-use crate::words::counted;
 
 /// Where the round before would be, on the first round of a plan.
 pub const NOTHING_BEFORE_THIS_ROUND: &str = "Nothing came before this round.";
@@ -52,21 +50,25 @@ pub fn short_commit(commit: &str) -> String {
 
 // A plan.
 
-/// Who wrote the plan `document`: the last step of its node before it.
+/// Who wrote the plan `document`: the last visit of its step that began before it was there.
 #[must_use]
-pub fn prepared_by<'a>(entries: &'a [ThreadEntry], document: &Digest) -> Option<&'a str> {
-    let plan = |(at, entry): (usize, &'a ThreadEntry)| match &entry.body {
+pub fn prepared_by<'a>(thread: &'a RunThread, document: &Digest) -> Option<&'a str> {
+    let plan = |entry: &'a ThreadEntry| match &entry.body {
         ThreadEntryBody::Plan {
             document: of, node, ..
-        } if of == document => Some((at, node)),
+        } if of == document => Some((entry.at, node)),
         _ => None,
     };
-    let (at, node) = entries.iter().enumerate().rev().find_map(plan)?;
-    let wrote = |entry: &'a ThreadEntry| match &entry.body {
-        ThreadEntryBody::Step { node: of, by, .. } if of == node => Some(by.as_deref()),
+    let (shown, step) = thread.entries.iter().rev().find_map(plan)?;
+    // A visit can be inside the row of a later one, so its place says nothing of when it was.
+    let before = thread.every_row().filter(|entry| entry.at <= shown);
+    let wrote = before.filter_map(|entry| match &entry.body {
+        ThreadEntryBody::Step {
+            node, visit, by, ..
+        } if node == step => Some((visit, by.as_deref())),
         _ => None,
-    };
-    entries.iter().take(at).rev().find_map(wrote)?
+    });
+    wrote.max_by_key(|(visit, _)| *visit)?.1
 }
 
 /// The last line of a plan.
@@ -115,14 +117,23 @@ pub fn proofs_say(read: &RunPlan) -> String {
         counted(tasks.len(), "task has", "tasks have")
     );
     let known = [
-        (BaseStatus::Red, "fail before the work"),
-        (BaseStatus::Green, "pass before it"),
-        (BaseStatus::Pending, "wait for somebody to judge them"),
+        (
+            BaseStatus::Red,
+            "fails before the work",
+            "fail before the work",
+        ),
+        (BaseStatus::Green, "passes before it", "pass before it"),
+        (
+            BaseStatus::Pending,
+            "waits for somebody to judge it",
+            "wait for somebody to judge them",
+        ),
     ];
-    let known = known.iter().filter_map(|(status, words)| {
+    let known = known.iter().filter_map(|(status, one, many)| {
         let judged = read.base_criteria.iter();
-        let some = judged.filter(|one| one.base_status == *status).count();
-        (some > 0).then(|| format!("{some} {words}"))
+        let some = judged.filter(|judged| judged.base_status == *status);
+        let some = some.count();
+        (some > 0).then(|| counted(some, one, many))
     });
     let known: Vec<String> = known.collect();
     if known.is_empty() {
@@ -253,9 +264,9 @@ pub fn waits_for(task: &TaskItem, read: &RunPlan) -> Vec<String> {
 /// Every finding of the run as its last review left it: the open ones first, each kind in the
 /// order it was found.
 #[must_use]
-pub fn findings_of(entries: &[ThreadEntry]) -> Vec<&FindingView> {
+pub fn findings_of(thread: &RunThread) -> Vec<&FindingView> {
     let mut findings: Vec<&FindingView> = Vec::new();
-    for entry in entries {
+    for entry in thread.every_row() {
         let ThreadEntryBody::Step { findings: of, .. } = &entry.body else {
             continue;
         };
@@ -458,38 +469,13 @@ fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
 
 // What a step and a file say.
 
-/// The attempts of a visit to `node` that failed before the one its row tells: `Attempt 1 failed ·
-/// exit 101`. A limit stops a step before another attempt starts, so it is none.
-#[must_use]
-pub fn earlier_attempts(
-    run: &RunView,
-    node: &NodePath,
-    visit: u32,
-    state: StepState,
-) -> Vec<String> {
-    let failures = run.failures.iter();
-    let attempts = failures.filter(|failure| failure.kind != FailureKind::Cap);
-    let mut attempts: Vec<&NodeFailureView> = attempts
-        .filter(|failure| failure.node == *node && failure.visit == visit)
-        .collect();
-    if state == StepState::Failed {
-        // The last one is the step as its row tells it.
-        attempts.pop();
-    }
-    let says = attempts.iter().enumerate().map(|(at, failure)| {
-        let exit = failure.exit_code.map(|code| format!(" · exit {code}"));
-        format!("Attempt {} failed{}", at + 1, exit.unwrap_or_default())
-    });
-    says.collect()
-}
-
 /// What stands in a step that has nothing inside.
 #[must_use]
-pub const fn empty_says(does: StepDoes, state: StepState) -> &'static str {
+pub const fn empty_says(does: StepDoes, state: VisitState) -> &'static str {
     match (does, state) {
-        (StepDoes::Agent, StepState::Working) => "Its agent is starting.",
+        (StepDoes::Agent, VisitState::Running) => "Its agent is starting.",
         (StepDoes::Agent, _) => "Its agent said nothing.",
-        (_, StepState::Working) => "Nothing printed yet.",
+        (_, VisitState::Running) => "Nothing printed yet.",
         _ => PRINTED_NOTHING,
     }
 }
@@ -540,7 +526,7 @@ mod tests {
     #[test]
     fn a_finding_adds_the_check_it_proposes_and_its_answer() {
         let recorded = RecordedRun::in_state("ship").unwrap();
-        let mut finding = findings_of(&recorded.thread.entries)[0].clone();
+        let mut finding = findings_of(&recorded.thread)[0].clone();
         finding.proposed_criterion = None;
         finding.answer = None;
         assert_eq!(finding_adds(&finding), [""; 0]);
@@ -552,36 +538,6 @@ mod tests {
                 "It proposes to check: the wait has a limit",
                 "Answered: It has one."
             ]
-        );
-    }
-
-    #[test]
-    fn the_attempts_before_the_one_a_step_tells_are_counted_apart() {
-        let mut run = RecordedRun::in_state("cap").unwrap().run;
-        let failure = NodeFailureView {
-            kind: FailureKind::Command,
-            exit_code: Some(3),
-            ..run.failures[0].clone()
-        };
-        let timed_out = NodeFailureView {
-            exit_code: None,
-            ..failure.clone()
-        };
-        let over_the_limit = NodeFailureView {
-            kind: FailureKind::Cap,
-            ..failure.clone()
-        };
-        let of_another_visit = NodeFailureView {
-            visit: failure.visit + 1,
-            ..failure.clone()
-        };
-        let (node, visit) = (failure.node.clone(), failure.visit);
-        run.failures = vec![of_another_visit, failure, timed_out, over_the_limit];
-        let says = |state| earlier_attempts(&run, &node, visit, state);
-        assert_eq!(says(StepState::Failed), ["Attempt 1 failed · exit 3"]);
-        assert_eq!(
-            says(StepState::Working),
-            ["Attempt 1 failed · exit 3", "Attempt 2 failed"]
         );
     }
 
@@ -603,10 +559,35 @@ mod tests {
     fn a_step_with_nothing_inside_says_why() {
         let of_an_agent = |state| empty_says(StepDoes::Agent, state);
         let of_a_command = |state| empty_says(StepDoes::Command, state);
-        assert_eq!(of_an_agent(StepState::Working), "Its agent is starting.");
-        assert_eq!(of_an_agent(StepState::Done), "Its agent said nothing.");
-        assert_eq!(of_a_command(StepState::Working), "Nothing printed yet.");
-        assert_eq!(of_a_command(StepState::Failed), PRINTED_NOTHING);
+        assert_eq!(of_an_agent(VisitState::Running), "Its agent is starting.");
+        assert_eq!(of_an_agent(VisitState::Done), "Its agent said nothing.");
+        assert_eq!(of_a_command(VisitState::Running), "Nothing printed yet.");
+        assert_eq!(of_a_command(VisitState::Failed), PRINTED_NOTHING);
+    }
+
+    #[test]
+    fn a_plan_says_who_prepared_it_wherever_the_row_of_that_visit_is() {
+        let mut thread = RecordedRun::in_state("plan_gate_round_2").unwrap().thread;
+        let is_of_the_plan = |entry: &ThreadEntry| matches!(&entry.body, ThreadEntryBody::Step { node, .. } if node.as_str() == "plan");
+        let first = thread.entries.iter().position(is_of_the_plan).unwrap();
+        let first = thread.entries.remove(first);
+        let last = thread
+            .entries
+            .iter_mut()
+            .rfind(|entry| is_of_the_plan(entry));
+        let ThreadEntryBody::Step { inside, by, .. } = &mut last.unwrap().body else {
+            panic!("the last row of the plan is a step");
+        };
+        *by = Some("somebody else".to_string());
+        inside.push(first);
+        let plans = thread.entries.iter().filter_map(|entry| match &entry.body {
+            ThreadEntryBody::Plan { document, .. } => prepared_by(&thread, document),
+            _ => None,
+        });
+        assert_eq!(
+            plans.collect::<Vec<_>>(),
+            ["builder · Opus 5.6 · High", "somebody else"]
+        );
     }
 
     #[test]

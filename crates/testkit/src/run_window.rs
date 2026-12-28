@@ -45,7 +45,9 @@ use yunta_domain::spend::MeterLevel;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{PartNote, Role};
 use yunta_protocol::side_chat::SideChat;
-use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{
+    Addressee, Outlook, RunThread, ThreadEntry, ThreadEntryBody, Visited,
+};
 use yunta_protocol::usage::ProviderQuotasView;
 use yunta_protocol::views::{
     DecisionView, GrantProposalView, NoteDestination, Page, ProviderModelsView, RunView,
@@ -63,8 +65,10 @@ pub struct RunWindowScript {
     models: Vec<ProviderModelsView>,
     /// What `provider.quotas` answers.
     pub quotas: ProviderQuotasView,
-    /// The entries of the thread and the addressees, by the names a moment lists them with.
+    /// The entries of the thread, the visits it lists and the addressees, by the names a moment
+    /// lists them with.
     entries: BTreeMap<String, ThreadEntry>,
+    visits: BTreeMap<String, Visited>,
     addressees: BTreeMap<String, Addressee>,
     /// What `decision.get` answers, but for the revision it is read at, which a moment says.
     decisions: BTreeMap<String, Map<String, Value>>,
@@ -86,6 +90,9 @@ struct ScriptMoment {
     outlook: Outlook,
     says: String,
     entries: Vec<String>,
+    /// The targets of the run whose visits a case looks at.
+    #[serde(default)]
+    visits: Vec<String>,
     addressees: Vec<String>,
     #[serde(default)]
     decisions: Vec<String>,
@@ -467,6 +474,7 @@ pub enum Step {
     },
     QuestionsShow {
         decision: DecisionId,
+        /// How many of its questions have an answer, and of how many: `1/3`.
         answered: String,
         rows: Vec<ShownQuestion>,
     },
@@ -950,7 +958,7 @@ pub enum ShownSaid {
         along: Option<ShownAlong>,
     },
     Tools {
-        /// `""` for a call alone.
+        /// The total and its exceptions: `7 tools · 1 failed`. `""` for a call alone.
         summary: String,
         folded: bool,
         calls: Vec<ShownCall>,
@@ -1092,6 +1100,7 @@ impl RunWindowScript {
             list.out_of_quota_at = Some(self.now);
         }
         let entries = moment.entries.iter();
+        let visits = moment.visits.iter();
         let addressees = moment.addressees.iter();
         let decisions = moment.decisions.iter();
         Ok(Moment {
@@ -1102,6 +1111,9 @@ impl RunWindowScript {
                 moment: moment.says.clone(),
                 entries: entries
                     .map(|entry| named(&self.entries, entry).cloned())
+                    .collect::<Result<_, _>>()?,
+                visits: visits
+                    .map(|visited| named(&self.visits, visited).cloned())
                     .collect::<Result<_, _>>()?,
                 addressees: addressees
                     .map(|to| named(&self.addressees, to).cloned())

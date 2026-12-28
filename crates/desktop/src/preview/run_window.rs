@@ -3,7 +3,8 @@
 //!
 //! The answers were recorded from real runs, at another time and some of them from one run at
 //! several moments. Each state gets a run and decisions of its own here, whose last act was moments
-//! ago. The palette brings one at a time, so the lists of the preview stay as a day's work looks.
+//! ago. The palette brings one at a time, so the lists of the preview stay as a day's work looks. The
+//! one of [`repaired`] is in the lists from the start.
 //!
 //! No recorded run had another model come in, so [`relays`] writes that into one of them. None used
 //! more than cents, so [`usage`] writes what a long day uses into others.
@@ -15,16 +16,17 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use yunta_domain::event::RunStatus;
 use yunta_domain::id::{Digest, RunId, SessionId};
+use yunta_domain::model::capital;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, Method, RunGrantPreviewParams};
 use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange};
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, DecisionState, Outlook, RunChanges, RunPlan, RunThread, StepDoes,
-    StepState, ThreadEntry, ThreadEntryBody,
+    ThreadEntry, ThreadEntryBody, VisitState,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
+use yunta_render::views::run_word;
 
 use super::usage::{grant_ahead, of_a_day_of_side_chat, quotas, EXAMPLES};
 use super::{models, relays};
@@ -63,10 +65,7 @@ pub(crate) struct RecordedRun {
 impl RecordedRun {
     /// `plan_gate_round_2` as a person reads it: `Plan gate round 2`.
     pub(crate) fn words(&self) -> String {
-        let words = self.state.replace('_', " ");
-        let mut letters = words.chars();
-        let first = letters.next().map(|first| first.to_ascii_uppercase());
-        first.into_iter().chain(letters).collect()
+        capital(&self.state.replace('_', " "))
     }
 }
 
@@ -77,6 +76,12 @@ static RUNS: LazyLock<Vec<RecordedRun>> = LazyLock::new(|| {
 
 pub(crate) fn runs() -> &'static [RecordedRun] {
     &RUNS
+}
+
+/// The one whose `check` failed three times and then went well, so the count of its visits, the card
+/// of the count and the list of its visits are a click away.
+pub(crate) fn repaired() -> Option<&'static RecordedRun> {
+    runs().iter().find(|recorded| recorded.state == "repaired")
 }
 
 fn read(recorded: &str, now: i64) -> serde_json::Result<Vec<RecordedRun>> {
@@ -279,10 +284,9 @@ fn an_example(
                     label: session.step.to_string(),
                     by: Some(by.join(" · ")),
                     model_changed: false,
-                    state: if asks.is_some() {
-                        StepState::Failed
-                    } else {
-                        StepState::Stopped
+                    state: match decision {
+                        Some(held) => VisitState::Waiting { on: held.kind },
+                        None => VisitState::Stopped,
                     },
                     summary: String::new(),
                     why: None,
@@ -292,6 +296,9 @@ fn an_example(
                     output: None,
                     findings: Vec::new(),
                     cost: None,
+                    sign: None,
+                    inside: Vec::new(),
+                    over: false,
                 };
                 entry(format!("step:{}:1", session.step), body)
             });
@@ -305,7 +312,10 @@ fn an_example(
                     question: question.to_string(),
                     detail: detail.to_string(),
                     caution: None,
-                    state: DecisionState::Open { deadline: None },
+                    state: DecisionState::Open {
+                        on: held.kind,
+                        deadline: None,
+                    },
                 };
                 entry(format!("decision:{}", held.id), body)
             });
@@ -325,12 +335,6 @@ fn an_example(
                 note: Some("From a fresh base".to_string()),
                 external: false,
             });
-            let moment = match run.status {
-                RunStatus::Waiting => "Waiting",
-                RunStatus::Finished => "Finished",
-                RunStatus::Stopped => "Stopped",
-                _ => "Running",
-            };
             Ok(json!(RunThread {
                 run: run.id.clone(),
                 revision: run.revision,
@@ -338,11 +342,12 @@ fn an_example(
                     text: "An example in a list. The palette has a run in each state.".to_string(),
                     at: None,
                 },
-                moment: moment.to_string(),
+                moment: capital(run_word(run)),
                 entries: std::iter::once(entry("request".to_string(), request))
                     .chain(step)
                     .chain(question)
                     .collect(),
+                visits: Vec::new(),
                 addressees: answers.or(next_run).into_iter().collect(),
             }))
         }

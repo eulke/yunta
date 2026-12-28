@@ -71,6 +71,7 @@ function makeRun(partial: Partial<RunView> & { id: string; status: RunView["stat
     decisions: [],
     delivery: [],
     findings: [],
+    repeat_visits: { after_failure: 0, sent_back: 0 },
     sessions: [],
     tasks: [],
     trees: [],
@@ -392,7 +393,15 @@ describe("Run history", () => {
       id: "gate",
       status: "waiting",
       route: {
-        nodes: [{ path: "review", kind: "gate", status: "waiting", in_walk: true, visits: 4 }],
+        nodes: [
+          {
+            path: "review",
+            kind: "gate",
+            standing: { kind: "waiting", on: "gate" },
+            in_walk: true,
+            visits: 4,
+          },
+        ],
       },
     });
     const rows = [

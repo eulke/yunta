@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, ProviderId, RunId, RunnerName, Timestamp};
-use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, RouteStopMark as Mark};
+use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, StepStanding};
+use yunta_domain::visits::RepeatVisits;
 use yunta_protocol::usage::UsageView;
 use yunta_protocol::views::{
     DecisionMenuEntry, DecisionSummaryView, DecisionView, NodeFailureView, NodeRouteView,
@@ -59,20 +60,25 @@ pub(crate) fn runs() -> Vec<RunView> {
             at: Timestamp(1_734_000_000_000),
             kind: FailureKind::Session,
             exit_code: None,
-            retry_at: None,
+            sign: None,
         }],
         ..run(
             ASKS,
             "yunta/fragua",
             "Let customers pause a subscription for up to three months and resume it on their own.",
-            (SORT, Mark::Failed),
+            (
+                SORT,
+                StepStanding::Waiting {
+                    on: DecisionKind::Failure,
+                },
+            ),
         )
     };
     let stopped = run(
         STOPPED,
         "yunta/review",
         "Check the invoice totals before the release.",
-        (REVIEW, Mark::Stopped),
+        (REVIEW, StepStanding::Stopped),
     );
     vec![asks, stopped]
 }
@@ -144,36 +150,45 @@ fn session(at: Step) -> StoppedSessionView {
 }
 
 /// A run that stands at a step, which its route marks as it ended.
-fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> RunView {
+fn run(id: &str, workflow: &str, request: &str, (at, stands): (Step, StepStanding)) -> RunView {
     let seats: &[&str] = &["reviewer", "reviewer-alt"];
     let steps = [
-        (at.path, "agent", &[at.runner][..], Kind::Agent, ended),
-        ("fix", "agent", &["builder"], Kind::Agent, Mark::Ahead),
-        ("check", "agent", seats, Kind::Agent, Mark::Ahead),
-        ("pr", "pull-request", &[], Kind::PullRequest, Mark::Ahead),
+        (at.path, "agent", &[at.runner][..], Kind::Agent, stands),
+        (
+            "fix",
+            "agent",
+            &["builder"],
+            Kind::Agent,
+            StepStanding::Ahead,
+        ),
+        ("check", "agent", seats, Kind::Agent, StepStanding::Ahead),
+        (
+            "pr",
+            "pull-request",
+            &[],
+            Kind::PullRequest,
+            StepStanding::Ahead,
+        ),
     ];
     let runner = |name: &&str| RunnerName::parse(*name).unwrap_or_else(|_| RunnerName::example());
-    let stops = steps.map(|(path, _, runners, kind, mark)| RouteStop {
+    let stops = steps.map(|(path, _, runners, kind, standing)| RouteStop {
         kind,
         node: Some(node_path(path)),
         label: path.to_owned(),
-        mark,
+        standing,
+        sign: None,
         runners: runners.iter().map(runner).collect(),
     });
-    let nodes = steps.map(|(path, kind, runners, _, mark)| NodeRouteView {
+    let nodes = steps.map(|(path, kind, runners, _, standing)| NodeRouteView {
         review_roles: BTreeMap::new(),
         seats: runners.iter().map(|runner| models::seat(runner)).collect(),
         path: node_path(path),
         kind: kind.to_owned(),
         in_walk: true,
         excluded_reason: None,
-        status: if mark == Mark::Failed {
-            "failed"
-        } else {
-            "pending"
-        }
-        .to_owned(),
-        visits: u32::from(mark == ended),
+        standing,
+        visits: u32::from(standing != StepStanding::Ahead),
+        sign: None,
         parked_by: None,
     });
     RunView {
@@ -195,6 +210,7 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
             stops: stops.to_vec(),
             nodes: nodes.to_vec(),
         },
+        repeat_visits: RepeatVisits::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         failures: Vec::new(),

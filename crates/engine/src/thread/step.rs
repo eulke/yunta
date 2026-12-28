@@ -6,14 +6,17 @@
 
 use std::collections::BTreeSet;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
-use yunta_domain::event::{Failure, RunStatus, SessionFailureCause};
+use yunta_domain::event::{DecisionKind, Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
-use yunta_protocol::thread::{StepDoes, StepState, ThreadEntryBody};
+use yunta_domain::visits::{StepOutcome, StepVisit, VisitTarget, VisitsSign};
+use yunta_protocol::thread::{StepDoes, ThreadEntryBody, VisitState};
 use yunta_protocol::views::FindingView;
 
+use super::repeats::VisitTold;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::model_views::Worker;
@@ -25,6 +28,29 @@ pub(super) enum Share {
     /// One of several reviewers of the same change.
     Reviewer(RunnerName),
     Task(TaskId),
+}
+
+impl Share {
+    /// What the run visits when `node` does this part of its work. Reviewers share the visit of
+    /// their step.
+    pub(super) fn target(&self, node: &NodePath) -> VisitTarget {
+        let node = node.clone();
+        match self {
+            Self::Whole | Self::Reviewer(_) => VisitTarget::Step { node },
+            Self::Task(task) => VisitTarget::Task {
+                node,
+                task: task.clone(),
+            },
+        }
+    }
+}
+
+/// The open question about the visit that a row is part of.
+#[derive(Clone, Copy)]
+pub(super) struct Question {
+    pub(super) kind: DecisionKind,
+    /// Whether it tells why the work of this row failed, and not of another one of its step.
+    pub(super) tells_why: bool,
 }
 
 pub(super) enum End {
@@ -42,9 +68,11 @@ pub(super) struct Work {
     pub(super) place: Place,
     pub(super) at: Timestamp,
     pub(super) node: NodePath,
+    /// The visit of its step.
     pub(super) visit: u32,
-    /// Which try this is since the step last did its work.
-    pub(super) attempt: u32,
+    pub(super) target: VisitTarget,
+    /// Which visit to `target` it is.
+    pub(super) nth: usize,
     pub(super) does: StepDoes,
     pub(super) share: Share,
     pub(super) by: Option<Worker>,
@@ -62,7 +90,6 @@ pub(super) struct Work {
     pub(super) closed: Option<Timestamp>,
     /// What its last session was turned down for, when that ended it.
     pub(super) lost: Option<SessionFailureCause>,
-    pub(super) tries_again: bool,
 }
 
 impl Work {
@@ -117,30 +144,61 @@ impl Work {
         }
     }
 
-    pub(super) fn state(&self, run: &RunState) -> StepState {
-        match &self.end {
-            Some((_, End::Done | End::Asked(_))) => StepState::Done,
-            Some((_, End::Cut)) => StepState::Stopped,
-            Some(_) if self.tries_again && !run.status.is_final() => StepState::Waiting,
-            Some(_) => StepState::Failed,
-            None if run.status.is_final() => StepState::Stopped,
-            None if self.waits_for_its_answer(run) => StepState::Waiting,
-            None if run.status == RunStatus::Stopped => StepState::Stopped,
-            None if self.has_its_answer(run) => StepState::Waiting,
-            None if self.waits_for_the_answer_to_another(run) => StepState::Waiting,
-            None => StepState::Working,
+    /// What the thread groups it by.
+    pub(super) fn told(&self, run: &RunState) -> VisitTold {
+        let visit = self.visits(run).last();
+        VisitTold {
+            target: self.target.clone(),
+            reviewer: match &self.share {
+                Share::Reviewer(role) => Some(role.clone()),
+                Share::Whole | Share::Task(_) => None,
+            },
+            reason: visit.and_then(|visit| visit.reason.clone()),
         }
     }
 
-    fn waits_for_its_answer(&self, run: &RunState) -> bool {
-        let mut sessions = self.sessions.iter();
-        sessions.any(|session| run.parked_sessions.contains_key(session))
+    /// Whether its task had a later visit, which has no row of its own when it passes.
+    pub(super) fn gave_way(&self, run: &RunState) -> bool {
+        matches!(self.share, Share::Task(_)) && run.visits.of(&self.target).len() > self.nth
     }
 
-    /// Somebody answered it, and the step has not started again with the answer: that comes when
-    /// its other agents stop.
-    fn has_its_answer(&self, run: &RunState) -> bool {
-        self.end.is_none() && self.asked.is_some() && !self.waits_for_its_answer(run)
+    /// Those up to the one it tells.
+    fn visits<'a>(&self, run: &'a RunState) -> &'a [StepVisit] {
+        let visits = run.visits.of(&self.target);
+        visits.get(..self.nth).unwrap_or(visits)
+    }
+
+    fn state(&self, run: &RunState, question: Option<Question>) -> VisitState {
+        match &self.end {
+            Some((_, End::Done)) if self.was_sent_back(run) => VisitState::SentBack,
+            Some((_, End::Done)) => VisitState::Done,
+            Some((_, End::Asked(_))) => VisitState::Asked,
+            Some((_, End::Cut)) => VisitState::Stopped,
+            Some((_, End::Failed(_) | End::NotPassed)) => match question {
+                Some(Question { kind: on, .. }) => VisitState::Waiting { on },
+                None => VisitState::Failed,
+            },
+            None if run.status.is_final() => VisitState::Stopped,
+            None => match self.asks(run) {
+                Some(on) => VisitState::Waiting { on },
+                None if run.status == RunStatus::Stopped => VisitState::Stopped,
+                None if self.asked.is_some() => VisitState::Asked,
+                None if self.waits_for_the_answer_to_another(run) => VisitState::Stopped,
+                None => VisitState::Running,
+            },
+        }
+    }
+
+    fn was_sent_back(&self, run: &RunState) -> bool {
+        let end = self.visits(run).last().and_then(|visit| visit.end.as_ref());
+        end.is_some_and(|end| end.how == StepOutcome::SentBack)
+    }
+
+    /// What its agent waits for.
+    fn asks(&self, run: &RunState) -> Option<DecisionKind> {
+        let mut sessions = self.sessions.iter();
+        let decision = sessions.find_map(|session| run.parked_sessions.get(session))?;
+        Some(run.open_decisions.get(decision)?.kind)
     }
 
     /// Its agent stopped before its review was done, while another reviewer of its step asks
@@ -150,29 +208,25 @@ impl Work {
         run.status == RunStatus::Waiting && matches!(self.share, Share::Reviewer(_)) && stopped
     }
 
-    /// Its row. An open question already tells why it failed when `is_asked_about`.
     pub(super) fn entry(
         &self,
         run: &RunState,
         findings: &[FindingView],
-        is_asked_about: bool,
+        question: Option<Question>,
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
-        let state = self.state(run);
+        let state = self.state(run, question);
         let found: Vec<FindingView> = findings
             .iter()
             .filter(|finding| self.findings.iter().any(|id| id.as_str() == finding.id))
             .cloned()
             .collect();
-        let summary = if state == StepState::Waiting && self.has_its_answer(run) {
-            "It has its answer and goes on with the rest of its step".to_owned()
-        } else {
-            self.summary(state, &found, from, reads)
-        };
-        let is_unfinished = matches!(state, StepState::Failed | StepState::Waiting);
+        let summary = self.summary(run, state, &found, from, reads);
+        let is_unfinished = !matches!(self.end, Some((_, End::Done | End::Asked(_) | End::Cut)));
         let says_who = self.by.is_some() && !summary.is_empty();
-        let why = (is_unfinished && says_who && !is_asked_about).then(|| summary.clone());
+        let is_told = question.is_some_and(|question| question.tells_why);
+        let why = (is_unfinished && says_who && !is_told).then(|| summary.clone());
         ThreadEntryBody::Step {
             node: self.node.clone(),
             visit: self.visit,
@@ -192,6 +246,9 @@ impl Work {
             ended_at: self.end.as_ref().map(|(at, _)| *at),
             output: self.output(from),
             findings: found,
+            sign: VisitsSign::of(&self.target, self.visits(run)),
+            inside: Vec::new(),
+            over: false,
         }
     }
 
@@ -214,40 +271,36 @@ impl Work {
 
     fn summary(
         &self,
-        state: StepState,
+        run: &RunState,
+        state: VisitState,
         found: &[FindingView],
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> String {
         match (&self.end, state) {
-            (Some((_, End::Failed(failure))), StepState::Waiting) => {
-                format!(
-                    "{} · it tries again by itself",
-                    self.why_it_failed(failure, from)
-                )
-            }
             (Some((_, End::Failed(failure))), _) => self.why_it_failed(failure, from),
             (Some((_, End::NotPassed)), _) => "Its checks do not pass".to_owned(),
             (Some((_, End::Done)), _) => self.outcome(found, from, reads),
             (Some((_, End::Asked(asked))), _) => from.clean(asked),
-            (None, StepState::Waiting) if self.asked.is_none() => match &self.lost {
-                Some(cause) => format!(
-                    "{} · it starts again with the answer",
-                    from.clean(&words::session_failure(cause))
-                ),
-                None => "It starts again with the answer".to_owned(),
-            },
+            // The step starts again with the answer once its other agents stop.
+            (None, VisitState::Asked) => {
+                "It has its answer and goes on with the rest of its step".to_owned()
+            }
+            (None, VisitState::Stopped) if self.waits_for_the_answer_to_another(run) => {
+                match &self.lost {
+                    Some(cause) => format!(
+                        "{} · it starts again with the answer",
+                        from.clean(&words::session_failure(cause))
+                    ),
+                    None => "It starts again with the answer".to_owned(),
+                }
+            }
             (Some((_, End::Cut)) | None, _) => String::new(),
         }
     }
 
     fn why_it_failed(&self, failure: &Failure, from: &Sources<'_>) -> String {
-        from.clean(&words::failure(
-            failure,
-            self.attempt,
-            from.remote,
-            from.prices,
-        ))
+        from.clean(&words::failure(failure, from.remote, from.prices))
     }
 
     fn outcome(&self, found: &[FindingView], from: &Sources<'_>, reads: Reads<'_>) -> String {
@@ -255,10 +308,7 @@ impl Work {
             return format!("Opened pull request #{number}");
         }
         if self.does == StepDoes::Command {
-            return match self.attempt {
-                1 => "exit 0".to_owned(),
-                attempt => format!("exit 0 · attempt {attempt}"),
-            };
+            return "exit 0".to_owned();
         }
         if !self.answered.is_empty() {
             return self.notes_answered(reads);
@@ -291,11 +341,11 @@ impl Work {
         let authors: BTreeSet<&str> = self.people().collect();
         let whose = match authors.iter().collect::<Vec<_>>().as_slice() {
             [one] => reads.whose(one),
-            _ => return format!("Answered {}", words::count(self.answered.len(), "note")),
+            _ => return format!("Answered {}", counted(self.answered.len(), "note", "notes")),
         };
         match self.answered.len() {
             1 => format!("Answered {whose} note"),
-            n => format!("Answered {whose} {n} notes"),
+            n => format!("Answered {whose} {}", counted(n, "note", "notes")),
         }
     }
 }
@@ -310,14 +360,14 @@ fn document(kind: DocumentKind, digest: &Digest, from: &Sources<'_>) -> Option<S
             let spec: yunta_domain::document::SpecDocument = from.document(digest)?;
             Some(format!(
                 "Proofs for {}",
-                words::count(spec.tasks.len(), "task")
+                counted(spec.tasks.len(), "task", "tasks")
             ))
         }
         DocumentKind::Questions => {
             let asked: yunta_domain::document::QuestionsDocument = from.document(digest)?;
             Some(format!(
                 "Asked {}",
-                words::count(asked.questions.len(), "question")
+                counted(asked.questions.len(), "question", "questions")
             ))
         }
         DocumentKind::Recommendation => {

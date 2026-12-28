@@ -741,6 +741,7 @@ impl<'a> Driver<'a> {
             },
             moment: String::new(),
             entries: Vec::new(),
+            visits: Vec::new(),
             addressees: takes,
         };
         for (call, answer) in [
@@ -1548,7 +1549,7 @@ impl Painted {
         }
     }
 
-    /// The stops of one row of the route, without the signs of their marks.
+    /// The stops of one row of the route, without the icon of a gate.
     fn read_stops(&mut self, grid: &Grid<'_>, row: &str) {
         let link = grid.theme.route_link();
         for stop in row
@@ -1557,8 +1558,8 @@ impl Painted {
             .filter(|stop| !stop.is_empty())
         {
             let inner = stop.strip_prefix("( ").and_then(|at| at.strip_suffix(" )"));
-            let waits = format!("{} ", grid.theme.node_glyph("waiting"));
-            let label = inner.or_else(|| stop.strip_prefix(waits.as_str()));
+            let gate = format!("{} ", grid.theme.gate_glyph());
+            let label = inner.or_else(|| stop.strip_prefix(gate.as_str()));
             self.stops.push(label.unwrap_or(stop).to_string());
         }
     }

@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::DocumentKind;
 use yunta_domain::event::{Event, EventBody, Failure, RunStatus};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, RunId, SessionId};
 use yunta_domain::outline::Stage;
 use yunta_domain::spend::Prices;
+use yunta_domain::visits::VisitTarget;
 use yunta_domain::workflow::{Node, NodeKind, PermissionsMode};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
@@ -20,7 +22,7 @@ use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{RunView, SessionView, VoiceMessage};
 use yunta_store::traits::EventStore as _;
 
-use super::brief::{step_times, RunRecord, StandingPlan, StepWords, VisitTime};
+use super::brief::{took, RunRecord, StandingPlan, StepWords};
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
 use crate::notes::AnswerDraft;
@@ -230,9 +232,14 @@ impl Engine {
         alike.sort_by_key(|other| std::cmp::Reverse(other.updated_at));
         let mut taken: BTreeMap<NodePath, Vec<i64>> = BTreeMap::new();
         for other in alike.into_iter().take(COMPARED_RUNS) {
-            for (node, visits) in step_times(&self.events_for_run(&other.run)?) {
-                if let Some(took) = visits.iter().rev().find_map(VisitTime::took) {
-                    taken.entry(node).or_default().push(took);
+            let events = self.events_for_run(&other.run)?;
+            let state = events.iter().fold(RunState::default(), fold);
+            for (target, visits) in state.visits.iter() {
+                let VisitTarget::Step { node } = target else {
+                    continue;
+                };
+                if let Some(took) = visits.iter().rev().find_map(took) {
+                    taken.entry(node.clone()).or_default().push(took);
                 }
             }
         }
@@ -254,7 +261,8 @@ fn what_it_does(node: &Node) -> StepWords {
     let does = match &node.kind {
         NodeKind::Agent(agent) => {
             let who = if agent.runners.len() > 1 {
-                format!("{} agents work on it, each apart from the others", agent.runners.len())
+                let agents = counted(agent.runners.len(), "agent", "agents");
+                format!("{agents} work on it, each apart from the others")
             } else {
                 "An agent works on it".to_string()
             };

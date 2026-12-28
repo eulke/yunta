@@ -45,7 +45,11 @@ export function HealthSnapshot({
     Flow: {
       "Total runs": count("Total runs", flow?.total_runs, () => true),
       Running: count("Running", flow?.running_runs, (r) => r.status === "running"),
-      Waiting: count("Waiting", flow?.waiting_runs, (r) => r.status === "waiting"),
+      "Waiting for an answer": count(
+        "Waiting for an answer",
+        flow?.waiting_runs,
+        (r) => r.status === "waiting",
+      ),
       Finished: count("Finished", flow?.finished_runs, isFinishedRun),
       Delivered: count("Delivered", flow?.delivered_runs, isDeliveredRun),
       "Median duration": flow?.finished_runs ? formatDurationMs(flow.median_duration_ms) : null,

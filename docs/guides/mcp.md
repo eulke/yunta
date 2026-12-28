@@ -107,7 +107,7 @@ The answer grows. The assistant reads the rest with `side_chat_get`, and `side_c
 
 ## Review a failure with your assistant
 
-The assistant needs both `decision_get` and `run_get`. Ask it to match the step and show the base commit, recorded attempts and any missing diagnostics before offering a choice.
+The assistant needs both `decision_get` and `run_get`. Ask it to match the step and show the base commit, the visits to the step and any missing diagnostics before offering a choice.
 
 For local practice, run `yunta practice --failure` from a terminal and approve the proposed setup. Start the assistant from the example directory and give it the run ID.
 
@@ -115,7 +115,7 @@ For local practice, run `yunta practice --failure` from a terminal and approve t
 
 When a session failed because its account ran out of quota or refused the model, ask to go on with another one. The assistant offers the versions of `provider_models` and passes your choice in `model`, to `decision_resolve` with `retry`, or to `run_resume` when the run stopped. The preview names the model before you approve it, and the answer names it again with anything a start would warn about.
 
-The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
+The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop the run and [start a corrected one](../tutorial.md).
 
 For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `follows` to both. Omit `work_item` so Yunta assigns a new one.
 

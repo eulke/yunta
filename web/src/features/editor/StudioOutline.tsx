@@ -4,6 +4,7 @@ import { ArrowUpRight } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { loadDomainWasm } from "../../lib/domainWasm";
+import { counted } from "../../lib/words";
 import type { WorkflowPlace } from "../../protocol/generated";
 import { useWorkflowSource } from "../../protocol/queries";
 import { connectionsFor } from "./StudioConnections";
@@ -84,7 +85,11 @@ export function StudioOutline({
                 value={selected ?? ""}
                 onChange={(e) => choose(e.target.value || null, true)}
               >
-                <option value="">All {graph.nodes.length} nodes</option>
+                <option value="">
+                  {graph.nodes.length === 1
+                    ? "The only node"
+                    : `All ${counted(graph.nodes.length, "node", "nodes")}`}
+                </option>
                 {graph.nodes.map((n) => (
                   <option key={n.id}>{n.id}</option>
                 ))}

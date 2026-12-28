@@ -22,6 +22,7 @@ use gpui::{
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Window,
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
+use yunta_domain::breakdown::counted;
 use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::graph::{workflow_edges, EdgeKind, WorkflowEdge};
 use yunta_domain::id::RunnerName;
@@ -400,7 +401,7 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
                 .message
                 .as_deref()
                 .map(|m| truncate_preview(m, 30))
-                .unwrap_or_else(|| format!("{} options", g.options.len()));
+                .unwrap_or_else(|| counted(g.options.len(), "option", "options"));
             let opts = g
                 .options
                 .iter()
@@ -1336,10 +1337,8 @@ impl WorkflowCanvasView {
                                 } else {
                                     "valid (local)".to_string()
                                 }
-                            } else if diag_count == 1 {
-                                "1 issue".to_string()
                             } else {
-                                format!("{diag_count} issues")
+                                counted(diag_count, "issue", "issues")
                             })),
                     )
                     .child(toolbar_btn(
@@ -1717,14 +1716,6 @@ impl WorkflowCanvasView {
             let is_sel = selected_node.as_deref() == Some(node.id.as_str());
             let is_connect_src = connect_from.as_deref() == Some(node.id.as_str());
             let has_diag = diag_messages.iter().any(|m| m.contains(&node.id));
-            let kind_fg = match node.kind_label {
-                "gate" => theme.tone_warning_fg(),
-                "command" => theme.tone_success_fg(),
-                "tasks" => theme.tone_info_fg(),
-                "call" => theme.tone_info_fg(),
-                "pull_request" => theme.tone_accent_fg(),
-                _ => theme.ink_primary(),
-            };
             let border_col = if has_diag {
                 theme.tone_danger_fg()
             } else if is_connect_src {
@@ -1905,7 +1896,7 @@ impl WorkflowCanvasView {
                                         div()
                                             .font_family(mono_font_family())
                                             .text_size(theme.scaled((10.0 * zoom).clamp(8.5, 11.5)))
-                                            .text_color(kind_fg)
+                                            .text_color(theme.ink_body())
                                             .child(node.kind_label),
                                     )
                                     .child(

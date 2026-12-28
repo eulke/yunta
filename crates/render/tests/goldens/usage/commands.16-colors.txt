@@ -2,7 +2,7 @@
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
 ^[[0;37mcover the attempt 64 overflow^[[0m
@@ -18,7 +18,6 @@
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -30,15 +29,15 @@
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 · 80 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -53,7 +52,6 @@
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -65,15 +63,15 @@
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 · 120 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -88,7 +86,6 @@
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -100,15 +97,15 @@
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full · 45 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
 ^[[0;37mcover the attempt 64 overflow^[[0m
@@ -124,7 +121,6 @@
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -142,15 +138,15 @@ sort       ^[[0;94m█^[[0m                            ^[[0;37m$0.43^[[0m
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full · 80 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -165,7 +161,6 @@ sort       ^[[0;94m█^[[0m                            ^[[0;37m$0.43^[[0m
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -183,15 +178,15 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full · 120 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -206,7 +201,6 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -224,15 +218,15 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full, with prices hidden · 45 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and^[[0m
 ^[[0;37mcover the attempt 64 overflow^[[0m
@@ -248,7 +242,6 @@ sort       ^[[0;94m█^[[0m                                          ^[[0;37m$0.
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -266,15 +259,15 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full, with prices hidden · 80 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -289,7 +282,6 @@ sort       ^[[0;94m████████████████████�
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -307,15 +299,15 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 000A40 --full, with prices hidden · 120 columns
 ^[[0;1;37mrun 000A40 (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;36m[running]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;94m[running]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m
 
@@ -330,7 +322,6 @@ sort       ^[[0;94m████████████████████�
 ^[[0;2mbase^[[0m      ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m      ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m  ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m     ^[[0;37m0/0 passed^[[0m
 
 ^[[0;1;37mSessions^[[0m
 
@@ -348,15 +339,15 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37m1^[[0m
 === yunta status 0013PC, which its project's limit stopped · 45 columns
 ^[[0;1;37mrun 0013PC (fragua)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;1;33m[stopped]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mKeep the retry queue after a restart^[[0m
 
@@ -370,7 +361,6 @@ sort       ^[[0;94m████████████████████�
 ^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m         ^[[0;37m0/0 passed^[[0m
 ^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily^[[0m
               ^[[0;37mlimit: $100.40, over the^[[0m
               ^[[0;37mproject's limit of $100 a day^[[0m
@@ -378,15 +368,15 @@ sort       ^[[0;94m████████████████████�
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
 === yunta status 0013PC, which its project's limit stopped · 80 columns
 ^[[0;1;37mrun 0013PC (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;33m[stopped]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mKeep the retry queue after a restart^[[0m
 
@@ -400,22 +390,21 @@ sort       ^[[0;94m████████████████████�
 ^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m         ^[[0;37m0/0 passed^[[0m
 ^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily limit: $100.40, over the project's^[[0m
               ^[[0;37mlimit of $100 a day^[[0m
 ^[[0;2mstarts again^[[0m  ^[[0;37m2026-12-28 00:00 UTC^[[0m
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
 === yunta status 0013PC, which its project's limit stopped · 120 columns
 ^[[0;1;37mrun 0013PC (fragua)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;33m[stopped]^[[0m ^[[0;2m[1/2]^[[0m
+^[[0;1;2m[stopped]^[[0m ^[[0;2m[1 of 2 steps done]^[[0m
 
 ^[[0;37mKeep the retry queue after a restart^[[0m
 
@@ -429,16 +418,15 @@ sort       ^[[0;94m████████████████████�
 ^[[0;2mbase^[[0m          ^[[0;37m4f1c2ab^[[0m
 ^[[0;2mhead^[[0m          ^[[0;37m9be0d31^[[0m
 ^[[0;2mrevision^[[0m      ^[[0;37m214^[[0m
-^[[0;2mtasks^[[0m         ^[[0;37m0/0 passed^[[0m
 ^[[0;2mstopped^[[0m       ^[[0;37mThe project reached its daily limit: $100.40, over the project's limit of $100 a day^[[0m
 ^[[0;2mstarts again^[[0m  ^[[0;37m2026-12-28 00:00 UTC^[[0m
 
 ^[[0;1;37mRoute^[[0m
 
-^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37m Visits^[[0m
+^[[0;1;37mNode     ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mVisits^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37mvisit 1^[[0m
-^[[0;1;37mimplement^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mvisit 1^[[0m
+^[[0;1;37mplan^[[0m       ^[[0;92mdone^[[0m     ^[[0;37m1^[[0m
+^[[0;1;37mimplement^[[0m  ^[[0;2mstopped^[[0m  ^[[0;37m1^[[0m
 === yunta run fragua, while it goes on · 45 columns
 ^[[0;2m000A40  fragua  implement^[[0;37m  ^[[0;33m!^[[0;37m $22.31^[[0;2m of $25^[[0m
 === yunta run fragua, while it goes on · 80 columns
@@ -449,19 +437,19 @@ sort       ^[[0;94m████████████████████�
 ^[[0;1;37mRuns^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
-^[[0;1;33mneeds you^[[0m
+^[[0;1;33mNeeds you 1^[[0m
 
-^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary    ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary  ^[[0m  ^[[0;1;37m   Cost^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mwaiting^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mKeep the r^[[0m…  ^[[0;91m! ^[[0;37m$3.15^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mKeep the^[[0m…  ^[[0;91m! ^[[0;37m$3.15^[[0m
 
-^[[0;1;36mrunning^[[0m
+^[[0;1;94mRunning 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary   ^[[0m  ^[[0;1;37m    Cost^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mCap webho^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m  ^[[0;37mCap webho^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
 
-^[[0;1;2mfinished / closed^[[0m
+^[[0;1;2mFinished and closed 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkf…^[[0m  ^[[0;1;37mSummary     ^[[0m  ^[[0;1;37m Cost^[[0m
 ^[[0;2m─────────────────────────────────────────────^[[0m
@@ -470,19 +458,19 @@ sort       ^[[0;94m████████████████████�
 ^[[0;1;37mRuns^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;33mneeds you^[[0m
+^[[0;1;33mNeeds you 1^[[0m
 
-^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mwaiting^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
 
-^[[0;1;36mrunning^[[0m
+^[[0;1;94mRunning 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                    ^[[0m  ^[[0;1;37m    Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds an^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds an^[[0m…  ^[[0;33m! ^[[0;37m$22.31^[[0m
 
-^[[0;1;2mfinished / closed^[[0m
+^[[0;1;2mFinished and closed 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                     ^[[0m  ^[[0;1;37m Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────^[[0m
@@ -491,19 +479,19 @@ sort       ^[[0;94m████████████████████�
 ^[[0;1;37mRuns^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
-^[[0;1;33mneeds you^[[0m
+^[[0;1;33mNeeds you 1^[[0m
 
-^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
+^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState    ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                             ^[[0m  ^[[0;1;37m   Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mwaiting^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
+^[[0;2m00^[[0;94m13PC^[[0m  ^[[0;33mneeds you^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mKeep the retry queue after a restart^[[0m  ^[[0;91m! ^[[0;37m$3.15^[[0m
 
-^[[0;1;36mrunning^[[0m
+^[[0;1;94mRunning 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState  ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                                                  ^[[0m  ^[[0;1;37m    Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
-^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;36mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m  ^[[0;33m! ^[[0;37m$22.31^[[0m
+^[[0;2m00^[[0;94m0A40^[[0m  ^[[0;94mrunning^[[0m  ^[[0;37mfragua^[[0m    ^[[0;37mCap webhook retry backoff at 30 seconds and cover the attempt 64 overflow^[[0m  ^[[0;33m! ^[[0;37m$22.31^[[0m
 
-^[[0;1;2mfinished / closed^[[0m
+^[[0;1;2mFinished and closed 1^[[0m
 
 ^[[0;1;37mRun   ^[[0m  ^[[0;1;37mState   ^[[0m  ^[[0;1;37mWorkflow^[[0m  ^[[0;1;37mSummary                                     ^[[0m  ^[[0;1;37m Cost^[[0m
 ^[[0;2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
@@ -1094,7 +1082,7 @@ Fable 5.2      ^[[0;94m███████████████████
 ^[[0;37mNo usage recorded in 0 runs, 0 sessions.^[[0m
 === a run that reached its limit · 45 columns
 ^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit,^[[0m
-^[[0;1;37mopen, node implement)^[[0m
+^[[0;1;37mwaiting for an answer, node implement)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
 ^[[0;37mThe run reached its limit. How should it go^[[0m
@@ -1112,7 +1100,8 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m2. Stop run (stop)^[[0m
 === a run that reached its limit · 80 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, open, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, waiting for an answer, node^[[0m
+^[[0;1;37mimplement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
 ^[[0;37mThe run reached its limit. How should it go on?^[[0m
@@ -1129,7 +1118,7 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m2. Stop run (stop)^[[0m
 === a run that reached its limit · 120 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, open, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (limit, waiting for an answer, node implement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
 ^[[0;37mThe run reached its limit. How should it go on?^[[0m
@@ -1147,7 +1136,7 @@ Fable 5.2      ^[[0;94m███████████████████
 ^[[0;2m2. Stop run (stop)^[[0m
 === a plan that may not fit · 45 columns
 ^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope,^[[0m
-^[[0;1;37mopen, node implement)^[[0m
+^[[0;1;37mwaiting for an answer, node implement)^[[0m
 ^[[0;94m─────────────────────────────────────────────^[[0m
 
 ^[[0;37mTask retry-cap wants to change src/worker.rs.^[[0m
@@ -1165,7 +1154,8 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m1. Stop run (stop)^[[0m
 === a plan that may not fit · 80 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, open, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node^[[0m
+^[[0;1;37mimplement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────^[[0m
 
 ^[[0;37mTask retry-cap wants to change src/worker.rs. Allow it?^[[0m
@@ -1181,7 +1171,7 @@ Fable 5.2      ^[[0;94m███████████████████
 
 ^[[0;2m1. Stop run (stop)^[[0m
 === a plan that may not fit · 120 columns
-^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, open, node implement)^[[0m
+^[[0;1;37mDecision 01JABCDEFGHJKMNPQRSTVWXY03 (scope, waiting for an answer, node implement)^[[0m
 ^[[0;94m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
 
 ^[[0;37mTask retry-cap wants to change src/worker.rs. Allow it?^[[0m

@@ -1,6 +1,23 @@
+import {
+  type Breakdown,
+  breakdownOf,
+  type CountCard,
+  partSays,
+  sentenceOf,
+  totalOf,
+} from "../../lib/breakdown";
 import { decodeUlidTimestampMs, formatStopReason } from "../../lib/format";
+import { answererOf, type Marked, marked, markedAs } from "../../lib/marks";
+import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
-import type { DecisionSummaryView, Role, RunView } from "../../protocol/generated";
+import type {
+  DecisionSummaryView,
+  NodeFailureView,
+  Role,
+  RunView,
+  WorkItem,
+} from "../../protocol/generated";
+import { capital } from "../models/words";
 import { checksFailed, limitReached } from "../runs/runView";
 
 export type InboxCase = {
@@ -9,22 +26,70 @@ export type InboxCase = {
   key: string;
 };
 
-function failureDetail(run: RunView, node: string) {
-  const failure = run.failures?.findLast((f) => f.node === node);
-  if (!failure) return `${node} · Step failed · Details unavailable`;
-  const label =
-    failure.kind === "command" ? "Command failed" : `${failure.kind.replaceAll("_", " ")} failure`;
-  const exit = failure.exit_code == null ? "" : ` · Exit ${failure.exit_code}`;
-  return `${node} · ${label} · Attempt ${failure.visit}${exit}`;
+/** The step that failed and is what a case asks about. `null` for any other case. */
+export interface FailedStep {
+  readonly node: string;
+  readonly failure: NodeFailureView | undefined;
 }
 
-export function caseTitle({ run, decision }: InboxCase) {
+export function failedStepOf({ run, decision }: InboxCase): FailedStep | null {
+  if (decision?.kind !== "failure" || checksFailed(decision)) return null;
+  const failure = run.failures?.findLast(({ node }) => node === decision.node);
+  return { node: decision.node, failure };
+}
+
+/** How the step failed, beside its name: `Command failed · Exit 7`. */
+export function howItFailed({ failure }: FailedStep): string {
+  if (!failure) return "Step failed · Details unavailable";
+  const { kind, exit_code: exit } = failure;
+  const how =
+    kind === "command" ? "Command failed" : `${capital(kind.replaceAll("_", " "))} failure`;
+  return exit == null ? how : `${how} · Exit ${exit}`;
+}
+
+export function caseTitle(item: InboxCase): string {
+  const { run, decision } = item;
   const limit = limitReached(run, decision);
   if (limit) return limit.title;
   if (!decision) return formatStopReason(run.stop_reason) ?? "Run stopped";
-  if (decision.kind === "failure")
-    return checksFailed(decision) ?? failureDetail(run, decision.node);
-  return run.request?.trim() || `Review ${decision.node}`;
+  const failed = failedStepOf(item);
+  if (failed) return `${failed.node} · ${howItFailed(failed)}`;
+  return checksFailed(decision) ?? (run.request?.trim() || `Review ${decision.node}`);
+}
+
+/** The title said aloud, where no count beside the step says how many times it was visited. */
+export function caseSays(item: InboxCase): string {
+  const visits = failedStepOf(item)?.failure?.sign;
+  const title = caseTitle(item);
+  if (!visits) return title;
+  const sentence = sentenceOf(visits);
+  return `${title} · ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}`;
+}
+
+/** How a case stands: as its decision does, and as a run that stopped when it has none. */
+export function caseStands({ decision }: InboxCase): Marked {
+  if (!decision) return marked("RunStatus", "stopped");
+  return marked("DecisionKind", decision.kind, answererOf(decision.can_resolve));
+}
+
+/** What needs the reader, by how each one stands. The request of a team waits for an answer. */
+export function needsYou(cases: readonly InboxCase[], requests: readonly WorkItem[]): Breakdown {
+  return breakdownOf([...cases.map(caseStands), ...requests.map(() => markedAs("needs_you"))]);
+}
+
+/** `7 cases need you`, and what they are: `3 failed`, `4 wait for your answer`. */
+export function casesCard(needs: Breakdown): CountCard {
+  return {
+    title: counted(totalOf(needs), "case needs you", "cases need you"),
+    parts: needs.map((part) => ({
+      mark: part.mark,
+      // The title over it says who is needed, so the questions say what for.
+      said:
+        part.mark === "needs_you"
+          ? counted(part.count, "waits for your answer", "wait for your answer")
+          : partSays(part),
+    })),
+  };
 }
 
 function compareCases(a: InboxCase, b: InboxCase) {

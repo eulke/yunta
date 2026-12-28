@@ -1,20 +1,11 @@
-import {
-  ChevronDown,
-  CircleAlert,
-  CircleHelp,
-  Diamond,
-  GitBranch,
-  type LucideIcon,
-  MessageCircleQuestion,
-  OctagonAlert,
-  ThumbsUp,
-  X,
-} from "lucide-react";
+import { ChevronDown, GitBranch, MessageCircleQuestion, ThumbsUp, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
 import { LevelMark, UsageBar } from "../../components/UsageMeter";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
+import { markOf } from "../../lib/marks";
 import { ModelList, ModelsFooter } from "../models/ModelList";
 import type { ModelPill } from "../models/nextModel";
 import { ProviderMark } from "../models/ProviderMark";
@@ -27,7 +18,6 @@ import { MESSAGE_FIELD } from "./runPage";
 import { useRunScreen } from "./runScreen";
 import {
   AN_AMOUNT,
-  type Asks,
   type Button,
   type KeptNote,
   NOBODY_WORKS,
@@ -168,10 +158,10 @@ function Above({ box }: { box: Writing }) {
 function Asked({ box }: { box: Writing }) {
   const { live } = useRunScreen();
   const { heading, details, which } = box;
-  const [Sign, tone] = box.amount ? A_LIMIT : SIGNS[box.asks];
+  const mark = markOf("Asks", box.asks);
   return (
-    <div className="run-asked" data-tone={tone}>
-      <Sign aria-hidden />
+    <div className="run-asked" data-mark={mark}>
+      <Sign of={mark} />
       <div>
         <h2>{heading === null ? null : <PlainText text={heading} />}</h2>
         <Lines lines={details.filter(({ text }) => text !== READING_OPTIONS)} />
@@ -190,16 +180,6 @@ function Asked({ box }: { box: Writing }) {
     </div>
   );
 }
-
-const SIGNS: Readonly<Record<Asks, readonly [LucideIcon, "caution" | "bad" | "plain"]>> = {
-  nothing: [CircleAlert, "plain"],
-  decision: [Diamond, "caution"],
-  questions: [CircleHelp, "caution"],
-  failure: [CircleAlert, "bad"],
-};
-
-/** A limit that was reached asks for an amount, and has the sign of its meter. */
-const A_LIMIT = [OctagonAlert, "caution"] as const;
 
 function MayNotFit({ fit: { title, line, meter, expected } }: { fit: PlanFit }) {
   return (
@@ -223,7 +203,11 @@ function NoteRow({ note }: { note: KeptNote }) {
         <small>{place}</small>
         <p>{words}</p>
         {says ? (
-          <p className="run-line" data-tone={standing.kind === "not_kept" ? "bad" : undefined}>
+          <p
+            className="run-line"
+            data-mark={markOf("NoteStanding", standing)}
+            data-toned={standing.kind === "not_kept"}
+          >
             {says}
           </p>
         ) : null}

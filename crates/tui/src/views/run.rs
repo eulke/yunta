@@ -36,7 +36,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_render::run_window::{Header, Standing, RESUME_FROM_CHECKPOINT};
+use yunta_domain::mark::Marked;
+use yunta_render::mark::tone_of;
+use yunta_render::run_window::{Header, RESUME_FROM_CHECKPOINT};
 
 use self::evidence::Around;
 use self::pen::{Pen, RowInk, SIDES_GAP};
@@ -664,7 +666,7 @@ impl Window<'_, '_> {
     /// of what opens, and then the end of how the run stands.
     fn standing(&self, pen: Pen<'_>, header: &Header) -> (Row, Option<usize>) {
         let theme = self.theme;
-        let tone = standing_tone(header.standing);
+        let tone = tone_of(header.standing.mark());
         let style = theme.tone(tone).patch(Style {
             add_modifier: theme.primary().add_modifier,
             ..Style::default()
@@ -1221,14 +1223,4 @@ fn top_that_shows(pane: &Pane, rows: &Range<usize>) -> Option<usize> {
     }
     let shown = pane.top + pane.height;
     (rows.end > shown).then(|| rows.end.saturating_sub(pane.height).min(rows.start))
-}
-
-const fn standing_tone(standing: Standing) -> Tone {
-    match standing {
-        Standing::Running => Tone::Accent,
-        Standing::NeedsYou | Standing::WaitingForApprover => Tone::Warning,
-        Standing::Delivered | Standing::FinishedWithoutChanges => Tone::Success,
-        Standing::Stopped => Tone::Danger,
-        Standing::Closed => Tone::Muted,
-    }
 }

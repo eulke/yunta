@@ -12,8 +12,10 @@
 //! The alternative, a call at each of those places, misses the next one somebody adds.
 //!
 //! What a person opened stays open: [`RunScreen`] keeps it by the ids of the thread, which do not
-//! change while the run moves. A row that opened by itself, because its step works, stays open
-//! when the step ends if somebody reads there: see [`RunScreen::reads_the_thread`].
+//! change while the run moves. What they have in front of them stays as it is while more comes, see
+//! [`RunScreen::keeps`]. A later visit to a step takes the other rows of the earlier ones inside its
+//! own, in a list that rests closed, so whatever looks for a row looks there too: see
+//! [`RunScreen::row`].
 //!
 //! The calls themselves are `connection::run_window`'s, and the paint is `views::run_window`'s.
 
@@ -26,11 +28,11 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, RunId, SessionId, Timestamp};
 use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::Role;
-use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{RunView, VoiceMessage};
 use yunta_render::run_window::{
-    Action, ChatAct, Focus, KeptNote, Link, MenuAct, NoteStanding, Press, Reaction, RunWindow,
-    WritingBox,
+    held_open, opens_by_itself, rows_kept, Action, ChatAct, Focus, KeptNote, Link, MenuAct,
+    NoteStanding, Press, Reaction, RunWindow, WritingBox,
 };
 
 use crate::workspace::{
@@ -39,6 +41,9 @@ use crate::workspace::{
 
 pub use evidence::{Evidence, Paper, Pointed, RecordSection};
 pub(crate) use evidence::{EvidenceRead, Shelf};
+
+/// What a row calls the list of the ones it holds, among its own parts.
+pub(crate) const VISITS: &str = "visits";
 
 /// The run a window is about. Two daemons can hold a run of the same id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +64,15 @@ pub enum Goal {
     Evidence,
 }
 
+/// Where the person is in the thread, as it was painted last.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// They went up from its end.
+    pub(crate) over_the_end: bool,
+    /// The row that has the keyboard, which can be inside another one.
+    pub(crate) on: Option<String>,
+}
+
 /// One run's window, with what a person opened in it.
 pub struct RunScreen {
     pub window: RunWindow,
@@ -71,6 +85,8 @@ pub struct RunScreen {
     voices: BTreeMap<SessionId, u64>,
     /// The rows a person opened or closed, by id. A row in neither follows its own rule.
     rows: BTreeMap<String, bool>,
+    /// The rows that are over and stay open, because the person reads them.
+    held_open: BTreeSet<String>,
     listens: BTreeSet<SessionId>,
     evidence: Option<Evidence>,
     pointed: Option<Pointed>,
@@ -80,8 +96,7 @@ pub struct RunScreen {
     goal: Option<(u64, Goal)>,
     /// The last time the thread was sent to its end, by the same count as the goals.
     to_the_end: Option<u64>,
-    /// The person is away from the thread's tail, or has the keyboard in it.
-    reads_the_thread: bool,
+    reading: Reading,
     /// How many times the link dropped.
     drops: u64,
     /// What a list asked of the run before its window had read it.
@@ -118,6 +133,7 @@ impl RunScreen {
             revision: 0,
             voices: BTreeMap::new(),
             rows: BTreeMap::new(),
+            held_open: BTreeSet::new(),
             listens: BTreeSet::new(),
             evidence: None,
             pointed: None,
@@ -125,7 +141,7 @@ impl RunScreen {
             opens_place: None,
             goal: None,
             to_the_end: None,
-            reads_the_thread: false,
+            reading: Reading::default(),
             drops: 0,
             asks: None,
         }
@@ -189,15 +205,67 @@ impl RunScreen {
 
     #[must_use]
     pub fn is_entry_open(&self, entry: &ThreadEntry) -> bool {
-        self.is_row_open(&entry.id, opens_by_itself(entry))
+        let by_itself = opens_by_itself(entry) || self.held_open.contains(&entry.id);
+        self.is_row_open(&entry.id, by_itself)
+    }
+
+    /// The same for a row that another one holds. None opens by itself: its line says what came
+    /// of it.
+    #[must_use]
+    pub fn is_held_row_open(&self, held: &ThreadEntry) -> bool {
+        self.is_row_open(&held.id, false)
+    }
+
+    /// Whether the rows that `holder` holds are listed.
+    #[must_use]
+    pub fn lists_held_rows(&self, holder: &ThreadEntry) -> bool {
+        self.is_row_open(&visits_of(&holder.id), false)
     }
 
     fn entries(&self) -> &[ThreadEntry] {
         (self.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
     }
 
-    fn entry(&self, id: &str) -> Option<&ThreadEntry> {
-        self.entries().iter().find(|entry| entry.id == id)
+    /// The row `id` of the thread, and the one that holds it when another does.
+    fn row(&self, id: &str) -> Option<(&ThreadEntry, Option<&ThreadEntry>)> {
+        self.entries().iter().find_map(|entry| {
+            if entry.id == id {
+                return Some((entry, None));
+            }
+            let held = entry.inside().iter().find(|held| held.id == id)?;
+            Some((held, Some(entry)))
+        })
+    }
+
+    /// The rows that show what they have inside, also the ones in the lists that are open.
+    fn open_rows(&self) -> impl Iterator<Item = &ThreadEntry> {
+        let open = self
+            .entries()
+            .iter()
+            .filter(|entry| self.is_entry_open(entry));
+        open.flat_map(|entry| {
+            let listed = self.lists_held_rows(entry).then(|| entry.inside());
+            let held = listed.into_iter().flatten();
+            let held = held.filter(|held| self.is_held_row_open(held));
+            std::iter::once(entry).chain(held)
+        })
+    }
+
+    /// Puts the row `id` in sight: open when it is a step, and with whatever holds it open.
+    fn bring(&mut self, id: &str) {
+        let Some((row, holder)) = self.row(id) else {
+            return;
+        };
+        let is_a_step = matches!(row.body, ThreadEntryBody::Step { .. });
+        let holder = holder.map(|holder| holder.id.clone());
+        let row = is_a_step.then(|| id.to_string());
+        let opens = holder
+            .into_iter()
+            .flat_map(|holder| [visits_of(&holder), holder])
+            .chain(row);
+        let opens: Vec<String> = opens.collect();
+        self.rows.extend(opens.into_iter().map(|row| (row, true)));
+        self.changed();
     }
 
     /// The entry that says how `decision` went.
@@ -237,11 +305,7 @@ impl RunScreen {
     }
 
     fn sessions_on_show(&self) -> BTreeSet<SessionId> {
-        let rows = self
-            .entries()
-            .iter()
-            .filter(|entry| self.is_entry_open(entry));
-        let of_rows = rows.filter_map(|entry| match &entry.body {
+        let of_rows = self.open_rows().filter_map(|entry| match &entry.body {
             ThreadEntryBody::Step { sessions, .. } => Some(sessions),
             _ => None,
         });
@@ -271,21 +335,23 @@ impl RunScreen {
             .collect()
     }
 
-    fn keep_what_is_read(&mut self, before: &BTreeSet<String>) {
-        if !self.reads_the_thread {
-            return;
-        }
-        for id in before {
-            let closes = self.entry(id).is_some_and(|entry| !opens_by_itself(entry));
-            if closes {
-                self.rows.entry(id.clone()).or_insert(true);
-            }
-        }
+    /// Whether `entry` stays as it is, whatever arrives: any of them for somebody who reads over the
+    /// end of the thread, and at its end the one with the keyboard and the ones they opened
+    /// something in.
+    fn keeps(&self, entry: &ThreadEntry) -> bool {
+        let is_in_use = |row: &ThreadEntry| {
+            let mut opened = self.rows.iter().filter(|(_, is_open)| **is_open);
+            self.reading.on.as_ref() == Some(&row.id) || opened.any(|(id, _)| is_in(id, &row.id))
+        };
+        self.reading.over_the_end || entry.with_inside().any(is_in_use)
     }
 
-    fn open_by_themselves(&self) -> BTreeSet<String> {
-        let open = self.entries().iter().filter(|entry| opens_by_itself(entry));
-        open.map(|entry| entry.id.clone()).collect()
+    pub(crate) fn thread_read(&mut self, thread: RunThread, now: Timestamp) -> Vec<Reaction> {
+        let before = self.window.thread();
+        let keeps = |entry: &ThreadEntry| self.keeps(entry);
+        let thread = rows_kept(before, thread, keeps);
+        self.held_open = held_open(before, &self.held_open, &thread, keeps);
+        self.answer(now, |window| window.thread_read(thread))
     }
 
     pub(crate) fn answer(
@@ -293,10 +359,8 @@ impl RunScreen {
         now: Timestamp,
         tell: impl FnOnce(&mut RunWindow) -> Reaction,
     ) -> Vec<Reaction> {
-        let open = self.open_by_themselves();
         let reaction = tell(&mut self.window);
         self.changed();
-        self.keep_what_is_read(&open);
         let mut reactions = vec![reaction];
         reactions.extend(self.open_the_place_asked_for(now));
         reactions.extend(self.do_what_was_asked(now));
@@ -342,16 +406,15 @@ impl RunScreen {
     }
 }
 
-/// Whether `entry` is a step that shows what it holds when nobody touched it: somebody works in it
-/// now, or it failed and what it did says why.
-const fn opens_by_itself(entry: &ThreadEntry) -> bool {
-    matches!(
-        &entry.body,
-        ThreadEntryBody::Step {
-            state: StepState::Working | StepState::Failed,
-            ..
-        }
-    )
+/// The name of the list of the rows that the row `id` holds.
+fn visits_of(id: &str) -> String {
+    format!("{id}/{VISITS}")
+}
+
+/// Whether `id` names the row `row`, or something in it.
+fn is_in(id: &str, row: &str) -> bool {
+    id.strip_prefix(row)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// What a list offers to do to a run. The run's window asks before it does it.
@@ -473,7 +536,7 @@ impl DesktopStore {
         for (place, screen) in &mut self.run_windows.screens {
             if screen.open && !(place.daemon == here && on_show.contains(&place.run)) {
                 screen.leave(now);
-                screen.reads_the_thread = false;
+                screen.reading = Reading::default();
                 // Whoever comes back starts where the run needs them, not where they went before.
                 screen.goal = None;
                 screen.to_the_end = None;
@@ -638,10 +701,20 @@ impl DesktopStore {
         screen.listen(now)
     }
 
-    pub(crate) fn reading_run_thread(&mut self, run: &RunId, reads: bool) {
+    pub(crate) fn bring_run_row(&mut self, run: &RunId, row: &str) -> Vec<Reaction> {
+        let now = self.clock.now();
+        let place = self.run_place(run);
+        let Some(screen) = self.run_screen_at(&place) else {
+            return Vec::new();
+        };
+        screen.bring(row);
+        screen.listen(now)
+    }
+
+    pub(crate) fn reading_run_thread(&mut self, run: &RunId, reading: Reading) {
         let place = self.run_place(run);
         if let Some(screen) = self.run_screen_at(&place) {
-            screen.reads_the_thread = reads;
+            screen.reading = reading;
         }
     }
 
@@ -909,6 +982,14 @@ mod tests {
             store.connected_role = Some(role);
             assert_eq!(named(&store, &run), offered, "{role:?}");
         }
+    }
+
+    /// A step can have ten visits, and the name of the last one begins like that of the first.
+    #[test]
+    fn what_opens_in_a_row_is_of_no_other() {
+        let row = "step:check:1";
+        assert!(is_in(row, row) && is_in("step:check:1/visits", row));
+        assert!(!is_in("step:check:10/visits", row));
     }
 
     /// Somebody else can resume the run while its window opens.

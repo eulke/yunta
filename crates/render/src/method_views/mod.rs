@@ -16,6 +16,7 @@ mod workspaces;
 use serde_json::Value;
 use surco_core::{Document, IconKind};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::Event;
@@ -87,7 +88,7 @@ pub use self::platform::{
 };
 pub use self::reading::{render_run_changes, render_run_plan, render_run_voice};
 pub use self::side_chat::{render_side_answer, render_side_chat};
-pub use self::thread::render_run_thread;
+pub use self::thread::{render_run_thread, render_run_visit, render_step_with_no_visit};
 pub use self::usage::{
     render_grant_preview, render_provider_prices, render_provider_quotas, render_workflow_usage,
 };
@@ -542,8 +543,8 @@ fn compact_scalar(val: &Value) -> String {
         Value::Bool(b) => if *b { "yes" } else { "no" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        Value::Array(a) => format!("{} items", a.len()),
-        Value::Object(o) => format!("{} fields", o.len()),
+        Value::Array(a) => counted(a.len(), "item", "items"),
+        Value::Object(o) => counted(o.len(), "field", "fields"),
     }
 }
 

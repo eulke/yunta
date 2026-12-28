@@ -5661,7 +5661,6 @@ mod tests {
                             visit: 1,
                             base_commit: "abc".to_string(),
                             reads: Vec::new(),
-                            owed_by_route: None,
                             run_changed_digest: None,
                         },
                     ),
@@ -6007,7 +6006,6 @@ mod tests {
                     visit: 1,
                     base_commit: "abc".to_string(),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ]

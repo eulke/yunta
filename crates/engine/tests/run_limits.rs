@@ -27,7 +27,7 @@ use yunta_protocol::methods::{
     DecisionResolveParams, GrantAmount, Refresh, RunGrantParams, RunGrantPreviewParams, RunRequest,
     RunResumeParams,
 };
-use yunta_protocol::thread::{RunThread, ThreadEntryBody};
+use yunta_protocol::thread::{RunThread, TaskState, ThreadEntryBody};
 use yunta_protocol::usage::{
     amount_alone, LimitOrigin, LimitReachedView, LimitRoom, ProviderPricesView, UsageView,
 };
@@ -764,7 +764,10 @@ async fn tasks_run_together_under_a_limit_of_the_run_alone() {
     });
     let run = project.start(WrittenLimit::default()).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
-    let passed = run.tasks.iter().filter(|task| task.status == "passed");
+    let passed = run
+        .tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Done);
     assert_eq!(passed.count(), 3, "{:?}", run.tasks);
 }
 

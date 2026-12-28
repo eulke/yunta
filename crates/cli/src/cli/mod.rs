@@ -228,7 +228,7 @@ pub enum Command {
     Read {
         /// Run id or unique suffix.
         run: String,
-        /// Read what the agents of this step said and did in its last visit.
+        /// Read what this step said and did in its last visit.
         #[arg(long, value_name = "NODE", group = "part")]
         step: Option<String>,
         /// Read the plan the run follows, with its proofs.
@@ -313,8 +313,8 @@ pub enum Command {
         /// The limit to raise.
         #[arg(long, value_parser = CapParser)]
         cap: Option<CapKind>,
-        /// The node whose limit rises. Without it the grant raises the limit at every node. What
-        /// the whole run may cost or use takes no node.
+        /// The node whose limit rises. Without it the grant raises the limit at every node. The
+        /// cost, the tokens and the visits of the whole run take no node.
         #[arg(long, value_name = "PATH")]
         node: Option<String>,
         /// Show the amounts to choose from and what the grant would do, without granting it.

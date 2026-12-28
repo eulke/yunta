@@ -1,0 +1,24 @@
+ yunta / Runs / WRP87R                            Connected
+ Say in the guide when the wait stops growing
+ Needs you  The run waits for your answer             $0.12
+ + write -- + check 4 visits -- + fix -- ? publish
+------------------------------------------------------------
+ > Say in the guide when the wait stops growing
+
+ + write The table starts with the first...   $0.03  10 s v
+
+ + check 4 visits exit 0                              0 s ^
+   It printed nothing.
+>  Visited 4 times: failed 3 times, then done ^
+   1st  failed 1 of 4 waits are in the table          0 s v
+        fix The wait of attempt 1 is in t...  $0.03  10 s v
+   2nd  failed 2 of 4 waits are in the table          0 s v
+        fix The wait of attempt 2 is in t...  $0.03  10 s v
+   3rd  failed 3 of 4 waits are in the table          0 s v
+        fix The wait of attempt 3 is in t...  $0.03  10 s v
+
++ ? Publish the guide? ------------------------------------+
+| Add a note to your answer...                             |
+|                                2 [Leave it]  1 [Publish] |
++----------------------------------------------------------+
+  Enter Close  1 2 Answer  m Write  Esc Back  ? Keys

@@ -126,7 +126,7 @@ impl FieldRules {
             | "limits.checkpoint_size" => {
                 Some("Zero requests no limit. An inherited ceiling still applies.")
             }
-            "limits.visits" => Some("Zero prevents any visits to a step."),
+            "limits.visits" => Some("Zero prevents every step from starting."),
             "limits.parallel_runs" => Some("Zero blocks new runs."),
             "limits.parallel_environments" => Some("Zero still allows one environment."),
             "limits.parallel_sessions" => Some("Zero still allows one task session."),

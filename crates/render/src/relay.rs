@@ -22,7 +22,7 @@ use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, SessionId};
 use yunta_domain::relay::{conversations, label_of_session, Conversation, Figure, Turn};
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
-use yunta_protocol::views::{NodeRouteView, SeatView, SessionView, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, SeatView, SessionView, StepStanding, VoiceMessage};
 
 /// Something of a session that a screen shows, as the screen has it.
 #[derive(Debug, Clone, Copy)]
@@ -531,7 +531,8 @@ pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAg
     if node.seats.len() > 1 {
         let agents = node.seats.iter().map(|seat| {
             let review = node.review_roles.get(seat.role.as_str());
-            let opens_no_more = node.status == "finished" || review.is_some_and(Option::is_some);
+            let opens_no_more =
+                node.standing == StepStanding::Done || review.is_some_and(Option::is_some);
             // One that had to start again works in the last of its conversations.
             let own = ran.iter().rfind(|it| {
                 role_of(it) == seat.role.as_str() && (opens_no_more || is_of_this_visit(it))
@@ -628,7 +629,7 @@ mod tests {
         case: String,
         visits: u32,
         #[serde(default)]
-        status: Option<String>,
+        standing: Option<StepStanding>,
         #[serde(default)]
         review_roles: BTreeMap<String, Option<u8>>,
         seats: Vec<Value>,
@@ -681,7 +682,7 @@ mod tests {
             "model": text("model", &model_name),
             "model_name": model_name,
             "active": of["is_over"] != true,
-            "parked": false,
+            "standing": if of["is_over"] == true { "closed" } else { "running" },
             "backend": "seatbelt",
             "accounting": {
                 "task": of["task"],
@@ -852,7 +853,7 @@ mod tests {
                 "path": "build",
                 "kind": "agent",
                 "in_walk": true,
-                "status": of.status.unwrap_or_else(|| "running".to_owned()),
+                "standing": of.standing.unwrap_or(StepStanding::Running),
                 "review_roles": reviews.collect::<BTreeMap<_, _>>(),
                 "visits": of.visits,
                 "seats": seats.collect::<Vec<_>>(),

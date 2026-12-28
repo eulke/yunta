@@ -463,7 +463,7 @@ pub enum CapKind {
     SessionTokens,
     /// Milliseconds a node's turns or its session's process may run.
     WallTime,
-    /// Node visits the run makes.
+    /// The visits the run makes to all its nodes.
     Visits,
     /// Bytes of memory a session's process may hold.
     Memory,
@@ -474,11 +474,13 @@ pub enum CapKind {
 }
 
 impl CapKind {
-    /// Whether the cap is the run's alone, so a grant of it never names a node: every node takes
-    /// from what the run may use, and what one session may use is a cap of its own.
+    /// Whether the cap is the run's alone, so a grant of it never names a node. Every node takes from
+    /// what the run may use, and what one session may use is a cap of its own. Every visit counts
+    /// toward the same number, so one granted to a node alone would leave the next node at the
+    /// limit.
     #[must_use]
     pub const fn belongs_to_run(self) -> bool {
-        matches!(self, Self::Cost | Self::Tokens)
+        matches!(self, Self::Cost | Self::Tokens | Self::Visits)
     }
 
     /// The cap of what a whole run may use, in `measure`.
@@ -822,13 +824,81 @@ impl DecisionResolutionHow {
     }
 }
 
+/// What took the run from one step to another. The log has it as text: `command` for a step that
+/// failed that way and whose `on_failure` names the other, `gate:adjust` for the option of a
+/// decision that leads to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub enum RouteRule {
+    Failure(FailureKind),
+    Option {
+        of: RoutingDecision,
+        option: OptionId,
+    },
+}
+
+/// A decision with options that lead to a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingDecision {
+    Gate,
+    /// A gate that nobody answered in time, which took its default.
+    GateExpiry,
+    Failure,
+    Reopen,
+}
+
+impl RoutingDecision {
+    const ALL: [Self; 4] = [Self::Gate, Self::GateExpiry, Self::Failure, Self::Reopen];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::GateExpiry => "gate_expiry",
+            Self::Failure => "failure",
+            Self::Reopen => "reopen",
+        }
+    }
+}
+
+impl std::fmt::Display for RouteRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failure(kind) => f.write_str(kind.as_str()),
+            Self::Option { of, option } => write!(f, "{}:{option}", of.as_str()),
+        }
+    }
+}
+
+impl From<RouteRule> for String {
+    fn from(rule: RouteRule) -> Self {
+        rule.to_string()
+    }
+}
+
+impl TryFrom<String> for RouteRule {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let rule = match text.split_once(':') {
+            None => FailureKind::parse(&text).map(Self::Failure),
+            Some((decision, option)) => {
+                let mut each = RoutingDecision::ALL.into_iter();
+                let of = each.find(|each| each.as_str() == decision);
+                let option = OptionId::parse(option).ok();
+                of.zip(option)
+                    .map(|(of, option)| Self::Option { of, option })
+            }
+        };
+        rule.ok_or_else(|| format!("`{text}` names no failure and no option of a decision"))
+    }
+}
+
 /// Kind of scheduled deadline that fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeadlineKind {
     DecisionExpiry,
     ComeBack,
-    RetryWait,
     ParkAffinity,
     PreemptGrace,
 }
@@ -1134,8 +1204,6 @@ pub enum EventBody {
         #[serde(default)]
         reads: Vec<ReadBinding>,
         #[serde(default)]
-        owed_by_route: Option<Seq>,
-        #[serde(default)]
         run_changed_digest: Option<Digest>,
     },
     NodeFinished {
@@ -1148,14 +1216,12 @@ pub enum EventBody {
         node: NodePath,
         visit: u32,
         failure: Failure,
-        #[serde(default)]
-        retry_at: Option<Timestamp>,
     },
     NodeRouted {
         from: NodePath,
         to: NodePath,
         round: u32,
-        rule: String,
+        rule: RouteRule,
     },
     /// Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,
     /// pack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.
@@ -1313,7 +1379,10 @@ pub enum EventBody {
         binding_seq: Option<u64>,
         node: NodePath,
         task: TaskId,
-        attempt: u32,
+        /// The visit its step is in.
+        // An older log has it under another name.
+        #[serde(alias = "attempt")]
+        visit: u32,
         base_commit: String,
     },
     JudgmentStarted {
@@ -2043,6 +2112,60 @@ pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
 mod tests {
     use super::*;
 
+    /// A run that was building the tasks of a plan when its daemon was replaced goes on, so its log
+    /// has to read whole: a run with an event that nobody can read is never driven.
+    #[test]
+    fn a_task_of_an_older_log_says_the_visit_of_its_step() {
+        let started = EventBody::TaskStarted {
+            repair: None,
+            isolated: false,
+            binding_seq: None,
+            node: NodePath::parse("build").unwrap(),
+            task: TaskId::parse("retry").unwrap(),
+            visit: 2,
+            base_commit: "a".repeat(40),
+        };
+        let mut older = serde_json::to_value(&started).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        let visit = fields.remove("visit").unwrap();
+        fields.insert("attempt".into(), visit);
+        assert_eq!(serde_json::from_value::<EventBody>(older).unwrap(), started);
+    }
+
+    /// The log keeps one word for a failure, and the decision with its option for a decision.
+    #[test]
+    fn what_routed_a_run_is_text_in_the_log() {
+        let chosen = |of, option| RouteRule::Option {
+            of,
+            option: OptionId::parse(option).unwrap(),
+        };
+        for (text, rule) in [
+            ("command", RouteRule::Failure(FailureKind::Command)),
+            ("gate:adjust", chosen(RoutingDecision::Gate, "adjust")),
+            (
+                "gate_expiry:approve",
+                chosen(RoutingDecision::GateExpiry, "approve"),
+            ),
+            (
+                "failure:route-fix",
+                chosen(RoutingDecision::Failure, "route-fix"),
+            ),
+            ("reopen:adjust", chosen(RoutingDecision::Reopen, "adjust")),
+        ] {
+            assert_eq!(serde_json::to_value(&rule).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<RouteRule>(text.into()).unwrap(),
+                rule
+            );
+        }
+        for text in ["", "adjust", "gate:", "cap:grant"] {
+            assert!(
+                serde_json::from_value::<RouteRule>(text.into()).is_err(),
+                "{text}"
+            );
+        }
+    }
+
     /// A session's certificate cause names the host to this machine's readers; a remote reader
     /// sees the host only when the configuration shows it (a literal or built-in gateway, or a
     /// CLI's public host), never one a host command printed.
@@ -2065,7 +2188,6 @@ mod tests {
                         gateway,
                     },
                 },
-                retry_at: None,
             };
             body.redact_launch_for_remote();
             let EventBody::NodeFailed {
@@ -2176,7 +2298,6 @@ mod tests {
                 wanted: Some(77),
                 ..LimitStop::at(cap, 777, 700)
             }),
-            retry_at: None,
         };
         let grant = |cap| EventBody::GrantRecorded {
             cap,

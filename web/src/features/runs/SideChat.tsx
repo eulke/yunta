@@ -1,4 +1,4 @@
-import { ArrowRightLeft, ArrowUp, Check, CornerUpLeft, LoaderCircle, X } from "lucide-react";
+import { ArrowRightLeft, ArrowUp, Check, CornerUpLeft, X } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -9,8 +9,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { Sign } from "../../components/count/Sign";
 import { LevelMark, LimitBar, MeterAmount } from "../../components/UsageMeter";
 import { GrowingText } from "../../components/WritingBox";
+import { markOf } from "../../lib/marks";
 import type { RunReference } from "../../protocol/generated";
 import { CopyValue } from "./CopyValue";
 import { evidenceCited } from "./evidence/evidence";
@@ -134,7 +136,7 @@ function Exchange({ exchange, act }: { exchange: ExchangeView; act: (act: ChatAc
       ) : null}
       {reading ? (
         <p className="run-reading">
-          <LoaderCircle aria-hidden />
+          <Sign of={markOf("ExchangeState", "answering")} />
           {reading}
         </p>
       ) : null}

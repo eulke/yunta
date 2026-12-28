@@ -4,6 +4,7 @@
 //! (8 KiB by default) while preserving the first lines, failure lines, and
 //! tail summary so agents diagnose failures without blowing the context window.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::split_lines;
 
 /// Default inline tool output cap in bytes (8 KiB).
@@ -73,9 +74,9 @@ pub fn distill_output(raw: &str, max_bytes: usize) -> String {
     let mut out = head_part;
     if tail_start > head_end {
         out.push_str(&format!(
-            "\n... [distilled: {} lines omitted; {} diagnostic matches] ...\n",
-            tail_start - head_end,
-            match_count
+            "\n... [distilled: {} omitted; {}] ...\n",
+            counted(tail_start - head_end, "line", "lines"),
+            counted(match_count, "diagnostic match", "diagnostic matches")
         ));
         out.push_str(&error_part);
         out.push('\n');

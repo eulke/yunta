@@ -305,21 +305,18 @@ nodes:
                         node: n1,
                         visit: visit_a,
                         reads: r1,
-                        owed_by_route: o1,
                         ..
                     },
                     EventBody::NodeStarted {
                         node: n2,
                         visit: visit_b,
                         reads: r2,
-                        owed_by_route: o2,
                         ..
                     },
                 ) => {
                     assert_eq!(n1, n2);
                     assert_eq!(visit_a, visit_b);
                     assert_eq!(r1, r2);
-                    assert_eq!(o1, o2);
                 }
                 (
                     EventBody::DeliveryJudged {

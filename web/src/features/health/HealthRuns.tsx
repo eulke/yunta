@@ -1,10 +1,13 @@
 import { Link } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { Stands } from "../../components/count/Sign";
 import { UsageMeter } from "../../components/UsageMeter";
 import { Button, ModalDialog } from "../../components/ui";
 import { decodeUlidTimestampMs, shortRunId } from "../../lib/format";
+import { counted } from "../../lib/words";
 import type { RunView } from "../../protocol/generated";
+import { runStands } from "../runs/runView";
 import { extractProjectName } from "./healthData";
 import {
   contributes,
@@ -100,7 +103,7 @@ export function HealthRuns({
         )}
         {economic && (
           <p>
-            {display("cost", stats.cost)} across {scope.length} runs ·{" "}
+            {display("cost", stats.cost)} across {counted(scope.length, "run", "runs")} ·{" "}
             {stats.delivered ? `${display("unit", stats.unit)} per delivery` : "No deliveries"}
             {unpriced ? (
               <>
@@ -154,7 +157,7 @@ export function HealthRuns({
                     <small>
                       {extractProjectName(run)}
                       {time !== null ? ` · ${dateLabel(time)}` : ""}
-                      {visits ? ` · ${visits} extra visits` : ""}
+                      {visits ? ` · ${counted(visits, "extra visit", "extra visits")}` : ""}
                     </small>
                   </span>
                   {economic && run.usage.meter ? (
@@ -163,7 +166,7 @@ export function HealthRuns({
                     </span>
                   ) : null}
                   <span className="health-run-state">
-                    {(run.outcome ?? run.status).replaceAll("_", " ")}
+                    <Stands of={runStands(run)} />
                   </span>
                   <ChevronRight size={14} />
                 </Link>

@@ -4,9 +4,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{QuestionType, QuestionsDocument};
-
-use crate::thread::words::count;
 
 /// What stands before the answers, so an agent tells them from a comment.
 const HEADING: &str = "Structured answers:";
@@ -81,7 +80,10 @@ pub(crate) fn as_said(
                 .map(|(question, value)| format!("{question} {value}"))
                 .collect();
             lines.extend(comment);
-            (Some(count(given.len(), "answer")), some(lines.join("\n")))
+            (
+                Some(counted(given.len(), "answer", "answers")),
+                some(lines.join("\n")),
+            )
         }
     }
 }

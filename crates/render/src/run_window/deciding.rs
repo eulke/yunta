@@ -5,7 +5,9 @@
 //! box: the card with the questions stands in the thread, and an answer must be ready to sign
 //! when a person turns to it.
 
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::{parse_bool_answer, Passage, QuestionItem, QuestionType};
+use yunta_domain::mark::Mark;
 use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams};
 use yunta_protocol::thread::DecisionState;
 use yunta_protocol::views::{
@@ -102,12 +104,16 @@ impl Desk {
         answered.collect()
     }
 
-    /// `2 of 3 answered`, when it asks anything.
-    fn answered(&self) -> Option<String> {
-        let questions = self.questions();
-        let has_answer = |asked: &&QuestionItem| self.answer(asked) != Answer::Missing;
-        let answered = questions.iter().filter(has_answer).count();
-        (!questions.is_empty()).then(|| format!("{answered} of {} answered", questions.len()))
+    /// Its questions by whether they have an answer.
+    fn answered(&self) -> Breakdown {
+        Breakdown::of(self.questions().iter().map(|asked| {
+            let missing = self.answer(asked) == Answer::Missing;
+            if missing {
+                Mark::NotStarted
+            } else {
+                Mark::Done
+            }
+        }))
     }
 
     /// How many of its questions are answered, and the texts of the required ones that are not.
@@ -118,9 +124,9 @@ impl Desk {
         }
         let required = self.missing().into_iter();
         let required = required.map(|asked| format!("Required: {}", asked.text));
-        let answered = self.answered().map(TonedLine::plain);
-        answered
-            .into_iter()
+        let answered = self.answered();
+        let answered = format!("{} of {} answered", answered.done(), answered.total());
+        std::iter::once(TonedLine::plain(answered))
             .chain(required.map(TonedLine::caution))
             .collect()
     }
@@ -373,8 +379,8 @@ pub enum NoteStanding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionsCard {
     pub decision: DecisionId,
-    /// `2 of 3 answered`.
-    pub answered: String,
+    /// Its questions, of which the answered ones are done: `✓ 2/3`.
+    pub answered: Breakdown,
     pub rows: Vec<QuestionRow>,
 }
 
@@ -622,6 +628,7 @@ impl RunWindow {
             ..,
             DecisionState::Open {
                 deadline: Some(due),
+                ..
             },
         )) = entry
         {
@@ -701,7 +708,7 @@ impl RunWindow {
     #[must_use]
     pub fn questions(&self, decision: &DecisionId) -> Option<QuestionsCard> {
         let desk = self.desks.get(decision)?;
-        let answered = desk.answered()?;
+        let answered = Some(desk.answered()).filter(|questions| questions.total() > 0)?;
         let rows = desk.questions().iter().map(|asked| {
             let answer = desk.answer(asked);
             QuestionRow {

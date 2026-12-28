@@ -5,6 +5,7 @@
 
 mod baseline;
 mod boundaries;
+mod by_hand;
 mod corpus;
 mod prose;
 mod references;
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::workspace_root;
+use by_hand::ByHand;
 use corpus::{crate_src_dirs, is_test_source, rs_files, Corpus};
 
 pub(crate) use references::names_an_agent_doc;
@@ -31,8 +33,14 @@ pub(super) fn read_corpus(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("cannot read `{}`: {error}", path.display()))
 }
 
+/// Every counter, and where the ones that say so found what they count.
+struct Measured {
+    counts: BTreeMap<String, usize>,
+    places: Vec<String>,
+}
+
 /// Measures every counter fresh from `root`.
-pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
+fn measure(root: &Path) -> Result<Measured, String> {
     let corpus = Corpus::of(root)?;
     let mut counts = BTreeMap::new();
 
@@ -79,6 +87,16 @@ pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
     counts.insert("debug_format_reaching_reader".to_string(), debug_fmt);
     counts.insert("sync_fs_in_async".to_string(), sync_fs);
     counts.insert("numeric_const_without_reason".to_string(), numeric_consts);
+
+    let mut places = Vec::new();
+    let by_hand = ByHand::of(root, &corpus)?;
+    for (name, found) in [
+        ("plural_by_hand", by_hand.plurals),
+        ("state_painted_by_hand", by_hand.states),
+    ] {
+        counts.insert(name.to_string(), found.len());
+        places.extend(found.iter().map(|place| format!("{name}: {place}")));
+    }
 
     // Architectural boundary smells.
     counts.insert(
@@ -139,56 +157,54 @@ pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
         }
     }
 
-    Ok(counts)
+    Ok(Measured { counts, places })
+}
+
+/// The counters that rose, one line each, and then the places they name.
+fn risen(failures: &[String], places: &[String]) -> String {
+    let lines = failures
+        .iter()
+        .chain(places)
+        .map(|line| format!("  {line}"));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// `cargo xtask smells --check`: refuses any rise above the baseline or merge base.
 pub fn check() -> Result<(), String> {
     let root = workspace_root()?;
-    let current = measure(&root)?;
+    let Measured { counts, places } = measure(&root)?;
     let committed = baseline::read(&baseline_path())?;
-    let mut failures = baseline::compare(&current, &committed, "xtask/smells.baseline");
+    let mut failures = baseline::compare(&counts, &committed, "xtask/smells.baseline");
 
     if let Some(merge_base) = baseline::read_merge_base(&root) {
         failures.extend(baseline::compare(
-            &current,
+            &counts,
             &merge_base,
             "merge-base baseline",
         ));
     }
 
     if !failures.is_empty() {
-        return Err(format!(
-            "smell counts rose:\n{}",
-            failures
-                .iter()
-                .map(|line| format!("  {line}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
+        return Err(format!("smell counts rose:\n{}", risen(&failures, &places)));
     }
-    println!("smells: all {} counters hold", current.len());
+    println!("smells: all {} counters hold", counts.len());
     Ok(())
 }
 
 /// `cargo xtask smells`: lowers the baseline file to current counts, refusing any rise.
 pub fn write() -> Result<(), String> {
     let root = workspace_root()?;
-    let current = measure(&root)?;
+    let Measured { counts, places } = measure(&root)?;
     let path = baseline_path();
     let existing = baseline::read(&path).unwrap_or_default();
-    let risen = baseline::compare(&current, &existing, "xtask/smells.baseline");
-    if !risen.is_empty() {
+    let failures = baseline::compare(&counts, &existing, "xtask/smells.baseline");
+    if !failures.is_empty() {
         return Err(format!(
             "refusing to raise baseline; fix these rises first:\n{}",
-            risen
-                .iter()
-                .map(|line| format!("  {line}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            risen(&failures, &places)
         ));
     }
-    baseline::write(&path, &current)?;
+    baseline::write(&path, &counts)?;
     println!("wrote {}", path.display());
     Ok(())
 }

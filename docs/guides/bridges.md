@@ -96,7 +96,7 @@ Post `/yunta note <anchor> <text>` on one line in its own comment. If the commen
 
 For direct runs, each review summarizes the open findings, the note count and the effect of each available option. Check the required answers in Yunta. A comment can name a choice but cannot supply structured answers. Use the decision ID in the note command so your feedback reaches the intended review.
 
-If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, attempt and available exit code. Open the decision to see the evidence and current choices. A linked reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
+If the bridge posts a pull request update, compare the commit in **Yunta verification** with the head you intend to review. A pending result means the run has no current verdict for that commit. A reviewer’s approval does not count as a check. If a command fails, inspect the step, its visits and the available exit code. Open the decision to see the evidence and current choices. A linked reviewer with permission can also use the decision ID in the suggested reply. Open the receipt link after the run finishes to check what it delivers.
 
 ## Connect Jira
 
@@ -144,7 +144,7 @@ On a server without workspaces, the bridge tells about each run in the channel w
 
 In a linked thread, the review card summarizes the most serious open finding and where the available choices lead. Required answers move confirmation to Yunta. Use **Open in Yunta** when the public URL is configured, or find the run in **Inbox**. Compare the requested behavior with the proof before approving. A reply or approval alone does not verify an untested condition.
 
-On a server without workspaces, a failure card shows the step and its last available attempt. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
+On a server without workspaces, a failure card shows the step, how its last visit ended and, when the run had to come back to it, how many times it ran. Open the review to check the current choices. If another person acts first, the thread shows the recorded decision. Check the receipt separately to see what the run verifies. If Slack cannot acknowledge a post, check the thread before sending it again.
 
 ## What travels with a request?
 

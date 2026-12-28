@@ -1,18 +1,19 @@
-import { ArrowRightLeft, ChevronDown } from "lucide-react";
-import { useRef } from "react";
+import { ArrowRightLeft } from "lucide-react";
 import { UsageMeter } from "../../../components/UsageMeter";
+import { markOf, wordOf } from "../../../lib/marks";
 import type { ThreadEntry } from "../../../protocol/generated";
 import { spoken } from "../../models/relay";
-import { emptySays, type Step } from "../evidenceWords";
+import type { Step } from "../evidenceWords";
+import { opensByItself } from "../rowsKept";
 import { useRunScreen } from "../runScreen";
-import { attemptSays } from "../runWindow";
-import { span } from "../timeWords";
-import { useClock, useWindow } from "../useLiveRun";
-import { FindingRow } from "./FindingRow";
-import { Mark } from "./Mark";
-import { Talk } from "./SessionTalk";
+import { visitStands } from "../runView";
+import { useOfWindow, useWindow } from "../useLiveRun";
+import { Earlier } from "./Earlier";
+import { StepInside } from "./StepInside";
+import { Took, VisitRow } from "./VisitRow";
 
-/** The work of one agent or command: a line, with everything it said and did inside. */
+/** The work of one agent or command: a line, with everything it said and did inside, and last the
+ *  visits before it. */
 export function StepRow({
   entry,
   step,
@@ -20,39 +21,38 @@ export function StepRow({
 }: {
   entry: ThreadEntry;
   step: Step;
-  /** `undefined` until the person opens or closes it: what works or failed is open. */
+  /** `undefined` until the person opens or closes it. */
   open: boolean | undefined;
 }) {
-  const { fold } = useRunScreen();
-  const row = useRef<HTMLButtonElement>(null);
+  const { live } = useRunScreen();
+  const { state } = step;
+  // One that waits says who must answer, which only the run knows.
+  const word = useOfWindow(live, ({ run }) =>
+    run ? visitStands(run, step.node, state).word : wordOf("VisitState", state),
+  );
   const shows = open ?? opensByItself(step);
   const says = shows ? (step.by ?? step.summary) : step.summary || step.by;
   return (
-    <div className="run-step">
-      <button
-        ref={row}
-        type="button"
-        aria-expanded={shows}
-        onClick={() => row.current && fold(entry.id, row.current, !shows)}
-      >
-        <Mark state={step.state} />
-        <b>{step.label}</b>
-        <span className="run-step-says">{says}</span>
-        <span className="run-step-used">
+    <VisitRow
+      id={entry.id}
+      of={{ mark: markOf("VisitState", state), word }}
+      label={step.label}
+      visits={step.sign}
+      over={step.over}
+      says={says}
+      used={
+        <>
           {step.model_changed && step.by && says !== step.by ? <ModelChanged by={step.by} /> : null}
           <StepAmount step={step} />
-        </span>
-        <StepTime at={entry.at} step={step} />
-        <ChevronDown aria-hidden className="run-chevron" />
-      </button>
-      {shows ? <StepInside entry={entry.id} step={step} /> : null}
-    </div>
+        </>
+      }
+      when={<StepTook at={entry.at} step={step} />}
+      open={shows}
+    >
+      <StepInside entry={entry.id} step={step} />
+      <Earlier entry={entry.id} holder={step} />
+    </VisitRow>
   );
-}
-
-/** Whether a step shows what is inside before anybody opens it. */
-export function opensByItself({ state }: Step): boolean {
-  return state === "working" || state === "failed";
 }
 
 /** Another model worked in a step whose row has no words left to say so. */
@@ -66,7 +66,7 @@ function ModelChanged({ by }: { by: string }) {
 }
 
 /** What the step cost. One that works against a limit of its own shows how close it is to it. */
-function StepAmount({ step }: { step: Step }) {
+export function StepAmount({ step }: { step: Step }) {
   const amount = useWindow(useRunScreen().live).stepAmount(step);
   if (amount?.kind !== "of_its_limit") return amount?.says;
   return (
@@ -79,64 +79,8 @@ function StepAmount({ step }: { step: Step }) {
   );
 }
 
-function StepTime({ at, step }: { at: number; step: Step }) {
-  const began = new Date(at).toLocaleString();
-  if (step.ended_at == null && step.state !== "working") return null;
-  return (
-    <span className="run-time" title={`Started ${began}`}>
-      {step.ended_at == null ? <Elapsed since={at} /> : span(step.ended_at - at)}
-    </span>
-  );
-}
-
-export function Elapsed({ since }: { since: number }) {
-  return span(Math.max(0, useClock(useRunScreen().live) - since));
-}
-
-function StepInside({ entry, step }: { entry: string; step: Step }) {
-  return (
-    <div className="run-inside">
-      <EarlierAttempts step={step} />
-      <Talk of={entry} sessions={step.sessions} working={step.state === "working"} />
-      {step.output ? <pre className="run-output">{step.output}</pre> : null}
-      {step.findings.length > 0 ? (
-        <div className="run-findings">
-          {step.findings.map((finding) => (
-            <FindingRow key={finding.id} finding={finding} />
-          ))}
-        </div>
-      ) : null}
-      {step.sessions.length === 0 && !step.output && step.findings.length === 0 ? (
-        <p className="run-quiet">{emptySays(step)}</p>
-      ) : null}
-      {step.why ? (
-        <p className="run-fact">
-          <Mark state={step.state} />
-          <span>{step.why}</span>
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-/** The attempts of this visit that failed before the one the row tells. */
-function EarlierAttempts({ step }: { step: Step }) {
-  const run = useWindow(useRunScreen().live).run;
-  // A step out of visits also failed, and tried nothing.
-  const failed = (run?.failures ?? []).filter(
-    ({ node, visit, kind }) => node === step.node && visit === step.visit && kind !== "cap",
-  );
-  const earlier = step.state === "failed" ? failed.slice(0, -1) : failed;
-  if (earlier.length === 0) return null;
-  return (
-    <ul className="run-attempts">
-      {earlier.map((failure, at) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: the attempts of a visit only grow
-        <li key={at}>
-          <Mark state="failed" />
-          <span>{attemptSays(at + 1, failure.exit_code)}</span>
-        </li>
-      ))}
-    </ul>
-  );
+/** Nothing for one that neither works nor ended: it waits, and nobody counts that as its time. */
+export function StepTook({ at, step }: { at: number; step: Step }) {
+  if (step.ended_at == null && step.state.kind !== "running") return null;
+  return <Took at={at} ended={step.ended_at} />;
 }

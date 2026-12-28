@@ -8,13 +8,21 @@ use gpui::{
     Render, Role, SharedString, Stateful, Svg, Transformation, Window,
 };
 use yunta_domain::config::KnownCli;
-use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
+use yunta_domain::mark::Marked;
+use yunta_domain::model::capital;
+use yunta_domain::outline::StepStanding;
 use yunta_domain::relay::{Figure, Joint};
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{NodeFailureView, NodeRouteView, RunView};
+use yunta_render::mark::step_word;
+use yunta_render::views::how_it_failed;
 
 use super::arrival::time_gone;
+use super::signs::{ink_of, sign, visits, SIGN};
 use crate::theme::{eased, DesktopTheme};
+
+/// How many steps [`stages`] shows: what a card of the narrowest window holds in one line.
+const STAGES: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
@@ -25,7 +33,6 @@ pub(crate) enum Icon {
     Sun,
     Moon,
     Plus,
-    Minus,
     Inbox,
     Layers,
     Workflow,
@@ -35,16 +42,10 @@ pub(crate) enum Icon {
     System,
     Settings,
     Waiting,
-    Active,
-    Done,
-    Pending,
-    Alert,
     Folder,
     Changes,
     Flag,
     Note,
-    History,
-    Activity,
     Next,
     Arrow,
     Refresh,
@@ -66,7 +67,6 @@ pub(crate) enum Icon {
     Spinner,
     Swap,
     More,
-    Help,
     Branch,
     Recommended,
 }
@@ -81,7 +81,6 @@ impl Icon {
             Self::Sun => "M 17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12M 12 2V4M 12 20V22M 2 12H4M 20 12H22M 5 5L6 6M 18 18L19 19M 5 19L6 18M 18 6L19 5",
             Self::Moon => "M 20 14A9 9 0 1 1 10 3A8 8 0 0 0 20 14Z",
             Self::Plus => "M 4 12H20M 12 4V20",
-            Self::Minus => "M 5 12H19",
             Self::Inbox => "M 2 13L7 4H17L22 13V18Q22 20 20 20H4Q2 20 2 18ZM 2 13H8L10 16H14L16 13H22",
             Self::Layers => "M 2 7L12 2L22 7L12 12ZM 2 12L12 17L22 12M 2 17L12 22L22 17",
             Self::Workflow => "M 3 3H10V10H3ZM 14 14H21V21H14ZM 6 10V14Q6 18 10 18H14",
@@ -91,16 +90,10 @@ impl Icon {
             Self::System => "M 3 3H21V10H3ZM 3 14H21V21H3ZM 6 6.5H7M 6 17.5H7",
             Self::Settings => "M 3 5H7M 11 5H21M 3 12H14M 18 12H21M 3 19H7M 11 19H21M 7 3H11V7H7ZM 14 10H18V14H14ZM 7 17H11V21H7Z",
             Self::Waiting => "M 11 3Q12 2 13 3L21 11Q22 12 21 13L13 21Q12 22 11 21L3 13Q2 12 3 11Z",
-            Self::Active => "M 21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12M 11 12H13",
-            Self::Done => "M 21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12M 8 12L11 15L16 9",
-            Self::Pending => "M 9 3.5Q12 2.5 15 3.5M 18 5Q20 7 21 10M 21 14Q20 17 18 19M 15 20.5Q12 21.5 9 20.5M 6 19Q4 17 3 14M 3 10Q4 7 6 5",
-            Self::Alert => "M 22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M 12 7V13M 12 16V17",
             Self::Folder => "M 9 19H4Q2 19 2 17V5Q2 3 4 3H9L12 6H20Q22 6 22 8V12M 13 21V15H17M 15 13A2 2 0 1 1 11 13A2 2 0 1 1 15 13M 22 17A2 2 0 1 1 18 17A2 2 0 1 1 22 17",
             Self::Changes => "M 5 2H14L20 8V22H5ZM 14 2V8H20M 9 12H15M 12 9V15M 9 18H15",
             Self::Flag => "M 4 22V4Q8 1 12 4T20 4V15Q16 18 12 15T4 15",
             Self::Note => "M 3 21V5Q3 3 5 3H19Q21 3 21 5V16Q21 18 19 18H8Z",
-            Self::History => "M 6 7H2V5Q2 3 4 3H17Q19 3 19 5V17M 4 3Q6 3 6 5V19Q6 21 8 21H20Q22 21 22 19V17H10V19Q10 21 8 21M 10 8H15M 10 12H15",
-            Self::Activity => "M 2 10V14M 7 6V18M 12 2V22M 17 6V18M 22 10V14",
             Self::Next => "M 9 6L15 12L9 18",
             Self::Arrow => "M 4 12H20M 13 5L20 12L13 19",
             Self::Refresh => "M 3 4V10H9M 3 10A9 9 0 1 1 4 17",
@@ -122,7 +115,6 @@ impl Icon {
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
             Self::Swap => "M 16 3L20 7L16 11M 20 7H4M 8 21L4 17L8 13M 4 17H20",
             Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
-            Self::Help => "M 22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M 9 9A3 3 0 0 1 15 10Q15 12 12 13M 12 17V17.1",
             Self::Branch => "M 6 3V15M 21 6A3 3 0 1 1 15 6A3 3 0 1 1 21 6M 9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M 18 9A9 9 0 0 1 9 18",
             Self::Recommended => "M 7 10V22M 15 6L14 10H20Q22 10.5 21.7 12.6L19.4 20.6Q18.8 22 17.5 22H4Q2 22 2 20V12Q2 10 4 10H7L11 2Q15 2 15 6",
         };
@@ -345,20 +337,6 @@ pub(crate) fn heading(text: impl Into<gpui::SharedString>, size: f32, t: &Deskto
         .child(text.into())
 }
 
-pub(crate) fn plural(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
-}
-
-pub(crate) fn run_status(status: RunStatus, t: &DesktopTheme) -> (Icon, Hsla, Hsla) {
-    match status {
-        RunStatus::Waiting => (Icon::Waiting, t.tone_warning_fg(), t.tone_warning_bg()),
-        RunStatus::Running => (Icon::Active, t.tone_accent_fg(), t.control_selected()),
-        RunStatus::Finished => (Icon::Done, t.tone_success_fg(), t.tone_success_bg()),
-        RunStatus::Closed => (Icon::Done, t.ink_muted(), t.surface_subtle()),
-        RunStatus::Stopped => (Icon::Alert, t.tone_warning_fg(), t.tone_warning_bg()),
-    }
-}
-
 /// Keep an issue key separate only when the request actually starts with one.
 pub(crate) fn run_identity(run: &RunView) -> (String, String) {
     let request = run
@@ -384,12 +362,7 @@ pub(crate) fn run_identity(run: &RunView) -> (String, String) {
 }
 
 pub(crate) fn stage_name(path: &NodePath) -> String {
-    let name = path.as_str().replace(['-', '_'], " ");
-    let mut chars = name.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_default()
+    capital(&path.as_str().replace(['-', '_'], " "))
 }
 
 /// Centers a bounded strip of workflow stages on the active node.
@@ -402,16 +375,24 @@ fn windowed_rail_range(total: usize, active: usize, max_visible: usize) -> (usiz
     (start, start + max_visible)
 }
 
-/// Long walks keep the current step in view. The run inspector shows the full route.
+/// The step the run is at: the one that works, or the one that waits for an answer.
+pub(crate) fn current_step(run: &RunView) -> Option<&NodeRouteView> {
+    let is_at = |standing| {
+        matches!(
+            standing,
+            StepStanding::Running | StepStanding::Waiting { .. }
+        )
+    };
+    run.route.steps().find(|step| is_at(step.standing))
+}
+
+/// Long walks keep the step `current` in view. The window of the run shows the full route.
 pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div {
-    let nodes: Vec<_> = run
-        .route
-        .nodes
-        .iter()
-        .filter(|n| n.in_walk || &n.path == current)
+    let steps: Vec<_> = (run.route.nodes.iter())
+        .filter(|step| step.in_walk || step.visits > 0 || &step.path == current)
         .collect();
-    let focus = nodes.iter().position(|n| &n.path == current);
-    let (start, end) = windowed_rail_range(nodes.len(), focus.unwrap_or_default(), 4);
+    let focus = steps.iter().position(|step| &step.path == current);
+    let (start, end) = windowed_rail_range(steps.len(), focus.unwrap_or_default(), STAGES);
     let mut row = div()
         .flex()
         .items_center()
@@ -423,8 +404,8 @@ pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div
     if start > 0 {
         row = row.child(format!("+{start}"));
     }
-    for (i, node) in nodes.iter().skip(start).take(4).enumerate() {
-        if i > 0 {
+    for (at, step) in steps.iter().skip(start).take(STAGES).enumerate() {
+        if at > 0 {
             row = row.child(
                 div()
                     .w(t.scaled(36.))
@@ -432,44 +413,59 @@ pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div
                     .bg(t.border_default()),
             );
         }
-        let selected = &node.path == current;
-        let (icon, color) = match node.status.as_str() {
-            "failed" => (Icon::Alert, t.tone_danger_fg()),
-            _ if selected => (Icon::Waiting, t.tone_warning_fg()),
-            "done" | "finished" => (Icon::Done, t.tone_success_fg()),
-            "running" => (Icon::Active, t.tone_info_fg()),
-            "waiting" => (Icon::Waiting, t.tone_warning_fg()),
-            _ => (Icon::Pending, t.ink_muted()),
-        };
+        let selected = &step.path == current;
+        let mark = step.standing.mark();
+        let id = SharedString::from(format!("stage-{}-{}", run.id, step.path));
+        let word = step_word(run, &step.path, step.standing);
+        let name = stage_name(&step.path);
         row = row.child(
             div()
+                .id(id.clone())
+                .role(gpui::Role::Label)
+                .aria_label(format!("{name}, {word}"))
                 .flex()
                 .items_center()
                 .gap(t.scaled(5.))
                 .px(t.scaled(6.))
                 .py(t.scaled(3.))
                 .rounded(t.scaled(6.))
-                .text_color(color)
+                .text_color(ink_of(mark, t))
                 .when(selected, |step| {
-                    step.bg(t.tone_warning_bg())
+                    step.bg(t.surface_subtle())
                         .font_weight(FontWeight::SEMIBOLD)
                 })
-                .child(icon.draw(t, 15., color))
-                .child(stage_name(&node.path)),
+                .child(sign(mark, SIGN, t))
+                .child(name)
+                .children(step.sign.as_ref().map(|visited| {
+                    let counts = SharedString::from(format!("{id}/visits"));
+                    visits(counts, visited, None, t)
+                })),
         );
     }
     if focus.is_none() {
-        row = row.child(badge(
-            stage_name(current),
-            t.tone_warning_fg(),
-            t.tone_warning_bg(),
-            t,
-        ));
+        let alone = div().font_weight(FontWeight::SEMIBOLD);
+        row = row.child(alone.child(stage_name(current)));
     }
-    if nodes.len() > end {
-        row = row.child(format!("+{}", nodes.len() - end));
+    if steps.len() > end {
+        row = row.child(format!("+{}", steps.len() - end));
     }
     row
+}
+
+/// The step that failed and how: `upload ↻ 4 · Command failed · Exit 7`. `id` is the one of the row
+/// that says it.
+pub(crate) fn failed_step(id: &str, failure: &NodeFailureView, t: &DesktopTheme) -> Div {
+    let counts = SharedString::from(format!("{id}/visits"));
+    let counts = (failure.sign.as_ref()).map(|visited| visits(counts, visited, None, t));
+    div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(t.scaled(4.))
+        .child(SharedString::from(failure.node.to_string()))
+        .children(counts)
+        .child(SharedString::from(format!("· {}", how_it_failed(failure))))
 }
 
 /// Reserve only the inline dock. Detached windows and overlay drawers cost no pane width.

@@ -725,7 +725,8 @@ impl RunWindow {
             _ => false,
         };
         let entries = self.thread.iter().flat_map(|thread| &thread.entries);
-        let mut later = entries.skip_while(|entry| !its_own(entry)).skip(1);
+        let later = entries.skip_while(|entry| !its_own(entry)).skip(1);
+        let mut later = later.flat_map(ThreadEntry::with_inside);
         later.any(|entry| match &entry.body {
             ThreadEntryBody::Step { node, .. } | ThreadEntryBody::Plan { node, .. } => {
                 let of_it = *node == failure.node || node.strip_prefix(&failure.node).is_some();
@@ -799,7 +800,8 @@ impl RunWindow {
         let open = self.answerable();
         let index = open.iter().position(|decision| *decision == at)?;
         let next = open.get((index + 1) % open.len())?;
-        let words = format!("{} of {} decisions", index + 1, open.len());
+        let all = counted(open.len(), "decision", "decisions");
+        let words = format!("{} of {all}", index + 1);
         (open.len() > 1).then(|| (words, (*next).clone()))
     }
 
@@ -1207,10 +1209,10 @@ impl RunWindow {
     pub fn outgoing(&self) -> Vec<OutgoingMessage> {
         let listed = |at: &str| self.addressees().iter().any(|to| key(&to.to) == at);
         let shown = self.outgoing.iter().map(|message| {
+            let came_of_it = capital(message.state.word());
             let (came_of_it, refused) = match &message.state {
-                MessageState::Sending => ("Sending".to_string(), false),
-                MessageState::Accepted => ("Accepted by Yunta".to_string(), false),
-                MessageState::NotSent { reason } => (format!("Not sent. {reason}"), true),
+                MessageState::Sending | MessageState::Accepted => (came_of_it, false),
+                MessageState::NotSent { reason } => (format!("{came_of_it}. {reason}"), true),
             };
             OutgoingMessage {
                 ticket: message.ticket,

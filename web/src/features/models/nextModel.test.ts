@@ -26,7 +26,9 @@ it("says that a failed step is tried again and one that was cut goes on", () => 
   const button = (run: object) =>
     sameModelButton({
       route: {
-        nodes: [{ path: "sort", kind: "agent", in_walk: true, status: "running", visits: 2 }],
+        nodes: [
+          { path: "sort", kind: "agent", in_walk: true, standing: { kind: "running" }, visits: 2 },
+        ],
       },
       stopped_on: STOPPED,
       stop_reason: { kind: "person" },

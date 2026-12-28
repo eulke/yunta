@@ -2,6 +2,7 @@
 
 use gpui::SharedString;
 use yunta_domain::document::Receipt;
+use yunta_domain::mark::Marked;
 use yunta_domain::relay::{conversations, Figure};
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::record::{
@@ -11,10 +12,9 @@ use yunta_render::run_window::record::{
 use yunta_render::run_window::Action;
 
 use super::on_the_clock;
-use crate::inbox::ReceiptCheck;
 use crate::views::run_window::evidence::{read, Desk};
 use crate::views::run_window::paint::relay::heard;
-use crate::views::run_window::piece::{Does, Mark, Piece, Telling, Voice, Who, SECTION};
+use crate::views::run_window::piece::{Does, Piece, Telling, Voice, Who, SECTION};
 use crate::views::run_window::thread::talk::printed;
 
 pub(super) fn receipt(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
@@ -25,20 +25,9 @@ pub(super) fn receipt(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
         tell.buttons("none/again", 8., vec![("Check again".into(), again)]);
         return;
     }
-    let check = desk.store.inbox.check(run);
-    let (standing, reasons) = match check {
-        None => (ReceiptStanding::NotVerified, None),
-        Some(ReceiptCheck::Checking) => (ReceiptStanding::Checking, None),
-        Some(ReceiptCheck::Verified) => (ReceiptStanding::Verified, None),
-        Some(ReceiptCheck::Unavailable(why)) => (ReceiptStanding::Unavailable, Some(why)),
-        Some(ReceiptCheck::Failed(why)) => (ReceiptStanding::Failed, Some(why)),
-    };
-    let mark = match standing {
-        ReceiptStanding::NotVerified => None,
-        ReceiptStanding::Checking => Some(Mark::Working),
-        ReceiptStanding::Verified => Some(Mark::Done),
-        ReceiptStanding::Unavailable | ReceiptStanding::Failed => Some(Mark::Failed),
-    };
+    let (standing, reasons) = desk.store.inbox.receipt_of(run);
+    // One nobody compared yet came to nothing, so it has no sign.
+    let mark = (standing != ReceiptStanding::NotVerified).then(|| standing.mark());
     let words = standing.says().into();
     tell.put("verdict", SECTION, Piece::Verdict { mark, words });
     let held = read(tell, Some(&tell.screen.shelf.receipt), "the receipt");

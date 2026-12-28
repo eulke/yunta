@@ -5,17 +5,21 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use surco_cli::ColorWhen;
-use yunta_domain::event::RunStatus;
+use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{NodePath, RunId};
+use yunta_domain::mark::Mark;
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::spend::{Measure, Rate, SpendLimit, TokenTotals, Usd, Used};
+use yunta_domain::visits::{VisitPart, VisitsSign};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::usage::{StepUsageView, UsageView};
 use yunta_protocol::views::{
-    daemon_notices, DaemonStatusView, DaemonTrustView, NodeRouteView, ProviderStatusView,
-    RouteView, RunView, WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
+    daemon_notices, DaemonStatusView, DaemonTrustView, LaunchIssueView, NodeRouteView,
+    ProviderStatusView, RepeatVisits, RouteView, RunView, StepStanding, WorkflowCheckView,
+    WorkflowPlace, WorkflowSummaryView,
 };
+use yunta_render::views::RunGroup;
 
 use super::*;
 use crate::cli::CompletionShell;
@@ -95,8 +99,9 @@ fn sample_run_view(status: RunStatus) -> RunView {
                     kind: "agent".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".into(),
+                    standing: StepStanding::Done,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -106,8 +111,9 @@ fn sample_run_view(status: RunStatus) -> RunView {
                     kind: "command".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "running".into(),
+                    standing: StepStanding::Running,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
             ],
@@ -117,6 +123,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         findings: Vec::new(),
         sessions: Vec::new(),
         usage: UsageView::default(),
+        repeat_visits: RepeatVisits::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,
@@ -674,6 +681,43 @@ async fn a_decision_about_a_limit_says_how_to_grant_another_amount() {
     }
 }
 
+/// On a terminal, the heading of a decision says the visits of its step once the run had to come
+/// back to it. Of any other step it says none.
+/// Reached by: `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn a_decision_says_the_visits_of_a_step_the_run_came_back_to() {
+    let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
+    let twice = VisitsSign {
+        total: 2,
+        title: "Visited 2 times".into(),
+        parts: vec![VisitPart {
+            mark: Mark::Failed,
+            count: 2,
+            said: "failed both times".into(),
+        }],
+    };
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    for (sign, visits) in [
+        (None, ""),
+        (Some(twice), "visited 2 times: failed both times  "),
+    ] {
+        let mut run = sample_run_view(RunStatus::Waiting);
+        run.route.nodes[1].path = NodePath::parse("fix").unwrap();
+        run.route.nodes[1].sign = sign;
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(failure_decision(&decision)),
+            Ok(json!(run)),
+        ]);
+        let (run, id) = (run.id.as_str(), decision.as_str());
+        let args = argv(&["decide", run, "--decision", id, "--color", "never"]);
+        let out = run_cli_with_context(&args, &tx, tty).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let heading = out.stdout.lines().next();
+        assert_eq!(heading, Some(format!("fix  {visits}{id}").as_str()));
+    }
+}
+
 /// Reached by: `crates/render/src/views.rs`
 #[tokio::test]
 async fn a_full_status_says_what_each_step_used() {
@@ -1192,7 +1236,7 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
             "id": yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id),
             "node": "plan", "visit": visit, "runner": runner, "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6",
-            "active": false, "parked": false, "backend": "external",
+            "active": false, "standing": "closed", "backend": "external",
         })
     };
     let mut run = json!(sample_run_view(RunStatus::Running));
@@ -1337,17 +1381,17 @@ async fn a_visit_is_read_with_the_models_that_worked_in_it() {
         {
             "id": ids[0], "node": "plan", "visit": 1, "runner": "planner", "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6", "stand_in": stand_in,
-            "active": false, "parked": false, "backend": "external"
+            "active": false, "standing": "closed", "backend": "external"
         },
         {
             "id": ids[1], "node": "plan", "visit": 2, "runner": "planner", "provider": "claude",
             "model": "claude-opus-5-6", "model_name": "Opus 5.6", "goes_on_from": ids[0],
-            "active": false, "parked": false, "backend": "external"
+            "active": false, "standing": "closed", "backend": "external"
         },
         {
             "id": ids[2], "node": "plan", "visit": 3, "runner": "planner", "provider": "codex",
             "model": "gpt-6.3-astra", "model_name": "GPT 6.3 Astra", "goes_on_from": ids[1],
-            "active": true, "parked": false, "backend": "external"
+            "active": true, "standing": "running", "backend": "external"
         }
     ]);
     let id = run["id"].as_str().unwrap();
@@ -1383,6 +1427,53 @@ async fn a_visit_is_read_with_the_models_that_worked_in_it() {
             "visit {visit}"
         );
     }
+}
+
+/// No agent speaks in a command, so its visit says how it ended and what it printed.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_visit_of_a_command_is_read_with_what_it_printed() {
+    let recorded = yunta_testkit::run_thread::RecordedRun::in_state("repaired").unwrap();
+    let id = recorded.run.id.as_str();
+    let read = async |visit: &[&str]| {
+        let answers = vec![Ok(json!(recorded.run)), Ok(json!(recorded.thread))];
+        let tx = RecordingTransport::with_responses(answers);
+        let args = argv(&[&["read", id, "--step", "check"], visit].concat());
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        out.stdout
+    };
+
+    let first = read(&["--visit", "1"]).await;
+    for words in [
+        "check, 1st visit",
+        "check · failed",
+        "exit 1",
+        "1 of 4 waits are in the table",
+    ] {
+        assert!(first.contains(words), "{words}\n{first}");
+    }
+    let last = read(&[]).await;
+    for words in ["check, 4th visit", "check · done", "exit 0"] {
+        assert!(last.contains(words), "{words}\n{last}");
+    }
+
+    let mut ahead = recorded.run.clone();
+    let check = ahead.route.nodes.iter_mut();
+    let check = check
+        .filter(|node| node.path.as_str() == "check")
+        .map(|node| {
+            node.standing = StepStanding::Ahead;
+            node.visits = 0;
+        });
+    assert_eq!(check.count(), 1);
+    let tx = RecordingTransport::with_responses(vec![Ok(json!(ahead))]);
+    let args = argv(&["read", id, "--step", "check"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Not started"), "{}", out.stdout);
 }
 
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
@@ -1603,12 +1694,15 @@ async fn preflight_alone_checks_the_same_request_as_launch() {
     assert_eq!(tx.recorded()[0], calls[0]);
 }
 
-/// A live gate can report its step as running until the person chooses.
+/// A step whose gate is open needs a person, wherever the run is printed.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/mod.rs`
 #[tokio::test]
 async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view() {
     let mut run = sample_run_view(RunStatus::Waiting);
     run.request = Some("Fix test\x1b[31m".into());
+    run.route.nodes[1].standing = StepStanding::Waiting {
+        on: DecisionKind::Gate,
+    };
     let id = run.id.clone();
     let mut val = json!(run);
     val["decisions"] = json!([{"id":yunta_domain::id::DecisionId::example(),"node":"verify","kind":"gate","open":true,"note_count":0,"can_resolve":false}]);
@@ -1619,14 +1713,14 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     let out = run_cli_with_context(&args, &tx, tty).await;
     assert_eq!(out.exit_code, 0, "{}", out.stderr);
     assert!(
-        out.stdout.contains("Read only") && out.stdout.contains("yunta decide"),
+        out.stdout.contains("Waiting for an approver") && out.stdout.contains("yunta decide"),
         "{}",
         out.stdout
     );
     assert!(!out.stdout.contains("running") && !out.stdout.contains('\x1b'));
     let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     assert!(
-        pipe.stdout.contains("Route") && pipe.stdout.contains("running"),
+        pipe.stdout.contains("Route") && pipe.stdout.contains("waiting for an approver"),
         "{}",
         pipe.stdout
     );
@@ -1652,7 +1746,7 @@ async fn terminal_status_says_who_answers_in_a_step() {
             "cli": "codex",
             "model": "the-id-1",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "seatbelt",
         });
         let more = more.as_object().unwrap().clone();
@@ -1683,7 +1777,7 @@ async fn terminal_status_says_who_answers_in_a_step() {
         .skip_while(|line| !line.contains(" plan "));
     let plan = lines.next().unwrap_or_default();
     assert!(
-        plan.ends_with("visit 2 · Opus 5.6 → GPT 6.3 Astra (flagged request)"),
+        plan.ends_with("done · Opus 5.6 → GPT 6.3 Astra (flagged request)"),
         "{}",
         out.stdout
     );
@@ -1710,6 +1804,67 @@ async fn status_says_that_the_checks_failed_and_before_which_step() {
     let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     let says = pipe.stdout;
     assert!(says.contains("Checks failed before ship"), "{says}");
+}
+
+/// The line at the top says how a run ended, and nothing under it says so again.
+/// Reached by: `crates/render/src/views.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn status_says_once_how_a_run_ended() {
+    for (state, ended) in [
+        ("delivered", "delivered"),
+        ("no_changes", "finished without changes"),
+    ] {
+        let run = yunta_testkit::run_thread::RecordedRun::in_state(state)
+            .unwrap()
+            .run;
+        let tx = RecordingTransport::new(json!(run));
+        let args = argv(&["status", run.id.as_str()]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let says_it = |line: &&str| line.contains(ended);
+        let lines: Vec<_> = out.stdout.lines().filter(says_it).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+}
+
+/// The short view has a line for each step the run entered, a step that a failure led to outside
+/// the walk too, and says how the visits of one it came back to ended. A step it did not need ran
+/// nothing, so it has no line.
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/testkit/data/run_thread.json`
+#[cfg(unix)]
+#[tokio::test]
+async fn the_short_status_lists_the_steps_the_run_entered() {
+    let mut run = yunta_testkit::run_thread::RecordedRun::in_state("repaired")
+        .unwrap()
+        .run;
+    let mut not_needed = run.route.nodes[0].clone();
+    not_needed.path = NodePath::parse("translate").unwrap();
+    not_needed.standing = StepStanding::LeftOut;
+    not_needed.visits = 0;
+    run.route.nodes.push(not_needed);
+    let args = argv(&["status", run.id.as_str(), "--no-tui", "--color", "never"]);
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &RecordingTransport::new(json!(run)), tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let steps: Vec<&str> = out
+        .stdout
+        .lines()
+        .skip_while(|line| !line.contains(" write "))
+        .take_while(|line| line.starts_with(' '))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "  ✓  write           done · Opus 5.6 · High",
+            "  ✓  check           done · visited 4 times: failed 3 times, then done",
+            "  ✓  fix             done · Opus 5.6 · High",
+            " [?] publish         needs you",
+        ],
+        "{}",
+        out.stdout
+    );
 }
 
 #[tokio::test]
@@ -2857,18 +3012,23 @@ fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ul
 
     let runs = vec![r_fin.clone(), r_stop.clone(), r_run.clone(), r_wait.clone()];
     let groups = yunta_render::views::grouped_runs(&runs);
-    assert_eq!(groups.len(), 4);
-    assert_eq!(groups[0][0].status, RunStatus::Waiting);
-    assert_eq!(groups[1][0].status, RunStatus::Running);
-    assert_eq!(groups[2][0].status, RunStatus::Stopped);
-    assert_eq!(groups[3][0].status, RunStatus::Finished);
+    let listed = groups.iter().map(|(group, held)| (*group, held[0].status));
+    assert_eq!(
+        listed.collect::<Vec<_>>(),
+        [
+            (RunGroup::NeedsYou, RunStatus::Waiting),
+            (RunGroup::Running, RunStatus::Running),
+            (RunGroup::Stopped, RunStatus::Stopped),
+            (RunGroup::Over, RunStatus::Finished),
+        ]
+    );
 
     let list_doc = yunta_render::views::render_run_list(&runs);
     let list_text = surco_markdown::page(&list_doc);
     assert!(list_text.contains("needs you"));
     assert!(list_text.contains("running"));
     assert!(list_text.contains("stopped"));
-    assert!(list_text.contains("finished / closed"));
+    assert!(list_text.contains("Finished and closed"));
     assert!(list_text.contains(r_stop.id.short_id()));
     assert!(
         !list_text.contains(r_stop.id.as_str()),
@@ -2938,7 +3098,7 @@ async fn delete_prune_and_graph_by_run_invoke_expected_rpc_methods() {
 
     let graph_tx = RecordingTransport::new(json!({
         "workflow": "quick",
-        "nodes": [{ "id": "check", "kind": "command", "status": "done" }],
+        "nodes": [{ "id": "check", "kind": "command", "standing": { "kind": "done" } }],
         "edges": [],
     }));
     let graph_out = run_cli_with_context(
@@ -3018,7 +3178,11 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             loopback_ipc: false,
             runner_models: std::collections::BTreeMap::new(),
             gateway: None,
-            issues: Vec::new(),
+            issues: vec![LaunchIssueView {
+                code: "provider_binary_not_found".into(),
+                message: "`claude` is not on `PATH`".into(),
+                fix: "install the CLI".into(),
+            }],
         },
     ])
     .unwrap();
@@ -3033,8 +3197,8 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
         assert_eq!(
             lines,
             vec![
-                "codex\tcodex\tavailable\tapi.openai.com",
-                "claude\tclaude\tmissing\tapi.anthropic.com",
+                "codex\tcodex\tAvailable\tapi.openai.com",
+                "claude\tclaude\tNot installed\tapi.anthropic.com",
             ]
         );
     }
@@ -3510,7 +3674,7 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
             workflow: String::new(),
             operation: Some("reconcile".into()),
             status: InitiativeStageStatus::Running,
-            attempt: 1,
+            visit: 1,
             run_id: None,
             work_item_id: Some("work-item-42".into()),
             operation_status: Some(WorkStatus::Requested),
@@ -3598,7 +3762,9 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
         out_init.stdout
     );
     assert!(
-        out_init.stdout.contains("running (operation: requested)"),
+        out_init
+            .stdout
+            .contains("running (operation: waiting for an answer)"),
         "{}",
         out_init.stdout
     );
@@ -3681,7 +3847,6 @@ async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
 async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_and_omit_when_absent()
 {
     use std::collections::BTreeMap;
-    use yunta_domain::event::DecisionKind;
     use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
     use yunta_domain::workspaces::{Access, WorkExplanation, WorkItem, WorkStatus};
     use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, DecisionView, Page};
@@ -3811,13 +3976,13 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         &read_only,
     )));
     assert!(
-        list.contains("read only") && !list.contains("needs you"),
+        list.contains("waiting for an approver") && !list.contains("needs you"),
         "{list}"
     );
     let decisions = surco_markdown::page(&yunta_render::method_views::render_decision_list(
         &read_only.decisions,
     ));
-    assert!(decisions.contains("open (read only)"), "{decisions}");
+    assert!(decisions.contains("waiting for an approver"), "{decisions}");
     let tx = RecordingTransport::with_responses(vec![
         Ok(make_work_show(inputs.clone())),
         Ok(make_work_show(BTreeMap::new())),
@@ -3917,7 +4082,8 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
     .await;
     assert_eq!(dec_absent.exit_code, 0);
     assert!(
-        dec_absent.stdout.contains("Read only") && !dec_absent.stdout.contains("yunta decide"),
+        dec_absent.stdout.contains("Waiting for an approver")
+            && !dec_absent.stdout.contains("yunta decide"),
         "{}",
         dec_absent.stdout
     );
@@ -4356,7 +4522,7 @@ Proof
 
 ┃ ✓ api.openai.com answers through the proxy, certificate trusted
 
-┃ − no turn sent. `--turn` sends one and spends tokens.
+┃ no turn sent. `--turn` sends one and spends tokens.
 
 Ready.
 "#;
@@ -4380,7 +4546,7 @@ Proof
 
 ┃ ✓ gw.corp.example answers through the proxy, certificate trusted
 
-┃ − no turn sent. `--turn` sends one and spends tokens.
+┃ no turn sent. `--turn` sends one and spends tokens.
 
 Ready.
 "#;
@@ -4435,11 +4601,11 @@ Proof
 ┃ outside  exit 0
 ┃ fix: permissions.read.allow: ["~/Library/Application Support/CorpAuth"]
 
-┃ − no handshake: Claude Code opens its protocol with the first turn
+┃ no handshake: Claude Code opens its protocol with the first turn
 
 ┃ ✓ api.anthropic.com answers through the proxy, certificate trusted
 
-┃ − no turn sent. `--turn` sends one and spends tokens.
+┃ no turn sent. `--turn` sends one and spends tokens.
 
 Not ready: 1 problem.
 "#;
@@ -4480,7 +4646,7 @@ Proof
 
 ┃ ✓ api.openai.com answers through the proxy, certificate trusted
 
-┃ − no turn sent. `--turn` sends one and spends tokens.
+┃ no turn sent. `--turn` sends one and spends tokens.
 
 Ready.
 "#;
@@ -4612,13 +4778,13 @@ mod doctor_goldens {
 
 Daemon
 
-version         0.1.0
-uptime          42s
-sandbox         seatbelt
-live runs       0
-waiting runs    0
-active clients  1
-socket          /tmp/yunta.sock
+version                0.1.0
+uptime                 42s
+sandbox                seatbelt
+live runs              0
+waiting for an answer  0
+active clients         1
+socket                 /tmp/yunta.sock
 
 Migrations
 
@@ -4644,13 +4810,13 @@ Configuration check passed with zero diagnostics.
 
 Daemon
 
-version         0.1.0
-uptime          42s
-sandbox         seatbelt
-live runs       0
-waiting runs    0
-active clients  1
-socket          /tmp/yunta.sock
+version                0.1.0
+uptime                 42s
+sandbox                seatbelt
+live runs              0
+waiting for an answer  0
+active clients         1
+socket                 /tmp/yunta.sock
 
 ┃ ▲ The daemon has no trust store for its own HTTP clients: `network.ca_bundle`
 ┃ `/etc/corp/ca.pem` cannot be read as a regular file: No such file or directory

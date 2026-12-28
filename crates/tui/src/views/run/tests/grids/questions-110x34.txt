@@ -1,13 +1,13 @@
- yunta / Runs / GAZ770                                                                              Connected
+ yunta / Runs / 8GETTG                                                                              Connected
       Say in the guide when the wait stops growing
       Needs you  The run waits for your answer                             $0.03   r Record  a Side chat
-      ◆ brief
+      ? brief
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ◆ brief builder · Opus 5.6 · High                                                        $0.03   ▾
+      ? brief builder · Opus 5.6 · High                                                        $0.03   ▾
 
-      Questions 1 of 3 answered
+      Questions ✓ 1/3
       Who reads this guide?
         Required
         ( ) Customers  ( ) Our own support team

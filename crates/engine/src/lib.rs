@@ -36,6 +36,7 @@
 //! - `recent`: What the views of a run read again and again, kept in memory up to a size.
 //! - `thread`: A run told from top to bottom, for `run.thread`: its rows, its words, and what is kept of them.
 //! - `next_steps`: What a run goes on with after each answer to one of its gates.
+//! - `tasks_at_work`: How the tasks of a plan go while a step builds it, for `thread` and `projection`.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
 //! - `launch_check`: What stops a provider launch, said before one starts by the launch value a session builds: the preflight, `config.check` and `provider.status` report its issues.
@@ -86,6 +87,7 @@ pub mod refusal;
 mod session_links;
 pub mod side_chat;
 mod target;
+mod tasks_at_work;
 pub mod thread;
 pub mod tools;
 pub mod trust;

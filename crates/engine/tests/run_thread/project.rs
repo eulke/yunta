@@ -9,10 +9,13 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use yunta_domain::config::{HostConfig, KnownCli};
-use yunta_domain::event::{Actor, Surface};
+use yunta_domain::event::{Actor, DecisionKind, Surface};
 use yunta_domain::fold::OpenDecision;
-use yunta_domain::id::{OptionId, ProviderId, RunId};
+use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId};
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::{models, ListedModel, ProviderModels};
+use yunta_domain::outline::StepStanding;
+use yunta_domain::visits::{VisitTarget, VisitsSign};
 use yunta_engine::engine::{Admission, Engine};
 use yunta_engine::thread::RunReader;
 use yunta_forge::port::{ForgePort, InMemoryForge};
@@ -20,7 +23,9 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionResolveParams, PartNote, RunRequest, RunStartParams, SessionMessageParams,
 };
-use yunta_protocol::thread::{DecisionState, RunThread, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{
+    ChecksState, DecisionState, PlanStanding, RunThread, ThreadEntry, ThreadEntryBody,
+};
 use yunta_protocol::views::RunView;
 use yunta_workspace::git::HermeticGit;
 
@@ -148,6 +153,13 @@ impl Project {
         self.commits("config.yaml", &(CONFIG.to_owned() + &limits));
     }
 
+    /// The project has `script` pass over whatever a run delivers.
+    pub fn guards_its_work(&self, script: &str) {
+        let lint = format!("commands:\n  lint: {{ cmd: \"{script}\" }}\n");
+        let config = CONFIG.replacen("commands:\n", &lint, 1);
+        self.commits("config.yaml", &(config + "guards: [lint]\n"));
+    }
+
     /// `builder` goes on with the model of `reviewer-alt` when its own cannot.
     pub fn builder_falls_back(&self) {
         self.builder_is("{ provider: claude, model: opus, fallback: [reviewer-alt] }");
@@ -165,7 +177,9 @@ impl Project {
 
     fn commits(&self, file: &str, text: &str) {
         let repo = self.root.path().join(NAME);
-        std::fs::write(repo.join(".yunta").join(file), text).unwrap();
+        let file = repo.join(".yunta").join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
         let path = yunta_testkit::host::path_var();
         let git = HermeticGit::new(self.root.path().join("git"), &path).unwrap();
         git.commit_all(&repo, "Change how Yunta works here")
@@ -350,7 +364,81 @@ impl Project {
             may_start: may,
             ..RunReader::default()
         };
-        self.engine.run_thread(run, &reader).unwrap()
+        let thread = self.engine.run_thread(run, &reader).unwrap();
+        let view = self.view(run);
+        tell_each_task_alike(&thread, &view);
+        count_the_visits_alike(&thread, &view);
+        say_alike_what_is_judged(&thread, &view);
+        thread
+    }
+}
+
+/// The thread and `run.get` say the same of each task of the plan in force, in every story told
+/// here: a screen paints one of them beside the other.
+fn tell_each_task_alike(thread: &RunThread, view: &RunView) {
+    let in_force = thread.every_row().rev().find_map(|row| match &row.body {
+        ThreadEntryBody::Plan {
+            standing, tasks, ..
+        } if *standing != PlanStanding::Replaced => Some(tasks),
+        _ => None,
+    });
+    for task in in_force.into_iter().flatten() {
+        let seen = view.tasks.iter().find(|seen| seen.id == task.id.as_str());
+        if let Some(seen) = seen {
+            assert_eq!(task.state, seen.state, "of the task {}", task.id);
+        }
+    }
+}
+
+/// The same of the visits to each step, which the record lists, the rail counts and `run.get`
+/// numbers.
+fn count_the_visits_alike(thread: &RunThread, view: &RunView) {
+    for node in &view.route.nodes {
+        let visited = thread.visits.iter().find(|visited| match &visited.target {
+            VisitTarget::Step { node: at } | VisitTarget::Check { node: at } => *at == node.path,
+            VisitTarget::Task { .. } | VisitTarget::Checks { .. } => false,
+        });
+        let listed = visited.map_or(0, |visited| visited.visits.len());
+        assert_eq!(listed, node.visits as usize, "visits to {}", node.path);
+        let sign = visited.and_then(|visited| visited.sign.as_ref());
+        assert_eq!(sign, node.sign.as_ref(), "of {}", node.path);
+        let mut stops = view.route.stops.iter();
+        if let Some(stop) = stops.find(|stop| stop.node.as_ref() == Some(&node.path)) {
+            assert_eq!(stop.sign, node.sign, "on the rail, of {}", node.path);
+        }
+    }
+}
+
+/// While the checks of a delivery run, each of them that is a stop of the rail runs there, and when
+/// they ask, a stop does.
+fn say_alike_what_is_judged(thread: &RunThread, view: &RunView) {
+    let stands = |node: &NodePath| {
+        let mut stops = view.route.stops.iter();
+        let stop = stops.find(|stop| stop.node.as_ref() == Some(node));
+        stop.map(|stop| stop.standing)
+    };
+    for row in thread.every_row() {
+        match &row.body {
+            ThreadEntryBody::Checks {
+                state: ChecksState::Running,
+                nodes,
+                ..
+            } => {
+                let mut stops = nodes.iter().filter_map(stands);
+                let run = stops.all(|standing| standing == StepStanding::Running);
+                assert!(run, "{:#?}", view.route.stops);
+            }
+            ThreadEntryBody::Checks {
+                state: ChecksState::Asking,
+                ..
+            } => {
+                let on = DecisionKind::Failure;
+                let mut stops = view.route.stops.iter();
+                let asks = stops.any(|stop| stop.standing == StepStanding::Waiting { on });
+                assert!(asks, "{:#?}", view.route.stops);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -403,9 +491,15 @@ pub fn asks(workflow: &str, request: Option<&str>) -> RunRequest {
     }
 }
 
-/// Every entry as a person would read it out, which is how a test compares a thread.
+/// Every entry as a person would read it out, which is how a test compares a thread. What a row
+/// holds goes under it, with an indent.
 pub fn lines(thread: &RunThread) -> Vec<String> {
-    thread.entries.iter().map(line).collect()
+    let with_inside = |entry| {
+        let inside = ThreadEntry::inside(entry).iter();
+        let inside = inside.map(|held| format!("  {}", line(held)));
+        std::iter::once(line(entry)).chain(inside)
+    };
+    thread.entries.iter().flat_map(with_inside).collect()
 }
 
 pub fn line(entry: &ThreadEntry) -> String {
@@ -420,6 +514,8 @@ pub fn line(entry: &ThreadEntry) -> String {
             state,
             summary,
             findings,
+            sign,
+            over,
             ..
         } => {
             let by = by
@@ -429,7 +525,8 @@ pub fn line(entry: &ThreadEntry) -> String {
                 .iter()
                 .map(|found| format!(" [{}]", found.summary))
                 .collect();
-            format!("{label}{by} {}: {summary}{found}", word(state))
+            let visits = visits(sign.as_ref(), *over);
+            format!("{label}{by}{visits} {}: {summary}{found}", stands(state))
         }
         ThreadEntryBody::Message {
             to,
@@ -460,7 +557,7 @@ pub fn line(entry: &ThreadEntry) -> String {
                 format!(
                     "; {}{by} {}, {}{change}",
                     task.id,
-                    word(&task.state),
+                    stands(&task.state),
                     task.proof.words()
                 )
             });
@@ -472,20 +569,23 @@ pub fn line(entry: &ThreadEntry) -> String {
             state,
             passed,
             failed,
-            attempt,
             failures,
+            sign,
+            over,
             ..
         } => {
             let failures: String = failures
                 .iter()
                 .map(|failed| format!("; {}", failed.name))
                 .collect();
+            let visits = visits(sign.as_ref(), *over);
             format!(
-                "{label} {}, try {attempt}: {passed} passed, {failed} failed{failures}",
-                word(state)
+                "{label}{visits} {}: {passed} passed, {failed} failed{failures}",
+                stands(state)
             )
         }
         ThreadEntryBody::Decision {
+            decision_kind,
             question,
             detail,
             caution,
@@ -496,13 +596,15 @@ pub fn line(entry: &ThreadEntry) -> String {
                 .as_ref()
                 .map_or_else(String::new, |caution| format!(" Look first: {caution}"));
             let state = match state {
-                DecisionState::Open { deadline: None } => "open".to_owned(),
-                DecisionState::Open {
-                    deadline: Some(deadline),
-                } => match &deadline.takes {
-                    Some(takes) => format!("open, then {takes}"),
-                    None => "open until a time".to_owned(),
-                },
+                DecisionState::Open { on, deadline } => {
+                    assert_eq!(on, decision_kind);
+                    let takes = deadline.as_ref().map(|deadline| deadline.takes.as_ref());
+                    match takes {
+                        None => "open".to_owned(),
+                        Some(Some(takes)) => format!("open, then {takes}"),
+                        Some(None) => "open until a time".to_owned(),
+                    }
+                }
                 DecisionState::Closed => "nobody answered".to_owned(),
                 DecisionState::Answered {
                     answer,
@@ -526,7 +628,10 @@ pub fn line(entry: &ThreadEntry) -> String {
             let files: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
             format!("changed {}", files.join(", "))
         }
-        ThreadEntryBody::Fact { text, tone } => format!("{}: {text}", word(tone)),
+        ThreadEntryBody::Fact { text, mark } => match mark {
+            Some(mark) => format!("{}: {text}", mark.word()),
+            None => text.clone(),
+        },
         ThreadEntryBody::Outcome {
             headline,
             decisions_by_reader,
@@ -550,13 +655,23 @@ fn word(state: &impl serde::Serialize) -> String {
         .to_owned()
 }
 
+/// The word of a state, and whether its sign says that a person must answer.
+fn stands(state: &impl Marked) -> String {
+    match state.mark() {
+        Mark::FailedNeedsYou => "failed and asks".to_owned(),
+        mark => mark.word().to_owned(),
+    }
+}
+
+fn visits(sign: Option<&VisitsSign>, is_over: bool) -> String {
+    let sign = sign.map(|sign| format!(" [{}]", sign.sentence()));
+    let over = is_over.then(|| " (over)".to_owned());
+    [sign, over].into_iter().flatten().collect()
+}
+
 /// The entries the thread tells the run by, each id once.
 pub fn ids(thread: &RunThread) -> Vec<&str> {
-    let ids: Vec<&str> = thread
-        .entries
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect();
+    let ids: Vec<&str> = thread.every_row().map(|entry| entry.id.as_str()).collect();
     let once: BTreeSet<&str> = ids.iter().copied().collect();
     assert_eq!(
         once.len(),

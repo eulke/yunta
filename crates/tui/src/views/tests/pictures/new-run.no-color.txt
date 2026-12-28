@@ -217,8 +217,8 @@
  ^[[0;1m└────────────────────────────────────────────────────────────────────────────┘^[[0m
    Edits in its own worktree, runs tests and asks you before opening a PR to
    main. Details
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m
-   ^[[0;2mtests ──^[[0m ^[[0;1m◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m
+   ^[[0;2mtests ──^[[0m ◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
 
    ^[[0;2mStart from a recent run^[[0m
      Round refunds to the cent                                     ^[[0;2macme/build^[[0m
@@ -268,7 +268,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                        │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m ███████                                                        ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -294,7 +294,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m$15 limit^[[0;1;2;7m ▾^[[0m                       │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$15^[[0m                                                        ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m ███████                           ^[[0;1m┃^[[0m                            ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -320,7 +320,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m40M tokens limit^[[0;1;2;7m ▾^[[0m                │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M                                                        ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M                                                        ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build used. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m ███                                                  ^[[0;1m┃^[[0m  ^[[0;1m2.10M tokens^[[0m ^[[0;1m│^[[0m
@@ -346,7 +346,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7m$25 or 40M tokens^[[0;1;2;7m ▾^[[0m               │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$25^[[0m           ^[[0;2mSet by your organization^[[0m                     ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M           ^[[0;2mSet by the workflow^[[0m                          ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M           ^[[0;2mSet by the workflow^[[0m                          ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m ███████                                                 ^[[0;1m┃^[[0m      ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -372,7 +372,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m$50 limit^[[0;1;2;7m ▾^[[0m                       │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$100^[[0m          ^[[0;2mYour organization allows $50 at most.^[[0m        ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m ████                                                       ^[[0;1m┃^[[0m   ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -398,7 +398,7 @@
  │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7m! Limit^[[0;1;2;7m ▾^[[0m                         │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7msoon^[[0m                                                       ^[[0;1m│^[[0m
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;1m          soon is not an amount of dollars. Write it as $25 or 0.50,^[[0m ^[[0;1m│^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;1m          soon is not an amount of dollars. Write it as $25 or 0.50,^[[0m ^[[0;1m│^[[0m
                            ^[[0;1m│^[[0m ^[[0;1m          or none for no limit.^[[0m                                      ^[[0;1m│^[[0m
    ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
      Round refunds to the c^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
@@ -476,7 +476,7 @@
  ^[[0;1m│^[[0m  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   $25 limit^[[0;2m ▾^[[0m                       ^[[0;1m│^[[0m
  ^[[0;1m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
    Edits in its own worktree, runs tests and asks you before opening a PR to main. Details
-   ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m ^[[0;2mtests ──^[[0m ^[[0;1m◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
+   ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m ^[[0;2mtests ──^[[0m ◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
 
    ^[[0;2mStart from a recent run^[[0m
      Round refunds to the cent                                                         ^[[0;2macme/build^[[0m
@@ -528,7 +528,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                        │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m ███████                                                        ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -560,7 +560,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m$15 limit^[[0;1;2;7m ▾^[[0m                       │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$15^[[0m                                                        ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m ███████                           ^[[0;1m┃^[[0m                            ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -592,7 +592,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m40M tokens limit^[[0;1;2;7m ▾^[[0m                │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M                                                        ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M                                                        ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build used. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m ███                                                  ^[[0;1m┃^[[0m  ^[[0;1m2.10M tokens^[[0m ^[[0;1m│^[[0m
@@ -624,7 +624,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7m$25 or 40M tokens^[[0;1;2;7m ▾^[[0m               │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$25^[[0m           ^[[0;2mSet by your organization^[[0m                     ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M           ^[[0;2mSet by the workflow^[[0m                          ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  ^[[0m40M           ^[[0;2mSet by the workflow^[[0m                          ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m ███████                                                 ^[[0;1m┃^[[0m      ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -656,7 +656,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;4;7m$50 limit^[[0;1;2;7m ▾^[[0m                       │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7m$100^[[0m          ^[[0;2mYour organization allows $50 at most.^[[0m        ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m ████                                                       ^[[0;1m┃^[[0m   ^[[0;1m$3.15^[[0m ^[[0;1m│^[[0m
@@ -688,7 +688,7 @@
                      │  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   ^[[0;1;7m! Limit^[[0;1;2;7m ▾^[[0m                         │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;7msoon^[[0m                                                       ^[[0;1m│^[[0m
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps^[[0;1m│^[[0m ^[[0;1m          soon is not an amount of dollars. Write it as $25 or 0.50,^[[0m ^[[0;1m│^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( ste^[[0;1m│^[[0m ^[[0;1m          soon is not an amount of dollars. Write it as $25 or 0.50,^[[0m ^[[0;1m│^[[0m
                                                ^[[0;1m│^[[0m ^[[0;1m          or none for no limit.^[[0m                                      ^[[0;1m│^[[0m
                        ^[[0;2mStart from a recent run^[[0m ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
                          Round refunds to the c^[[0;1m│^[[0m                                                                      ^[[0;1m│^[[0m
@@ -784,7 +784,7 @@
                      ^[[0;1m│^[[0m  acme/build^[[0;2m ▾^[[0m   Opus 5.6 and 2 more^[[0;2m ▾^[[0m   Asks when needed^[[0;2m ▾^[[0m   $25 limit^[[0;2m ▾^[[0m                       ^[[0;1m│^[[0m
                      ^[[0;1m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
                        Edits in its own worktree, runs tests and asks you before opening a PR to main. Details
-                       ^[[0;2mplan ──^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m ^[[0;2mtests ──^[[0m ^[[0;1m◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
+                       ^[[0;2mplan ──^[[0m ^[[0;2m◆^[[0m ^[[0;2mdepth ──^[[0m ^[[0;2m( steps depend on depth ) ──^[[0m ^[[0;2mimplement ──^[[0m ^[[0;2mreview ──^[[0m ^[[0;2mtests ──^[[0m ◆ ship^[[0;2m ──^[[0m ^[[0;2mpr^[[0m
 
                        ^[[0;2mStart from a recent run^[[0m
                          Round refunds to the cent                                                         ^[[0;2macme/build^[[0m

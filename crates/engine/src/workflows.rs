@@ -1314,7 +1314,8 @@ impl WorkflowStore {
                 id: id_str.clone(),
                 kind: kind.to_string(),
                 standby: node.common.standby,
-                status: None,
+                standing: None,
+                sign: None,
             });
 
             let context_reads = match &node.kind {

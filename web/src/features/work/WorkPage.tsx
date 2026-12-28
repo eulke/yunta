@@ -4,12 +4,7 @@ import {
   Archive,
   ArrowRight,
   ArrowUpRight,
-  CircleCheck,
-  CircleDot,
-  Diamond,
   MoreHorizontal,
-  OctagonAlert,
-  PauseCircle,
   Play,
   Plus,
   RefreshCw,
@@ -22,6 +17,9 @@ import {
 import { ContextMenu, DropdownMenu } from "radix-ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { Sign } from "../../components/count/Sign";
+import { Filled, Part } from "../../components/count/Total";
+import { Visits } from "../../components/count/Visits";
 import { deliveryTabs } from "../../components/Navigation";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
@@ -33,17 +31,17 @@ import {
 } from "../../components/StateNotice";
 import { UsageMeter } from "../../components/UsageMeter";
 import { Button } from "../../components/ui";
+import { breakdownOf, failedOf, TASKS, totalOf } from "../../lib/breakdown";
 import {
   decodeUlidTimestampMs,
   formatBytes,
   formatRelativeAge,
   formatStopReason,
-  groupRuns,
-  RUN_GROUP_LABELS,
-  RUN_GROUP_ORDER,
   shortRunId,
 } from "../../lib/format";
+import { answererOf, markWord, wordOf } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
+import { counted, grouped } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import type { RunPruneResult, RunView } from "../../protocol/generated";
 import {
@@ -54,13 +52,19 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
+import { capital } from "../models/words";
+import { tasksOf } from "../runs/recordWords";
 import {
   checksFailed,
   focusStep,
+  groupedRuns,
   limitReached,
+  namedDecision,
+  type RunGroup,
   reviewLabel,
-  runDecision,
-  statusOf,
+  runGroup,
+  runGroupSays,
+  runStands,
 } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
@@ -69,6 +73,9 @@ import { WorkItems } from "./WorkItems";
 
 export type WorkTab = "runs" | (typeof deliveryTabs)[number][0];
 export type RunStatusFilter = "active" | "waiting" | "running" | "stopped" | "finished" | "all";
+
+/** The groups of the runs that wait for a person. */
+const WAITING: readonly RunGroup[] = ["needs_you", "waiting_for_approver"];
 
 export interface WorkSearchParams {
   tab?: WorkTab;
@@ -119,6 +126,8 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   } | null>(null);
   const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
+  /** A run that stopped is not closed, so the daemon asks to be told twice. */
+  const forced = deleteTarget?.status === "stopped";
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
 
   // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
@@ -157,7 +166,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         if (statusFilter === "running" && run.status !== "running") return false;
         if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
           return false;
-        if (statusFilter === "waiting" && run.status !== "waiting") return false;
+        if (statusFilter === "waiting" && !WAITING.includes(runGroup(run))) return false;
         if (statusFilter === "stopped" && run.status !== "stopped") return false;
         if (workflowFilter && run.workflow !== workflowFilter) return false;
         if (q) {
@@ -170,7 +179,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       .sort((a, b) => b.id.localeCompare(a.id));
   }, [rawRuns, statusFilter, workflowFilter, queryText]);
 
-  const grouped = useMemo(() => groupRuns(filteredRuns), [filteredRuns]);
+  const groups = useMemo(() => groupedRuns(filteredRuns), [filteredRuns]);
   const workflowsPresent = useMemo(
     () => Array.from(new Set(rawRuns.map((r) => r.workflow))).sort(),
     [rawRuns],
@@ -308,9 +317,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                   [
                     ["all", "All"],
                     ["active", "Unfinished"],
-                    ["waiting", "Waiting"],
-                    ["running", "Running"],
-                    ["stopped", "Stopped"],
+                    ["waiting", runGroupSays("needs_you")],
+                    ["running", runGroupSays("running")],
+                    ["stopped", runGroupSays("stopped")],
                     ["finished", "History"],
                   ] as const
                 ).map(([val, label]) => (
@@ -409,22 +418,19 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               />
             ) : (
               <div className="space-y-6">
-                {RUN_GROUP_ORDER.map((groupKey) => {
-                  const items = grouped[groupKey];
-                  const groupName =
-                    groupKey === "needs_you" ? "Waiting for review" : RUN_GROUP_LABELS[groupKey];
-                  if (items.length === 0) {
-                    return null;
-                  }
+                {groups.map(({ group, runs }) => {
+                  const name = runGroupSays(group);
                   return (
-                    <section key={groupKey} aria-label={groupName}>
-                      <div className="mb-2 flex items-center justify-between">
-                        <h2 className="text-label font-medium text-ink-muted">
-                          {groupName} ({items.length})
-                        </h2>
-                      </div>
+                    <section key={group} aria-label={name}>
+                      <h2 className="mb-2 flex items-center gap-2 text-label font-medium text-ink-muted">
+                        <span className="text-ink-body">{name}</span>
+                        <span className="tabular-nums">{grouped(runs.length)}</span>
+                        {failedOf(breakdownOf(runs.map(runStands))).map((part) => (
+                          <Part key={part.mark} of={part} />
+                        ))}
+                      </h2>
                       <ul className="@container divide-y divide-border-subtle rounded-lg border border-border-subtle">
-                        {items.map((run) => (
+                        {runs.map((run) => (
                           <RunListRow
                             key={run.id}
                             filters={search}
@@ -540,16 +546,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         }}
         title={deleteTarget ? `Delete run ${shortRunId(deleteTarget.id)}` : "Delete run"}
         description="Permanently deletes the event log, snapshots, worktrees, and unreferenced blobs for this run."
-        confirmLabel={
-          deleteTarget?.status === "stopped" ? "Force delete stopped run" : "Delete run"
-        }
+        confirmLabel={forced ? "Force delete stopped run" : "Delete run"}
         confirmTone="danger"
         busy={mutations.deleteRun.isPending}
         disabled={!canAdmin || !!deleteBlocker || immutableRetention}
         onConfirm={() => {
           if (!deleteTarget || !canAdmin || deleteBlocker || immutableRetention) return;
           mutations.deleteRun.mutate(
-            { run_id: deleteTarget.id, force: deleteTarget.status === "stopped" },
+            { run_id: deleteTarget.id, force: forced },
             { onSuccess: () => setDeleteTarget(null) },
           );
         }}
@@ -626,8 +630,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           ) : (
             <div className="rounded-md border border-border-subtle bg-surface-subtle p-3 space-y-1.5 text-caption">
               <p className="text-label text-ink-primary">
-                {prunePreview.deleted_runs.length} runs · {prunePreview.removed_trees.length}{" "}
-                worktrees · {prunePreview.removed_branches.length} branches ·{" "}
+                {counted(prunePreview.deleted_runs.length, "run", "runs")} ·{" "}
+                {counted(prunePreview.removed_trees.length, "worktree", "worktrees")} ·{" "}
+                {counted(prunePreview.removed_branches.length, "branch", "branches")} ·{" "}
                 {formatBytes(prunePreview.reclaimed_bytes)} reclaimed
               </p>
               <div className="flex flex-wrap gap-1.5 font-mono">
@@ -672,27 +677,22 @@ function RunListRow({
   onClose: () => void;
   onDelete: () => void;
 }) {
-  const openDecision = runDecision(run, canApprove);
+  const openDecision = namedDecision(run);
   const historyState = { runList: { filters, id: run.id } };
   const limit = limitReached(run, openDecision);
-  const incident = openDecision?.kind === "failure";
-  const checks = openDecision ? checksFailed(openDecision) : null;
+  const { mark, word } = runStands(run);
+  const incident = mark === "failed_needs_you";
+  const checks = incident && openDecision ? checksFailed(openDecision) : null;
   const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
-  const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
+  const live =
+    run.status === "running" && run.sessions.some((s) => s.active && s.standing === "running");
   const stopReasonText =
     limit && openDecision ? null : (limit?.title ?? formatStopReason(run.stop_reason));
-  const Icon = incident
-    ? AlertTriangle
-    : limit
-      ? OctagonAlert
-      : openDecision
-        ? Diamond
-        : run.status === "stopped"
-          ? PauseCircle
-          : run.status === "running"
-            ? CircleDot
-            : CircleCheck;
   const node = focusStep(run, openDecision);
+  const isClosed = run.status === "closed";
+  const asks = incident || mark === "needs_you";
+  const visits = run.route.nodes.find(({ path }) => path === node)?.sign;
+  const tasks = tasksOf(run);
   const workItem = run.target?.work_item;
   const location = [run.target?.workspace, run.target?.project_id ?? run.project]
     .filter(Boolean)
@@ -807,10 +807,9 @@ function RunListRow({
       <ContextMenu.Trigger asChild>
         <li className="px-4 py-3.5 hover:bg-ctrl-highlight/40 transition-colors [overflow-wrap:anywhere]">
           <div className="grid grid-cols-[20px_minmax(0,1fr)] items-center gap-x-4 gap-y-1 @[640px]:grid-cols-[20px_minmax(0,1fr)_136px_196px]">
-            <Icon
-              aria-hidden="true"
-              className={`size-5 self-start mt-1 shrink-0 ${incident ? "text-tone-danger-fg" : openDecision || limit ? "text-tone-warning-fg" : run.status === "running" ? "text-tone-accent-fg" : "text-ink-muted"}`}
-            />
+            <span className="self-start mt-1 [&>svg]:size-5">
+              <Sign of={mark} />
+            </span>
             <div className="min-w-0 space-y-1">
               <Link
                 to="/runs/$runId"
@@ -823,27 +822,29 @@ function RunListRow({
               </Link>
               <p className="text-label">
                 <span
-                  className={
-                    incident
-                      ? "font-semibold text-tone-danger-fg"
-                      : openDecision
-                        ? "font-medium text-tone-warning-fg"
-                        : "font-medium text-ink-body"
-                  }
+                  data-mark={mark}
+                  data-toned={asks}
+                  className={incident ? "font-semibold" : "font-medium"}
                 >
-                  {checks ?? (incident ? "Step failed" : statusOf(run, openDecision, canApprove))}
+                  {checks ?? (incident ? "Step failed" : capital(word))}
                 </span>
                 {limit && openDecision ? <> · {limit.title}</> : null}
-                {node && !checks && !limit && <> · {node}</>}
-                {failed && !checks && !limit && (incident || run.status === "stopped") ? (
-                  <span>
+                {node && !checks && !limit && (
+                  <>
                     {" "}
-                    · Attempt {failed.visit}
-                    {failed.exit_code != null ? ` · Exit ${failed.exit_code}` : ""}
-                  </span>
+                    · {node} <Visits sign={visits} />
+                  </>
+                )}
+                {failed?.exit_code != null &&
+                !limit &&
+                !checks &&
+                (incident || run.status === "stopped")
+                  ? ` · Exit ${failed.exit_code}`
+                  : null}
+                {incident && openDecision ? (
+                  <> · {capital(markWord("needs_you", answererOf(openDecision.can_resolve)))}</>
                 ) : null}
-                {incident ? <span> · {statusOf(run, openDecision, canApprove)}</span> : null}
-                {run.status === "closed" && run.outcome ? " · closed" : null}
+                {run.outcome && isClosed ? ` · ${wordOf("RunStatus", run.status)}` : null}
               </p>
               <p className="text-caption text-ink-muted">
                 <span>{run.workflow}</span> ·{" "}
@@ -860,14 +861,17 @@ function RunListRow({
                     ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
                     : null,
                   run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
-                  run.tasks.length ? `${run.tasks.length} tasks` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                {totalOf(tasks) > 0 ? (
+                  <>
+                    {" "}
+                    · <Filled counts={tasks} noun={TASKS} named />
+                  </>
+                ) : null}
               </p>
-              {stopReasonText ? (
-                <p className="text-caption text-tone-danger-fg">{stopReasonText}</p>
-              ) : null}
+              {stopReasonText && <p className="text-caption text-ink-muted">{stopReasonText}</p>}
               {(run.target || run.branch) && (
                 <details>
                   <summary className="cursor-pointer text-caption text-ink-muted hover:text-tone-accent-fg">

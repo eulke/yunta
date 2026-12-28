@@ -9,11 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{Block, CodeLine, CodeLineRole, Document, ListItem, RichText};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::code_folds::{self, Fold};
 use yunta_domain::document::{
     split_lines, FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion,
     TaskItem, TasksDocument,
 };
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::model::ExactModel;
 use yunta_domain::outline::BaseStatus;
 use yunta_protocol::error::ProtocolError;
@@ -34,7 +36,6 @@ use crate::method_views::usage::{grant_choices, plan_fit_blocks};
 use crate::model_picker::ModelChoice;
 use crate::run_window::evidence::finding_is_about;
 use crate::views::{decision_kind_label, error_title};
-use crate::words::counted;
 
 /// The lines of a change its task shows, less the ones a note needs past them.
 const LINES_OF_A_CHANGE: usize = 20;
@@ -141,7 +142,10 @@ fn change_block(path: &str, what: &str, source: &str, part: &Part, notes: &[Note
     let shown = LINES_OF_A_CHANGE.max(noted).min(total);
     let caption = match total - shown {
         0 => what.to_string(),
-        more => format!("{what} (showing lines 1..{shown} of {total} ({more} more lines))"),
+        more => format!(
+            "{what} (showing lines 1..{shown} of {total} ({}))",
+            counted(more, "more line", "more lines")
+        ),
     };
     code_block(path, caption, source, shown, &[], &notes)
 }
@@ -358,7 +362,7 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             if failure {
                 match entry.option.as_str() {
                     "retry" => line.push_str(" · Retry on the same base"),
-                    "stop" => line.push_str(" · Stop this attempt"),
+                    "stop" => line.push_str(" · Stop the run"),
                     _ => {}
                 }
             }
@@ -385,7 +389,11 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
 /// scope`, `risks`, `findings`, `your notes`, and `options`).
 #[must_use]
 pub fn render_decision(view: &DecisionView) -> Document {
-    let state_label = if view.open { "open" } else { "resolved" };
+    // Whoever has the page may not be who answers it, and the view does not say.
+    let state_label = match view.open {
+        true => Answerer::Unknown.word(Mark::NeedsYou),
+        false => "resolved",
+    };
     let mut doc = titled_doc(format!(
         "Decision {} ({}, {}, node {})",
         view.id.as_str(),
@@ -615,7 +623,7 @@ fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
         children.push(note(format!(
             "{prefix} {} -> {}: {}",
             n.part,
-            note_state_label(n.state),
+            n.state.word(),
             n.text
         )));
     }
@@ -719,9 +727,10 @@ fn build_the_change_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Bloc
         }
     }
     if !plan.choices.is_empty() {
-        look_first.push(note(format!(
-            "{} choices decided for you",
-            plan.choices.len()
+        look_first.push(note(counted(
+            plan.choices.len(),
+            "choice decided for you",
+            "choices decided for you",
         )));
     }
     if !look_first.is_empty() {
@@ -799,7 +808,7 @@ fn task_proof_summary_text(beside: &BesidePlan<'_>, task: &TaskItem) -> String {
         .filter(|c| c.task_id == task.id.as_str())
         .collect();
     if checks.is_empty() {
-        format!("{} criteria", task.criteria.len())
+        counted(task.criteria.len(), "criterion", "criteria")
     } else {
         base_judgment_text(checks)
     }
@@ -822,7 +831,8 @@ fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView
         }
         judged += 1;
     }
-    let said = format!("{red} red on base, {guards} guards green");
+    let guards = counted(guards, "guard", "guards");
+    let said = format!("{red} red on base, {guards} green");
     match (judged, ahead) {
         (_, 0) => said,
         (0, _) => format!("{ahead} not run on the base"),
@@ -939,7 +949,7 @@ fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -
     if !detail_rows.is_empty() {
         children.push(subsection(
             Tone::Muted,
-            format!("task {} notes", idx + 1),
+            format!("notes on task {}", idx + 1),
             vec![kv_block(detail_rows)],
         ));
     }
@@ -1078,7 +1088,7 @@ fn build_notes_block(notes: &[NoteView]) -> Block {
         };
         children.push(kv_block(vec![
             kv(author_note_label(&n.author), header),
-            kv("state", note_state_label(n.state)),
+            kv("state", n.state.word()),
         ]));
         for (ln, text) in &n.quoted_lines {
             children.push(note(format!("  {ln}: {text}")));
@@ -1160,13 +1170,11 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
             .count();
         let unreached = entry.note_routing.len().saturating_sub(carried);
         if carried > 0 {
-            let unit = if carried == 1 { "note" } else { "notes" };
-            parts.push(format!("forwards {carried} {unit}"));
+            parts.push(format!("forwards {}", counted(carried, "note", "notes")));
         }
-        match unreached {
-            0 => {}
-            1 => parts.push("1 note stays in this review".into()),
-            n => parts.push(format!("{n} notes stay in this review")),
+        if unreached > 0 {
+            let (one, many) = ("note stays", "notes stay");
+            parts.push(format!("{} in this review", counted(unreached, one, many)));
         }
     }
 
@@ -1318,17 +1326,6 @@ pub fn format_confirm_consequences(
         lines.push(format!("{label}: {}.", unopened_places.join(", ")));
     }
     lines
-}
-
-/// Human-facing label for [`NoteState`].
-#[must_use]
-pub const fn note_state_label(state: NoteState) -> &'static str {
-    match state {
-        NoteState::Pending => "pending",
-        NoteState::WaitingForTask => "waiting for task",
-        NoteState::Carried => "carried",
-        NoteState::ReachedNoSession => "reached no session",
-    }
 }
 
 /// Human-facing label for [`FindingSeverity`].

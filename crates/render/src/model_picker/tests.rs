@@ -162,6 +162,41 @@ fn a_provider_no_list_names_comes_after_the_listed_ones() {
     assert_eq!(names, ["Codex", "Claude Code", "Local agent"]);
 }
 
+/// The same cases as the web's.
+#[test]
+fn a_provider_says_whether_it_can_be_used_in_the_words_of_the_picker() {
+    let provider = |code: Option<&str>| ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: code != Some("provider_binary_not_found"),
+        hosts: Vec::new(),
+        loopback_ipc: false,
+        runner_models: BTreeMap::new(),
+        gateway: None,
+        issues: code
+            .map(|code| LaunchIssueView {
+                code: code.into(),
+                message: "nothing starts".into(),
+                fix: "fix it".into(),
+            })
+            .into_iter()
+            .collect(),
+    };
+    let cases = [
+        (None, "Available"),
+        (Some("provider_binary_not_found"), "Not installed"),
+        (Some("provider_login_missing"), "Not signed in"),
+        (
+            Some("policy_provider_denied"),
+            "Not allowed by your organization",
+        ),
+        (Some("gateway_unavailable"), "Not ready"),
+    ];
+    for (code, words) in cases {
+        assert_eq!(words_of_provider(&provider(code)), words, "{code:?}");
+    }
+}
+
 #[test]
 fn a_launch_issue_nobody_named_reads_in_its_own_words() {
     let issue = |code: &str| LaunchIssueView {

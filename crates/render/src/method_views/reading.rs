@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use surco_core::{Block, CodeLine, CodeLineRole, Document, RichText, TableRow};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::id::SessionId;
+use yunta_domain::mark::Marked;
 use yunta_domain::relay::{conversations, Figure};
 use yunta_domain::session_model::StandInView;
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan};
@@ -146,7 +148,7 @@ fn tool_line(tool: &ToolCallView, status: CallStatus) -> String {
     if !preview.is_empty() {
         line.push_str(&format!("  {preview}"));
     }
-    line.push_str(&format!("  {}", status.words()));
+    line.push_str(&format!("  {}", status.word()));
     if let Some(code) = tool.exit_code.filter(|code| *code != 0) {
         line.push_str(&format!(", exit {code}"));
     }
@@ -212,7 +214,13 @@ pub(super) fn files_table<'a>(
 fn changed_lines(file: &FileChange) -> Block {
     Block::CodeBlock {
         title: Some(file.path.clone()),
-        caption: (file.cut > 0).then(|| format!("{} more changed lines are not shown", file.cut)),
+        caption: (file.cut > 0).then(|| {
+            counted(
+                file.cut,
+                "more changed line is not shown",
+                "more changed lines are not shown",
+            )
+        }),
         language: None,
         lines: file.lines.iter().map(changed_line).collect(),
     }

@@ -1,9 +1,8 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Needs you  The change is safe on the run's branch                    $0.26   r Record  a Side chat
-      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✕ tests ── ◆ ship ── pr
-───────────────────────────────────────────────────────────────────────────────────────────── 22 more above ──
-         docs/webhooks.md · proof passes
+      ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✕ tests ── ◆ ship ── pr
+───────────────────────────────────────────────────────────────────────────────────────────── 23 more above ──
 
       Choices made for you
          Where does the cap live?
@@ -16,17 +15,18 @@
       ✓ review · reviewer No major findings, 1 minor                                       $0.03  24 s ▾
       ✓ review · reviewer-alt No findings                                                  $0.02  24 s ▾
 
-      tests failed exit 101 · attempt 1
-      running 214 tests
-      test store::keeps_deliveries ... FAILED
-      thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
-      could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
-      test result: FAILED. 213 passed; 1 failed
+      tests  ✓ 7/8  ✕ 1
+      tests exit 101
+        running 214 tests
+        test store::keeps_deliveries ... FAILED
+        thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
+        could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
+        test result: FAILED. 213 passed; 1 failed
 
       To change the code, answer with what should change, or stop the run and start over.
       yunta practice --failure practices it in a project of its own, with no provider.
 
-     ┌ ! tests failed. How should the run go on? ───────────────────────────────────────────────────────┐
+     ┌ ✕ tests failed. How should the run go on? ───────────────────────────────────────────────────────┐
      │   Retry runs the checks again on the same commit.                                                │
      │ Add a note to your answer…                                                                       │
      │                                                        2 [Stop run]  1 [Retry the checks → ship] │

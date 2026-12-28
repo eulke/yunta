@@ -1,7 +1,11 @@
 import dagre from "@dagrejs/dagre";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { RunView, WorkflowGraphView } from "../../../protocol/generated";
-import { stepState } from "../runView";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { useCardOnFocus } from "../../../components/count/CountCard";
+import { Stands } from "../../../components/count/Sign";
+import { VisitsWithin } from "../../../components/count/Visits";
+import type { Marked } from "../../../lib/marks";
+import type { RunView, VisitsSign, WorkflowGraphView } from "../../../protocol/generated";
+import { stepStands } from "../runView";
 
 /** A step of the map, in pixels: two lines of text and the longest name most workflows give. */
 const STEP = { width: 160, height: 72 };
@@ -11,7 +15,7 @@ const OVER_THE_LINE = 4;
 
 /** The workflow drawn as steps and the ways between them. */
 export function StepsMap({ graph, run }: { graph: WorkflowGraphView; run: RunView }) {
-  const at = run.route.nodes.find(({ status }) => status === "running")?.path;
+  const at = run.route.nodes.find(({ standing }) => standing.kind === "running")?.path;
   const last = run.route.nodes.findLast(({ visits }) => visits > 0)?.path;
   const [chosen, setChosen] = useState<string>();
   const [only, setOnly] = useState(false);
@@ -29,6 +33,7 @@ export function StepsMap({ graph, run }: { graph: WorkflowGraphView; run: RunVie
     current.scrollTop = node.y * zoom - current.clientHeight / 2;
   }, [layout, focus, zoom]);
 
+  const steps = new Map(run.route.nodes.map((step) => [step.path, step]));
   const { width = 0, height = 0 } = layout.graph();
   const zoomBy = (step: number) => setZoom(Math.min(ZOOM.most, Math.max(ZOOM.least, zoom + step)));
   const ways = graph.edges.filter(({ from, to }) => from === focus || to === focus);
@@ -106,18 +111,18 @@ export function StepsMap({ graph, run }: { graph: WorkflowGraphView; run: RunVie
             </svg>
             {graph.nodes.map(({ id }) => {
               const { x, y } = layout.node(id);
+              const step = steps.get(id);
               return (
-                <button
+                <OneStep
                   key={id}
-                  type="button"
-                  aria-pressed={id === focus}
-                  data-far={only && !near.has(id)}
+                  id={id}
+                  stands={stepStands(run, id, step?.standing ?? { kind: "ahead" })}
+                  visits={step?.sign}
+                  isChosen={id === focus}
+                  isFar={only && !near.has(id)}
                   style={{ ...STEP, left: x - STEP.width / 2, top: y - STEP.height / 2 }}
-                  onClick={() => setChosen(id)}
-                >
-                  <b title={id}>{id}</b>
-                  <small>{stepState(run, id)}</small>
-                </button>
+                  onChoose={() => setChosen(id)}
+                />
               );
             })}
           </div>
@@ -133,6 +138,44 @@ export function StepsMap({ graph, run }: { graph: WorkflowGraphView; run: RunVie
           : "no direct connections"}
       </p>
     </section>
+  );
+}
+
+function OneStep({
+  id,
+  stands,
+  visits,
+  isChosen,
+  isFar,
+  style,
+  onChoose,
+}: {
+  id: string;
+  stands: Marked;
+  visits: VisitsSign | null | undefined;
+  isChosen: boolean;
+  isFar: boolean;
+  style: CSSProperties;
+  onChoose: () => void;
+}) {
+  const { held, control } = useCardOnFocus();
+  return (
+    <button
+      type="button"
+      aria-pressed={isChosen}
+      data-far={isFar}
+      style={style}
+      onClick={onChoose}
+      {...control}
+    >
+      <span className="run-map-name">
+        <b title={id}>{id}</b>
+        <VisitsWithin sign={visits} held={held} />
+      </span>
+      <small>
+        <Stands of={stands} />
+      </small>
+    </button>
   );
 }
 

@@ -8,6 +8,7 @@
 //! - [`models`]: the model a stopped run goes on with, and the picker it is chosen in.
 //! - [`relay`]: another model in the row of a step.
 //! - [`usage_pictures`]: what the run used and what limits it, as a terminal paints it.
+//! - [`visits`]: a step the run came back to, with its earlier visits inside.
 //!
 //! [`Seen`] is the grid in the parts a person tells apart. It is read by the lines and the frames
 //! that divide them, so a part that is not where it should be is not found. A [`Terminal`] is
@@ -41,6 +42,7 @@ mod relay;
 mod script;
 mod states;
 mod usage_pictures;
+mod visits;
 
 /// The grid most people have.
 const WIDE: (u16, u16) = (110, 34);

@@ -6,6 +6,7 @@
 
 mod checks;
 mod decision;
+mod earlier;
 mod outcome;
 mod person;
 mod plan;
@@ -15,10 +16,12 @@ pub(super) mod talk;
 pub(super) use plan::why;
 
 use gpui::SharedString;
+use yunta_domain::mark::Mark;
 use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::run_window::Quoting;
 
-use super::piece::{Does, Mark, Piece, Telling, Title};
+use super::paint::{FILLED, VISITED};
+use super::piece::{Does, Piece, Stands, Telling, Title};
 use super::roll::Row;
 use crate::run_window::{Evidence, RunScreen};
 use talk::Talks;
@@ -54,10 +57,10 @@ pub(super) fn rows(
                 ..
             } => person::message(&mut tell, to, by, text, *interrupts),
             ThreadEntryBody::Plan { .. } => plan::plan(&mut tell, &entry.body),
-            ThreadEntryBody::Checks { .. } => checks::checks(&mut tell, entry),
+            ThreadEntryBody::Checks { .. } => checks::checks(&mut tell, talks, entry),
             ThreadEntryBody::Decision { .. } => decision::decision(&mut tell, &entry.body),
             ThreadEntryBody::Changes { files, .. } => outcome::changes(&mut tell, files),
-            ThreadEntryBody::Fact { text, tone } => fact(&mut tell, (*tone).into(), "", text),
+            ThreadEntryBody::Fact { text, mark } => fact(&mut tell, *mark, "", text),
             ThreadEntryBody::Outcome { .. } => outcome::outcome(&mut tell, &entry.body),
             ThreadEntryBody::FollowedBy { run } => outcome::followed_by(&mut tell, run),
         }
@@ -74,7 +77,7 @@ pub(super) fn rows(
     rows
 }
 
-fn fact(tell: &mut Telling, mark: Mark, name: &str, text: &str) {
+fn fact(tell: &mut Telling, mark: Option<Mark>, name: &str, text: &str) {
     let piece = Piece::Fact {
         mark,
         name: SharedString::from(name.to_string()),
@@ -86,17 +89,26 @@ fn fact(tell: &mut Telling, mark: Mark, name: &str, text: &str) {
 fn title(title: impl Into<SharedString>, beside: impl Into<SharedString>) -> Title {
     Title {
         title: title.into(),
+        visits: None,
+        stands: None,
         beside: beside.into(),
+        heard: SharedString::default(),
         opens: None,
         link: None,
     }
 }
 
 fn put_title(tell: &mut Telling, title: Title) {
-    let controls = [title.opens.is_some(), title.link.is_some()];
+    let is_counted = matches!(title.stands, Some(Stands::Filled { .. }));
+    let controls = [
+        (VISITED, title.visits.is_some()),
+        ("0", title.opens.is_some()),
+        (FILLED, is_counted),
+        ("1", title.link.is_some()),
+    ];
     let mut row = tell.row("title", 0., Piece::Title(Box::new(title)));
-    for (at, _) in controls.iter().enumerate().filter(|(_, there)| **there) {
-        row = row.control(tell.key(&format!("title/{at}")));
+    for (name, _) in controls.into_iter().filter(|(_, is_there)| *is_there) {
+        row = row.control(tell.key(&format!("title/{name}")));
     }
     tell.add(row);
 }

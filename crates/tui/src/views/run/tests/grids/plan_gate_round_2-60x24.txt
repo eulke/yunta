@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                            Connected
  Cap webhook retry backoff at 30 seconds and cover the att…
  Needs you  Nothing is written until you answer       $0.12
- ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ──
+ ✓ plan ↻ 2 ── ✓ spec ── ? approve-plan ── implement ──
 ─────────────────────────────────────────── 15 more above ──
  Plan round 2 · 1 task changed
  Every wait goes through one capped function, and attempt
@@ -15,7 +15,7 @@
 
  7 more below · G goes to the end
 ┌──────────────────────────────────────────────────────────┐
-│ ◆ Approve the plan and its proofs before anyone writes   │
+│ ? Approve the plan and its proofs before anyone writes   │
 │   code?                                                  │
 │   Round 2. One task changed with your notes.             │
 │ What should change in the plan?                          │

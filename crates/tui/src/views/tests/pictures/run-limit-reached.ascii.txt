@@ -14,7 +14,7 @@
 
 
 
-+ ^[[0;1m? The run reached its limit. How should it go on?^[[0m ---------------------------+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
 |   $26.45, over the run's limit of $25.                                       |
 | ^[[0;2mAmount to add^[[0m  $7                                                            |
 | ^[[0;2m$5^[[0m  ^[[0;1m[$7]^[[0m  ^[[0;2m$10^[[0m  ^[[0;2m$25^[[0m                                                           |
@@ -40,7 +40,7 @@
 
 
 
-+ ^[[0;1m? The run reached its limit. How should it go on?^[[0m ---------------------------+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
 |   $26.45, over the run's limit of $25.                                       |
 |^[[0;1m>^[[0;2mAmount to add^[[0m  ^[[0;1;7m$10^[[0m                                                           |
 | ^[[0;2m$5^[[0m  ^[[0;2m$7^[[0m  ^[[0;1m[$10]^[[0m  ^[[0;2m$25^[[0m                                                           |
@@ -94,7 +94,7 @@
 
 
 
-+ ^[[0;1m? The run reached its limit. How should it go on?^[[0m ---------------------------+
++ ^[[0;1;7m?^[[0m ^[[0;1mThe run reached its limit. How should it go on?^[[0m ---------------------------+
 |   105% of the run's limit.                                                   |
 | ^[[0;2mAmount to add^[[0m  ^[[0;2mfor example $5^[[0m                                                |
 | ^[[0;2mAdd a note to your answer...^[[0m                                                 |
@@ -131,7 +131,7 @@
 == 80 columns, the limit of the project
  ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
  ^[[0;1mCap the retry delay at one minute^[[0m
- ^[[0;1mStopped^[[0m  ^[[0;2mIt goes on when you resume it^[[0m                   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+ ^[[0;1;2mStopped^[[0m  ^[[0;2mIt goes on when you resume it^[[0m                   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
 --------------------------------------------------------------------------------
  > Cap the retry delay at one minute
    Attempt 64 overflows today.
@@ -145,7 +145,7 @@
 
 
 
-+ ^[[0;2m= ^[[0;1mThis run is stopped.^[[0m ------------------------------------------------------+
++ ^[[0;2m#^[[0m ^[[0;1mThis run is stopped.^[[0m ------------------------------------------------------+
 |   The project reached its daily limit: $50.20, over the project's limit of   |
 |   $50 a day.                                                                 |
 |   It starts again in 3 h.                                                    |

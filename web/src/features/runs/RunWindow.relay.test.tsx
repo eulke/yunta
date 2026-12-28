@@ -64,7 +64,7 @@ class CapDaemon extends RunDaemon {
         title: "Cap the delay at one minute",
         paths: ["src/retry.rs"],
         proof: "with a proof",
-        state: "working",
+        state: { kind: "running" },
         sessions: [CAP],
       },
     ];
@@ -258,7 +258,7 @@ it("keeps apart the calls of two sessions of one step, and says which one never 
   const calls = [...row().querySelectorAll<HTMLElement>(".run-call")];
   expect(calls.map(({ dataset }) => dataset.status)).toEqual(["incomplete"]);
   expect(calls[0]?.textContent).toContain("cargo test cap");
-  expect(calls[0]?.textContent).toContain("no final status");
+  expect(calls[0]?.textContent).toContain("incomplete");
   expect(row().querySelector(".run-said:last-child > .run-tool-line")?.textContent).toContain(
     "Running cargo test api",
   );

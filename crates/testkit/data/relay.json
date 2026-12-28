@@ -1486,7 +1486,7 @@
         { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
         { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
       ],
-      "status": "finished",
+      "standing": { "kind": "done" },
       "review_roles": { "critic": null, "reader": null },
       "sessions": [
         {

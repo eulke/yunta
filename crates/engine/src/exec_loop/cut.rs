@@ -263,7 +263,9 @@ fn ends(body: &EventBody, work: Work<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use yunta_domain::event::{Actor, DecisionResolutionHow, Failure, Surface};
+    use yunta_domain::event::{
+        Actor, DecisionResolutionHow, Failure, FailureKind, RouteRule, Surface,
+    };
     use yunta_domain::id::{
         Digest, NodeId, NodePath, OptionId, RunId, Seq, StepId, StepKind, TaskId, Timestamp,
     };
@@ -449,7 +451,7 @@ mod tests {
             binding_seq: None,
             node: step(),
             task: TaskId::parse("first").unwrap(),
-            attempt: 1,
+            visit: 1,
             base_commit: "head".to_owned(),
         }
     }
@@ -510,13 +512,12 @@ mod tests {
             node: step(),
             visit: 1,
             failure: Failure::Session { cause: FLAGGED },
-            retry_at: None,
         };
         let routed = || EventBody::NodeRouted {
             from: step(),
             to: NodePath::from_node(&NodeId::parse("plan").unwrap()),
             round: 1,
-            rule: "plan-again".to_owned(),
+            rule: RouteRule::Failure(FailureKind::Session),
         };
         let (daemon, person) = (true, false);
         for (case, by, bodies, expected) in [

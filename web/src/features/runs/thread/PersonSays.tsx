@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { markOf } from "../../../lib/marks";
 import type { ThreadEntry, ThreadEntryBody } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
 import {
@@ -80,11 +81,15 @@ export function OutgoingBubble({ message }: { message: OutgoingMessage }) {
   const { live } = useRunScreen();
   const { ticket, state } = message;
   return (
-    <div className="run-entry" data-row>
+    <div className="run-entry" data-row={`outgoing/${ticket}`}>
       <div className="run-bubble" data-state={state.kind}>
         {message.text}
       </div>
-      <p className="run-under" data-tone={state.kind === "not_sent" ? "bad" : undefined}>
+      <p
+        className="run-under"
+        data-mark={markOf("MessageState", state)}
+        data-toned={state.kind === "not_sent"}
+      >
         <span>{message.says}</span>
         {message.sendsAgain ? (
           <button

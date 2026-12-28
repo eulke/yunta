@@ -1,22 +1,22 @@
 //! The rows of the run's thread, found by what each is about.
 //!
 //! The thread decides which rows there are and names them, so an answer takes its reader to one
-//! that is on their screen. Not everything has a row: a task that ended shows only in its plan,
-//! and a gate only as its decision.
+//! that is on their screen, also when it is inside another one. Not everything has a row: a task
+//! that ended shows only in its plan, and a gate only as its decision.
 
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, Timestamp};
 use yunta_protocol::thread::{ChecksState, RunThread, ThreadEntry, ThreadEntryBody as Body};
 
 #[derive(Clone, Copy)]
-pub(super) struct Rows<'a>(&'a [ThreadEntry]);
+pub(super) struct Rows<'a>(&'a RunThread);
 
 impl<'a> Rows<'a> {
     pub(super) fn of(thread: &'a RunThread) -> Self {
-        Self(&thread.entries)
+        Self(thread)
     }
 
     fn last(self, is: impl Fn(&Body) -> bool) -> Option<&'a ThreadEntry> {
-        self.0.iter().rfind(|entry| is(&entry.body))
+        self.0.every_row().rfind(|entry| is(&entry.body))
     }
 
     pub(super) fn request(self) -> Option<&'a ThreadEntry> {
@@ -40,10 +40,10 @@ impl<'a> Rows<'a> {
     }
 
     pub(super) fn checks(self, at: Timestamp, judged: &str) -> Option<&'a ThreadEntry> {
-        self.0.iter().find(|entry| {
+        self.0.every_row().find(|entry| {
             entry.at == at
                 && matches!(&entry.body, Body::Checks { commit, state, .. }
-                    if commit == judged && *state != ChecksState::Working)
+                    if commit == judged && *state != ChecksState::Running)
         })
     }
 

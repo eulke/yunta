@@ -443,7 +443,8 @@ mod tests {
         let script = yunta_testkit::new_run::NewRunScript::load().expect("the script parses");
         let mut run = script.recent_runs.into_iter().next().expect("a run");
         let node = serde_json::json!({
-            "path": "sort", "kind": "agent", "in_walk": true, "status": "running", "visits": 2,
+            "path": "sort", "kind": "agent", "in_walk": true, "standing": { "kind": "running" },
+            "visits": 2,
         });
         run.route.nodes = vec![serde_json::from_value(node).expect("a step")];
         run.stopped_on = Some(stopped().stopped);
@@ -451,10 +452,10 @@ mod tests {
         let failed = |visit: u32| NodeFailureView {
             node: "sort".parse().expect("a step"),
             visit,
+            sign: None,
             at: Timestamp::example(),
             kind: FailureKind::Session,
             exit_code: None,
-            retry_at: None,
         };
         run.failures = vec![failed(1)];
         assert_eq!(

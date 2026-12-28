@@ -271,9 +271,9 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
         ),
         (
             "ev-step",
-            "/yunta grant 5 --cap visits --node nowhere",
+            "/yunta grant 10m --cap wall_time --node nowhere",
             vec![
-                "invalid [unknown_node]: /yunta grant 5 --cap visits --node nowhere",
+                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere",
                 &no_node,
             ],
         ),

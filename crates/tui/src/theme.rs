@@ -10,6 +10,10 @@ use ratatui::symbols::border;
 use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_term::{Ansi16, ColorDepth, GlyphSet, TermColor, TermPalette};
 use surco_tokens::{Theme, Tone};
+use yunta_domain::breakdown::counted;
+use yunta_domain::grant::grouped;
+use yunta_domain::mark::Mark;
+use yunta_render::mark::tone_of;
 
 /// Environment variable names governing Yunta TUI theme, hyperlinks, glyphs, and motion.
 pub const YUNTA_TUI_ENV_NAMES: EnvNames = EnvNames::new(
@@ -523,22 +527,59 @@ impl TuiTheme {
         }
     }
 
-    /// Status glyph for a projected node state.
+    /// The drawing of a state, painted in the style of [`Self::sign`]. Alone it does not tell a
+    /// failure that waits for a person from one that nobody is asked about.
     #[must_use]
-    pub fn node_glyph(&self, status: &str) -> &'static str {
-        match (self.glyphs, status) {
-            (GlyphSet::Unicode, "done" | "finished") => "✓",
-            (GlyphSet::Unicode, "running") => "●",
-            (GlyphSet::Unicode, "waiting") => "◆",
-            (GlyphSet::Unicode, "failed") => "✕",
-            (GlyphSet::Unicode, "stopped" | "parked") => "‖",
-            (GlyphSet::Unicode, _) => "·",
-            (GlyphSet::Ascii, "done" | "finished") => "+",
-            (GlyphSet::Ascii, "running") => "*",
-            (GlyphSet::Ascii, "waiting") => "?",
-            (GlyphSet::Ascii, "failed") => "x",
-            (GlyphSet::Ascii, "stopped" | "parked") => "=",
-            (GlyphSet::Ascii, _) => ".",
+    pub const fn glyph(&self, mark: Mark) -> &'static str {
+        // by hand: the one drawing of each mark
+        match (self.glyphs, mark) {
+            (GlyphSet::Unicode, Mark::FailedNeedsYou | Mark::Failed) => "✕",
+            (GlyphSet::Unicode, Mark::NeedsYou | Mark::Asked) => "?",
+            (GlyphSet::Unicode, Mark::Running) => "●",
+            (GlyphSet::Unicode, Mark::Stopped) => "■",
+            (GlyphSet::Unicode, Mark::NotStarted) => "·",
+            (GlyphSet::Unicode, Mark::NotNeeded) => "−",
+            (GlyphSet::Unicode, Mark::Done) => "✓",
+            (GlyphSet::Unicode, Mark::SentBack) => "←",
+            (GlyphSet::Ascii, Mark::FailedNeedsYou | Mark::Failed) => "x",
+            (GlyphSet::Ascii, Mark::NeedsYou) => "?",
+            (GlyphSet::Ascii, Mark::Asked) => "q",
+            (GlyphSet::Ascii, Mark::Running) => "*",
+            (GlyphSet::Ascii, Mark::Stopped) => "#",
+            (GlyphSet::Ascii, Mark::NotStarted) => ".",
+            (GlyphSet::Ascii, Mark::NotNeeded) => "-",
+            (GlyphSet::Ascii, Mark::Done) => "+",
+            (GlyphSet::Ascii, Mark::SentBack) => "<",
+        }
+    }
+
+    /// The style of the glyph of a state: its cell reversed, which reads as a solid sign, while a
+    /// person's answer is missing.
+    #[must_use]
+    pub fn sign(&self, mark: Mark) -> Style {
+        let style = self.tone(tone_of(mark));
+        if mark.asks() {
+            style.add_modifier(Modifier::REVERSED)
+        } else {
+            style
+        }
+    }
+
+    /// How many times the run came to a step: `↻ 4`, or `4 visits`.
+    #[must_use]
+    pub fn visits(&self, total: u32) -> String {
+        match self.glyphs {
+            GlyphSet::Unicode => format!("↻ {}", grouped(u64::from(total))),
+            GlyphSet::Ascii => counted(total as usize, "visit", "visits"),
+        }
+    }
+
+    /// The icon of a gate that the run has not reached. It is the kind of the step and no state.
+    #[must_use]
+    pub const fn gate_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "◆",
+            GlyphSet::Ascii => "<>",
         }
     }
 }

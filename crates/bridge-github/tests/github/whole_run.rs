@@ -71,7 +71,7 @@ async fn a_run_is_followed_on_its_issue_and_on_its_pull_request() {
         comments.iter().filter(|said| said.contains(words)).count()
     };
     until("the plan on the issue", || {
-        told(77, "### Yunta gate waiting: `approve`") == 1
+        told(77, "### Yunta waits for an answer: `approve`") == 1
     })
     .await;
 
@@ -81,7 +81,7 @@ async fn a_run_is_followed_on_its_issue_and_on_its_pull_request() {
         .await;
     assert_eq!(status, 200, "{answer}");
     until("the next question on the pull request", || {
-        told(78, "### Yunta gate waiting: `wait-pr`") == 1
+        told(78, "### Yunta waits for an answer: `wait-pr`") == 1
     })
     .await;
     assert_eq!(told(78, "**Pull request:** [#78]"), 1);

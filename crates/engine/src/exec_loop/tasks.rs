@@ -153,7 +153,6 @@ pub async fn execute_run_tasks(
                             failure: Failure::Session {
                                 cause: DomainSessionFailureCause::RefusedFinal { detail },
                             },
-                            retry_at: None,
                         },
                     )?;
                     return Ok(false);
@@ -362,7 +361,6 @@ pub async fn execute_run_tasks(
                             node,
                             visit,
                             failure,
-                            retry_at: None,
                         },
                     )?;
                     Ok(false)
@@ -384,7 +382,6 @@ pub async fn execute_run_tasks(
                                     .unwrap_or_else(|_| OutputName::example()),
                                 problems: vec![detail],
                             },
-                            retry_at: None,
                         },
                     )?;
                     return Ok(false);
@@ -448,7 +445,6 @@ pub async fn execute_run_tasks(
                                     node,
                                     visit,
                                     failure,
-                                    retry_at: None,
                                 },
                             )?;
                             return Ok(false);
@@ -571,7 +567,6 @@ pub async fn execute_run_tasks(
                                 node,
                                 visit,
                                 failure,
-                                retry_at: None,
                             },
                         )?;
                         return Ok(false);
@@ -645,7 +640,6 @@ pub async fn execute_run_tasks(
                                             node,
                                             visit,
                                             failure,
-                                            retry_at: None,
                                         },
                                     )?;
                                     return Ok(false);
@@ -1426,7 +1420,7 @@ fn restart_for_repair(
                 }),
                 node: session.node.clone(),
                 task: task.id.clone(),
-                attempt: session.visit,
+                visit: session.visit,
                 base_commit: base.to_owned(),
             },
         )?;
@@ -1487,7 +1481,6 @@ impl WaveEnd {
                             node: node.clone(),
                             visit,
                             failure,
-                            retry_at: None,
                         },
                     )
                     .map(|()| false)
@@ -1625,7 +1618,7 @@ async fn run_single_plan_task(
             repair: None,
             node: node.clone(),
             task: task.id.clone(),
-            attempt: visit,
+            visit,
             base_commit: base_commit.to_string(),
         },
     )?;
@@ -3502,7 +3495,6 @@ nodes:
                 visit: 1,
                 base_commit: "base".into(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             });
             let output = OutputName::parse("tasks").unwrap();
@@ -3592,7 +3584,6 @@ nodes:
                 visit: 2,
                 base_commit: "second".into(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             });
             append(EventBody::DocumentAccepted {
@@ -3611,7 +3602,6 @@ nodes:
                     output: OutputName::parse("tasks").unwrap(),
                     problems: vec!["rejected".into()],
                 },
-                retry_at: None,
             });
             append(EventBody::NodeFinished {
                 node,
@@ -4198,7 +4188,6 @@ nodes:
             visit: 1,
             base_commit: "base".into(),
             reads: vec![],
-            owed_by_route: None,
             run_changed_digest: None,
         });
         append(EventBody::TreeAudited {
@@ -4212,7 +4201,7 @@ nodes:
                 binding_seq: None,
                 node: worker.clone(),
                 task: task.id.clone(),
-                attempt: 1,
+                visit: 1,
                 base_commit: "base".into(),
                 isolated: true,
                 repair: None,

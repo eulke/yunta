@@ -1,7 +1,7 @@
 <!-- Nothing used yet -->
 # run 000001 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Nothing used yet
 
@@ -10,7 +10,7 @@ Nothing used yet
 <!-- Far from its limit -->
 # run 000002 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Far from its limit
 
@@ -23,7 +23,7 @@ Far from its limit
 <!-- Agents at work -->
 # run 000003 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Agents at work
 
@@ -37,7 +37,7 @@ Agents at work
 <!-- A turn about to start -->
 # run 000004 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 A turn about to start
 
@@ -51,7 +51,7 @@ A turn about to start
 <!-- Near its limit -->
 # run 000005 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Near its limit
 
@@ -65,7 +65,7 @@ Near its limit
 <!-- Past its limit -->
 # run 000006 (fragua)
 
-`waiting` `1/2`
+`needs you` `1 of 2 steps done`
 
 Past its limit
 
@@ -79,7 +79,7 @@ Past its limit
 <!-- No limit -->
 # run 000007 (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 No limit
 
@@ -92,7 +92,7 @@ No limit
 <!-- Finished -->
 # run 000008 (fragua)
 
-`finished` `1/2`
+`finished` `2 of 2 steps done`
 
 Finished
 
@@ -105,7 +105,7 @@ Finished
 <!-- A turn never said what it used -->
 # run 000009 (fragua)
 
-`finished` `1/2`
+`finished` `2 of 2 steps done`
 
 A turn never said what it used
 
@@ -119,7 +119,7 @@ A turn never said what it used
 <!-- A model with no price -->
 # run 00000A (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 A model with no price
 
@@ -132,7 +132,7 @@ A model with no price
 <!-- With and without a price -->
 # run 00000B (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 With and without a price
 
@@ -146,7 +146,7 @@ With and without a price
 <!-- Prices hidden by the organization -->
 # run 00000C (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 Prices hidden by the organization
 
@@ -160,7 +160,7 @@ Prices hidden by the organization
 <!-- A model that costs nothing -->
 # run 00000E (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 A model that costs nothing
 
@@ -173,7 +173,7 @@ A model that costs nothing
 <!-- A limit in tokens -->
 # run 00000D (fragua)
 
-`running` `1/2`
+`running` `1 of 2 steps done`
 
 A limit in tokens
 
@@ -195,13 +195,13 @@ A limit in tokens
 
 **000005  fragua  implement**: `█████████████▓▓▓▓▓░░` $22.31 of $25
 
-**000006  fragua  implement**: `██████████████████┃█` $26.45 of $25
+**000006  fragua**: `██████████████████┃█` $26.45 of $25
 
 **000007  fragua  implement**: $3.95
 
-**000008  fragua  implement**: $3.95
+**000008  fragua**: $3.95
 
-**000009  fragua  implement**: at least $26.45
+**000009  fragua**: at least $26.45
 
 **00000A  fragua  implement**: 4.10M tokens · no price
 
@@ -216,13 +216,13 @@ A limit in tokens
 <!-- The list of all of them -->
 # Runs
 
-## needs you
+## Needs you 1
 
 | Run | State | Workflow | Summary | Used |
 | :--- | :--- | :--- | :--- | ---: |
-| 000006 | waiting | fragua | Past its limit | ! $26.45 |
+| 000006 | needs you | fragua | Past its limit | ! $26.45 |
 
-## running
+## Running 11
 
 | Run | State | Workflow | Summary | Used |
 | :--- | :--- | :--- | :--- | ---: |
@@ -238,7 +238,7 @@ A limit in tokens
 | 00000E | running | fragua | A model that costs nothing | $0.00 |
 | 00000D | running | fragua | A limit in tokens | $22.31 |
 
-## finished / closed
+## Finished and closed 2
 
 | Run | State | Workflow | Summary | Used |
 | :--- | :--- | :--- | :--- | ---: |

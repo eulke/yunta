@@ -19,6 +19,7 @@ use yunta_render::relay::{Relay, CHOOSE_WHO_TAKES_OVER};
 
 use super::super::piece::{Does, Piece, Who};
 use super::super::roll::{Goes, Line, Row};
+use super::super::thread::talk::INSIDE;
 use super::super::RunWindowView;
 use super::{chevron, LONGEST_LINE};
 use crate::theme::{eased, DesktopTheme};
@@ -112,9 +113,17 @@ impl RunWindowView {
         let Line { comes, goes } = row.line;
         let is_a_relay = matches!(&*row.piece, Piece::Relay { .. });
         let above = t.scaled(row.above);
+        // The relay stands in the gutter itself, and what goes along the line past it.
+        let gutter = if is_a_relay {
+            row.inset
+        } else {
+            (row.inset - INSIDE).max(0.)
+        };
+        let dashes =
+            |selector, fades, drawn| dashes(selector, fades, drawn, t).ml(t.scaled(gutter));
         let mut stretches = Vec::new();
         if is_a_relay && comes {
-            let over = dashes(format!("line-over:{}", row.key), false, 1., t);
+            let over = dashes(format!("line-over:{}", row.key), false, 1.);
             stretches.push(over.top(-above).h(above));
         }
         if goes != Goes::Nowhere {
@@ -126,7 +135,7 @@ impl RunWindowView {
                 (false, true) => -above,
                 (false, false) => px(0.),
             };
-            let line = dashes(format!("{name}:{}", row.key), fades, drawn, t);
+            let line = dashes(format!("{name}:{}", row.key), fades, drawn);
             stretches.push(line.top(from).bottom_0());
         }
         stretches

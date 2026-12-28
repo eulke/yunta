@@ -71,7 +71,7 @@ cargo build --locked --bin yunta
 YUNTA_E2E_SCREENSHOT_DIR="$PWD/target/manual-shots" ./scripts/run-web-e2e.sh live-workspace
 ```
 
-Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `docs/assets/`. The `run-window` capture supplies `decision.png`. Use the existing asset names so the README and offline pages stay in sync.
+Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `docs/assets/`. `decision.png` comes from none of them. It shows the run `plan_gate` that `crates/testkit/data/run_thread.json` records. Use the existing asset names so the README and offline pages stay in sync.
 
 ## Code quality and documentation rules
 

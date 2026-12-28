@@ -4,7 +4,7 @@
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::SessionId;
 use yunta_protocol::methods::Role;
-use yunta_protocol::thread::{FactTone, StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
 use yunta_protocol::views::VoiceMessage;
 use yunta_render::run_window::Call;
 use yunta_testkit::run_thread::RecordedRun;
@@ -23,20 +23,20 @@ fn recorded(state: &str) -> RecordedRun {
     RecordedRun::in_state(state).expect("the run is recorded")
 }
 
-fn fact(run: &RecordedRun, nth: usize) -> ThreadEntry {
+pub(super) fn fact(run: &RecordedRun, nth: usize) -> ThreadEntry {
     let last = run.thread.entries.last().expect("the run did something");
     ThreadEntry {
         id: format!("fact:{nth}"),
         at: last.at.saturating_add_millis(1),
         body: ThreadEntryBody::Fact {
             text: format!("Something else came, number {nth}"),
-            tone: FactTone::Neutral,
+            mark: None,
         },
     }
 }
 
 /// The rows of the thread, without the row under them that counts what is below.
-fn rows_read(watched: &mut Watched) -> Vec<String> {
+pub(super) fn rows_read(watched: &mut Watched) -> Vec<String> {
     let seen = watched.at.look();
     let thread = seen.thread();
     let rows = thread
@@ -96,6 +96,53 @@ fn what_somebody_reads_stays_under_their_eyes() {
     assert!(!seen.grid().contains(" new "), "{}", seen.grid());
 }
 
+/// A step at work is open, and folds when it ends. For somebody who reads above the end it stays
+/// open until they are back there and something comes.
+///
+/// Reached by: `crates/render/src/run_window/rows_kept.rs`
+#[test]
+fn a_step_that_ends_folds_once_nobody_reads_it() {
+    let open = |keys: &[KeyCode]| {
+        let mut watched = Watched::open("building", SMALL, &plain());
+        for key in keys {
+            watched.press(*key);
+        }
+        let mut run = watched.run.clone();
+        run.run.revision += 1;
+        run.thread.revision += 1;
+        let ended_at = Some(watched.at.app.now);
+        let ended = run.thread.entries.iter_mut().find_map(|entry| {
+            let ThreadEntryBody::Step {
+                state,
+                ended_at: at,
+                ..
+            } = &mut entry.body
+            else {
+                return None;
+            };
+            let works = *state == VisitState::Running;
+            works.then(|| (*state, *at) = (VisitState::Done, ended_at))?;
+            Some(entry.id.clone())
+        });
+        let ended = ended.expect("an agent works");
+        assert_eq!(watched.screen().is_row_open(&ended), Some(true));
+        watched.moves_to(run);
+        (watched, ended)
+    };
+    let (follows, ended) = open(&[]);
+    assert_eq!(follows.screen().is_row_open(&ended), Some(false));
+
+    let (mut reads, ended) = open(&[KeyCode::Up]);
+    reads.adds(fact(&reads.run, 0));
+    assert_eq!(reads.screen().is_row_open(&ended), Some(true));
+    reads.letter('G');
+    reads.reconnects();
+    let is_open = reads.screen().is_row_open(&ended);
+    assert_eq!(is_open, Some(true), "nothing came yet");
+    reads.adds(fact(&reads.run, 1));
+    assert_eq!(reads.screen().is_row_open(&ended), Some(false));
+}
+
 #[test]
 fn an_agent_that_talks_moves_nobody_who_reads_above_it() {
     let mut watched = Watched::open("building", SMALL, &plain());
@@ -109,7 +156,7 @@ fn an_agent_that_talks_moves_nobody_who_reads_above_it() {
         .find_map(|entry| match &entry.body {
             ThreadEntryBody::Step {
                 sessions,
-                state: StepState::Working,
+                state: VisitState::Running,
                 ..
             } => sessions.first().cloned(),
             _ => None,
@@ -140,7 +187,7 @@ fn who_writes_to_the_run_goes_to_its_end() {
 #[test]
 fn an_old_step_that_opens_is_no_news() {
     let mut watched = Watched::open("plan_gate", SMALL, &plain());
-    watched.walk("a step", &|stop| matches!(stop, Stop::Step(_)));
+    watched.walk("a step", &|stop| matches!(stop, Stop::Row(_)));
     let closed = watched.at.look();
     watched.press(KeyCode::Enter);
     let open = watched.at.look();

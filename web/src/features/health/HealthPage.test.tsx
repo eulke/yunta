@@ -90,6 +90,7 @@ function renderHistory(denied: string[] = [], retained = true) {
         project: "api",
         usage: { meter: meterOf("no_limit"), models: [], steps: [] },
         route: { nodes: [] },
+        decisions: [],
         findings: [],
       };
       return {

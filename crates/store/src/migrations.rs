@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use rusqlite_migration::{Migrations, M};
 use sha2::{Digest as _, Sha256};
+use yunta_domain::breakdown::counted;
 
 use crate::traits::StoreError;
 
@@ -29,10 +30,10 @@ const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 /// Current SQLite schema version supported by this build.
 pub const SCHEMA_VERSION: u32 = 15;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Five, because
-/// a stored run snapshot keeps what the run used by model and price, and the row of a run its
-/// real tokens and dollars. Only the log can give either to a run an earlier release drove.
-pub const PROJECTION_VERSION: u32 = 5;
+/// Current derived-projection format version stored in `meta.projection_version`. Six, because
+/// a stored run snapshot holds every visit the run made, and one without them must be rebuilt from
+/// the log or the run would read as if it had never come back to a step.
+pub const PROJECTION_VERSION: u32 = 6;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -1675,7 +1676,8 @@ pub(crate) fn check_and_advance_sqlite_projection_version_for(
     } else {
         Err(StoreError::MaintenanceRequired {
             reason: format!(
-                "projection version {stored} requires rebuild to version {target_version} ({event_count} events exceed automatic threshold {threshold})"
+                "projection version {stored} requires rebuild to version {target_version} ({} automatic threshold {threshold})",
+                counted(event_count as usize, "event exceeds", "events exceed")
             ),
             pending_rebuild_events: event_count,
         })
