@@ -31,7 +31,7 @@
 //! the request it judged stands as it was, so taking a way out clears its words before the next
 //! report arrives.
 //!
-//! What a run may use is one more thing a person can set ([`limit`]): the daemon reads the amounts
+//! What a run may use is one more thing a person can set (`limit`): the daemon reads the amounts
 //! and says which limit holds, and a plan that is nearly used is told and holds nothing back.
 //!
 //! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every

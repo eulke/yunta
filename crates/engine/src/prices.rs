@@ -15,7 +15,7 @@
 //!
 //! The feed asks through a [`ListClient`], so a test answers in the place of the network.
 //!
-//! What a run uses is priced by [`Pricing`]: the rates of the person who configures the machine,
+//! What a run uses is priced by `Pricing`: the rates of the person who configures the machine,
 //! over the published ones of the feed.
 
 use std::collections::BTreeMap;
@@ -597,7 +597,7 @@ impl PriceFeed {
     }
 
     /// Asks for the list and waits for the answer, for a person who wants the latest prices.
-    /// What came of it is in [`Self::list_state`].
+    /// What came of it is in `list_state`.
     pub async fn refresh(&self) {
         let _alone = self.0.asking.lock().await;
         let (address, known) = {

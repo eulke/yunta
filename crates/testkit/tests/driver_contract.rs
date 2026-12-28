@@ -95,7 +95,9 @@ mod unix_driver_contract {
     }
 
     struct Harness {
-        /// Whether Codex launches with a key of its own, and not with the login of its home.
+        /// Whether Codex launches with a key of its own, and not with the login of its home. A
+        /// session refreshes that login, which `bwrap` cannot let it do, so then the box is the one
+        /// around Yunta.
         gives_codex_a_key: bool,
         _root: TempDir,
         tree: PathBuf,
@@ -361,7 +363,7 @@ mod unix_driver_contract {
                 session_dir: Some(self.sess_dir.clone()),
                 cache_templates: None,
                 marker_dir: None,
-                external: false,
+                external: !self.gives_codex_a_key,
                 helper_binary: Some(yunta_bin),
             }
         }

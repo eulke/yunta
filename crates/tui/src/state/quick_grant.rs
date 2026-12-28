@@ -126,13 +126,15 @@ mod tests {
     use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
     use yunta_domain::spend::SpendLimit;
     use yunta_protocol::usage::{LimitReachedView, UsageView};
+    // The script comes from a crate that builds on Unix alone.
+    #[cfg(unix)]
     use yunta_testkit::run_window::RunWindowScript;
 
     use super::*;
     use crate::intent::News;
     use crate::state::ScreenId;
+    use crate::usage_cases::{limit, priced, run};
     use crate::views::render_app_to_text;
-    use crate::views::tests::usage_cases::{limit, priced, run};
     use crate::TuiTheme;
 
     fn key(app: &mut TuiApp, code: KeyCode) -> Vec<Effect> {
@@ -168,6 +170,7 @@ mod tests {
         run("000A40", RunStatus::Running, "Cap the retry delay", usage)
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_key_grants_what_the_line_of_the_menu_names() {
         let script = RunWindowScript::load().expect("the script of a run's window parses");

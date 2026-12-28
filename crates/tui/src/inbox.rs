@@ -236,7 +236,7 @@ mod tests {
 
     use super::*;
     use crate::intent::News;
-    use crate::views::tests::usage_cases::{limit, priced, run};
+    use crate::usage_cases::{limit, priced, run};
 
     const NOON: Timestamp = Timestamp(1_798_372_800_000);
 

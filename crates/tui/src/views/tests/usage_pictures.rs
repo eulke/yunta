@@ -26,10 +26,10 @@ use yunta_protocol::views::{DecisionSummaryView, RunView};
 use yunta_testkit::model_picker::ModelPickerScript;
 
 use super::pictures::{field, hold, popup, Picture};
-use super::usage_cases::{dollars, fable, limit, neon, priced, run, states, usage};
 use crate::intent::{Effect, News, SettingsScope};
 use crate::state::{ScreenId, TuiApp};
 use crate::theme::TuiTheme;
+use crate::usage_cases::{dollars, fable, limit, neon, priced, run, states, usage};
 use crate::views::render_app_to_buffer;
 
 /// 2026-12-27 at 12:00 in UTC.

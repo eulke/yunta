@@ -37,6 +37,10 @@ pub mod secondary_state;
 pub mod settings;
 pub mod state;
 pub mod theme;
+// The pictures use the rest of it, and they are of Unix alone.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
+mod usage_cases;
 pub mod views;
 
 pub use editor::{EditorOutcome, EditorRequest, EditorSpanDiagnostic, EditorTarget};
@@ -60,7 +64,7 @@ mod tests {
     use yunta_protocol::error::{ErrorCode, ProtocolError};
 
     use crate::geometry::display_width;
-    use crate::views::tests::usage_cases::from_the_cache;
+    use crate::usage_cases::from_the_cache;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
     use yunta_domain::spend::Usd;
 

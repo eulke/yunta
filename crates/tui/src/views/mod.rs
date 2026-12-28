@@ -16,7 +16,7 @@ mod settings;
 // The script comes from a crate that builds on Unix alone.
 #[cfg(unix)]
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod text_box;
 pub(crate) mod usage;
 

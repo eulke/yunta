@@ -9,8 +9,8 @@ use yunta_testkit::run_window::{RunWindowScript, Step};
 
 use super::script::Driver;
 use super::*;
+use crate::usage_cases::states;
 use crate::views::tests::pictures::{hold, hold_at_one_size, popup, Picture};
-use crate::views::tests::usage_cases::states;
 
 /// Rows for the whole card.
 const WHOLE_CARD: u16 = 40;

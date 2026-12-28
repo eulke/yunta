@@ -17,8 +17,8 @@
 //! `PolicyManager::prices`: no amount can be taken out of a sentence here. The outbox words its
 //! events by itself with the same answer, because a webhook sends them with no method to answer.
 //!
-//! To answer with a new view: add it to [`holds_no_price`], or give it a `without_prices` next to
-//! its type and add it to [`leaves_its_prices`].
+//! To answer with a new view: add it to `holds_no_price!`, or give it a `without_prices` next to
+//! its type and add it to `leaves_its_prices!`.
 
 use serde::Serialize;
 use serde_json::Value;
