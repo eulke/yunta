@@ -26,3 +26,9 @@ failure-output = "immediate-final"
 # holding its job to the job's limit. The slowest test takes well under a
 # minute on a hosted runner, and five minutes is several times that.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# What a test that measures time found prints also when it passes, so the log
+# of a run says how near its limit each machine came.
+[[profile.ci.overrides]]
+filter = 'test(/[0-9]ms(_|$)/)'
+success-output = "immediate"
