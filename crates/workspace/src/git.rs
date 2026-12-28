@@ -25,6 +25,10 @@ const ASKPASS_SCRIPT_MODE: u32 = 0o700;
 /// other failure exits with 128.
 const GIT_UNKNOWN_REVISION_EXIT_CODE: i32 = 1;
 
+/// How often git is asked to add a worktree. Another git writes three small files meanwhile, and
+/// fifty starts of git take half a second, so what is half written after them has nobody at work.
+const WORKTREE_ADD_TRIES: u32 = 50;
+
 use thiserror::Error;
 
 /// Error returned by hermetic git operations or workspace management.
@@ -623,7 +627,45 @@ impl HermeticGit {
             std::fs::create_dir_all(parent)?;
         }
         let target_s = target.to_string_lossy().into_owned();
-        self.run(repo, &["worktree", "add", "--detach", &target_s, commit])?;
+        self.run_worktree_add(repo, &["--detach", &target_s, commit])
+    }
+
+    /// Adds a worktree on the local branch `branch` at `target`, which can be an empty folder, and
+    /// leaves checking its files out to [`Self::fill_worktree`]. Git leaves nothing behind when this
+    /// fails.
+    pub fn add_unfilled_worktree(
+        &self,
+        repo: &Path,
+        target: &Path,
+        branch: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_branch_name(branch)?;
+        let target_s = target.to_string_lossy().into_owned();
+        // Without `--force` git refuses a folder that somebody deleted by hand and that it still
+        // has on its list.
+        self.run_worktree_add(repo, &["--force", "--no-checkout", &target_s, branch])
+    }
+
+    /// Runs `git worktree add <args>`, again while another git is adding one to `repo`: git reads
+    /// its list of worktrees first, and gives up over an entry that is only half written.
+    fn run_worktree_add(&self, repo: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
+        let args = [&["worktree", "add"], args].concat();
+        let mut tries = 1;
+        loop {
+            match self.run(repo, &args) {
+                Err(WorkspaceError::GitFailed { stderr, .. })
+                    if stderr.contains("/commondir") && tries < WORKTREE_ADD_TRIES =>
+                {
+                    tries += 1;
+                }
+                done => return done.map(|_| ()),
+            }
+        }
+    }
+
+    /// Checks out the files of the commit the worktree `tree` is at, over whatever is there.
+    pub fn fill_worktree(&self, tree: &Path) -> Result<(), WorkspaceError> {
+        self.run(tree, &["reset", "--hard", "--no-recurse-submodules"])?;
         Ok(())
     }
 
@@ -951,7 +993,8 @@ impl HermeticGit {
             .collect())
     }
 
-    /// Creates or resets a local branch pointing at `start_point` inside `repo`.
+    /// Creates a local branch pointing at `start_point` inside `repo`, and fails when there is one
+    /// with that name.
     pub fn create_branch(
         &self,
         repo: &Path,
@@ -961,19 +1004,6 @@ impl HermeticGit {
         validate_branch_name(branch)?;
         validate_git_rev_arg(start_point)?;
         self.run(repo, &["branch", "--", branch, start_point])?;
-        Ok(())
-    }
-
-    /// Checks out `branch` inside `worktree` (creating it from `start_point` if missing).
-    pub fn checkout_branch(
-        &self,
-        worktree: &Path,
-        branch: &str,
-        start_point: &str,
-    ) -> Result<(), WorkspaceError> {
-        validate_branch_name(branch)?;
-        validate_git_rev_arg(start_point)?;
-        self.run(worktree, &["checkout", "-B", branch, start_point, "--"])?;
         Ok(())
     }
 
@@ -1886,7 +1916,8 @@ mod tests {
         assert!(git.cherry_pick_no_commit(&repo, "-n").is_err());
         assert!(git.reset_hard(&repo, "--hard").is_err());
         assert!(git.create_branch(&repo, "ok", "-bad").is_err());
-        assert!(git.checkout_branch(&repo, "ok", "-bad").is_err());
+        let target = tmp.path().join("ok");
+        assert!(git.add_unfilled_worktree(&repo, &target, "-bad").is_err());
 
         let dash_src = tmp.path().join("-dash-cache");
         let dash_dst = tmp.path().join("dest/-dash-cache");

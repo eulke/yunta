@@ -391,7 +391,6 @@ async fn answers(project: &Project, run: &RunView, option: &str, text: Option<&s
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     within(project.engine.resolve_decision(&reply, alice()))
@@ -911,7 +910,6 @@ async fn a_resume_raises_the_limit_its_run_has() {
         }),
         runner_override: None,
         model: None,
-        delegated_actor: None,
     };
     for (refused, rule) in [
         (resume(Measure::Tokens, "9M"), "grant_no_limit"),
@@ -941,7 +939,6 @@ async fn a_resume_raises_the_limit_its_run_has() {
             cap: CapKind::Cost,
             amount: "$1".to_owned(),
             node: None,
-            delegated_actor: None,
         },
         alice(),
         Prices::Shown,

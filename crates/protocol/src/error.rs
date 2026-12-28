@@ -138,6 +138,21 @@ impl ProtocolError {
         self
     }
 
+    /// The same error under another code.
+    #[must_use]
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// The same error with `fix` for everybody, in the place of all it said.
+    #[must_use]
+    pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = fix.into();
+        self.fix_without_prices = None;
+        self
+    }
+
     /// Shorthand for an `invalid` input error.
     pub fn invalid(rule: &str, fix: impl Into<String>) -> Self {
         Self::new(ErrorCode::Invalid, Some(rule), fix)

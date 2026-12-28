@@ -124,6 +124,20 @@ impl World {
         world
     }
 
+    /// From here on an item goes to every project that one of its labels names.
+    fn sends_items_by_their_labels(&self) {
+        let config = self.root.path().join("shop/.yunta/config.yaml");
+        let rule = |project: &str| {
+            format!(
+                "      - {{ match: {{ labels: [{project}] }}, project_id: {project}, workflow: work, continue: true }}\n"
+            )
+        };
+        let rules = ["shop", "bakery"].map(rule).concat();
+        let before = std::fs::read_to_string(&config).unwrap();
+        let with_rules = format!("{before}server:\n  ingestion:\n    routing:\n{rules}");
+        std::fs::write(config, with_rules).unwrap();
+    }
+
     /// Agents whose turns do what `plays` says.
     fn agents(&self, plays: impl Fn(&Asked<'_>) -> Does + Send + Sync + 'static) {
         (self.disp.engine()).set_provider_factory(counting::agents(plays));
@@ -538,6 +552,8 @@ async fn who_may_not_see_prices_is_told_none() {
         "a grant",
         "a start in a project at its limit",
         "a resume in a project at its limit",
+        "an item for a project at its limit",
+        "an item for that project and for another one",
         "what was used to who saves its limit",
         "the side chat's brief",
     ] {
@@ -737,6 +753,15 @@ async fn told(prices: Prices) -> Heard {
         let refused = admin.call::<_, Value>(method, &params).await;
         heard.said(what, &in_words(Err(refused.unwrap_err())));
     }
+    let alone = item_for(&["shop"]);
+    let refused = in_words(admin.call("ingestion.submit", &alone).await);
+    heard.said("an item for a project at its limit", &refused);
+    world.sends_items_by_their_labels();
+    let both = item_for(&["shop", "bakery"]);
+    let taken: Value = admin.call("ingestion.submit", &both).await.unwrap();
+    assert_eq!(taken["refused"][0]["project"], "shop", "{taken}");
+    assert_eq!(taken["runs"][0]["started"], true, "{taken}");
+    heard.said("an item for that project and for another one", &taken);
     let status: Value = admin.call("policy.status", &json!({})).await.unwrap();
     assert_eq!(status["today"]["project"], "shop");
     heard.said(
@@ -746,6 +771,18 @@ async fn told(prices: Prices) -> Heard {
     daemon.stop().await;
     remote.stop().await;
     heard
+}
+
+/// An item of a tracker with a label for each project that has work to do for it.
+fn item_for(projects: &[&str]) -> Value {
+    json!({ "envelope": {
+        "source": "tracker", "external_id": "acme/app#7", "fingerprint": "tracker:acme/app#7",
+        "idempotency_key": projects.join("+"),
+        "target": { "project_id": projects[0], "workflow": "work" },
+        "trigger_actor": { "external_account_id": "ana-t" },
+        "content_trust": "internal",
+        "payload": { "title": "The cart is empty", "body_markdown": "", "labels": projects },
+    } })
 }
 
 /// The answer of `policy.status` without the document that whoever may save it reads.

@@ -1,0 +1,17 @@
+version: 1
+description: Plan and its gate
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft implementation plan.
+    outputs: { tasks: tasks }
+  approve:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: approve, label: Approve }

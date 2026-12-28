@@ -37,7 +37,12 @@ export function NoticeArea({
     if (wayOut.at === "here") draft.act({ kind: "take", remedy: wayOut.remedy });
     else onElsewhere(wayOut.action);
   };
-  const others = notice?.waysOut.filter((wayOut) => !isSetup(wayOut)) ?? [];
+  // A start that waits for its workspace fails the same way until somebody says which one.
+  const workspaces = notice?.waysOut.some(isTryAgain) ? draft.workspacesToChoose() : [];
+  const others =
+    notice?.waysOut.filter(
+      (wayOut) => !isSetup(wayOut) && !(isTryAgain(wayOut) && workspaces.length > 0),
+    ) ?? [];
   return (
     <>
       <div role="alert">
@@ -58,7 +63,7 @@ export function NoticeArea({
               </p>
             ) : null}
             {setup.isError ? <ErrorBanner error={setup.error} /> : null}
-            {(needsSetup && isAdmin) || others.length > 0 || more ? (
+            {(needsSetup && isAdmin) || others.length > 0 || workspaces.length > 0 || more ? (
               <div className="ways-out">
                 {needsSetup && isAdmin ? (
                   <button
@@ -70,6 +75,13 @@ export function NoticeArea({
                     {setup.isPending ? "Initializing…" : wayOutLabel(SETUP)}
                   </button>
                 ) : null}
+                {workspaces.map((id) => (
+                  <WayOutButton
+                    key={id}
+                    label={`Start in ${id}`}
+                    onTake={() => draft.startIn(id)}
+                  />
+                ))}
                 {others.map((wayOut) => (
                   <WayOutButton
                     key={wayOutLabel(wayOut)}
@@ -98,6 +110,10 @@ const SETUP: WayOut = { at: "elsewhere", action: { kind: "init_project" } };
 
 function isSetup(wayOut: WayOut): boolean {
   return wayOut.at === "elsewhere" && wayOut.action.kind === "init_project";
+}
+
+function isTryAgain(wayOut: WayOut): boolean {
+  return wayOut.at === "here" && wayOut.remedy.kind === "try_again";
 }
 
 /** A way out. On a narrow screen the effort of a model gives its place. */

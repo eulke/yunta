@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::cluster::{DeploymentStatusRecord, WorkerLeaseRecord, WorkerNodeRecord};
 use yunta_domain::event::{Actor, Event, EventBody, PublicEvent};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{DecisionId, Digest, RunId, RunRef, Seq, Timestamp};
+use yunta_domain::id::{BridgeName, DecisionId, Digest, RunId, RunRef, Seq, Timestamp};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::merge_queue::{
@@ -26,9 +27,7 @@ use crate::server_state::{
     ClaimScheduleSlotResult, PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow,
     PersistedTokenRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
-use crate::sqlite::{
-    IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore,
-};
+use crate::sqlite::{IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use crate::traits::{
     ActiveWorkerLeaseRow, BlobStore, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry,
     PublicEventRow, RunSummary, StoreError, WorkerQueueRow,
@@ -171,10 +170,6 @@ impl ControlStore {
         dispatch_store!(self, failed_webhook_deliveries_handle())
     }
 
-    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
-        dispatch_store!(self, active_branches())
-    }
-
     pub fn record_active_worktree(
         &self,
         worktree_rel_path: &str,
@@ -189,6 +184,12 @@ impl ControlStore {
 
     pub fn find_run_ids_by_suffix(&self, run_ref: &RunRef) -> Result<Vec<RunId>, StoreError> {
         dispatch_store!(self, find_run_ids_by_suffix(run_ref))
+    }
+
+    /// The runs that any of `external_refs` names, the one that changed last first. Each is a text
+    /// some event of the run gave as its [`external_ref`](yunta_domain::event::EventBody::external_ref).
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
+        dispatch_store!(self, runs_named(external_refs))
     }
 
     pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
@@ -256,19 +257,6 @@ impl ControlStore {
         dispatch_store!(self, latest_branch_for_run(run))
     }
 
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        dispatch_store!(
-            self,
-            check_or_record_incident(fingerprint, candidate_run_id, now_ms, cooldown_ms)
-        )
-    }
-
     pub fn ingest_incident_and_create_run_batch(
         &self,
         items: Vec<PreparedIngestItem>,
@@ -279,7 +267,7 @@ impl ControlStore {
     /// Serializes admission with starts, resumes and each accepted incident, on the revision the
     /// caller looked at, which is `0` for a run that is created. A batch takes a place when it
     /// sets its run going, so not for a run that goes on already or that goes back to a question.
-    /// A failed resume leaves its optional token grant unapplied and the delivery of `relay_key`
+    /// A failed resume leaves its optional token grant unapplied and the delivery of `delivery_key`
     /// unspent. One that records nothing, of a run that goes on as it is, spends it.
     pub fn append_admitted_batch(
         &self,
@@ -288,7 +276,7 @@ impl ControlStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         parallel_runs: u32,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         let expected = Some(expected_last_seq);
         dispatch_store!(
@@ -300,7 +288,7 @@ impl ControlStore {
                 items,
                 None,
                 Some(parallel_runs),
-                relay_key
+                delivery_key
             )
         )
     }
@@ -327,6 +315,23 @@ impl ControlStore {
         )
     }
 
+    /// [`Self::append_checked_batch`] of what somebody asks for through a bridge: the batch uses
+    /// up the delivery of `delivery_key`, and one that is not written leaves it for the next try.
+    pub fn append_delivered_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        delivery_key: Option<String>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        let expected = Some(expected_last_seq);
+        dispatch_store!(
+            self,
+            append_batch_internal(run, expected, at, items, None, None, delivery_key)
+        )
+    }
+
     /// An answer, its route, admission of newly runnable work and any
     /// authorized retry all commit at the same observed revision.
     #[allow(clippy::too_many_arguments)]
@@ -338,7 +343,7 @@ impl ControlStore {
         items: Vec<(Actor, EventBody)>,
         enqueue: Option<WorkerQueueRow>,
         parallel_runs: u32,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(
             self,
@@ -349,7 +354,7 @@ impl ControlStore {
                 items,
                 enqueue,
                 Some(parallel_runs),
-                relay_key
+                delivery_key
             )
         )
     }
@@ -451,8 +456,12 @@ impl ControlStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
-        dispatch_store!(self, close_run_and_fence_workers_atomic(run, at, actor))
+        dispatch_store!(
+            self,
+            close_run_and_fence_workers_atomic(run, at, actor, delivery_key)
+        )
     }
 
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
@@ -475,42 +484,49 @@ impl ControlStore {
         )
     }
 
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), StoreError> {
-        dispatch_store!(
-            self,
-            set_identity_mapping(provider, external_account_id, oidc_subject)
-        )
+    /// Links an account in the tool of a bridge to a person, and answers with the person who has
+    /// it: another one when the account was linked before, and then nothing changes.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
+        dispatch_store!(self, link_account(link))
     }
 
-    pub fn resolve_identity_mapping(
+    /// Whether there was a link to take away.
+    pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, unlink_account(bridge, account))
+    }
+
+    /// Whether `bridge` had any link to take away.
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, StoreError> {
+        dispatch_store!(self, unlink_accounts_of(bridge))
+    }
+
+    /// The links of `bridge` and of `subject`, by bridge and account. What is `None` leaves none
+    /// out.
+    pub fn account_links(
         &self,
-        provider: &str,
-        external_account_id: &str,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, StoreError> {
+        dispatch_store!(self, account_links(bridge, subject))
+    }
+
+    /// The person an account in the tool of a bridge is linked to.
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<Option<String>, StoreError> {
-        dispatch_store!(
-            self,
-            resolve_identity_mapping(provider, external_account_id)
-        )
+        dispatch_store!(self, linked_subject(bridge, account))
     }
 
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
-        dispatch_store!(self, has_delegated_approval(webhook_event_id))
+    /// Whether an earlier request used up the delivery of a bridge that `key` names.
+    pub fn delivery_used(&self, key: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, delivery_used(key))
     }
 
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            record_delegated_approval_once(webhook_event_id, at_ms)
-        )
+    /// Uses up a delivery of a bridge. `false` when an earlier request did.
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<bool, StoreError> {
+        dispatch_store!(self, use_delivery(key, at_ms))
     }
 
     pub fn get_adoption_level(&self, project_id: &str, pack_ref: &str) -> Result<u8, StoreError> {
@@ -1718,6 +1734,10 @@ impl EventStore for ControlStore {
         dispatch_store!(self, public_events_since(since_position, limit))
     }
 
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        dispatch_store!(self, last_public_event())
+    }
+
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         dispatch_store!(self, list_runs())
     }
@@ -1747,7 +1767,7 @@ impl EventStore for ControlStore {
         dispatch_store!(self, referenced_objects())
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         dispatch_store!(self, get_cursor(stream, reader))
     }
 

@@ -191,10 +191,6 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     out.push_str("] as const;\n\n");
     out.push_str("export type ProtocolErrorCode = (typeof PROTOCOL_ERROR_CODES)[number];\n\n");
 
-    out.push_str(
-        "export interface ProtocolError {\n  code: ProtocolErrorCode;\n  rule?: string | undefined;\n  data?: unknown;\n  fix: string;\n}\n\n",
-    );
-
     out.push_str("export const SUBSCRIPTION_TOPICS = [\n");
     if let Some(notif) = doc.notifications.first() {
         for topic in &notif.topics {
@@ -565,6 +561,22 @@ fn json_literal(val: &Value) -> String {
 mod tests {
     use super::*;
     use yunta_protocol::methods::{methods_document, Method};
+
+    /// TypeScript refuses a file that declares a name twice, which a type of the schemas can do to
+    /// one that is written here.
+    /// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn the_generated_sdk_declares_each_name_once() {
+        let sdk = generate_typescript_sdk(&methods_document()).unwrap();
+        let exports = (sdk.lines()).filter_map(|line| line.strip_prefix("export "));
+        let mut names = BTreeSet::new();
+        let twice: Vec<&str> = exports
+            .filter_map(|export| export.split(' ').nth(1))
+            .filter(|name| !names.insert(*name))
+            .collect();
+        assert!(twice.is_empty(), "declared twice: {twice:?}");
+        assert!(names.contains("ProtocolError"));
+    }
 
     #[test]
     fn a_variant_that_wraps_a_named_type_keeps_its_tag() {

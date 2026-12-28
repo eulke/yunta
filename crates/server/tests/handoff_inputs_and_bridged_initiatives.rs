@@ -1,5 +1,5 @@
-//! Regression tests for owner-only operation input projections, accept-time contract
-//! revalidation, and scoped minimal Slack status for initiative-backed work items.
+//! Regression tests for owner-only operation input projections, accept-time contract revalidation,
+//! and what a person reads through a bridge of work that became an initiative.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -15,6 +15,10 @@ use yunta_protocol::{
     rpc::{RpcId, RpcRequest},
 };
 use yunta_server::{auth::AuthContext, dispatch::Dispatcher};
+
+/// How the tool of the bridge `chat` names the two people of the team.
+const ALICE: &str = "T1/U_ALICE";
+const BOB: &str = "T1/U_BOB";
 
 /// Deterministic test clock epoch (milliseconds since Unix epoch).
 const TEST_CLOCK_MS: i64 = 1_760_000_000_000;
@@ -36,6 +40,12 @@ fn open(tmp: &TempDir) -> Dispatcher {
 
 fn user(id: &str, role: Role) -> AuthContext {
     AuthContext::remote_principal(id.to_owned(), role, None)
+}
+
+/// `params` of a request the bridge makes for whoever has `account`.
+fn for_account(account: &str, mut params: Value) -> Value {
+    params["on_behalf_of"] = json!({"account": account});
+    params
 }
 
 fn scoped_user(id: &str, role: Role, project: &str) -> AuthContext {
@@ -170,19 +180,23 @@ nodes:
             "id": "checkout",
             "name": "Checkout",
             "projects": ["shop", "mobile"],
-            "channels": [
-                {"team_id": "T1", "channel_id": "C1", "project": "shop"},
-                {"team_id": "T1", "channel_id": "C2", "project": "shop"}
-            ],
+            "automations": [{
+                "id": "rooms", "source": "chat", "pattern": "*", "project": "shop",
+                "conditions": {"facts": {"room": "T1/*"}}
+            }],
             "members": [
-                {"subject": "alice", "slack_user_id": "U_ALICE", "project": "shop", "access": "run"},
-                {"subject": "alice", "slack_user_id": "U_ALICE", "project": "mobile", "access": "run"},
-                {"subject": "bob", "slack_user_id": "U_BOB", "project": "shop", "access": "run"},
-                {"subject": "bob", "slack_user_id": "U_BOB", "project": "mobile", "access": "run"}
+                {"subject": "alice", "project": "shop", "access": "run"},
+                {"subject": "alice", "project": "mobile", "access": "run"},
+                {"subject": "bob", "project": "shop", "access": "run"},
+                {"subject": "bob", "project": "mobile", "access": "run"}
             ]
         }}),
     )
     .await;
+    for (account, subject) in [(ALICE, "alice"), (BOB, "bob")] {
+        let link = json!({"bridge": "chat", "account": account, "subject": subject});
+        admin(&d, "identity.link", link).await;
+    }
     let bank = admin(
         &d,
         "workspace.save",
@@ -230,7 +244,7 @@ async fn owner_sees_validated_operation_inputs_in_work_list_and_external_decisio
     let vault_reader = user("vault-reader", Role::Viewer);
     let vault_runner = user("vault-runner", Role::Runner);
     let bob = user("bob", Role::Approver);
-    let relay = user("slack-bridge", Role::BridgeRelay);
+    let chat = user("chat", Role::BridgeRelay);
 
     let mismatch = rpc(
         &d,
@@ -341,17 +355,14 @@ async fn owner_sees_validated_operation_inputs_in_work_list_and_external_decisio
         );
     }
 
-    let slack_status = rpc_ok(
-        &d,
-        &relay,
-        "work.list",
-        json!({
-            "target": work_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-1"}
-        }),
-    )
-    .await;
-    assert_eq!(slack_status["items"], json!([]));
+    let target = json!({"target": work_id});
+    let through_chat = rpc_ok(&d, &chat, "work.list", for_account(ALICE, target.clone())).await;
+    assert_eq!(through_chat["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        through_chat,
+        rpc_ok(&d, &alice_runner, "work.list", target).await,
+        "a person reads the same through a bridge"
+    );
 
     let accepted = rpc_ok(
         &d,
@@ -735,36 +746,41 @@ nodes:
     assert_eq!(accepted["status"], "running");
 }
 
+/// What a bridge sent for somebody is found again by the reference it gave, also after it became an
+/// initiative and the daemon started again. The person reads through the bridge what they read by
+/// themselves, and nobody else reads anything of it.
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/bridges.rs`.
 #[tokio::test]
-async fn slack_status_survives_initiative_continuation_and_restart_with_strict_isolation() {
+async fn a_person_reads_the_same_of_their_work_through_a_bridge_and_nobody_else_does() {
     let (tmp, d, mut checkout, _) = setup_fixture().await;
-    let relay = user("slack-bridge", Role::BridgeRelay);
+    let chat = user("chat", Role::BridgeRelay);
     let alice = user("alice", Role::Runner);
 
-    let origin_thread = "1700000001.000100";
-    let slack_in_thread = json!({
-        "team_id": "T1",
-        "channel_id": "C1",
-        "user_id": "U_ALICE",
-        "trigger_id": "trig-submit",
-        "thread_ts": origin_thread
+    let thread = "chat:T1/C1/1700000001.000100";
+    let asked = json!({
+        "workflow": "review",
+        "request": "Audit checkout order flow",
+        "idempotency_key": "audit-1",
+        "external_ref": thread,
+        "facts": {"room": "T1/C1"}
     });
-
-    let submitted = rpc_ok(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
-            "workflow": "review",
-            "request": "Audit checkout order flow",
-            "idempotency_key": "slack-init-1",
-            "slack": slack_in_thread
-        }),
-    )
-    .await;
+    let submitted = rpc_ok(&d, &chat, "work.submit", for_account(ALICE, asked)).await;
     let work_id = submitted["id"].as_str().unwrap().to_string();
     assert_eq!(submitted["status"], "ready");
     assert_eq!(submitted["project"], "shop");
+    assert_eq!(submitted["source"], "chat");
+    assert_eq!(submitted["external_ref"], thread);
+
+    // Whoever asks for one item reads where it would start. A list of them all leaves that out.
+    let by_thread = json!({"external_refs": [thread]});
+    let by_id = json!({"target": work_id});
+    for asked in [&by_thread, &by_id] {
+        let read = rpc_ok(&d, &chat, "work.list", for_account(ALICE, asked.clone())).await;
+        assert_eq!(read["items"][0]["preview"], submitted["preview"], "{asked}");
+    }
+    assert_eq!(submitted["preview"]["project_id"], "shop", "{submitted}");
+    let every = rpc_ok(&d, &chat, "work.list", for_account(ALICE, json!({}))).await;
+    assert_eq!(every["items"][0]["preview"], Value::Null, "{every}");
 
     let init_spec = json!({
         "id": "checkout-review",
@@ -777,7 +793,7 @@ async fn slack_status_survives_initiative_continuation_and_restart_with_strict_i
                 "operation": "reconcile",
                 "after": ["shop-stage"],
                 "on_upstream_no_changes": "continue",
-                "inputs": {"order-id": "ORD-SLACK-9", "request": "Reconcile order"}
+                "inputs": {"order-id": "ORD-9", "request": "Reconcile order"}
             },
             {
                 "id": "mobile-stage",
@@ -804,201 +820,47 @@ async fn slack_status_survives_initiative_continuation_and_restart_with_strict_i
     .await;
     let stage_run_id = started["stages"][0]["run_id"].as_str().unwrap().to_string();
 
-    let non_slack_spec = json!({
-        "id": "web-only-init",
-        "description": "Direct web initiative",
-        "stages": [{"id": "s1", "project_id": "shop", "workflow": "review"}]
-    });
-    rpc_ok(
-        &d,
-        &alice,
-        "initiative.define",
-        json!({"spec": non_slack_spec, "workspace": "checkout"}),
-    )
-    .await;
-    rpc_ok(
-        &d,
-        &alice,
-        "initiative.start",
-        json!({"id": "web-only-init", "workspace": "checkout"}),
-    )
-    .await;
-    let non_slack_work_id = rpc_ok(&d, &alice, "work.list", json!({"target": "web-only-init"}))
-        .await["items"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
     drop(d);
     let d = open(&tmp);
 
-    let assert_minimal_slack_status = |page: &Value| {
-        let items = page["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "expected 1 Slack status item: {page}");
-        let item = &items[0];
-        assert_eq!(item["id"], work_id);
-        assert_eq!(item["workspace"], "checkout");
-        assert_eq!(item["project"], "shop");
-        assert_eq!(item["workflow"], "review");
-        assert_eq!(item["status"], "running");
-        assert_eq!(item["can_respond"], false);
-        assert!(item.get("history").is_none());
-        assert!(item.get("runs").is_none());
-        assert!(item.get("explanation").is_none());
-        assert!(item.get("outputs").is_none());
-        assert!(item.get("operation_inputs").is_none());
-        let raw = page.to_string();
-        for private in [
-            "vault",
-            "bank",
-            "check-order",
-            "ORD-SLACK-9",
-            "mobile-stage",
-            "shop-stage",
-            "pay-stage",
-            stage_run_id.as_str(),
-        ] {
-            assert!(
-                !raw.contains(private),
-                "Slack status leaked private datum `{private}`: {raw}"
-            );
-        }
-    };
-
-    let by_target = rpc_ok(
-        &d,
-        &relay,
-        "work.list",
-        json!({
-            "target": work_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-target"}
-        }),
-    )
-    .await;
-    assert_minimal_slack_status(&by_target);
-
-    let by_target_thread = rpc_ok(
-        &d,
-        &relay,
-        "work.list",
-        json!({
-            "target": work_id,
-            "slack": {
-                "team_id": "T1",
-                "channel_id": "C1",
-                "user_id": "U_ALICE",
-                "trigger_id": "t-target-thread",
-                "thread_ts": origin_thread
-            }
-        }),
-    )
-    .await;
-    assert_minimal_slack_status(&by_target_thread);
-
-    let by_thread = rpc_ok(
-        &d,
-        &relay,
-        "work.list",
-        json!({
-            "slack": {
-                "team_id": "T1",
-                "channel_id": "C1",
-                "user_id": "U_ALICE",
-                "trigger_id": "t-thread",
-                "thread_ts": origin_thread
-            }
-        }),
-    )
-    .await;
-    assert_minimal_slack_status(&by_thread);
-
-    for refusal_params in [
-        json!({
-            "target": work_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r1", "thread_ts": "1700000099.999999"}
-        }),
-        json!({
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r2", "thread_ts": "1700000099.999999"}
-        }),
-        json!({
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r3"}
-        }),
-        json!({
-            "target": work_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_BOB", "trigger_id": "t-r4", "thread_ts": origin_thread}
-        }),
-        json!({
-            "target": work_id,
-            "slack": {"team_id": "T1", "channel_id": "C2", "user_id": "U_ALICE", "trigger_id": "t-r5"}
-        }),
-        json!({
-            "target": "checkout-review",
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r6"}
-        }),
-        json!({
-            "target": stage_run_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r7"}
-        }),
-        json!({
-            "target": non_slack_work_id,
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-r8"}
-        }),
+    for asked in [
+        by_thread.clone(),
+        by_id.clone(),
+        json!({"target": "checkout-review"}),
+        json!({"target": stage_run_id}),
+        json!({}),
     ] {
-        assert_eq!(
-            rpc_ok(&d, &relay, "work.list", refusal_params.clone()).await["items"],
-            json!([]),
-            "expected empty Slack status for {refusal_params}"
-        );
+        let read = rpc_ok(&d, &chat, "work.list", for_account(ALICE, asked.clone())).await;
+        let items = read["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{asked}: {read}");
+        assert_eq!(items[0]["id"], work_id);
+        assert_eq!(items[0]["workspace"], "checkout");
+        assert_eq!(items[0]["status"], "running");
+        assert_eq!(items[0]["can_respond"], false);
+        for private in ["vault", "bank", "check-order"] {
+            assert!(!read.to_string().contains(private), "{private}: {read}");
+        }
+        let by_themselves = rpc_ok(&d, &alice, "work.list", asked.clone()).await;
+        assert_eq!(read, by_themselves, "{asked}");
+        let others = rpc_ok(&d, &chat, "work.list", for_account(BOB, asked)).await;
+        assert_eq!(others["items"], json!([]));
     }
 
-    assert_eq!(
-        rpc(
-            &d,
-            &relay,
-            "work.list",
-            json!({
-                "target": work_id,
-                "slack": {"team_id": "T_OTHER", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-team"}
-            })
-        )
-        .await
-        .unwrap_err()
-        .0,
-        ErrorCode::Forbidden
-    );
-
-    let shop_scoped_relay = scoped_user("slack-bridge", Role::BridgeRelay, "shop");
-    assert_eq!(
-        rpc_ok(
-            &d,
-            &shop_scoped_relay,
-            "work.list",
-            json!({
-                "target": work_id,
-                "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-scope"}
-            })
-        )
-        .await["items"],
-        json!([])
-    );
+    let another = json!({"external_refs": ["chat:T1/C1/1700000099.999999"]});
+    let nothing = rpc_ok(&d, &chat, "work.list", for_account(ALICE, another)).await;
+    assert_eq!(nothing["items"], json!([]));
+    let unknown = for_account("T_OTHER/U_ALICE", by_id.clone());
+    let unknown = rpc(&d, &chat, "work.list", unknown).await.unwrap_err();
+    assert_eq!(unknown.0, ErrorCode::Forbidden);
+    assert_eq!(unknown.1.as_deref(), Some("account_not_linked"));
+    let of_shop = scoped_user("chat", Role::BridgeRelay, "shop");
+    let one_project = rpc_ok(&d, &of_shop, "work.list", for_account(ALICE, by_id.clone())).await;
+    assert_eq!(one_project["items"], json!([]));
 
     for action in ["start", "accept", "decline"] {
-        assert_eq!(
-            rpc(
-                &d,
-                &relay,
-                "work.respond",
-                json!({
-                    "id": work_id,
-                    "action": action,
-                    "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-act"}
-                })
-            )
-            .await
-            .unwrap_err()
-            .0,
-            ErrorCode::Forbidden
-        );
+        let respond = for_account(ALICE, json!({"id": work_id, "action": action}));
+        let refused = rpc(&d, &chat, "work.respond", respond).await.unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Forbidden, "{action}");
     }
 
     checkout["members"]
@@ -1006,32 +868,54 @@ async fn slack_status_survives_initiative_continuation_and_restart_with_strict_i
         .unwrap()
         .retain(|m| !(m["subject"] == "alice" && m["project"] == "mobile"));
     admin(&d, "workspace.save", json!({"workspace": checkout})).await;
+    for asked in [by_id, by_thread] {
+        let revoked = rpc_ok(&d, &chat, "work.list", for_account(ALICE, asked)).await;
+        assert_eq!(revoked["items"], json!([]));
+    }
+}
 
-    assert_eq!(
-        rpc_ok(
+/// Whoever takes the work of another team in approves it, so the organization has to take approvals
+/// from a bridge. Without that, the person hears what is missing and not that they may not.
+///
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/auth.rs`
+#[tokio::test]
+async fn an_operation_is_taken_in_through_a_bridge_only_with_the_word_of_the_organization() {
+    let (_tmp, d, _, _) = setup_fixture().await;
+    let chat = user("chat", Role::BridgeRelay);
+    let link = json!({"bridge": "chat", "account": "T1/U_PAY", "subject": "pay"});
+    admin(&d, "identity.link", link).await;
+    let alice = user("alice", Role::Runner);
+    let mut asked = Vec::new();
+    for key in ["one", "two"] {
+        let submitted = rpc_ok(
             &d,
-            &relay,
-            "work.list",
+            &alice,
+            "work.submit",
             json!({
-                "target": work_id,
-                "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-revoked"}
-            })
-        )
-        .await["items"],
-        json!([])
-    );
-    assert_eq!(
-        rpc_ok(
-            &d,
-            &relay,
-            "work.list",
-            json!({
-                "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-revoked-th", "thread_ts": origin_thread}
-            })
-        )
-        .await["items"],
-        json!([])
-    );
+                "workspace": "checkout", "operation": "reconcile", "workflow": "",
+                "request": "Audit order", "inputs": {"order-id": "ORD-42"}, "idempotency_key": key,
+            }),
+        );
+        asked.push(submitted.await["id"].clone());
+    }
+    let respond =
+        |id: &Value, action: &str| for_account("T1/U_PAY", json!({"id": id, "action": action}));
+    for action in ["accept", "decline"] {
+        let refused = rpc(&d, &chat, "work.respond", respond(&asked[0], action)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Forbidden, "{action}");
+        assert_eq!(refused.1.as_deref(), Some("trusted_identity_mapping"));
+    }
+
+    let policy = json!({"trusted_identity_mapping": true});
+    admin(&d, "policy.save", json!({"policy": policy})).await;
+    for (id, action, status) in [
+        (&asked[0], "accept", "running"),
+        (&asked[1], "decline", "declined"),
+    ] {
+        let answered = rpc_ok(&d, &chat, "work.respond", respond(id, action)).await;
+        assert_eq!(answered["status"], status, "{action}: {answered}");
+    }
 }
 
 fn menu_entry<'a>(dec: &'a Value, option: &str) -> &'a Value {
@@ -1051,7 +935,7 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
     let alice_approver = user("alice", Role::Approver);
     let pay = user("pay", Role::Approver);
     let admin_user = user("admin", Role::Admin);
-    let relay = user("slack-bridge", Role::BridgeRelay);
+    let chat = user("chat", Role::BridgeRelay);
 
     let submitted = rpc_ok(
         &d,
@@ -1393,49 +1277,50 @@ async fn untrusted_entry_approval_blocks_revoked_and_unauthorized_handoffs_while
     .await;
     assert_eq!(ping_finished["run"]["status"], "finished");
 
-    let slack_sub = rpc_ok(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
-            "workflow": "review",
-            "request": "Ordinary Slack work item",
-            "idempotency_key": "ordinary-slack-1",
-            "slack": {"team_id": "T1", "channel_id": "C1", "user_id": "U_ALICE", "trigger_id": "t-ord"}
-        }),
-    )
-    .await;
-    let slack_started = rpc_ok(
+    let ordinary = json!({
+        "workflow": "review",
+        "request": "Ordinary item of a bridge",
+        "idempotency_key": "ordinary-1",
+        "facts": {"room": "T1/C1"}
+    });
+    let bridged = rpc_ok(&d, &chat, "work.submit", for_account(ALICE, ordinary)).await;
+    let bridged = rpc_ok(
         &d,
         &alice,
         "work.respond",
-        json!({"id": slack_sub["id"], "action": "start"}),
+        json!({"id": bridged["id"], "action": "start"}),
     )
     .await;
-    let slack_run_id = slack_started["run_id"].as_str().unwrap().to_string();
-    let slack_run = rpc_ok(&d, &admin_user, "run.get", json!({"run_id": slack_run_id})).await;
-    assert_eq!(slack_run["status"], "waiting");
-    let slack_dec_id = slack_run["decisions"][0]["id"]
+    let bridged_run_id = bridged["run_id"].as_str().unwrap().to_string();
+    let bridged_run = rpc_ok(
+        &d,
+        &admin_user,
+        "run.get",
+        json!({"run_id": bridged_run_id}),
+    )
+    .await;
+    assert_eq!(bridged_run["status"], "waiting");
+    let bridged_dec_id = bridged_run["decisions"][0]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let slack_dec = rpc_ok(
+    let bridged_dec = rpc_ok(
         &d,
         &admin_user,
         "decision.get",
-        json!({"run_id": slack_run_id, "decision_id": slack_dec_id}),
+        json!({"run_id": bridged_run_id, "decision_id": bridged_dec_id}),
     )
     .await;
-    assert!(slack_dec.get("operation_inputs").is_none());
-    assert_eq!(menu_entry(&slack_dec, "approve-run")["offered"], true);
-    let slack_finished = rpc_ok(
+    assert!(bridged_dec.get("operation_inputs").is_none());
+    assert_eq!(menu_entry(&bridged_dec, "approve-run")["offered"], true);
+    let finished = rpc_ok(
         &d,
         &admin_user,
         "decision.resolve",
-        json!({"run_id": slack_run_id, "decision_id": slack_dec_id, "option": "approve-run"}),
+        json!({"run_id": bridged_run_id, "decision_id": bridged_dec_id, "option": "approve-run"}),
     )
     .await;
-    assert_eq!(slack_finished["run"]["status"], "finished");
+    assert_eq!(finished["run"]["status"], "finished");
 }
 
 #[tokio::test]

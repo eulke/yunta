@@ -1704,11 +1704,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             .unwrap();
         let ingest_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
             envelope: yunta_domain::ingestion::WorkItemEnvelope {
-                source: yunta_domain::ingestion::WorkItemSource::Github,
+                source: "tracker".parse().unwrap(),
                 external_id: "acme/scratch#1".into(),
-                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                    "acme", "scratch", 1,
-                ),
+                fingerprint: "tracker:acme/scratch#1".into(),
                 idempotency_key: "scratch-unreg-1".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
                     workspace: None,
@@ -1719,17 +1717,18 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
                     title: "Unregistered dir test".into(),
                     body_markdown: "Verify fail-closed routing".into(),
-                    issue_type: Some("Task".into()),
                     labels: Vec::new(),
-                    acceptance_criteria: Vec::new(),
+                    facts: Default::default(),
                     artifacts: Vec::new(),
                 },
-                callback: None,
+                asked: None,
+                before: None,
             },
             cooldown_ms: None,
         })
@@ -1793,8 +1792,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             ingest_ok
                 .result
                 .as_ref()
-                .and_then(|v| v.get("run_id"))
-                .and_then(Value::as_str)
+                .and_then(|v| v["runs"][0]["run_id"].as_str())
                 .expect("ingestion.submit must return run_id"),
         )
         .unwrap();
@@ -2123,11 +2121,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
     let make_ingest = |target_proj: &str, wf: &str, id: u64| {
         serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
             envelope: yunta_domain::ingestion::WorkItemEnvelope {
-                source: yunta_domain::ingestion::WorkItemSource::Github,
+                source: "tracker".parse().unwrap(),
                 external_id: format!("acme/app#{id}"),
-                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                    "acme", "app", id,
-                ),
+                fingerprint: format!("tracker:acme/app#{id}"),
                 idempotency_key: format!("scope-test-{id}"),
                 target: yunta_domain::ingestion::WorkItemTarget {
                     workspace: None,
@@ -2138,17 +2134,18 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
                     title: format!("Issue #{id}"),
                     body_markdown: "Verify ingestion scope and routing".into(),
-                    issue_type: Some("Task".into()),
                     labels: Vec::new(),
-                    acceptance_criteria: Vec::new(),
+                    facts: Default::default(),
                     artifacts: Vec::new(),
                 },
-                callback: None,
+                asked: None,
+                before: None,
             },
             cooldown_ms: None,
         })
@@ -2407,11 +2404,9 @@ server:
     let route_override_params =
         serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
             envelope: yunta_domain::ingestion::WorkItemEnvelope {
-                source: yunta_domain::ingestion::WorkItemSource::Github,
+                source: "tracker".parse().unwrap(),
                 external_id: "acme/app#777".into(),
-                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                    "acme", "app", 777,
-                ),
+                fingerprint: "tracker:acme/app#777".into(),
                 idempotency_key: "route-override-777".into(),
                 target: yunta_domain::ingestion::WorkItemTarget {
                     workspace: None,
@@ -2422,17 +2417,18 @@ server:
                 },
                 trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                     external_account_id: "alice".into(),
+                    trusted: false,
                 },
                 content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                 payload: yunta_domain::ingestion::WorkItemPayload {
                     title: "Hotfix override".into(),
                     body_markdown: "Verify routing rule overrides non-empty workflow".into(),
-                    issue_type: Some("Bug".into()),
                     labels: vec!["hotfix".into()],
-                    acceptance_criteria: Vec::new(),
+                    facts: Default::default(),
                     artifacts: Vec::new(),
                 },
-                callback: None,
+                asked: None,
+                before: None,
             },
             cooldown_ms: None,
         })
@@ -2453,8 +2449,7 @@ server:
         route_res
             .result
             .as_ref()
-            .and_then(|v| v.get("run_id"))
-            .and_then(Value::as_str)
+            .and_then(|v| v["runs"][0]["run_id"].as_str())
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();
@@ -3310,11 +3305,9 @@ server:
     .unwrap();
     let mapped_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
         envelope: yunta_domain::ingestion::WorkItemEnvelope {
-            source: yunta_domain::ingestion::WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "acme/app#888".into(),
-            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                "acme", "app", 888,
-            ),
+            fingerprint: "tracker:acme/app#888".into(),
             idempotency_key: "route-mapped-888".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
                 workspace: None,
@@ -3325,17 +3318,18 @@ server:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
                 title: "Mapped input test".into(),
                 body_markdown: "Verify single-pass cross-project route".into(),
-                issue_type: Some("Bug".into()),
                 labels: vec!["mapped".into()],
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
-            callback: None,
+            asked: None,
+            before: None,
         },
         cooldown_ms: None,
     })
@@ -3356,8 +3350,7 @@ server:
         mapped_res
             .result
             .as_ref()
-            .and_then(|v| v.get("run_id"))
-            .and_then(Value::as_str)
+            .and_then(|v| v["runs"][0]["run_id"].as_str())
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();
@@ -3427,11 +3420,9 @@ server:
     );
     let fast_path_unreg = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
         envelope: yunta_domain::ingestion::WorkItemEnvelope {
-            source: yunta_domain::ingestion::WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "acme/app#999".into(),
-            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                "acme", "app", 999,
-            ),
+            fingerprint: "tracker:acme/app#999".into(),
             idempotency_key: "fast-path-unreg-999".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
                 workspace: None,
@@ -3442,17 +3433,18 @@ server:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
                 title: "Fast-path unregistered target".into(),
                 body_markdown: "Verify fail-closed routing on single-project fast path".into(),
-                issue_type: Some("Bug".into()),
                 labels: vec!["unregistered-target".into()],
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
-            callback: None,
+            asked: None,
+            before: None,
         },
         cooldown_ms: None,
     })
@@ -3628,11 +3620,9 @@ forge:
 
     let ingest_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
         envelope: yunta_domain::ingestion::WorkItemEnvelope {
-            source: yunta_domain::ingestion::WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "team/review#42".into(),
-            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
-                "team", "review", 42,
-            ),
+            fingerprint: "tracker:team/review#42".into(),
             idempotency_key: "ingest-redact-42".into(),
             target: yunta_domain::ingestion::WorkItemTarget {
                 workspace: None,
@@ -3643,17 +3633,18 @@ forge:
             },
             trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                 external_account_id: "alice".into(),
+                trusted: false,
             },
             content_trust: yunta_domain::ingestion::ContentTrust::Internal,
             payload: yunta_domain::ingestion::WorkItemPayload {
                 title: "Verify ingestion redaction".into(),
                 body_markdown: "Ensure RunCreated config redacts query markers".into(),
-                issue_type: Some("Bug".into()),
                 labels: Vec::new(),
-                acceptance_criteria: Vec::new(),
+                facts: Default::default(),
                 artifacts: Vec::new(),
             },
-            callback: None,
+            asked: None,
+            before: None,
         },
         cooldown_ms: None,
     })
@@ -3668,9 +3659,8 @@ forge:
         .result
         .expect("ingestion.submit must succeed");
     let ingest_run_id = RunId::parse(
-        ingest_val
-            .get("run_id")
-            .and_then(Value::as_str)
+        ingest_val["runs"][0]["run_id"]
+            .as_str()
             .expect("ingestion.submit must return run_id"),
     )
     .unwrap();

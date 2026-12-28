@@ -12,7 +12,7 @@
 //! in dollars. The words of a proposal are the domain's (`yunta_domain::grant`), and the figures
 //! beside it are the ones of the run's meter (`yunta_protocol::usage`).
 
-use yunta_domain::event::{Actor, CapKind, DecisionKind, Event, EventBody, Failure};
+use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, Failure};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{NodePath, RunId, SessionId};
@@ -26,7 +26,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::usage::{run_metered, session_metered};
 use yunta_protocol::views::{GrantProposalView, WrittenAmount};
 
-use crate::engine::{written, Engine};
+use crate::engine::{written, AskedBy, Engine};
 use crate::exec_loop::budget::{LiveSpends, MS_PER_SECOND};
 
 /// What the organization's limit of any run leaves for a grant of one measure to one run. Read
@@ -168,26 +168,22 @@ fn limit_in_force(
 }
 
 impl Engine {
-    /// Validates the grant's amount, its scope, the run and step it names, and the organization's
-    /// limit before consuming a delegated bridge replay key for `run.grant`.
-    pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
-        let amount = amount_to_grant(params.cap, &params.amount)?;
-        let (events, state) = self.existing_run(&params.run_id)?;
-        let node = params.node.as_ref();
-        self.check_grant(&params.run_id, &state, &events, params.cap, amount, node)
-    }
-
     /// Grants more of a cap to a live or stopped run, for one step or for the whole run. What it
     /// granted is worded for who sees `prices`.
     pub fn grant_run(
         &self,
         params: &RunGrantParams,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
         prices: Prices,
     ) -> Result<RunGrantResult, ProtocolError> {
+        let AskedBy {
+            actor,
+            delivery_key,
+        } = asked.into();
         let amount = amount_to_grant(params.cap, &params.amount)?;
         let node = params.node.as_ref();
-        self.record_checked(&params.run_id, None, |events, state| {
+        let key = delivery_key.as_deref();
+        self.record_checked(&params.run_id, key, None, |events, state| {
             self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
             let granted = EventBody::GrantRecorded {
                 cap: params.cap,

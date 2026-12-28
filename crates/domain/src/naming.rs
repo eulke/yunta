@@ -14,20 +14,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::expr::slugify;
 use crate::expr::{
     eval_expr as eval_domain_expr, extract_template_spans, parse_expr, Expr, ExprValue, RefPath,
     ValueEnv,
 };
+use crate::ingestion::Facts;
 
 /// Default maximum branch name length after normalization.
 pub const DEFAULT_MAX_BRANCH_LEN: usize = 120;
 
 /// Short run identifier length used in default templates and tiebreakers.
 const SHORT_ID_LEN: usize = 8;
-
-/// Short project identifier suffix length ensuring collision-free project slugs.
-const PROJECT_SLUG_SUFFIX_LEN: usize = 6;
 
 /// Collision strategy for branch or worktree naming.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -150,7 +147,7 @@ pub struct NamingContext {
     #[serde(default)]
     pub work_item_title: Option<String>,
     #[serde(default)]
-    pub work_item_issue_type: Option<String>,
+    pub work_item_facts: Facts,
 }
 
 /// Result of resolving workspace branch and worktree relative path templates.
@@ -180,29 +177,6 @@ pub enum NamingError {
     UnsafeWorktreePath(String),
     #[error("worktree relative path `{0}` collides with an active worktree")]
     WorktreeCollision(String),
-}
-
-/// Builds a collision-free lowercase `project.slug`:
-/// `${owner}/${repo}-${short6}` when a forge owner is known, or `${dir}-${short6}` locally.
-#[must_use]
-pub fn build_project_slug(owner: Option<&str>, repo_or_dir: &str, project_id: &str) -> String {
-    let suffix: String = project_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(PROJECT_SLUG_SUFFIX_LEN)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let suffix = if suffix.is_empty() {
-        "local0".to_string()
-    } else {
-        suffix
-    };
-    let repo_clean = slugify(repo_or_dir, 40);
-    if let Some(own) = owner.filter(|s| !s.trim().is_empty()) {
-        format!("{}/{repo_clean}-{suffix}", slugify(own, 32))
-    } else {
-        format!("{repo_clean}-{suffix}")
-    }
 }
 
 /// Resolves branch and worktree names through the 7-step normalization pipeline
@@ -292,6 +266,9 @@ pub fn resolve_workspace_names(
                     used_tiebreaker = true;
                     let tied = format!("{fb}-{}", short_ulid(&ctx.run_id));
                     validate_worktree_rel_path(&tied)?;
+                    if active_worktrees.contains(&tied) {
+                        return Err(NamingError::WorktreeCollision(tied));
+                    }
                     tied
                 }
             }
@@ -327,10 +304,8 @@ fn base_env(ctx: &NamingContext) -> BTreeMap<String, String> {
             env.insert("work_item.title".to_string(), t.clone());
         }
     }
-    if let Some(ty) = &ctx.work_item_issue_type {
-        if !ty.trim().is_empty() {
-            env.insert("work_item.issue_type".to_string(), ty.clone());
-        }
+    for (name, fact) in &ctx.work_item_facts {
+        env.insert(format!("work_item.facts.{name}"), fact.to_string());
     }
     env
 }
@@ -625,6 +600,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::id::FactName;
 
     #[test]
     fn resolves_gitflow_template_with_vars_and_collision_fallbacks() {
@@ -635,7 +611,7 @@ mod tests {
         vars.insert(
             "flow_prefix".into(),
             WorkspaceVarSpec {
-                from: Some("work_item.issue_type?".into()),
+                from: Some("work_item.facts.type?".into()),
                 map,
                 default: Some("feature".into()),
                 expr: None,
@@ -660,13 +636,13 @@ mod tests {
             ..WorkspaceNamingConfig::default()
         };
         let ctx = NamingContext {
-            project_slug: build_project_slug(Some("acme"), "Payments API", "01ARZ3NDEK"),
+            project_slug: "payments-api".into(),
             workflow_name: "fragua".into(),
             run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
             edit_id: None,
             work_item_key: Some("PROJ-5362".into()),
             work_item_title: Some("Fix ../weird.lock payment retry!".into()),
-            work_item_issue_type: Some("Bug".into()),
+            work_item_facts: [(FactName::parse("type").unwrap(), "Bug".into())].into(),
         };
 
         let unnamed = WorkspaceNamingConfig::default();

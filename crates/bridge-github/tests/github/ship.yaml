@@ -1,0 +1,41 @@
+version: 1
+description: Plan a change, ship it and say what changed
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft implementation plan.
+    outputs: { tasks: tasks }
+  approve:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+      - { id: revise, label: Revise, to: plan, max: 2 }
+  apply:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: "printf 'bridge-updated\n' > README.md"
+  open-pr:
+    kind: pull_request
+    after: [apply]
+    title: Add feature
+  wait-pr:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+  announce:
+    kind: agent
+    after: [wait-pr]
+    prompt: Say what changed.
+    outputs: { summary: text }

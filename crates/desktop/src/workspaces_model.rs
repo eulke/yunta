@@ -6,7 +6,17 @@
 //! interactive editor drafts, permission projection helpers, and reactive UI
 //! state specific to Desktop.
 
+mod bridges;
+mod rule_draft;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use self::bridges::{
+    account_holder, bridge_description, bridge_title, offered_bridges, source_title, unlink_first,
+    AccountDraft, BridgePick,
+};
+pub use self::rule_draft::{rule_line, FactDraft, RuleDraft, SourceDraft};
+pub use yunta_domain::bridges::{AccountLink, KnownBridge};
 
 pub use yunta_domain::initiative::{
     check_initiative_spec, initial_initiative_view, InitiativeSpec, InitiativeStageRuntime,
@@ -18,15 +28,16 @@ pub use yunta_domain::organizations::{
     Organization, OrganizationListResult, Team, TeamListResult, MAX_SLUG_LEN,
 };
 pub use yunta_domain::routing::{
-    AutomationConditions, AutomationRule, AutomationSource, DiagnosisMode, WorkDiagnoseParams,
-    WorkDiagnoseResult, WorkDiagnosisSuggestion, WorkspaceWorkflowEntry, WorkspaceWorkflowsParams,
+    AutomationConditions, AutomationRule, DiagnosisMode, WorkDiagnoseParams, WorkDiagnoseResult,
+    WorkDiagnosisSuggestion, WorkspaceWorkflowEntry, WorkspaceWorkflowsParams,
     WorkspaceWorkflowsResult,
 };
 pub use yunta_domain::workspaces::{
-    Access, Channel, Member, Operation, OperationContract, WorkAction, WorkExplanation,
-    WorkHistoryEntry, WorkItem, WorkListParams, WorkRespondParams, WorkRunSummary, WorkStatus,
-    WorkSubmitParams, Workspace, WorkspaceListResult, WorkspaceRemoveParams, WorkspaceSaveParams,
+    Access, Member, Operation, OperationContract, WorkAction, WorkExplanation, WorkHistoryEntry,
+    WorkItem, WorkListParams, WorkRespondParams, WorkRunSummary, WorkStatus, WorkSubmitParams,
+    Workspace, WorkspaceListResult, WorkspaceRemoveParams, WorkspaceSaveParams,
 };
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{InitiativeCheckResult, Role};
 use yunta_protocol::views::PreflightReport;
 
@@ -50,16 +61,6 @@ pub fn slugify_id(name: &str) -> String {
     }
     slug.truncate(MAX_SLUG_LEN);
     slug
-}
-
-/// Cycles automation source `github -> jira -> slack -> github`.
-#[must_use]
-pub const fn cycle_automation_source(source: AutomationSource) -> AutomationSource {
-    match source {
-        AutomationSource::Github => AutomationSource::Jira,
-        AutomationSource::Jira => AutomationSource::Slack,
-        AutomationSource::Slack => AutomationSource::Github,
-    }
 }
 
 /// Cycles `StageWaitFor` between `Merged` and `PrOpened`.
@@ -206,31 +207,11 @@ pub fn normalize_workspace_for_save(ws: &Workspace) -> Workspace {
             .iter()
             .map(|m| Member {
                 subject: m.subject.trim().to_string(),
-                slack_user_id: m
-                    .slack_user_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
                 project: m.project.trim().to_string(),
                 access: m.access,
             })
             .collect(),
         administrators: normalize_string_list(&ws.administrators),
-        channels: ws
-            .channels
-            .iter()
-            .map(|c| Channel {
-                team_id: c.team_id.trim().to_string(),
-                channel_id: c.channel_id.trim().to_string(),
-                project: c
-                    .project
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            })
-            .collect(),
         knowledge: normalize_string_list(&ws.knowledge),
         operations: ws
             .operations
@@ -244,19 +225,7 @@ pub fn normalize_workspace_for_save(ws: &Workspace) -> Workspace {
                 outputs: normalize_string_list(&op.outputs),
             })
             .collect(),
-        automations: ws
-            .automations
-            .iter()
-            .map(|a| AutomationRule {
-                id: a.id.trim().to_string(),
-                source: a.source,
-                pattern: a.pattern.trim().to_string(),
-                project: a.project.trim().to_string(),
-                workflow: a.workflow.trim().to_string(),
-                enabled: a.enabled,
-                conditions: a.conditions.clone(),
-            })
-            .collect(),
+        automations: ws.automations.clone(),
         available_operations: Vec::new(),
         available_contracts: Vec::new(),
         can_manage: None,
@@ -274,11 +243,19 @@ pub enum WorkspaceAdminTab {
     Workspaces,
     Organizations,
     Teams,
+    /// Whose account in the tool of a bridge is whose. It holds in every workspace, so only an
+    /// administrator without a project scope has it.
+    LinkedAccounts,
 }
 
 impl WorkspaceAdminTab {
     /// Ordered list of administration subtabs.
-    pub const ALL: [Self; 3] = [Self::Workspaces, Self::Organizations, Self::Teams];
+    pub const ALL: [Self; 4] = [
+        Self::Workspaces,
+        Self::Organizations,
+        Self::Teams,
+        Self::LinkedAccounts,
+    ];
 
     /// Short display title for the subtab bar.
     #[must_use]
@@ -287,6 +264,7 @@ impl WorkspaceAdminTab {
             Self::Workspaces => "Workspaces",
             Self::Organizations => "Organizations",
             Self::Teams => "Teams",
+            Self::LinkedAccounts => "Linked accounts",
         }
     }
 
@@ -297,6 +275,7 @@ impl WorkspaceAdminTab {
             Self::Workspaces => "workspaces",
             Self::Organizations => "organizations",
             Self::Teams => "teams",
+            Self::LinkedAccounts => "linked-accounts",
         }
     }
 }
@@ -316,12 +295,15 @@ pub struct WorkspaceEditorDraft {
     pub custom_id: bool,
     pub draft_epoch: u64,
     pub mode: AdminEditorMode,
-    /// When `true`, the caller is a delegated workspace administrator who may edit ONLY
-    /// `members` and `channels` on an existing workspace.
-    pub members_and_channels_only: bool,
+    /// When `true`, the caller is a delegated workspace administrator who may edit ONLY the
+    /// members of an existing workspace and its defaults, the rules without a workflow. The
+    /// server does not send them the rules that start work by themselves.
+    pub members_and_defaults_only: bool,
     /// Clean snapshot of the server record when editing an existing workspace.
     pub original_record: Option<Workspace>,
+    /// The workspace but for its rules, which are in `rules` while they are edited.
     pub record: Workspace,
+    pub rules: Vec<RuleDraft>,
     pub json_source: String,
     pub json_error: Option<String>,
     pub pending_admin: String,
@@ -344,9 +326,10 @@ impl WorkspaceEditorDraft {
             custom_id: false,
             draft_epoch,
             mode: AdminEditorMode::Form,
-            members_and_channels_only: false,
+            members_and_defaults_only: false,
             original_record: None,
             record,
+            rules: Vec::new(),
             json_source,
             json_error: None,
             pending_admin: String::new(),
@@ -356,19 +339,21 @@ impl WorkspaceEditorDraft {
     }
 
     /// Starts editing an existing workspace record with `can_configure` deciding full edit
-    /// vs delegated members-and-channels-only scope.
+    /// vs delegated members-and-defaults-only scope.
     #[must_use]
-    pub fn edit_existing(record: Workspace, can_configure: bool, draft_epoch: u64) -> Self {
+    pub fn edit_existing(mut record: Workspace, can_configure: bool, draft_epoch: u64) -> Self {
         let clean = normalize_workspace_for_save(&record);
+        let rules = drafts_of(std::mem::take(&mut record.automations));
         let json_source = serde_json::to_string_pretty(&clean).unwrap_or_else(|_| "{}".to_string());
         Self {
             is_new: false,
             custom_id: true,
             draft_epoch,
             mode: AdminEditorMode::Form,
-            members_and_channels_only: !can_configure,
+            members_and_defaults_only: !can_configure,
             original_record: Some(clean),
             record,
+            rules,
             json_source,
             json_error: None,
             pending_admin: String::new(),
@@ -377,12 +362,23 @@ impl WorkspaceEditorDraft {
         }
     }
 
-    /// Synchronizes `json_source` from the structured `record`.
-    pub fn sync_json_from_record(&mut self) {
+    /// The workspace the form holds, or what in one of its rules cannot be a rule.
+    fn workspace(&self) -> Result<Workspace, String> {
+        let mut workspace = normalize_workspace_for_save(&self.record);
+        let rules = self.rules.iter().map(RuleDraft::rule);
+        workspace.automations = rules.collect::<Result<_, _>>()?;
+        Ok(workspace)
+    }
+
+    /// Passes to the JSON of what the form holds. The form stays when a rule cannot be written as
+    /// one yet, because the JSON would leave out what the person is in the middle of.
+    pub fn show_json(&mut self) -> Result<(), String> {
+        let workspace = self.workspace()?;
         self.json_source =
-            serde_json::to_string_pretty(&normalize_workspace_for_save(&self.record))
-                .unwrap_or_else(|_| "{}".to_string());
+            serde_json::to_string_pretty(&workspace).unwrap_or_else(|_| "{}".to_string());
         self.json_error = None;
+        self.mode = AdminEditorMode::Json;
+        Ok(())
     }
 
     /// Parses and validates `json_source`, updating `record` on success.
@@ -404,6 +400,7 @@ impl WorkspaceEditorDraft {
         let clean = normalize_workspace_for_save(&parsed);
         self.validate_payload(&clean, others, orgs, teams, validate_directory_refs)?;
         self.record = clean.clone();
+        self.rules = drafts_of(std::mem::take(&mut self.record.automations));
         self.json_error = None;
         Ok(clean)
     }
@@ -421,12 +418,12 @@ impl WorkspaceEditorDraft {
                 if self.is_new && !self.custom_id {
                     self.record.id = slugify_id(&self.record.name);
                 }
-                let mut payload = normalize_workspace_for_save(&self.record);
-                if self.members_and_channels_only {
+                let mut payload = self.workspace()?;
+                if self.members_and_defaults_only {
                     if let Some(ref orig) = self.original_record {
                         let mut scoped = orig.clone();
                         scoped.members = payload.members;
-                        scoped.channels = payload.channels;
+                        scoped.automations = payload.automations;
                         payload = scoped;
                     }
                 }
@@ -450,17 +447,20 @@ impl WorkspaceEditorDraft {
         if self.is_new && others.iter().any(|w| w.id == payload.id) {
             return Err("A workspace already uses this ID.".to_string());
         }
-        if self.members_and_channels_only {
+        if self.members_and_defaults_only {
             let Some(ref orig) = self.original_record else {
                 return Err("Missing original workspace snapshot for delegated edit.".to_string());
             };
             let mut allowed_shape = orig.clone();
             allowed_shape.revision = payload.revision;
             allowed_shape.members = payload.members.clone();
-            allowed_shape.channels = payload.channels.clone();
-            if *payload != allowed_shape {
+            allowed_shape.automations = payload.automations.clone();
+            if *payload != allowed_shape
+                || !payload.automations.iter().all(AutomationRule::is_default)
+            {
                 return Err(
-                    "Workspace administrators can only update members and channels for their workspace."
+                    "Workspace administrators can only update the members of their workspace and \
+                     its defaults, the rules without a workflow."
                         .to_string(),
                 );
             }
@@ -475,6 +475,10 @@ impl WorkspaceEditorDraft {
             payload.validate(others).map_err(str::to_string)
         }
     }
+}
+
+fn drafts_of(rules: Vec<AutomationRule>) -> Vec<RuleDraft> {
+    rules.iter().map(RuleDraft::from).collect()
 }
 
 /// Active organization creation or edit draft.
@@ -726,9 +730,22 @@ pub struct WorkspaceAdminState {
     pub workspace_workflows: BTreeMap<String, Vec<WorkspaceWorkflowEntry>>,
     pub workspace_workflows_loading: bool,
     pub workspace_workflows_error: Option<String>,
+    /// The bridges that presented themselves to the server.
+    pub bridges: Vec<KnownBridge>,
+    /// `None` until the server says them, which it does only to whoever can link accounts.
+    pub account_links: Option<Vec<AccountLink>>,
+    pub account_links_error: Option<String>,
+    pub account_draft: AccountDraft,
 }
 
 impl WorkspaceAdminState {
+    /// Whether the caller links the accounts people have in the tools of the bridges. A link holds
+    /// in every workspace, so the server takes one only from an administrator of all of it.
+    #[must_use]
+    pub fn can_link_accounts(&self, role: Option<Role>, in_maintenance: bool) -> bool {
+        role == Some(Role::Admin) && self.is_unscoped_global_admin(role, in_maintenance)
+    }
+
     /// Allocates the next monotonic draft epoch so `TextInput` sync detects draft switches.
     pub fn allocate_draft_epoch(&mut self) -> u64 {
         self.next_draft_epoch = self.next_draft_epoch.saturating_add(1);
@@ -804,7 +821,7 @@ impl WorkspaceAdminState {
     }
 
     /// Returns `true` when the caller may edit `workspace` (full configuration or delegated
-    /// members-and-channels-only administration).
+    /// members-and-defaults-only administration).
     #[must_use]
     pub fn can_manage_workspace(
         &self,
@@ -964,6 +981,13 @@ impl WorkspaceAdminState {
     /// Revalidates all active editor drafts against the latest role, maintenance mode, and
     /// catalog permissions, dropping any draft the caller is no longer permitted to save.
     pub fn revalidate_permissions(&mut self, role: Option<Role>, in_maintenance: bool) {
+        if !in_maintenance && !self.can_link_accounts(role, in_maintenance) {
+            self.account_links = None;
+            self.account_draft = AccountDraft::default();
+            if self.active_tab == WorkspaceAdminTab::LinkedAccounts {
+                self.active_tab = WorkspaceAdminTab::default();
+            }
+        }
         if let Some(ref draft) = self.workspace_draft {
             let allowed = if draft.is_new {
                 self.can_create_workspace(role, in_maintenance)
@@ -983,7 +1007,7 @@ impl WorkspaceAdminState {
                 if let Some(existing) = self.workspaces.iter().find(|w| w.id == draft.record.id) {
                     let can_cfg = self.can_configure_workspace(existing, role, in_maintenance);
                     if let Some(ref mut d) = self.workspace_draft {
-                        d.members_and_channels_only = !can_cfg;
+                        d.members_and_defaults_only = !can_cfg;
                     }
                 }
             }
@@ -1025,9 +1049,77 @@ impl WorkspaceAdminState {
     }
 }
 
+/// Several places fit a request, and the server asks which one it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceChoice {
+    Workspaces(Vec<String>),
+    Projects(Vec<String>),
+}
+
+/// The one a person says of a [`PlaceChoice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacePick {
+    Workspace(String),
+    Project(String),
+}
+
+impl PlaceChoice {
+    /// The places `error` names, for any refusal that has them as data. One that names none has
+    /// only its text to show.
+    fn offered_by(error: &ProtocolError) -> Option<Self> {
+        let ids = |kind: &str| {
+            let ids = serde_json::from_value(error.data.get(kind)?.clone());
+            ids.ok().filter(|ids: &Vec<String>| !ids.is_empty())
+        };
+        ids("workspaces")
+            .map(Self::Workspaces)
+            .or_else(|| ids("projects").map(Self::Projects))
+    }
+
+    /// Each place to choose from.
+    #[must_use]
+    pub fn picks(&self) -> Vec<PlacePick> {
+        match self {
+            Self::Workspaces(ids) => ids.iter().cloned().map(PlacePick::Workspace).collect(),
+            Self::Projects(ids) => ids.iter().cloned().map(PlacePick::Project).collect(),
+        }
+    }
+
+    /// What the person is asked.
+    #[must_use]
+    pub const fn question(&self) -> &'static str {
+        match self {
+            Self::Workspaces(_) => "Several workspaces can take this request. Send it to:",
+            Self::Projects(_) => "Several projects can take this request. Send it to:",
+        }
+    }
+}
+
+/// Why a request was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRefusal {
+    Said(String),
+    /// The person says which place, and the same request goes there.
+    WhichPlace(PlaceChoice),
+}
+
+impl From<String> for SubmitRefusal {
+    fn from(why: String) -> Self {
+        Self::Said(why)
+    }
+}
+
+impl From<&ProtocolError> for SubmitRefusal {
+    fn from(error: &ProtocolError) -> Self {
+        PlaceChoice::offered_by(error)
+            .map_or_else(|| Self::Said(error.to_string()), Self::WhichPlace)
+    }
+}
+
 /// Draft state for creating a new Work Item inside `Work -> Work Items`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkSubmitDraft {
+    /// Empty when the rules of the workspaces say which one the request is for.
     pub workspace: String,
     pub operation: Option<String>,
     pub continue_locally: bool,
@@ -1042,7 +1134,7 @@ pub struct WorkSubmitDraft {
     pub prior_intent: Option<(String, String)>,
     pub key_counter: u64,
     pub submitting: bool,
-    pub error: Option<String>,
+    pub refusal: Option<SubmitRefusal>,
 }
 
 impl WorkSubmitDraft {
@@ -1061,7 +1153,7 @@ impl WorkSubmitDraft {
             self.project = None;
             self.clear_inputs();
         }
-        self.error = None;
+        self.refusal = None;
     }
 
     /// Switches the selected published operation and clears stale operation inputs.
@@ -1073,7 +1165,7 @@ impl WorkSubmitDraft {
             }
             self.clear_inputs();
         }
-        self.error = None;
+        self.refusal = None;
     }
 
     /// Clears all typed operation inputs and bumps `input_epoch`.
@@ -1183,14 +1275,18 @@ impl WorkSubmitDraft {
         key
     }
 
-    /// Validates that the draft is ready to submit against `workspace` under true server grants.
-    pub fn validate(&self, workspace: &Workspace) -> Result<BTreeMap<String, String>, String> {
-        if self.workspace.trim().is_empty() || self.workspace != workspace.id {
-            return Err("Choose a workspace before submitting a work item.".to_string());
-        }
+    /// Validates that the draft is ready to submit under the server grants of `workspace`, the one
+    /// it names. What it leaves out of the destination is for the server to find, or to ask.
+    pub fn validate(
+        &self,
+        workspace: Option<&Workspace>,
+    ) -> Result<BTreeMap<String, String>, String> {
         if self.request.trim().is_empty() {
             return Err("Describe the request before submitting.".to_string());
         }
+        let Some(workspace) = workspace else {
+            return Ok(BTreeMap::new());
+        };
         let runnable = runnable_projects(workspace);
         if runnable.is_empty() {
             return Err("You do not have run access to any project in this workspace.".to_string());
@@ -1205,7 +1301,7 @@ impl WorkSubmitDraft {
         }
         let inputs = self.build_inputs_payload(workspace)?;
         if self.needs_local_workflow() {
-            if self.workflow.trim().is_empty() {
+            if self.operation.is_some() && self.workflow.trim().is_empty() {
                 return Err("Choose or enter a local workflow.".to_string());
             }
             if let Some(ref project) = self.project {
@@ -1748,7 +1844,6 @@ mod tests {
             projects: vec!["shop".into(), "mobile".into()],
             members: vec![Member {
                 subject: "other-user".into(),
-                slack_user_id: None,
                 project: "shop".into(),
                 access: Access::Approve,
             }],
@@ -1796,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_admin_draft_enforces_members_and_channels_only_boundary() {
+    fn a_delegated_admin_saves_members_and_defaults_only() {
         let existing = Workspace {
             id: "checkout".into(),
             name: "Checkout".into(),
@@ -1808,29 +1903,83 @@ mod tests {
             ..Default::default()
         };
         let mut draft = WorkspaceEditorDraft::edit_existing(existing.clone(), false, 1);
-        assert!(draft.members_and_channels_only);
+        assert!(draft.members_and_defaults_only);
 
-        // Editing members succeeds.
+        // A member and a default go through, and nothing else of the workspace changes.
         draft.record.members.push(Member {
             subject: "bob".into(),
-            slack_user_id: None,
             project: "shop".into(),
             access: Access::Run,
         });
-        let payload = draft
-            .build_save_payload(std::slice::from_ref(&existing), &[], &[], false)
-            .expect("members edit must succeed");
+        draft.record.name = "Renamed".into();
+        let mut room = RuleDraft::new(&draft.rules, "default", "shop".into());
+        room.pattern = "*".into();
+        draft.rules.push(room);
+        let catalog = std::slice::from_ref(&existing);
+        let payload = draft.build_save_payload(catalog, &[], &[], false).unwrap();
         assert_eq!(payload.members.len(), 1);
         assert_eq!(payload.name, "Checkout");
+        let saved = &payload.automations;
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].is_default() && saved[0].project.as_deref() == Some("shop"));
 
-        // Attempting to change name in JSON mode is rejected locally.
-        draft.mode = AdminEditorMode::Json;
-        let mut tampered = normalize_workspace_for_save(&existing);
-        tampered.name = "Tampered".into();
-        draft.json_source = serde_json::to_string_pretty(&tampered).unwrap_or_default();
-        assert!(draft
-            .build_save_payload(std::slice::from_ref(&existing), &[], &[], false)
-            .is_err());
+        // A rule that starts work by itself does not, and neither does any other field.
+        draft.show_json().unwrap();
+        let mut starts_work = payload.clone();
+        starts_work.automations[0].workflow = Some("review".into());
+        starts_work.automations[0].pattern = "retry".into();
+        let renamed = Workspace {
+            name: "Tampered".into(),
+            ..payload
+        };
+        for tampered in [starts_work, renamed] {
+            draft.json_source = serde_json::to_string(&tampered).unwrap();
+            let refused = draft.build_save_payload(catalog, &[], &[], false);
+            assert!(refused.unwrap_err().contains("defaults"));
+        }
+    }
+
+    /// The JSON is of the whole form, so a rule that cannot be one yet keeps the person in it.
+    #[test]
+    fn a_half_written_rule_keeps_the_form() {
+        let mut draft = WorkspaceEditorDraft::new_draft(None, 1);
+        let mut rule = RuleDraft::new(&[], "auto", "shop".into());
+        rule.facts.push(FactDraft {
+            name: "Board Name".into(),
+            value: "PAY".into(),
+        });
+        draft.rules.push(rule);
+        assert!(draft.show_json().unwrap_err().contains("Board Name"));
+        assert_eq!(draft.mode, AdminEditorMode::Form);
+
+        draft.rules[0].facts[0].name = "board".into();
+        draft.show_json().unwrap();
+        assert_eq!(draft.mode, AdminEditorMode::Json);
+        assert!(draft.json_source.contains("\"board\": \"PAY\""));
+    }
+
+    #[test]
+    fn a_refusal_offers_the_places_it_names() {
+        let refused = |data| {
+            let error = ProtocolError::invalid("workspace_required", "which one?").with_data(data);
+            SubmitRefusal::from(&error)
+        };
+        let ids = vec!["checkout".to_string(), "billing".to_string()];
+        assert_eq!(
+            refused(serde_json::json!({ "workspaces": ids })),
+            SubmitRefusal::WhichPlace(PlaceChoice::Workspaces(ids.clone()))
+        );
+        assert_eq!(
+            refused(serde_json::json!({ "projects": ids })),
+            SubmitRefusal::WhichPlace(PlaceChoice::Projects(ids))
+        );
+        for nowhere in [
+            serde_json::Value::Null,
+            serde_json::json!({ "workspaces": [] }),
+        ] {
+            let told = refused(nowhere);
+            assert!(matches!(told, SubmitRefusal::Said(why) if why.contains("which one?")));
+        }
     }
 
     #[test]
@@ -1912,12 +2061,12 @@ mod tests {
             ..Default::default()
         };
         // Missing declared inputs fails validation.
-        assert!(draft.validate(&ws).is_err());
+        assert!(draft.validate(Some(&ws)).is_err());
 
         draft.inputs.insert("service".into(), "  payments ".into());
         draft.inputs.insert("env".into(), "staging".into());
         draft.inputs.insert("stale-key".into(), "ignored".into());
-        let inputs = draft.validate(&ws).expect("typed inputs must pass");
+        let inputs = draft.validate(Some(&ws)).expect("typed inputs must pass");
         assert_eq!(inputs.len(), 2);
         assert_eq!(inputs.get("service").map(String::as_str), Some("payments"));
         assert_eq!(inputs.get("env").map(String::as_str), Some("staging"));
@@ -1932,9 +2081,17 @@ mod tests {
         draft.set_operation(Some("health-check".into()));
         assert!(draft.inputs.is_empty());
         let empty = draft
-            .validate(&ws)
+            .validate(Some(&ws))
             .expect("empty-input operation must succeed");
         assert!(empty.is_empty());
+
+        // What a request leaves out is for the rules to say. What follows an operation is not.
+        draft.set_operation(None);
+        assert_eq!(draft.validate(Some(&ws)), Ok(BTreeMap::new()));
+        assert_eq!(draft.validate(None), Ok(BTreeMap::new()));
+        draft.set_operation(Some("health-check".into()));
+        draft.continue_locally = true;
+        assert!(draft.validate(Some(&ws)).is_err());
     }
 
     #[test]
@@ -2029,6 +2186,7 @@ mod tests {
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "security".into(),
             request: "Rotate vault key".into(),
             workflow: "vault-rotate".into(),

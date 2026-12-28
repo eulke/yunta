@@ -1,7 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { YuntaRpcError, yuntaClient } from "../../protocol/client";
+import { offeredPlaces, YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
   ProjectView,
+  RunRequest,
   RunStartParams,
   RunView,
   WorkflowSummaryView,
@@ -26,6 +27,10 @@ export class Draft {
   private unanswered: Question | null = null;
   /** The answers kept back, or `null` while each lands as it comes. */
   private keptBack: (() => void)[] | null = null;
+  /** The workspaces the last error offered, when nobody said which one the run is for. */
+  private offered: readonly string[] = [];
+  /** The one the person chose, for each call until the run starts. */
+  private workspace: string | null = null;
 
   constructor(
     readonly model: NewRun,
@@ -61,6 +66,17 @@ export class Draft {
     const { focus } = this;
     this.focus = null;
     return focus;
+  }
+
+  /** The workspaces a failed start can be tried again in. */
+  workspacesToChoose(): readonly string[] {
+    return this.offered;
+  }
+
+  /** Tries the failed start again, in `workspace`. */
+  startIn(workspace: string): void {
+    this.workspace = workspace;
+    this.act({ kind: "take", remedy: { kind: "try_again" } });
   }
 
   act(action: Action): void {
@@ -148,9 +164,13 @@ export class Draft {
         if (this.unanswered === question) this.unanswered = null;
         this.react(tell());
       });
-    yuntaClient.call("run.preflight", params).then(
+    yuntaClient.call("run.preflight", this.placed(params)).then(
       (report) => answered(() => this.model.checked(question, report)),
-      (error) => answered(() => this.model.checkFailed(question, daemonError(error))),
+      (error) =>
+        answered(() => {
+          this.offered = workspacesOf(error);
+          return this.model.checkFailed(question, daemonError(error));
+        }),
     );
   }
 
@@ -159,10 +179,14 @@ export class Draft {
     const windows = liveRunsOf(this.queries, this.actor);
     let run: RunView;
     try {
-      const { warnings = [], ...started } = await yuntaClient.call("run.start", params);
+      const { warnings = [], ...started } = await yuntaClient.call(
+        "run.start",
+        this.placed(params),
+      );
       run = started;
       windows.began(run.id, this.model.notShown(warnings));
     } catch (error) {
+      this.offered = workspacesOf(error);
       this.react(this.model.startFailed(daemonError(error)));
       return;
     }
@@ -171,13 +195,22 @@ export class Draft {
     void this.queries.invalidateQueries({ queryKey: ["runs"] });
     await Promise.allSettled([...this.openers].map((open) => open(run)));
     this.model.started();
+    this.workspace = null;
     this.changed();
+  }
+
+  private placed<P extends RunRequest>(params: P): P {
+    return this.workspace === null ? params : { ...params, workspace: this.workspace };
   }
 
   private changed(): void {
     this.changes += 1;
     for (const paint of this.painters) paint();
   }
+}
+
+function workspacesOf(error: unknown): string[] {
+  return offeredPlaces(error).flatMap((place) => ("workspace" in place ? [place.workspace] : []));
 }
 
 function daemonError(error: unknown): DaemonError {

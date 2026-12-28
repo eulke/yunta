@@ -55,7 +55,8 @@ use crate::postgres::migrations::{
 };
 use crate::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
 use crate::sqlite::{
-    deserialize_event_body, IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts,
+    deserialize_event_body, incident_columns, IncidentCheck, IngestItemOutcome, PreparedIngestItem,
+    RunStatusCounts, LIVE_AND_WAITING_RUNS,
 };
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
@@ -93,9 +94,10 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decisions",
     "decision_runs",
     "run_starters",
+    "run_external_refs",
+    "incident_requests",
     "worker_leases",
     "worker_queue",
-    "active_branches",
     "active_worktrees",
     "opened_places",
     "gateway_run_usage",
@@ -558,6 +560,28 @@ impl PostgresStore {
         })
     }
 
+    /// The runs that any of `external_refs` names, the one that changed last first.
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
+        let pool = self.pool.clone();
+        let external_refs = external_refs.to_vec();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT run_id FROM runs WHERE run_id IN (
+                         SELECT run_id FROM run_external_refs WHERE external_ref = ANY($1)
+                     ) ORDER BY updated_at_ms DESC, run_id DESC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&external_refs]).await;
+            let rows = rows.map_err(pg_err)?;
+            rows.iter()
+                .map(|row| Ok(RunId::parse(row.get::<_, String>(0))?))
+                .collect()
+        })
+    }
+
     /// Lists all distinct content digests owned by `run` (`owner_kind IN ('run', 'worker_upload')`).
     pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
         let pool = self.pool.clone();
@@ -663,6 +687,10 @@ impl PostgresStore {
                     continue;
                 };
                 crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
+                // An event that joins the run holds this row until it has written its own.
+                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
                 tx.execute(
                     "DELETE FROM gateway_run_usage
                      WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = $1)",
@@ -685,9 +713,6 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
@@ -1331,6 +1356,7 @@ impl PostgresStore {
             .await
             .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, fence.delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1386,7 +1412,6 @@ impl PostgresStore {
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
             }
-            claim_relay_key(&tx, fence.relay_key.as_deref(), at).await?;
             for (actor, body) in fence.events {
                 let event = Event {
                     run: run_clone.clone(),
@@ -1428,6 +1453,7 @@ impl PostgresStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
@@ -1442,6 +1468,7 @@ impl PostgresStore {
             .await
             .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1514,9 +1541,9 @@ impl PostgresStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() && relay_key.is_none() {
+        if items.is_empty() && delivery_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let pool = self.pool.clone();
@@ -1537,6 +1564,7 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             }
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1564,7 +1592,6 @@ impl PostgresStore {
                     });
                 }
             }
-            claim_relay_key(&tx, relay_key.as_deref(), at).await?;
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -1819,7 +1846,7 @@ impl PostgresStore {
             // before any item takes the public-event lock, in the same order on all pods.
             let fingerprints: Vec<_> = items
                 .iter()
-                .map(|item| crate::sqlite::scoped_incident_key(&item.project_id, &item.fingerprint))
+                .map(|item| item.key.fingerprint.as_str())
                 .collect();
             lock_incident_fingerprints(&tx, &fingerprints).await?;
             let mut outcomes = Vec::with_capacity(items.len());
@@ -1840,31 +1867,6 @@ impl PostgresStore {
             tx.commit().await.map_err(pg_err)?;
             run_counts.store(counts.0, counts.1);
             Ok(outcomes)
-        })
-    }
-
-    /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
-    /// or reserves `fingerprint` for `candidate_run_id`.
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        let pool = self.pool.clone();
-        let fp = fingerprint.to_string();
-        let run_id = candidate_run_id.clone();
-        self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            lock_incident_fingerprints(&tx, &[crate::sqlite::scoped_incident_key("default", &fp)])
-                .await?;
-            let res =
-                check_or_record_incident_pg(&tx, "default", &fp, &run_id, now_ms, cooldown_ms)
-                    .await?;
-            tx.commit().await.map_err(pg_err)?;
-            Ok(res)
         })
     }
 
@@ -2122,6 +2124,20 @@ impl EventStore for PostgresStore {
         })
     }
 
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        let pool = self.pool.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT MAX(position) FROM public_events")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_one(&stmt, &[]).await.map_err(pg_err)?;
+            let last: Option<i64> = row.get(0);
+            Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
+        })
+    }
+
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         let pool = self.pool.clone();
         self.block_on(async move {
@@ -2295,7 +2311,7 @@ impl EventStore for PostgresStore {
         })
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         let pool = self.pool.clone();
         let st = stream.to_string();
         let rd = reader.to_string();
@@ -2306,9 +2322,7 @@ impl EventStore for PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[&st, &rd]).await.map_err(pg_err)?;
-            Ok(row
-                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
-                .unwrap_or(0))
+            Ok(row.map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0)))
         })
     }
 
@@ -2460,7 +2474,7 @@ async fn rebuild_projections_on_client_tx(
     tx.execute("DELETE FROM run_starters", &[])
         .await
         .map_err(pg_err)?;
-    tx.execute("DELETE FROM active_branches", &[])
+    tx.execute("DELETE FROM run_external_refs", &[])
         .await
         .map_err(pg_err)?;
     tx.execute("DELETE FROM active_worktrees", &[])
@@ -2577,8 +2591,6 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
         EventBody::RunCreated { .. }
             | EventBody::DecisionOpened { .. }
             | EventBody::DecisionResolved { .. }
-            | EventBody::BranchBound { .. }
-            | EventBody::BranchRebound { .. }
             | EventBody::TreeLeased { .. }
             | EventBody::RunFinished { .. }
             | EventBody::RunClosed
@@ -2588,6 +2600,7 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
             | EventBody::FindingSettled { .. }
             | EventBody::EngineFault { .. }
             | EventBody::TurnFinished { .. }
+            | EventBody::PullRequestOpened { .. }
     )
 }
 
@@ -2894,56 +2907,6 @@ async fn apply_event_projections_in_tx(
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
-        EventBody::BranchBound { branch_name, .. } => {
-            let project_s = next_state
-                .project
-                .as_ref()
-                .map(ProjectId::as_str)
-                .unwrap_or("default");
-            let stmt = tx
-                .prepare_cached(
-                    "INSERT INTO active_branches (project_id, branch_name, run_id)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&stmt, &[&project_s, &branch_name, &run_s])
-                .await
-                .map_err(pg_err)?;
-            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
-        }
-        EventBody::BranchRebound {
-            old_branch,
-            new_branch,
-        } => {
-            let project_s = next_state
-                .project
-                .as_ref()
-                .map(ProjectId::as_str)
-                .unwrap_or("default");
-            let del_stmt = tx
-                .prepare_cached(
-                    "DELETE FROM active_branches WHERE project_id = $1 AND branch_name = $2",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&del_stmt, &[&project_s, &old_branch])
-                .await
-                .map_err(pg_err)?;
-            let ins_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO active_branches (project_id, branch_name, run_id)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&ins_stmt, &[&project_s, &new_branch, &run_s])
-                .await
-                .map_err(pg_err)?;
-            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
-        }
         EventBody::TreeLeased { tree, .. } => {
             let wt_stmt = tx
                 .prepare_cached(
@@ -2964,11 +2927,6 @@ async fn apply_event_projections_in_tx(
                 .await
                 .map_err(pg_err)?;
             tx.execute(&del_dec, &[&run_s]).await.map_err(pg_err)?;
-            let del_br = tx
-                .prepare_cached("DELETE FROM active_branches WHERE run_id = $1")
-                .await
-                .map_err(pg_err)?;
-            tx.execute(&del_br, &[&run_s]).await.map_err(pg_err)?;
             let del_wt = tx
                 .prepare_cached("DELETE FROM active_worktrees WHERE run_id = $1")
                 .await
@@ -3066,6 +3024,18 @@ async fn apply_event_projections_in_tx(
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
     }
+    if let Some(external_ref) = ev.body.external_ref() {
+        let stmt = tx
+            .prepare_cached(
+                "INSERT INTO run_external_refs (external_ref, run_id) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.execute(&stmt, &[&external_ref, &run_s])
+            .await
+            .map_err(pg_err)?;
+    }
     for digest in digests {
         insert_run_object_ref_in_tx(tx, run_s, digest.as_str()).await?;
     }
@@ -3153,6 +3123,7 @@ pub(crate) async fn insert_public_event_in_tx(
     crate::server_state::mirror_decision_id_field(&mut inner_payload);
     let payload_str = serde_json::to_string(&serde_json::json!({
         "position": pos,
+        "at_ms": at_ms,
         "kind": kind,
         "run_id": run_id,
         "payload": inner_payload,
@@ -3218,17 +3189,9 @@ async fn apply_prepared_ingest_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
-    let check = check_or_record_incident_pg(
-        tx,
-        &item.project_id,
-        &item.fingerprint,
-        &item.created.run,
-        item.now_ms,
-        item.cooldown_ms,
-    )
-    .await?;
+    let check = check_or_record_incident_pg(tx, &item).await?;
     let audit_row = item.audit_row;
-    if matches!(check, IncidentCheck::Deduplicated { .. }) {
+    if check != IncidentCheck::Accepted {
         if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
             let audit_stmt = tx
                 .prepare_cached(
@@ -3275,19 +3238,19 @@ async fn apply_prepared_ingest_pg(
 
 async fn lock_incident_fingerprints(
     tx: &deadpool_postgres::Transaction<'_>,
-    keys: &[String],
+    fingerprints: &[&str],
 ) -> Result<(), StoreError> {
     tx.execute(
         "SELECT pg_advisory_xact_lock(k) FROM
             (SELECT DISTINCT hashtextextended(fp, 1) AS k FROM unnest($1::text[]) AS t(fp) ORDER BY k) AS keys",
-        &[&keys],
+        &[&fingerprints],
     ).await.map_err(pg_err)?;
     // A prune deletes incidents in run order before publishing its outbox event.
     // Take the same row locks before any item in this batch can publish.
     tx.execute(
         "SELECT 1 FROM incidents WHERE fingerprint = ANY($1::text[])
          ORDER BY active_run_id, fingerprint FOR UPDATE",
-        &[&keys],
+        &[&fingerprints],
     )
     .await
     .map_err(pg_err)?;
@@ -3296,102 +3259,110 @@ async fn lock_incident_fingerprints(
 
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
-    project_id: &str,
-    fingerprint: &str,
-    candidate_run_id: &RunId,
-    now_ms: i64,
-    cooldown_ms: i64,
+    item: &PreparedIngestItem,
 ) -> Result<IncidentCheck, StoreError> {
-    let norm_proj = crate::sqlite::normalize_incident_project(project_id);
-    let scoped_fp = crate::sqlite::scoped_incident_key(norm_proj, fingerprint);
-    let existing = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
+    // No key is `NULL`, which equals nothing.
+    let before = tx
         .query_opt(
-            "SELECT active_run_id, occurrence_count, cooldown_until_ms
-             FROM incidents WHERE fingerprint = $1 FOR UPDATE",
-            &[&scoped_fp],
+            "SELECT q.run_id, r.workflow, q.nth
+             FROM incident_requests q JOIN runs r ON r.run_id = q.run_id
+             WHERE q.request_key = $1 AND q.fingerprint = $2 AND q.project_id = $3
+               AND q.workspace = $4 AND q.workflow = $5 AND q.words = $6",
+            &[
+                &item.request_key,
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+            ],
         )
         .await
         .map_err(pg_err)?;
-    let next_cooldown = now_ms.saturating_add(cooldown_ms);
-    if let Some(row) = existing {
-        let active_run: Option<String> = row.get(0);
-        let count_i: i64 = row.get(1);
-        let cooldown_until: Option<i64> = row.get(2);
-        let (active_is_live, active_belongs_to_project) = if let Some(ref rid) = active_run {
-            let run_row = tx
-                .query_opt(
-                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
-                     FROM runs r
-                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                     WHERE r.run_id = $1",
-                    &[&rid],
-                )
-                .await
-                .map_err(pg_err)?;
-            match run_row {
-                Some(r) => {
-                    let st: String = r.get(0);
-                    let run_proj: String = r.get(1);
-                    (
-                        run_proj == norm_proj
-                            && matches!(st.as_str(), "running" | "waiting" | "stopped"),
-                        run_proj == norm_proj,
-                    )
-                }
-                None => (true, true),
-            }
-        } else {
-            (false, false)
-        };
-        let in_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
-        if active_is_live || in_cooldown {
-            let next_count = count_i.saturating_add(1);
-            tx.execute(
-                "UPDATE incidents SET occurrence_count = $2 WHERE fingerprint = $1",
-                &[&scoped_fp, &next_count],
-            )
-            .await
-            .map_err(pg_err)?;
-            let active_id = if active_belongs_to_project {
-                active_run.and_then(|s| RunId::parse(s).ok())
-            } else {
-                None
-            };
-            return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_id,
-                occurrence_count: u64::try_from(next_count).unwrap_or(1),
-            });
-        }
-        tx.execute(
-            "UPDATE incidents
-             SET active_run_id = $2, occurrence_count = occurrence_count + 1, cooldown_until_ms = $3
-             WHERE fingerprint = $1",
-            &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
-        )
-        .await
-        .map_err(pg_err)?;
-        return Ok(IncidentCheck::Accepted);
+    if let Some(row) = before {
+        return IncidentCheck::nth_of(row.get(0), row.get(1), row.get(2));
     }
-
-    tx.execute(
-        "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
-         VALUES ($1, $2, 1, $3)",
-        &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
-    )
-    .await
-    .map_err(pg_err)?;
-    Ok(IncidentCheck::Accepted)
+    let found = tx
+        .query_opt(
+            "UPDATE incidents
+             SET occurrence_count = occurrence_count + 1
+             WHERE fingerprint = $1 AND project_id = $2 AND workspace = $3 AND workflow = $4
+               AND words = $5
+               AND EXISTS (
+                   SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
+                     AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
+                                  ELSE r.created_at_ms > $7 END))
+             RETURNING active_run_id,
+                       (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
+                       occurrence_count",
+            &[
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &item.now_ms,
+                &item.cooldown.held_if_started_after_ms(item.now_ms),
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    if found.is_none() {
+        tx.execute(
+            "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                    active_run_id, cooldown_until_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+             SET active_run_id = excluded.active_run_id,
+                 occurrence_count = 1,
+                 cooldown_until_ms = excluded.cooldown_until_ms",
+            &[
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &item.created.run.as_str(),
+                &item.now_ms.saturating_add(item.cooldown.given_ms()),
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    if let Some(request) = &item.request_key {
+        let (run, nth): (&str, i64) = match &found {
+            Some(row) => (row.get(0), row.get(2)),
+            None => (item.created.run.as_str(), 1),
+        };
+        tx.execute(
+            "INSERT INTO incident_requests (request_key, fingerprint, project_id, workspace,
+                                            workflow, words, run_id, nth)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                request,
+                &fingerprint,
+                &project,
+                &workspace,
+                &workflow,
+                &words,
+                &run,
+                &nth,
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    match found {
+        Some(row) => IncidentCheck::nth_of(row.get(0), row.get(1), row.get(2)),
+        None => Ok(IncidentCheck::Accepted),
+    }
 }
 
 async fn count_live_and_waiting_on_client(client: &Client) -> Result<(usize, usize), StoreError> {
     let row = client
-        .query_one(
-            "SELECT
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-             FROM runs",
-            &[],
-        )
+        .query_one(LIVE_AND_WAITING_RUNS, &[])
         .await
         .map_err(pg_err)?;
     let running: i64 = row.get(0);
@@ -3406,12 +3377,7 @@ async fn count_live_and_waiting_on_tx(
     tx: &deadpool_postgres::Transaction<'_>,
 ) -> Result<(usize, usize), StoreError> {
     let stmt = tx
-        .prepare_cached(
-            "SELECT
-                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-             FROM runs",
-        )
+        .prepare_cached(LIVE_AND_WAITING_RUNS)
         .await
         .map_err(pg_err)?;
     let row = tx.query_one(&stmt, &[]).await.map_err(pg_err)?;
@@ -3525,14 +3491,16 @@ pub(crate) fn event_kind_name(body: &EventBody) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn claim_relay_key(
+/// Uses up the delivery that brings what `tx` writes, before anything is checked of its run: an
+/// order sent again hears that it was applied, whatever became of the run since.
+async fn use_delivery_in(
     tx: &deadpool_postgres::Transaction<'_>,
     key: Option<&str>,
     at: Timestamp,
 ) -> Result<(), StoreError> {
     if let Some(key) = key {
         if tx.execute("INSERT INTO delegated_approvals (webhook_event_id, at_ms) VALUES ($1, $2) ON CONFLICT (webhook_event_id) DO NOTHING",&[&key,&at.as_millis()]).await.map_err(pg_err)?==0 {
-                return Err(StoreError::DelegatedReplay);
+                return Err(StoreError::DeliveryUsed);
             }
     }
     Ok(())

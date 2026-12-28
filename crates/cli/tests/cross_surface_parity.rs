@@ -42,7 +42,7 @@ mod unix_cross_surface_parity {
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{
         DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, ProjectInitParams, Role,
-        RunActionParams, RunRequest, TokenCreateParams, TokenPurpose,
+        RunIdParams, RunRequest, TokenCreateParams, TokenPurpose,
     };
     use yunta_protocol::views::{
         ExpectedRevision, PreflightIssueKind, PreflightReport, ProjectInitView, RunView,
@@ -687,7 +687,6 @@ nodes:
                     part: Part::Plan,
                     passage: None,
                     text: "Looks sharp".into(),
-                    delegated_actor: None,
                 },
             )
             .await
@@ -704,7 +703,6 @@ nodes:
                     model: None,
                     expected_revision: Some(started.revision + 1),
                     notes: Vec::new(),
-                    delegated_actor: None,
                 },
             )
             .await
@@ -718,9 +716,8 @@ nodes:
         let _: RunView = client
             .call(
                 "run.sync",
-                &RunActionParams {
+                &RunIdParams {
                     run_id: run_id.clone(),
-                    delegated_actor: None,
                 },
             )
             .await
@@ -728,9 +725,8 @@ nodes:
         let verified: Value = client
             .call(
                 "run.verify",
-                &RunActionParams {
+                &RunIdParams {
                     run_id: run_id.clone(),
-                    delegated_actor: None,
                 },
             )
             .await

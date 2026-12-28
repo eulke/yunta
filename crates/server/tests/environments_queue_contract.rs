@@ -436,7 +436,6 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -472,7 +471,6 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -640,7 +638,6 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -796,7 +793,6 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )

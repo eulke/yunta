@@ -62,6 +62,10 @@
         }
       ]
     },
+    "BridgeName": {
+      "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+      "type": "string"
+    },
     "ByteSize": {
       "description": "Parsed byte size (`512KiB`, `4MiB`, `2GiB`, or plain integer bytes).",
       "format": "uint64",
@@ -855,6 +859,23 @@
           "required": [
             "kind",
             "run"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One more reference for the run, for what there is only once the run is: the place where\npeople talk about it, or the one its item moved to. Not [`RunFollows`](Self::RunFollows),\nwhich is about another run.",
+          "properties": {
+            "external_ref": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "run_linked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "external_ref"
           ],
           "type": "object"
         },
@@ -4045,14 +4066,14 @@
       ]
     },
     "IngestionRouteMatch": {
-      "description": "Match predicate inside `server.ingestion.routing`.",
+      "description": "Match predicate inside `server.ingestion.routing`. What a rule leaves out holds for any item.",
       "properties": {
-        "issue_type": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+        "facts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
         },
         "labels": {
           "default": [],
@@ -4061,8 +4082,9 @@
           },
           "type": "array"
         },
-        "repo_or_project": {
+        "project": {
           "default": null,
+          "description": "The project the item is for before any rule: what the person asked for, or the bridge's\ntarget.",
           "type": [
             "string",
             "null"
@@ -4071,13 +4093,14 @@
         "source": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WorkItemSource"
+              "$ref": "#/$defs/BridgeName"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "The bridge that brings the item."
         }
       },
       "type": "object"
@@ -4085,6 +4108,11 @@
     "IngestionRouteRule": {
       "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
       "properties": {
+        "continue": {
+          "default": false,
+          "description": "Whether the rules after this one are tried too when it matches.",
+          "type": "boolean"
+        },
         "input_map": {
           "additionalProperties": {
             "type": "string"
@@ -4566,7 +4594,7 @@
         },
         {
           "const": "external",
-          "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+          "description": "The forge has a queue of its own that puts the merges in order. Yunta re-judges each\n`merge_group` and publishes `yunta/verified`.",
           "type": "string"
         },
         {
@@ -7215,21 +7243,6 @@
         "high",
         "normal",
         "low"
-      ],
-      "type": "string"
-    },
-    "WorkItemSource": {
-      "description": "Origin system of an ingested work item.",
-      "enum": [
-        "github",
-        "jira",
-        "sentry",
-        "datadog",
-        "snyk",
-        "zendesk",
-        "slack",
-        "workspace",
-        "schedule"
       ],
       "type": "string"
     },

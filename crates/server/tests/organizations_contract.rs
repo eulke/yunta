@@ -317,7 +317,6 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -338,7 +337,6 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )
@@ -372,7 +370,6 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
         )

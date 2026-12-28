@@ -343,16 +343,13 @@ impl Effect {
     pub fn to_rpc_params(&self) -> Value {
         match self {
             Self::ListRuns { all } => to_json(RunListParams {
-                cursor: None,
-                limit: None,
                 all: *all,
-                project: None,
+                ..RunListParams::default()
             }),
             Self::ListProjectRuns { project } => to_json(RunListParams {
-                cursor: None,
-                limit: None,
                 all: true,
                 project: Some(project.clone()),
+                ..RunListParams::default()
             }),
             Self::GetProject { project } => to_json(ProjectParams {
                 name: project.clone(),
@@ -424,7 +421,6 @@ impl Effect {
                     grant: None,
                     runner_override: None,
                     model: None,
-                    delegated_actor: None,
                 },
                 return_after_commit: true,
             }),
@@ -443,7 +439,6 @@ impl Effect {
                 cap: *cap,
                 amount: amount.clone(),
                 node: None,
-                delegated_actor: None,
             }),
             Self::DeleteRun { run_id, force } => to_json(RunDeleteParams {
                 run_id: run_id.clone(),

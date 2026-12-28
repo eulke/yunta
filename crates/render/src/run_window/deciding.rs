@@ -800,7 +800,6 @@ impl RunWindow {
             run_id: self.id.clone(),
             decision_id: decision.clone(),
             place: place.to_string(),
-            delegated_actor: None,
         }))
     }
 
@@ -912,7 +911,6 @@ impl RunWindow {
                 part: part.clone(),
                 passage,
                 text: text.to_string(),
-                delegated_actor: None,
             },
         ))
     }

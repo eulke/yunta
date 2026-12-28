@@ -332,6 +332,46 @@ describe("whose draft is whose", () => {
   });
 });
 
+describe("a start that does not say whose it is", () => {
+  const whose = new YuntaRpcError({
+    code: "invalid",
+    rule: "workspace_required",
+    fix: "Several workspaces fit this request: `payments`, `shop`. Say which one it is for.",
+    data: { workspaces: ["payments", "shop"] },
+  });
+
+  it("offers the workspaces it can be for, starts in the one chosen, and asks the next time", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await press("Start run");
+    daemon.sentTo("run.start")[0]?.reject(whose);
+    await settle();
+    expect(words().join()).toContain("Say which one it is for.");
+    // The same start sent again would be refused the same way.
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Start in payments" }));
+
+    await press("Start in shop");
+    const [first, second] = starts(daemon);
+    expect(second).toEqual({ ...first, workspace: "shop" });
+    daemon.sentTo("run.start")[1]?.reject(new Error("the connection dropped"));
+    await settle();
+    await press("Try again");
+    expect(starts(daemon)[2]?.workspace).toBe("shop");
+    const run = { ...STOPPED, ...STARTED, status: "running" } as RunView;
+    daemon.runs(run);
+    daemon.sentTo("run.start")[2]?.resolve(run);
+    await settle();
+
+    // The next one can be somebody else's.
+    await follow("Open New run");
+    await write("Tidy the cart");
+    await press("Start run");
+    expect(starts(daemon)[3]).toMatchObject({ request: "Tidy the cart" });
+    expect(starts(daemon)[3]).not.toHaveProperty("workspace");
+  });
+});
+
 describe("a way out that leaves the screen", () => {
   it("leaves the way back, which asks again about what was held", async () => {
     const { daemon, router } = await open("/new?workflow=tidy", {}, { issues: [NO_RUNNER] });

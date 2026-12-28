@@ -11,8 +11,10 @@
 //! - `thread`: The run told from top to bottom, [`thread::RunThread`], with the plan and the changes it opens.
 //! - `usage`: What a run used, by model and by step, [`usage::UsageView`], and what is known of prices and plans.
 //! - `side_chat`: A person's own questions about a run, [`side_chat::SideChat`], and what they cite.
+//! - `bridges`: What a bridge can call and for whom, [`bridges::OnBehalfOf`] and [`bridges::BridgeUse`].
 //! - `methods`: Closed [`methods::Method`] enum, [`methods::Role`], [`methods::Capability`], and [`methods::methods_document`].
 
+pub mod bridges;
 pub mod error;
 pub mod methods;
 pub mod rpc;

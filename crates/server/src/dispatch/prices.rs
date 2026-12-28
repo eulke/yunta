@@ -22,6 +22,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use yunta_domain::bridges::{AccountLink, KnownBridge};
 use yunta_domain::cluster::WorkerNodeRecord;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::Event;
@@ -35,6 +36,7 @@ use yunta_domain::routing::{WorkDiagnoseResult, WorkspaceWorkflowsResult};
 use yunta_domain::settings::ConfigForm;
 use yunta_domain::spend::Prices;
 use yunta_domain::workspaces::{WorkItem, Workspace, WorkspaceListResult};
+use yunta_protocol::bridges::{BridgeListResult, IdentityListResult};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::*;
 use yunta_protocol::side_chat::SideChat;
@@ -138,16 +140,19 @@ leaves_its_prices!(
 pub(super) struct Shape(pub(super) Value);
 
 holds_no_price!(
+    AccountLink,
     AckResult,
     AdoptionStatusView,
     AuditExportPage,
     BlobPresignResult,
     bool,
     BoxRunResult,
+    BridgeListResult,
     DaemonStatusView,
     DeploymentStatusResult,
     DiagnoseBundle,
     EventsSincePage,
+    IdentityListResult,
     IngestionSubmitResult,
     InitializeResult,
     InitiativeAbortResult,
@@ -159,6 +164,7 @@ holds_no_price!(
     KnowledgeSearchResult,
     KnowledgeSourcesResult,
     KnowledgeSyncResult,
+    KnownBridge,
     LearningProposal,
     LearningProposalsResult,
     LearningSignalsResult,

@@ -532,7 +532,6 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -552,7 +551,6 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1715,7 +1713,6 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1938,7 +1935,6 @@ runners:
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             model: None,
             grant: None,
-            delegated_actor: None,
         }),
     )
     .await;
@@ -1960,7 +1956,6 @@ runners:
             runner_override: None,
             model: None,
             grant: None,
-            delegated_actor: None,
         }),
     )
     .await;
@@ -2663,7 +2658,6 @@ limits:
                 cap,
                 amount: amount.into(),
                 node: None,
-                delegated_actor: None,
             }),
         )
         .await;
@@ -2719,7 +2713,6 @@ limits:
             runner_override: None,
             model: None,
             grant: None,
-            delegated_actor: None,
         }),
     )
     .await;
@@ -2759,265 +2752,6 @@ limits:
         .await
         .expect_err("https:// server must refuse http:// OIDC issuer");
     assert_eq!(downgrade_err.rule.as_deref(), Some("oidc_invalid_url"));
-}
-
-#[tokio::test]
-async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_mapping_check() {
-    use yunta_domain::document::Part;
-    use yunta_protocol::methods::{DecisionNoteParams, DelegatedActor};
-    use yunta_protocol::views::DecisionView;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
-    let sock = tmp.path().join("yunta.sock");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    init_project_dir(&project, &[]);
-    let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
-
-    disp.policy()
-        .save_policy(
-            OrgPolicy {
-                trusted_identity_mapping: true,
-                no_self_approval: true,
-                ..Default::default()
-            },
-            now_ms(),
-            None,
-            false,
-        )
-        .unwrap();
-    disp.engine()
-        .set_active_policy(disp.policy().active_policy());
-    disp.engine()
-        .set_identity_mapping("github", "octocat", "oidc:bob@acme.test")
-        .unwrap();
-    disp.engine()
-        .set_identity_mapping("jira", "acct-bob", "oidc:bob@acme.test")
-        .unwrap();
-
-    let approver_alice =
-        AuthContext::remote_principal("oidc:alice@acme.test".into(), Role::Approver, None);
-    let bridge_relay =
-        AuthContext::remote_principal("bridge-relay".into(), Role::BridgeRelay, None);
-
-    let run: RunView = rpc_ok(
-        &disp,
-        &approver_alice,
-        "run.start",
-        json!(RunRequest {
-            workspace: None,
-            work_item: None,
-            workflow: "gate-flow".into(),
-            request: None,
-            inputs: BTreeMap::new(),
-            gates: BTreeMap::new(),
-            ask_always: false,
-            base: None,
-            with_changes: false,
-            runners: BTreeMap::new(),
-            models: Vec::new(),
-            idempotency_key: None,
-            project: None,
-            limit: Default::default(),
-        }),
-    )
-    .await;
-    let dec_id = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
-
-    // 1. Non-BridgeRelay Approver trying to forge `delegated_actor` to bypass `no_self_approval`
-    //    must be rejected with `Forbidden` (`delegated_actor_bridge_only`).
-    let spoof_err = rpc_err(
-        &disp,
-        &approver_alice,
-        "decision.resolve",
-        json!(DecisionResolveParams {
-            run_id: run.id.clone(),
-            decision_id: dec_id.clone(),
-            option: OptionId::parse("go").unwrap(),
-            text: None,
-            answers: BTreeMap::new(),
-            notes: Vec::new(),
-            model: None,
-            delegated_actor: Some(DelegatedActor {
-                provider: "github".into(),
-                external_account_id: "octocat".into(),
-                webhook_event_id: "forged-ev-1".into(),
-            }),
-            expected_revision: None,
-        }),
-    )
-    .await;
-    assert_eq!(spoof_err.code, ErrorCode::Forbidden);
-    assert_eq!(
-        spoof_err.rule.as_deref(),
-        Some("delegated_actor_bridge_only")
-    );
-
-    // 2. Unmapped external account on `bridge_relay` fails BEFORE burning `webhook_event_id`.
-    let unmapped_err = rpc_err(
-        &disp,
-        &bridge_relay,
-        "decision.note",
-        json!(DecisionNoteParams {
-            run_id: run.id.clone(),
-            decision_id: dec_id.clone(),
-            part: Part::Plan,
-            passage: None,
-            text: "unmapped note".into(),
-            delegated_actor: Some(DelegatedActor {
-                provider: "github".into(),
-                external_account_id: "ghost-unmapped".into(),
-                webhook_event_id: "shared-ev-42".into(),
-            }),
-        }),
-    )
-    .await;
-    assert_eq!(unmapped_err.code, ErrorCode::Forbidden);
-    assert_eq!(unmapped_err.rule.as_deref(), Some("unmapped_bridge_actor"));
-
-    // Because `shared-ev-42` was not pre-burned by the unmapped failure, mapped `github` actor succeeds!
-    let _: DecisionView = rpc_ok(
-        &disp,
-        &bridge_relay,
-        "decision.note",
-        json!(DecisionNoteParams {
-            run_id: run.id.clone(),
-            decision_id: dec_id.clone(),
-            part: Part::Plan,
-            passage: None,
-            text: "github note".into(),
-            delegated_actor: Some(DelegatedActor {
-                provider: "github".into(),
-                external_account_id: "octocat".into(),
-                webhook_event_id: "shared-ev-42".into(),
-            }),
-        }),
-    )
-    .await;
-
-    // 3. Same raw `webhook_event_id` (`shared-ev-42`) on a different provider (`jira`) does NOT collide
-    //    because replay keys are provider-namespaced, while replaying on `github` fails 409 Conflict.
-    let gh_replay = rpc_err(
-        &disp,
-        &bridge_relay,
-        "decision.note",
-        json!(DecisionNoteParams {
-            run_id: run.id.clone(),
-            decision_id: dec_id.clone(),
-            part: Part::Plan,
-            passage: None,
-            text: "duplicate github note".into(),
-            delegated_actor: Some(DelegatedActor {
-                provider: "github".into(),
-                external_account_id: "octocat".into(),
-                webhook_event_id: "shared-ev-42".into(),
-            }),
-        }),
-    )
-    .await;
-    assert_eq!(gh_replay.code, ErrorCode::Conflict);
-    assert_eq!(gh_replay.rule.as_deref(), Some("delegated_approval_replay"));
-
-    let _: DecisionResolveResult = rpc_ok(
-        &disp,
-        &bridge_relay,
-        "decision.resolve",
-        json!(DecisionResolveParams {
-            run_id: run.id.clone(),
-            decision_id: dec_id,
-            option: OptionId::parse("go").unwrap(),
-            text: None,
-            answers: BTreeMap::new(),
-            notes: Vec::new(),
-            model: None,
-            delegated_actor: Some(DelegatedActor {
-                provider: "jira".into(),
-                external_account_id: "acct-bob".into(),
-                webhook_event_id: "shared-ev-42".into(),
-            }),
-            expected_revision: None,
-        }),
-    )
-    .await;
-}
-
-/// A bridge claims a delivery before it tells a person that their command is refused. The server
-/// grants it once, to a relay, for a person it knows, and runs no command from it afterwards, also
-/// once it starts again.
-///
-/// Reached by: `crates/client/src/bridge.rs`
-#[tokio::test]
-async fn a_delivery_is_claimed_once_for_a_person_the_server_knows() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
-    let sock = tmp.path().join("yunta.sock");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    init_project_dir(&project, &[]);
-    let trusts = OrgPolicy {
-        trusted_identity_mapping: true,
-        ..Default::default()
-    };
-    let open = || {
-        let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
-        let policy = disp.policy();
-        policy
-            .save_policy(trusts.clone(), now_ms(), None, false)
-            .unwrap();
-        disp.engine().set_active_policy(policy.active_policy());
-        disp
-    };
-    let disp = open();
-    disp.engine()
-        .set_identity_mapping("github", "octocat", "oidc:bob@acme.test")
-        .unwrap();
-    let approver = AuthContext::remote_principal("oidc:ana@acme.test".into(), Role::Approver, None);
-    let relay = AuthContext::remote_principal("bridge-relay".into(), Role::BridgeRelay, None);
-    let from = |account: &str| {
-        json!({
-            "provider": "github",
-            "external_account_id": account,
-            "webhook_event_id": "delivery-1",
-        })
-    };
-    let request = json!({ "workflow": "gate-flow" });
-    let run: RunView = rpc_ok(&disp, &approver, "run.start", request).await;
-    let decision = run.decisions.iter().find(|decision| decision.open).unwrap();
-    let answer = json!({
-        "run_id": run.id,
-        "decision_id": decision.id,
-        "option": "go",
-        "delegated_actor": from("octocat"),
-    });
-
-    let forged = rpc_err(&disp, &approver, "delegation.claim", from("octocat")).await;
-    assert_eq!(forged.code, ErrorCode::Forbidden);
-    let stranger = rpc_err(&disp, &relay, "delegation.claim", from("ghost")).await;
-    assert_eq!(stranger.rule.as_deref(), Some("unmapped_bridge_actor"));
-
-    let claimed: AckResult = rpc_ok(&disp, &relay, "delegation.claim", from("octocat")).await;
-    assert!(claimed.ok, "neither of them spent it");
-    let logged = disp.engine().events_for_run(&run.id).unwrap().len();
-
-    let spent = Some("delegated_approval_replay");
-    let again = rpc_err(&disp, &relay, "delegation.claim", from("octocat")).await;
-    assert_eq!(again.rule.as_deref(), spent);
-    let answered = rpc_err(&disp, &relay, "decision.resolve", answer.clone()).await;
-    assert_eq!(answered.rule.as_deref(), spent);
-
-    drop(disp);
-    let disp = open();
-    let restarted = rpc_err(&disp, &relay, "delegation.claim", from("octocat")).await;
-    assert_eq!(restarted.rule.as_deref(), spent);
-    let answered = rpc_err(&disp, &relay, "decision.resolve", answer).await;
-    assert_eq!(answered.rule.as_deref(), spent);
-    let events = disp.engine().events_for_run(&run.id).unwrap();
-    assert_eq!(events.len(), logged, "no command ran from it");
 }
 
 #[test]

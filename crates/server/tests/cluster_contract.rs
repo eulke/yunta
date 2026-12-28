@@ -168,7 +168,7 @@ async fn setup_cluster_server() -> (
 }
 
 #[tokio::test]
-async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
+async fn worker_fencing_checkpoint_recovery_and_dispatch_under_250ms() {
     let (_tmp, dispatcher, _server, endpoint, admin_tok, worker_tok, _deployer_tok) =
         setup_cluster_server().await;
 

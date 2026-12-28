@@ -2261,6 +2261,7 @@ mod tests {
             diff_files: BTreeMap::new(),
             findings: vec![],
             notes: vec![],
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,

@@ -15,13 +15,13 @@ use slack_blocks::elems::Button;
 use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
-use yunta_client::bridge::{build_raise_limit_link, build_run_link};
-use yunta_domain::document::Receipt;
-use yunta_domain::event::RunStatus;
-use yunta_domain::id::OptionId;
-use yunta_domain::model::ModelPick;
-use yunta_protocol::views::{DecisionMenuEntry, DecisionView, RunView};
-use yunta_render::plan::limit_to_raise;
+use yunta_bridge::domain::document::Receipt;
+use yunta_bridge::domain::event::RunStatus;
+use yunta_bridge::domain::id::OptionId;
+use yunta_bridge::domain::model::ModelPick;
+use yunta_bridge::links;
+use yunta_bridge::protocol::views::{DecisionMenuEntry, DecisionView, RunView};
+use yunta_bridge::render::plan::limit_to_raise;
 
 use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
 
@@ -117,7 +117,7 @@ fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, Decisio
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let brief = yunta_render::plan::review_brief(decision);
+    let brief = yunta_bridge::render::plan::review_brief(decision);
     let doc = brief.document(decision);
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
@@ -163,7 +163,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
             Button::builder()
                 .text(truncate_slack_label("Open in Yunta", SLACK_LABEL_MAX_CHARS))
                 .action_id(format!("yunta:gate_link:{}", decision.id))
-                .value(anchor_value)
+                .value(format!("{}:{anchor_value}", decision.run))
                 .url(link.to_string())
                 .build(),
         );
@@ -228,6 +228,13 @@ fn rows_of_buttons(buttons: &[Button<'static>]) -> Vec<Block<'static>> {
     .collect()
 }
 
+/// Whether the dialog of `option` has a field for a note. A grant has none: it takes its text as the
+/// amount, which the person already picked.
+pub(crate) fn takes_a_note(decision: &DecisionView, option: &OptionId) -> bool {
+    let mut menu = decision.menu.iter();
+    !menu.any(|entry| entry.option == *option && entry.grant.is_some())
+}
+
 /// Builds the 2-step Slack Block Kit confirmation modal for `option`, obeying
 /// the strict 24-character title budget and disclosing consequence routing,
 /// accepted major/blocking findings, note destinations, `reviewRev`, and
@@ -257,7 +264,7 @@ pub fn build_confirmation_modal(
         .enumerate()
         .find(|(_, entry)| &entry.option == option)
         .map(|(idx, entry)| {
-            yunta_render::plan::format_confirm_consequences(
+            yunta_bridge::render::plan::format_confirm_consequences(
                 idx + 1,
                 entry,
                 decision_for_slack.as_ref(),
@@ -348,9 +355,6 @@ pub fn build_confirmation_modal(
         }));
     }
 
-    // A grant takes its text as the amount, which the person already picked.
-    let mut menu = decision.menu.iter();
-    let grants = menu.any(|entry| entry.option == *option && entry.grant.is_some());
     let note = json!({
         "type": "input",
         "block_id": SLACK_CONFIRM_NOTE_BLOCK_ID,
@@ -368,7 +372,7 @@ pub fn build_confirmation_modal(
             }
         }
     });
-    modal_blocks.extend((!grants).then_some(note));
+    modal_blocks.extend(takes_a_note(decision, option).then_some(note));
 
     let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
     let submit_text = truncate_slack_label("Confirm decision", SLACK_LABEL_MAX_CHARS);
@@ -405,20 +409,43 @@ pub(crate) fn escape_slack_text(raw: &str) -> String {
 /// The dialog of an answer once the engine recorded it: each of `lines` it applied, and nothing
 /// left to submit.
 pub(crate) fn build_applied_modal(lines: &[String]) -> Value {
-    let lines = lines.iter().map(|line| {
-        let mut line = escape_slack_text(line);
-        truncate_mrkdwn_block(&mut line);
-        markdown_section_block(line)
-    });
+    let lines: Vec<_> = lines.iter().map(|line| as_written(line)).collect();
+    modal_to_close("Decision recorded", &lines)
+}
+
+/// A dialog that has no field, once its answer was not taken: `why` on top of what it shows, to
+/// confirm it `again`, or `why` alone when that dialog can no longer be confirmed.
+pub(crate) fn build_refused_modal(again: Option<&Value>, why: &str) -> Value {
+    let why = as_written(why);
+    let Some(dialog) = again else {
+        return modal_to_close("Decision not recorded", &[why]);
+    };
+    let mut dialog = dialog.clone();
+    if let Some(blocks) = dialog.get_mut("blocks").and_then(Value::as_array_mut) {
+        blocks.insert(0, json!(why));
+    }
+    dialog
+}
+
+/// A dialog that shows `blocks` and leaves nothing to submit.
+fn modal_to_close(title: &str, blocks: &[Block<'static>]) -> Value {
     json!({
         "type": "modal",
-        "title": { "type": "plain_text", "text": "Decision recorded" },
+        "title": { "type": "plain_text", "text": title },
         "close": { "type": "plain_text", "text": "Close" },
-        "blocks": lines.collect::<Vec<_>>(),
+        "blocks": blocks,
     })
 }
 
-fn truncate_mrkdwn_block(md: &mut String) {
+/// A block that shows `line` as it is written, cut to what one takes.
+fn as_written(line: &str) -> Block<'static> {
+    let mut line = escape_slack_text(line);
+    truncate_mrkdwn_block(&mut line);
+    markdown_section_block(line)
+}
+
+/// Cuts `md` to what one block of Slack takes.
+pub(crate) fn truncate_mrkdwn_block(md: &mut String) {
     if md.len() > SLACK_TEXT_LIMIT {
         let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
         while end > 0 && !md.is_char_boundary(end) {
@@ -449,7 +476,7 @@ pub fn build_run_message(
     asks: Option<&DecisionView>,
     public_url: Option<&str>,
 ) -> (String, Vec<Block<'static>>) {
-    let doc = yunta_render::views::render_run_in_brief(run, asks);
+    let doc = yunta_bridge::render::views::render_run_in_brief(run, asks);
     let (mut plain, mut blocks) = messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK));
 
     let at_limit = asks.filter(|decision| decision.open && limit_to_raise(decision).is_some());
@@ -466,7 +493,7 @@ pub fn build_run_message(
             .url(url.to_owned())
             .build()
     };
-    if let Some(url) = public_url.and_then(|base| build_run_link(base, &run.id, false).ok()) {
+    if let Some(url) = public_url.and_then(|base| links::run(base, &run.id).ok()) {
         buttons.push(link("run", "Open run", &url));
         plain = format!("Open run {url}\n{plain}");
     }
@@ -477,7 +504,7 @@ pub fn build_run_message(
         .as_ref()
         .is_some_and(|m| m.percent.is_some());
     let raise = public_url.filter(|_| goes_on && limited);
-    if let Some(url) = raise.and_then(|base| build_raise_limit_link(base, &run.id).ok()) {
+    if let Some(url) = raise.and_then(|base| links::raise_limit(base, &run.id).ok()) {
         buttons.push(link("limit", "Raise the limit", &url));
     }
     blocks.extend(rows_of_buttons(&buttons));
@@ -487,7 +514,7 @@ pub fn build_run_message(
 /// Builds validated Block Kit sections and plain fallback text for a run [`Receipt`].
 #[must_use]
 pub fn build_receipt_blocks(receipt: &Receipt) -> (String, Vec<Block<'static>>) {
-    let doc = yunta_render::views::render_receipt(receipt);
+    let doc = yunta_bridge::render::views::render_receipt(receipt);
     messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK))
 }
 
@@ -509,18 +536,27 @@ fn messages_to_blocks(rendered: Vec<Message>) -> (String, Vec<Block<'static>>) {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use yunta_domain::document::{FindingSeverity, Part};
-    use yunta_domain::event::DecisionKind;
-    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId};
-    use yunta_domain::meter::{Meter, Metered};
-    use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
-    use yunta_protocol::views::{
+    use yunta_bridge::domain::document::{FindingSeverity, Part};
+    use yunta_bridge::domain::event::DecisionKind;
+    use yunta_bridge::domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId};
+    use yunta_bridge::domain::meter::{Meter, Metered};
+    use yunta_bridge::domain::spend::{Measure, SpendLimit, Usd, Used};
+    use yunta_bridge::protocol::views::{
         DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
         WrittenAmount,
     };
-    use yunta_render::stories::sample_limit_decision;
+    use yunta_bridge::render::stories::sample_limit_decision;
 
     use super::*;
+
+    /// Slack refuses a whole message for one button or one title that is too long.
+    #[test]
+    fn a_label_is_cut_to_what_slack_takes() {
+        let long = "Confirm: approve-with-very-long-option-identifier";
+        let cut = truncate_slack_label(long, SLACK_LABEL_MAX_CHARS);
+        assert_eq!(cut, "Confirm: approve-with...");
+        assert_eq!(cut.chars().count(), SLACK_LABEL_MAX_CHARS);
+    }
 
     /// A run near its limit, with seven agents in one step.
     fn run_at_work() -> RunView {
@@ -626,7 +662,7 @@ mod tests {
         let read_run = read(&blocks);
         assert!(
             read_run[0].contains(
-                "The run reached its limit. How should it go on? $26.45, over the run's limit of $25."
+                "The run reached its limit. How should it go on?\n\n$26.45, over the run's limit of $25."
             ),
             "{read_run:?}"
         );
@@ -743,6 +779,7 @@ mod tests {
                 answer: None,
             }],
             notes,
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
@@ -863,6 +900,7 @@ mod tests {
                 answer: None,
             }],
             notes,
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
@@ -912,8 +950,8 @@ mod tests {
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn review_card_shows_the_consequences_without_sharing_private_content() {
-        let mut review = yunta_render::stories::sample_plan_review_decision();
-        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        let mut review = yunta_bridge::render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_bridge::domain::document::QuestionsDocument::example());
         review.notes[0].text = "PRIVATE_NOTE".into();
         let card = build_decision_card(&review, Some("https://review.example/case"));
         assert!(card.buttons.is_empty());
@@ -938,7 +976,7 @@ mod tests {
         let restricted = build_decision_card(&review, None).plain_fallback;
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
-        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.kind = yunta_bridge::domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure = build_decision_card(&review, None).plain_fallback;
         assert!(!failure.contains("PRIVATE_ERROR"));
@@ -978,6 +1016,7 @@ mod tests {
             diff_files: BTreeMap::new(),
             findings: Vec::new(),
             notes: Vec::new(),
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,

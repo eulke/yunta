@@ -234,13 +234,17 @@ fn append_target_facts(
 #[must_use]
 pub fn render_run_in_brief(run: &RunView, asks: Option<&DecisionView>) -> Document {
     let request = run.request.as_deref().unwrap_or(&run.workflow);
-    let doing = match asks {
-        Some(decision) if run.status == RunStatus::Waiting => brief_line(&decision.question),
-        Some(_) | None => what_it_does(run),
-    };
-    let mut doc = Document::new()
-        .with(prose(brief_line(request)))
-        .with(prose(doing));
+    let mut doc = Document::new().with(prose(brief_line(request)));
+    match asks {
+        Some(decision) if run.status == RunStatus::Waiting => {
+            let asks = decision.question.as_str();
+            // A question can open with a title, on a line of its own.
+            let (title, rest) = asks.split_once('\n').unwrap_or((asks, ""));
+            let says = [title, rest].into_iter().filter(|it| !it.trim().is_empty());
+            doc = says.fold(doc, |doc, it| doc.with(prose(brief_line(it))));
+        }
+        Some(_) | None => doc = doc.with(prose(what_it_does(run))),
+    }
     let ended_badly = matches!(run.status, RunStatus::Waiting | RunStatus::Stopped);
     if let Some(failure) = failure_summary(run, None).filter(|_| ended_badly && asks.is_none()) {
         doc = doc.with(note(format!("Last failure: {failure}")));
@@ -2719,7 +2723,7 @@ mod tests {
             failures: Vec::new(),
             follows: None,
             worker_recovery: None,
-            work_item_fingerprint: None,
+            external_refs: Vec::new(),
         };
 
         fn find_first_id_cell(blocks: &[Block]) -> Option<&RichText> {

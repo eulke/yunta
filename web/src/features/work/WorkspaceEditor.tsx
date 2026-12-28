@@ -198,7 +198,6 @@ export function WorkspaceEditor({
   const sources = useWorkspaceSources(showSources && canConfigure ? projects : []);
   const [knowledge, setKnowledge] = useState(initial?.knowledge ?? []);
   const members = useRows(initial?.members);
-  const channels = useRows(initial?.channels);
   const operations = useRows((initial?.operations ?? []).map(toOperationDraft));
   const automations = useRows<AutomationRuleDraft>(
     (initial?.automations ?? []).map(toAutomationDraft),
@@ -240,36 +239,34 @@ export function WorkspaceEditor({
 
   const missingProject = [
     ...members.values,
-    ...channels.values,
+    ...automations.values,
     ...(canConfigure ? operations.values : []),
-    ...(canConfigure ? automations.values : []),
   ].some((rule) => rule.project && !projects.includes(rule.project));
 
   const automationIds = automations.values.map((auto) => auto.id.trim());
   const duplicateAutomationId =
-    canConfigure &&
-    automationIds.some((autoId) => autoId.length > 0) &&
     new Set(automationIds.filter(Boolean)).size !== automationIds.filter(Boolean).length;
-  const invalidAutomation =
-    canConfigure &&
-    automations.values.some(
-      (auto) => validateAutomationDraft(auto, projects, channels.values) !== null,
-    );
+  const invalidAutomation = automations.values.some(
+    (auto) => validateAutomationDraft(auto, projects) !== null,
+  );
 
   const duplicate = !initial && catalog.some((w) => w.id === id);
+  const placesValid = !missingProject && !duplicateAutomationId && !invalidAutomation;
   const valid = membershipOnly
-    ? !missingProject
+    ? placesValid
     : Boolean(
         name.trim() &&
           id &&
           !duplicate &&
           (!isOrgOwnerOnly || Boolean(effectiveOrganization)) &&
           projects.length &&
-          !missingProject &&
-          !duplicateAutomationId &&
-          !invalidAutomation &&
+          placesValid &&
           operations.values.every((op) => op.consumers.length),
       );
+  const savedAutomations =
+    automations.values.length > 0 || initial?.automations !== undefined
+      ? { automations: automations.values.map(toAutomationRulePayload) }
+      : {};
 
   const save = useMutation({
     mutationFn: async (workspace: Workspace | null) => {
@@ -302,22 +299,16 @@ export function WorkspaceEditor({
     },
   });
 
-  const projectField = (
-    project: string | null | undefined,
-    update: (id: string) => void,
-    optional = false,
-    disabled = false,
-  ) => (
+  const projectField = (project: string, update: (id: string) => void) => (
     <label className={FORM_LABEL_CLASS}>
       <span>Project</span>
       <select
-        required={!optional}
-        disabled={disabled}
+        required
         className={FORM_FIELD_CLASS}
-        value={project ?? ""}
+        value={project}
         onChange={(e) => update(e.target.value)}
       >
-        <option value="">{optional ? "Ask when ambiguous" : "Choose a project"}</option>
+        <option value="">Choose a project</option>
         {project && !projects.includes(project) ? (
           <option value={project}>{project} (removed)</option>
         ) : null}
@@ -337,14 +328,14 @@ export function WorkspaceEditor({
       maxWidthClass="max-w-[42rem]"
       title={
         membershipOnly
-          ? "Manage workspace members & channels"
+          ? "Manage workspace members & defaults"
           : initial
             ? "Edit workspace"
             : "New workspace"
       }
       description={
         membershipOnly
-          ? "Update project access grants and Slack channel bindings for this workspace."
+          ? "Say who works in each project and where requests go that no other rule takes."
           : "Group registered projects, link an organization, and set access, operations, and automations."
       }
       dismissDisabled={save.isPending}
@@ -380,15 +371,6 @@ export function WorkspaceEditor({
         onSubmit={(event) => {
           event.preventDefault();
           if (!valid || save.isPending) return;
-          const sanitizedMembers = members.values.map((member) => {
-            const isCollective =
-              member.subject.startsWith("team:") || member.subject.startsWith("group:");
-            if (isCollective) {
-              const { slack_user_id: _ignored, ...rest } = member;
-              return rest;
-            }
-            return member;
-          });
           if (membershipOnly && initial) {
             const payload: Workspace = {
               id: initial.id,
@@ -400,10 +382,9 @@ export function WorkspaceEditor({
                 : {}),
               projects: initial.projects,
               knowledge: initial.knowledge ?? [],
-              members: sanitizedMembers,
-              channels: channels.values,
+              members: members.values,
               operations: initial.operations ?? [],
-              ...(initial.automations !== undefined ? { automations: initial.automations } : {}),
+              ...savedAutomations,
             };
             save.mutate(payload);
             return;
@@ -418,12 +399,9 @@ export function WorkspaceEditor({
               : {}),
             projects,
             knowledge,
-            members: sanitizedMembers,
-            channels: channels.values,
+            members: members.values,
             operations: operations.values.map(toOperationPayload),
-            ...(automations.values.length > 0 || initial?.automations !== undefined
-              ? { automations: automations.values.map(toAutomationRulePayload) }
-              : {}),
+            ...savedAutomations,
           };
           save.mutate(payload);
         }}
@@ -438,8 +416,9 @@ export function WorkspaceEditor({
           ) : null}
           {membershipOnly ? (
             <p className="rounded-sm border border-tone-info-border bg-tone-info-bg/40 p-3 text-caption text-tone-info-fg">
-              Delegated workspace administrators can update project access grants and Slack
-              channels. Other workspace settings are read-only.
+              Delegated workspace administrators can update project access grants and defaults.
+              Other workspace settings are read-only, and the rules that start work by themselves
+              are not shown.
             </p>
           ) : null}
           <div className="grid gap-3 sm:grid-cols-2">
@@ -527,7 +506,7 @@ export function WorkspaceEditor({
           ) : null}
           {missingProject ? (
             <p role="alert" className="text-label text-tone-danger-fg">
-              Reassign grants, channels, operations, or automations that use a removed project.
+              Reassign grants, operations, or automations that use a removed project.
             </p>
           ) : null}
           {duplicateAutomationId ? (
@@ -540,7 +519,7 @@ export function WorkspaceEditor({
         <Rules title="Workspace administrators" count={administrators.length}>
           <TagListInput
             label="Delegated administrators"
-            hint="User, group:<name>, or team:<id> subjects delegated to manage this workspace's project grants and Slack channels."
+            hint="User, group:<name>, or team:<id> subjects delegated to manage this workspace's project grants and defaults."
             placeholder="carol"
             values={administrators}
             onChange={setAdministrators}
@@ -552,9 +531,8 @@ export function WorkspaceEditor({
 
         <Rules title="Project access" count={members.values.length} defaultOpen={membershipOnly}>
           <p className={FORM_HINT_CLASS}>
-            Grant access to a user ID, a team such as <code>team:payments</code>, or an identity
-            group such as <code>group:billing</code>. Set a Slack user ID only for an individual
-            user.
+            Grant access to a user ID, a team such as <code>team:payments</code>, an identity group
+            such as <code>group:billing</code>, or a bridge such as <code>bridge:tracker</code>.
           </p>
           {teamSubjects.length > 0 ? (
             <datalist id="workspace-subject-suggestions">
@@ -563,99 +541,39 @@ export function WorkspaceEditor({
               ))}
             </datalist>
           ) : null}
-          {members.render("grant", (member, update) => {
-            const isCollective =
-              member.subject.startsWith("team:") || member.subject.startsWith("group:");
-            return (
-              <>
-                <label className={FORM_LABEL_CLASS}>
-                  <span>Subject</span>
-                  <input
-                    className={FORM_FIELD_CLASS}
-                    required
-                    list={teamSubjects.length > 0 ? "workspace-subject-suggestions" : undefined}
-                    placeholder="alice, team:payments, or group:billing"
-                    value={member.subject}
-                    onChange={(e) => {
-                      const nextSubject = e.target.value;
-                      if (nextSubject.startsWith("team:") || nextSubject.startsWith("group:")) {
-                        update({ subject: nextSubject, slack_user_id: undefined });
-                      } else {
-                        update({ subject: nextSubject });
-                      }
-                    }}
-                  />
-                </label>
-                <label className={FORM_LABEL_CLASS}>
-                  <span>Slack user ID (optional)</span>
-                  <input
-                    className={FORM_FIELD_CLASS}
-                    placeholder={isCollective ? "Individual users only" : "U01234"}
-                    disabled={isCollective}
-                    value={isCollective ? "" : (member.slack_user_id ?? "")}
-                    onChange={(e) => update({ slack_user_id: e.target.value || undefined })}
-                  />
-                </label>
-                {projectField(member.project, (project) => update({ project }))}
-                <label className={FORM_LABEL_CLASS}>
-                  <span>Access</span>
-                  <select
-                    className={FORM_FIELD_CLASS}
-                    value={member.access}
-                    onChange={(e) => update({ access: e.target.value as typeof member.access })}
-                  >
-                    <option value="read">Read</option>
-                    <option value="run">Run</option>
-                    <option value="approve">Approve</option>
-                  </select>
-                </label>
-              </>
-            );
-          })}
+          {members.render("grant", (member, update) => (
+            <>
+              <label className={`${FORM_LABEL_CLASS} sm:col-span-2`}>
+                <span>Subject</span>
+                <input
+                  className={FORM_FIELD_CLASS}
+                  required
+                  list={teamSubjects.length > 0 ? "workspace-subject-suggestions" : undefined}
+                  placeholder="alice, team:payments, group:billing, or bridge:tracker"
+                  value={member.subject}
+                  onChange={(e) => update({ subject: e.target.value })}
+                />
+              </label>
+              {projectField(member.project, (project) => update({ project }))}
+              <label className={FORM_LABEL_CLASS}>
+                <span>Access</span>
+                <select
+                  className={FORM_FIELD_CLASS}
+                  value={member.access}
+                  onChange={(e) => update({ access: e.target.value as typeof member.access })}
+                >
+                  <option value="read">Read</option>
+                  <option value="run">Run</option>
+                  <option value="approve">Approve</option>
+                </select>
+              </label>
+            </>
+          ))}
           <Button
             size="sm"
             onClick={() => members.add({ subject: "", project: "", access: "read" })}
           >
             <Plus className="h-3.5 w-3.5" /> Add grant
-          </Button>
-        </Rules>
-
-        <Rules title="Slack channels" count={channels.values.length} defaultOpen={membershipOnly}>
-          <p className={FORM_HINT_CLASS}>
-            A fixed project routes requests directly. Without one, a user with several eligible
-            projects chooses one.
-          </p>
-          {channels.render("channel", (channel, update) => (
-            <>
-              <label className={FORM_LABEL_CLASS}>
-                <span>Slack team ID</span>
-                <input
-                  className={FORM_FIELD_CLASS}
-                  required
-                  placeholder="T01234"
-                  value={channel.team_id}
-                  onChange={(e) => update({ team_id: e.target.value })}
-                />
-              </label>
-              <label className={FORM_LABEL_CLASS}>
-                <span>Channel ID</span>
-                <input
-                  className={FORM_FIELD_CLASS}
-                  required
-                  placeholder="C01234"
-                  value={channel.channel_id}
-                  onChange={(e) => update({ channel_id: e.target.value })}
-                />
-              </label>
-              {projectField(
-                channel.project,
-                (project) => update({ project: project || undefined }),
-                true,
-              )}
-            </>
-          ))}
-          <Button size="sm" onClick={() => channels.add({ team_id: "", channel_id: "" })}>
-            <Plus className="h-3.5 w-3.5" /> Add channel
           </Button>
         </Rules>
 
@@ -764,31 +682,36 @@ export function WorkspaceEditor({
                 </p>
               )}
             </Rules>
-
-            <Rules title="Automations" count={automations.values.length}>
-              <p className={FORM_HINT_CLASS}>
-                Route matching Slack, GitHub, or Jira requests to a project workflow using explicit
-                source conditions.
-              </p>
-              {automations.render("automation", (automation, update, rowKey) => (
-                <AutomationRuleFields
-                  draft={automation}
-                  projects={projects}
-                  channels={channels.values}
-                  workflows={workflowOptions}
-                  datalistId={`workspace-automation-workflows-${rowKey}`}
-                  onChange={update}
-                />
-              ))}
-              <Button
-                size="sm"
-                onClick={() => automations.add(createEmptyAutomationDraft(projects[0] ?? ""))}
-              >
-                <Plus className="h-3.5 w-3.5" /> Add automation
-              </Button>
-            </Rules>
           </>
         ) : null}
+
+        <Rules
+          title={membershipOnly ? "Defaults" : "Automations"}
+          count={automations.values.length}
+          defaultOpen={membershipOnly}
+        >
+          <p className={FORM_HINT_CLASS}>
+            {membershipOnly
+              ? "Say which requests are for this workspace, and the project they go to when no other rule takes them."
+              : "Say which requests are for this workspace and where they go. A rule with a workflow starts work by itself. One without it is a default, for requests that no other rule takes."}
+          </p>
+          {automations.render(membershipOnly ? "default" : "automation", (rule, update, rowKey) => (
+            <AutomationRuleFields
+              draft={rule}
+              projects={projects}
+              workflows={workflowOptions}
+              datalistId={`workspace-automation-workflows-${rowKey}`}
+              defaultsOnly={membershipOnly}
+              onChange={update}
+            />
+          ))}
+          <Button
+            size="sm"
+            onClick={() => automations.add(createEmptyAutomationDraft(projects[0] ?? ""))}
+          >
+            <Plus className="h-3.5 w-3.5" /> {membershipOnly ? "Add default" : "Add automation"}
+          </Button>
+        </Rules>
 
         {save.isError ? <ErrorBanner error={save.error} /> : null}
       </form>

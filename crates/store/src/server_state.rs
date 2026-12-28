@@ -8,9 +8,10 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{Actor, Event};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{RunId, Seq, Timestamp};
+use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
 use yunta_domain::project_limit::LimitPeriod;
 use yunta_domain::spend::Used;
 
@@ -21,6 +22,17 @@ use crate::migrations::{
 use crate::spend::{used_in_row, used_to_columns};
 use crate::sqlite::{deserialize_event_body, SqliteStore};
 use crate::traits::StoreError;
+
+/// A row of `identity_mappings`, or `None` for one under a name that no bridge can have.
+pub(crate) fn account_link(
+    (bridge, account, subject): (String, String, String),
+) -> Option<AccountLink> {
+    Some(AccountLink {
+        bridge: BridgeName::parse(&bridge).ok()?,
+        account,
+        subject,
+    })
+}
 
 /// Durable bearer/web/gate_link token row persisted in the `tokens` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2564,6 +2576,7 @@ pub(crate) fn append_public_event_in_tx(
         mirror_decision_id_field(&mut payload_val);
         let record_json = serde_json::to_string(&serde_json::json!({
             "position": pos,
+            "at_ms": at_ms,
             "kind": kind,
             "run_id": run_id,
             "payload": payload_val,

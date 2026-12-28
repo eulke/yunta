@@ -4,18 +4,18 @@
 //! Its map:
 //!
 //! - `core`: Transport-free handshake, request builder, and revision-gap tracker (`wasm32`-ready).
-//! - `bridge`: Optional shared bridge command parser, fail-closed HMAC verifier, gate link minter, and `events.since`/`events.ack` polling loop (enabled by `https`).
+//! - `home`: The folder of the person and the data folder of this computer (enabled by `https`).
 //! - `credentials`: Optional per-server short-lived OIDC credential store (`~/.yunta/credentials.json`, enabled by `https`).
 //! - `socket`: Optional Unix domain socket JSON-RPC 2.0 client (enabled by the `socket` feature).
 //! - `http`: Optional cross-platform HTTP/HTTPS (TLS 1.3) JSON-RPC 2.0 client with bearer auth (enabled by the `https` feature).
 //! - `oidc`: Optional cross-platform OIDC PKCE and Device Authorization Grant client flow (enabled by `https`).
 //! - `ws`: Optional authenticated remote WebSocket (`wss://` / `ws://`) push subscription client with TLS 1.3, mTLS, jittered reconnect, and revision-gap resync (enabled by `https`).
 
-#[cfg(feature = "https")]
-pub mod bridge;
 pub mod core;
 #[cfg(feature = "https")]
 pub mod credentials;
+#[cfg(feature = "https")]
+pub mod home;
 #[cfg(feature = "https")]
 pub mod http;
 #[cfg(feature = "https")]

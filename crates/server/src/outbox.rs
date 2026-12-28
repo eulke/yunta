@@ -12,7 +12,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Notify};
 use url::{Host, Url};
-use yunta_domain::id::RunId;
+use yunta_domain::id::{BridgeName, RunId};
 use yunta_domain::network_address::{is_cloud_metadata_ip, is_non_global_ip};
 use yunta_domain::spend::Prices;
 use yunta_engine::limit_stops;
@@ -245,15 +245,15 @@ impl OutboxHub {
 
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
-        self.since_for_project_filtered(params, None, |_| true)
+        self.since_filtered(params, &Readers::of(None, None), |_| true)
     }
 
-    /// Reads a page of public events filtered by `include_run`, isolating persisted `reader`
-    /// cursors in a dedicated per-project stream namespace when `project_scope` is `Some`.
-    pub fn since_for_project_filtered<F>(
+    /// Reads a page of public events filtered by `include_run`, after `params.since` or where
+    /// `params.reader`, one of `readers`, goes on.
+    pub fn since_filtered<F>(
         &self,
         params: &EventsSinceParams,
-        project_scope: Option<&str>,
+        readers: &Readers,
         include_run: F,
     ) -> Result<EventsSincePage, ProtocolError>
     where
@@ -273,15 +273,15 @@ impl OutboxHub {
         let max_scan = limit
             .saturating_mul(FILTERED_SCAN_MULTIPLIER)
             .max(MIN_FILTERED_SCAN_ROWS);
-        let cursor_stream = cursor_stream_for_project(project_scope);
-        let start_after = if let Some(c) = params.since {
-            c
-        } else if let Some(reader) = &params.reader {
-            self.store
-                .get_cursor(&cursor_stream, reader)
-                .map_err(store_err)?
-        } else {
-            0
+        let last = self.last_event()?;
+        // A server that went back to an earlier copy of its store has fewer events than its readers
+        // were told of, so a position past the last one says nothing here. What this server keeps of
+        // a reader is of the same copy.
+        let start_after = match (params.since, &params.reader) {
+            (Some(position), _) if position <= last => position,
+            (_, Some(reader)) => self.place_of(readers, reader)?,
+            (Some(_), None) => last,
+            (None, None) => 0,
         };
         let redactor = self.active_redactor();
         let prices = self.prices();
@@ -327,6 +327,7 @@ impl OutboxHub {
                 };
                 items.push(PublicEventRecord {
                     position: row.position,
+                    at_ms: row.at_ms,
                     kind: row.kind,
                     run_id,
                     payload,
@@ -348,24 +349,37 @@ impl OutboxHub {
         })
     }
 
-    /// Persists the acknowledged cursor for `reader`.
-    pub fn ack(&self, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
-        self.ack_for_project(None, reader, cursor)
+    /// Where `reader`, one of `readers`, goes on.
+    ///
+    /// One nobody has heard of starts at the first event there is, and one of a bridge at the next:
+    /// a bridge that comes to a server with a history would write all of it in its tool. That place
+    /// is kept from its first call, so what happens before the second is not missed.
+    fn place_of(&self, readers: &Readers, reader: &str) -> Result<u64, ProtocolError> {
+        let known = self.store.get_cursor(&readers.stream, reader);
+        if let Some(place) = known.map_err(store_err)? {
+            return Ok(place);
+        }
+        if !readers.of_a_bridge {
+            return Ok(0);
+        }
+        let now = self.last_event()?;
+        self.ack(readers, reader, now)?;
+        Ok(now)
     }
 
-    /// Persists the acknowledged cursor for `reader` inside an isolated stream namespace
-    /// when `project_scope` is `Some`, preventing cross-tenant cursor collisions.
-    pub fn ack_for_project(
-        &self,
-        project_scope: Option<&str>,
-        reader: &str,
-        cursor: u64,
-    ) -> Result<(), ProtocolError> {
-        let cursor_stream = cursor_stream_for_project(project_scope);
-        self.store
-            .set_cursor(&cursor_stream, reader, cursor)
-            .map_err(store_err)?;
-        Ok(())
+    fn last_event(&self) -> Result<u64, ProtocolError> {
+        self.store.last_public_event().map_err(store_err)
+    }
+
+    /// Keeps `cursor` as the last event that `reader`, one of `readers`, is done with. One past the
+    /// last event there is changes nothing: it is of a later copy of the store than this one, and the
+    /// reader would miss what comes until then.
+    pub fn ack(&self, readers: &Readers, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
+        if cursor > self.last_event()? {
+            return Ok(());
+        }
+        let kept = self.store.set_cursor(&readers.stream, reader, cursor);
+        kept.map_err(store_err)
     }
 
     /// Lists all configured webhooks without revealing signing secrets.
@@ -727,12 +741,30 @@ pub fn build_webhook_http_client(
         })
 }
 
-fn cursor_stream_for_project(project_scope: Option<&str>) -> std::borrow::Cow<'static, str> {
-    match project_scope {
-        Some(project) => {
-            std::borrow::Cow::Owned(format!("{PUBLIC_EVENTS_STREAM}:project:{project}"))
+/// The named readers of one caller. Somebody else's reader with the same name keeps another place,
+/// so nobody makes a bridge or a project miss events, or get them twice.
+pub struct Readers {
+    /// Where the store keeps their cursors.
+    stream: String,
+    of_a_bridge: bool,
+}
+
+impl Readers {
+    /// The readers of `bridge`, or of whoever is no bridge, with a token for `project` alone when it
+    /// is one of those.
+    #[must_use]
+    pub fn of(bridge: Option<&BridgeName>, project: Option<&str>) -> Self {
+        let mut stream = PUBLIC_EVENTS_STREAM.to_owned();
+        if let Some(bridge) = bridge {
+            stream.push_str(&format!(":bridge:{bridge}"));
         }
-        None => std::borrow::Cow::Borrowed(PUBLIC_EVENTS_STREAM),
+        if let Some(project) = project {
+            stream.push_str(&format!(":project:{project}"));
+        }
+        Self {
+            stream,
+            of_a_bridge: bridge.is_some(),
+        }
     }
 }
 
@@ -978,22 +1010,22 @@ mod tests {
 
         let read = || {
             let page = hub.since(&EventsSinceParams::default()).expect("events");
-            page.events[0].payload.clone()
+            serde_json::to_value(&page.events[0]).expect("json")
         };
         let shown = read();
         assert_eq!(
-            shown["says"],
+            shown["payload"]["says"],
             "The run reached its limit: $26.45, over the run's limit of $25"
         );
-        assert_eq!(shown["limit"]["used"], 26_450_000);
+        assert_eq!(shown["payload"]["limit"]["used"], 26_450_000);
 
         hub.set_prices_fn(Arc::new(|| Prices::Hidden));
         let hidden = read();
         assert_eq!(
-            hidden["says"],
+            hidden["payload"]["says"],
             "The run reached its limit: 105% of the run's limit"
         );
-        assert_eq!(hidden["limit"], serde_json::Value::Null);
+        assert_eq!(hidden["payload"]["limit"], serde_json::Value::Null);
 
         let hears = tokio::spawn(async move {
             let mut bodies = Vec::new();
@@ -1027,7 +1059,7 @@ mod tests {
         );
         let mut bodies = hears.await.expect("both");
         bodies.sort_by_key(|body| body["position"].as_u64());
-        assert_eq!(bodies[0]["payload"], hidden);
+        assert_eq!(bodies[0], hidden);
         assert_eq!(bodies[1]["payload"]["kind"], "run_closed");
     }
 

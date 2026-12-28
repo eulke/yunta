@@ -212,8 +212,10 @@ pub struct RunState {
     pub bound_branch: Option<String>,
     #[serde(default)]
     pub knowledge_pins: BTreeMap<String, String>,
-    #[serde(default)]
-    pub work_item_fingerprint: Option<String>,
+    /// How somebody outside Yunta names the run, in the order it learned them. See
+    /// [`EventBody::external_ref`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<String>,
     #[serde(default)]
     pub effective_level: Option<u8>,
     #[serde(default)]
@@ -290,7 +292,7 @@ impl Default for RunState {
             writer_lease_held_by: None,
             bound_branch: None,
             knowledge_pins: BTreeMap::new(),
-            work_item_fingerprint: None,
+            external_refs: Vec::new(),
             effective_level: None,
             active_environments: BTreeMap::new(),
             spend_project: None,
@@ -484,8 +486,14 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     }
     state.run_id = Some(event.run.clone());
     state.last_seq = event.seq.get();
+    if let Some(named) = event.body.external_ref() {
+        if !state.external_refs.iter().any(|known| known == named) {
+            state.external_refs.push(named.to_owned());
+        }
+    }
 
     match &event.body {
+        EventBody::RunLinked { .. } => {}
         EventBody::RunFollows { run, includes } => {
             state.follows = Some(RunFollows {
                 run: run.clone(),
@@ -503,7 +511,6 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             base_sha,
             inputs,
             given_gates,
-            work_item_fingerprint,
             effective_level,
             spend_project,
             ask_always,
@@ -523,7 +530,6 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.head_commit = base_sha.clone();
             state.inputs = inputs.clone();
             state.given_gates = given_gates.clone();
-            state.work_item_fingerprint = work_item_fingerprint.clone();
             state.effective_level = *effective_level;
             state.spend_project = spend_project.clone();
             state.ask_always = *ask_always;

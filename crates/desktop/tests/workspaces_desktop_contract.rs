@@ -21,10 +21,10 @@ use yunta_desktop::new_run::StartAccess;
 use yunta_desktop::workspace::WorkspaceCreationNotice;
 use yunta_desktop::workspaces_model::{
     effective_project_access, format_operation_inputs_for_display, runnable_projects,
-    AdminEditorMode, AutomationRule, InitiativeEditorDraft, Operation, OperationContract,
-    Organization, OrganizationEditorDraft, Team, TeamEditorDraft, WorkDiagnosisSuggestion,
-    WorkHistoryEntry, WorkInboxState, WorkItem, WorkRunSummary, Workspace, WorkspaceAdminTab,
-    WorkspaceEditorDraft, WorkspaceWorkflowEntry,
+    AdminEditorMode, BridgePick, InitiativeEditorDraft, Operation, OperationContract, Organization,
+    OrganizationEditorDraft, RuleDraft, SourceDraft, Team, TeamEditorDraft,
+    WorkDiagnosisSuggestion, WorkHistoryEntry, WorkInboxState, WorkItem, WorkRunSummary, Workspace,
+    WorkspaceAdminTab, WorkspaceEditorDraft, WorkspaceWorkflowEntry,
 };
 use yunta_desktop::{
     DaemonConnection, DaemonOption, DesktopStore, DesktopTransport, FactorySection, MainWindow,
@@ -36,8 +36,8 @@ use yunta_domain::initiative::{
     check_initiative_spec, initial_initiative_view, InitiativeSpec, InitiativeStageSpec,
     InitiativeStageStatus, InitiativeState, InitiativeView, StageWaitFor, UpstreamNoChangesPolicy,
 };
-use yunta_domain::routing::{AutomationConditions, AutomationSource, DiagnosisMode};
-use yunta_domain::workspaces::{Access, Channel, Member, WorkAction, WorkExplanation, WorkStatus};
+use yunta_domain::routing::DiagnosisMode;
+use yunta_domain::workspaces::{Access, Member, WorkAction, WorkExplanation, WorkStatus};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{InitiativeCheckResult, Method, Role};
 use yunta_protocol::usage::UsageView;
@@ -45,6 +45,9 @@ use yunta_protocol::views::{
     DaemonStatusView, DecisionMenuEntry, DecisionSummaryView, DecisionView, MigrationPlanView,
     Page, PreflightReport, RouteView, RunTargetView, RunView,
 };
+
+#[path = "workspaces_desktop_contract/bridges.rs"]
+mod bridges;
 
 /// Changing project preserves a dirty layer and prevents an old read from
 /// overwriting the editor, even if the user returns to the same project.
@@ -413,8 +416,8 @@ fn workspace_admin_crud_first_org_warning_and_json_mode_hold(cx: &mut TestAppCon
         "team saved",
     );
 
-    // 3. Create a workspace with organization, delegated admins, team/group members, channel,
-    //    knowledge, and automation.
+    // 3. Create a workspace with organization, delegated admins, team/group members,
+    //    knowledge, and a rule.
     store.update(&mut main_cx, |s, cx| {
         s.workspace_admin.active_tab = WorkspaceAdminTab::Workspaces;
         let ep = s.workspace_admin.allocate_draft_epoch();
@@ -425,31 +428,22 @@ fn workspace_admin_crud_first_org_warning_and_json_mode_hold(cx: &mut TestAppCon
         draft.record.members = vec![
             Member {
                 subject: "team:checkout-team".into(),
-                slack_user_id: None,
                 project: "shop".into(),
                 access: Access::Approve,
             },
             Member {
                 subject: "group:mobile-eng".into(),
-                slack_user_id: None,
                 project: "mobile".into(),
                 access: Access::Run,
             },
         ];
-        draft.record.channels = vec![Channel {
-            team_id: "T1".into(),
-            channel_id: "C1".into(),
-            project: Some("shop".into()),
-        }];
         draft.record.knowledge = vec!["shop-handbook".into()];
-        draft.record.automations = vec![AutomationRule {
-            id: "gh-bugs".into(),
-            source: AutomationSource::Github,
-            pattern: "label:bug".into(),
-            project: "shop".into(),
+        draft.rules = vec![RuleDraft {
+            source: SourceDraft::Bridge(BridgePick::Written("tracker".into())),
+            pattern: "*".into(),
+            labels: vec!["bug".into()],
             workflow: "review".into(),
-            enabled: true,
-            conditions: AutomationConditions::default(),
+            ..RuleDraft::new(&[], "bugs", "shop".into())
         }];
         s.workspace_admin.workspace_draft = Some(draft);
         cx.notify();
@@ -754,7 +748,6 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
                                         projects: vec!["api".into()],
                                         members: vec![Member {
                                             subject: "someone-else".into(),
-                                            slack_user_id: None,
                                             project: "api".into(),
                                             access: Access::Approve,
                                         }],
@@ -797,7 +790,6 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
                                         projects: vec!["api".into()],
                                         members: vec![Member {
                                             subject: "other-approver".into(),
-                                            slack_user_id: None,
                                             project: "api".into(),
                                             access: Access::Approve,
                                         }],
@@ -915,7 +907,7 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
     // 1. Delegated workspace admin:
     //    - `project_access: Some({})` -> ZERO run authority despite `can_manage: Some(true)` and
     //      another member's `Approve` grant!
-    //    - Can edit `delegated` members & channels ONLY (`can_configure == false`).
+    //    - Can edit `delegated` members & defaults ONLY (`can_configure == false`).
     //    - Cannot delete `delegated`, cannot edit `other`, cannot create workspaces.
     store.update(&mut main_cx, |s, cx| {
         s.open_factory_tab(FactorySection::Workspaces);
@@ -959,7 +951,7 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
         // Attempting to tamper with `name` in JSON mode is blocked locally before RPC.
         let ep = s.workspace_admin.allocate_draft_epoch();
         let mut draft = WorkspaceEditorDraft::edit_existing(delegated, false, ep);
-        assert!(draft.members_and_channels_only);
+        assert!(draft.members_and_defaults_only);
         draft.mode = AdminEditorMode::Json;
         let mut tampered =
             yunta_desktop::workspaces_model::normalize_workspace_for_save(&draft.record);
@@ -1177,7 +1169,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         pull_request: None,
         receipt: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
         project: Some("shop".into()),
         stopped_on: None,
     };
@@ -1366,6 +1358,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                                 preview: None,
                                 initiative_id: None,
                                 source: None,
+                                external_ref: None,
                                 workspace: "security".into(),
                                 request: "Published operation `rotate-keys` for stage `rotate`"
                                     .into(),
@@ -1451,6 +1444,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             },
                             initiative_id: None,
                             source: None,
+                            external_ref: None,
                             workspace: params["workspace"]
                                 .as_str()
                                 .unwrap_or("checkout")
@@ -1612,6 +1606,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "checkout".into(),
             request: "Rotate keys before shipping shop rollout".into(),
             workflow: "review".into(),
@@ -1634,6 +1629,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "security".into(),
             request: "Unscheduled key rotation".into(),
             workflow: "vault-rotate".into(),
@@ -2079,6 +2075,11 @@ fn preview_mode_exercises_workspace_admin_work_inbox_and_initiatives(cx: &mut Te
         assert!(!s.workspace_admin.organizations.is_empty());
         assert!(!s.workspace_admin.teams.is_empty());
         assert!(!s.workspace_admin.workspaces.is_empty());
+        assert!(!s.workspace_admin.bridges.is_empty());
+        let linked = s.workspace_admin.account_links.iter().flatten();
+        assert_ne!(linked.count(), 0);
+        let mut rules = (s.workspace_admin.workspaces.iter()).flat_map(|ws| &ws.automations);
+        assert!(rules.any(|rule| !rule.conditions.facts.is_empty()));
         assert!(!s.work_inbox.items.is_empty());
         assert!(WorkInboxState::role_can_mutate(s.connected_role, false));
         assert!(s
@@ -2146,6 +2147,7 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
             preview: None,
             initiative_id: None,
             source: None,
+            external_ref: None,
             workspace: "checkout".into(),
             request: request.into(),
             workflow: "review".into(),
@@ -2800,6 +2802,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     preview: None,
                     initiative_id: None,
                     source: None,
+                    external_ref: None,
                     workspace: "security".into(),
                     request: "Execute published operation `rotate-keys`".into(),
                     workflow: "vault-rotate".into(),
@@ -2826,6 +2829,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     preview: None,
                     initiative_id: None,
                     source: None,
+                    external_ref: None,
                     workspace: "security".into(),
                     request: "Local vault audit without operation inputs".into(),
                     workflow: "vault-audit".into(),
@@ -2879,7 +2883,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     pull_request: None,
                     receipt: None,
                     worker_recovery: None,
-                    work_item_fingerprint: None,
+                    external_refs: Vec::new(),
                     project: Some("vault".into()),
                     stopped_on: None,
                 };
@@ -3010,6 +3014,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 diff_files: BTreeMap::new(),
                                 findings: Vec::new(),
                                 notes: Vec::new(),
+                                opened_places: Vec::new(),
                                 previous_round: None,
                                 resolved_option: None,
                                 resolved_text: None,

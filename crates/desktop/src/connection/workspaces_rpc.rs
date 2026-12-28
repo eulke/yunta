@@ -35,7 +35,9 @@ use yunta_protocol::views::{Page, PreflightReport, RunView};
 
 use super::DaemonConnection;
 use crate::workspace::StatusNotice;
-use crate::workspaces_model::{runnable_projects, WorkInboxState};
+use crate::workspaces_model::{
+    runnable_projects, PlaceChoice, PlacePick, SubmitRefusal, WorkInboxState,
+};
 
 fn is_method_unsupported(err: &ProtocolError) -> bool {
     matches!(
@@ -134,7 +136,7 @@ impl DaemonConnection {
             cx.notify();
         });
 
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let fetched = runtime
                 .spawn(async move {
                     let role = transport.connected_role();
@@ -282,6 +284,9 @@ impl DaemonConnection {
                     cx.notify();
                 });
             });
+            // The organizations just read say whether this person administers the whole server.
+            // best-effort: the connection lives as long as the app.
+            let _ = entity.update(cx, |conn, cx| conn.load_account_links(cx));
         })
         .detach();
     }
@@ -319,7 +324,7 @@ impl DaemonConnection {
                             Method::WorkspaceWorkflows,
                             json!(WorkspaceWorkflowsParams {
                                 workspace: Some(ws_for_rpc),
-                                slack: None,
+                                ..WorkspaceWorkflowsParams::default()
                             }),
                         )
                         .await?;
@@ -405,7 +410,7 @@ impl DaemonConnection {
                 return None;
             }
             let draft = s.workspace_admin.workspace_draft.as_mut()?;
-            let dir_check = validate_dir && !draft.members_and_channels_only;
+            let dir_check = validate_dir && !draft.members_and_defaults_only;
             match draft.build_save_payload(&existing, &orgs, &teams, dir_check) {
                 Ok(payload) => {
                     s.workspace_admin.saving = true;
@@ -1279,9 +1284,8 @@ impl DaemonConnection {
                             expected_gen,
                             Method::WorkList,
                             json!(WorkListParams {
-                                target: None,
                                 workspace,
-                                slack: None,
+                                ..WorkListParams::default()
                             }),
                         )
                         .await?;
@@ -1422,8 +1426,7 @@ impl DaemonConnection {
                             Method::WorkList,
                             json!(WorkListParams {
                                 target: Some(target_id.clone()),
-                                workspace: None,
-                                slack: None,
+                                ..WorkListParams::default()
                             }),
                         )
                         .await?;
@@ -1555,7 +1558,7 @@ impl DaemonConnection {
             request: req_trimmed,
             workflow: workflow.filter(|v| !v.trim().is_empty()),
             project: project.filter(|v| !v.trim().is_empty()),
-            slack: None,
+            ..WorkDiagnoseParams::default()
         };
 
         cx.spawn(async move |_entity, cx| {
@@ -1611,28 +1614,25 @@ impl DaemonConnection {
                 return None;
             }
             if !WorkInboxState::role_can_mutate(s.connected_role, s.maintenance_reason.is_some()) {
-                s.work_inbox.submit_draft.error =
-                    Some("Your current role cannot submit work items.".to_string());
+                let why = "Your current role cannot submit work items.".to_string();
+                s.work_inbox.submit_draft.refusal = Some(why.into());
                 cx.notify();
                 return None;
             }
             let ws_id = s.work_inbox.submit_draft.workspace.clone();
-            let Some(ws) = s
-                .workspace_admin
-                .workspaces
-                .iter()
+            let named = (s.workspace_admin.workspaces.iter())
                 .find(|w| w.id == ws_id)
-                .cloned()
-            else {
-                s.work_inbox.submit_draft.error =
-                    Some("Choose an available workspace before submitting.".to_string());
+                .cloned();
+            if named.is_none() && !ws_id.is_empty() {
+                let why = "Choose an available workspace before submitting.".to_string();
+                s.work_inbox.submit_draft.refusal = Some(why.into());
                 cx.notify();
                 return None;
-            };
-            let inputs = match s.work_inbox.submit_draft.validate(&ws) {
+            }
+            let inputs = match s.work_inbox.submit_draft.validate(named.as_ref()) {
                 Ok(inputs) => inputs,
                 Err(msg) => {
-                    s.work_inbox.submit_draft.error = Some(msg);
+                    s.work_inbox.submit_draft.refusal = Some(msg.into());
                     cx.notify();
                     return None;
                 }
@@ -1643,7 +1643,7 @@ impl DaemonConnection {
                 .idempotency_key_for_current_intent(&inputs);
             let local = s.work_inbox.submit_draft.needs_local_workflow();
             let params = WorkSubmitParams {
-                workspace: Some(ws.id.clone()),
+                workspace: named.as_ref().map(|ws| ws.id.clone()),
                 project: if local {
                     s.work_inbox.submit_draft.project.clone()
                 } else {
@@ -1658,19 +1658,27 @@ impl DaemonConnection {
                 idempotency_key: key,
                 operation: s.work_inbox.submit_draft.operation.clone(),
                 inputs,
-                slack: None,
+                ..WorkSubmitParams::default()
             };
             s.work_inbox.submit_draft.submitting = true;
-            s.work_inbox.submit_draft.error = None;
+            s.work_inbox.submit_draft.refusal = None;
             cx.notify();
-            Some((params, ws, s.active_daemon.is_preview))
+            Some((params, named, s.active_daemon.is_preview))
         });
-        let Some((params, ws, preview)) = prepared else {
+        let Some((params, named, preview)) = prepared else {
             return;
         };
         if preview {
             self.store.update(cx, |s, cx| {
                 s.work_inbox.submit_draft.submitting = false;
+                let Some(ws) = named else {
+                    let open = s.workspace_admin.workspaces.iter();
+                    let open = open.filter(|w| !runnable_projects(w).is_empty());
+                    let which = PlaceChoice::Workspaces(open.map(|w| w.id.clone()).collect());
+                    s.work_inbox.submit_draft.refusal = Some(SubmitRefusal::WhichPlace(which));
+                    cx.notify();
+                    return;
+                };
                 let runnable = runnable_projects(&ws);
                 let next_id = format!("wi-preview-{}", s.work_inbox.items.len() + 105);
                 let (status, project, choices) = if params.operation.is_some() {
@@ -1688,6 +1696,7 @@ impl DaemonConnection {
                     preview: None,
                     initiative_id: None,
                     source: None,
+                    external_ref: None,
                     workspace: ws.id.clone(),
                     request: params.request.clone(),
                     workflow: params.workflow.clone(),
@@ -1766,7 +1775,7 @@ impl DaemonConnection {
                             s.work_inbox.submit_open = false;
                             s.work_inbox.submit_draft.request.clear();
                             s.work_inbox.submit_draft.clear_inputs();
-                            s.work_inbox.submit_draft.error = None;
+                            s.work_inbox.submit_draft.refusal = None;
                             s.work_inbox.invalidate_diagnose();
                             s.status_notice = Some(StatusNotice {
                                 message: format!("Submitted work item `{id}`"),
@@ -1774,16 +1783,19 @@ impl DaemonConnection {
                             });
                         }
                         Ok(Err(err)) => {
-                            let msg = err.to_string();
-                            s.work_inbox.submit_draft.error = Some(msg.clone());
-                            s.status_notice = Some(StatusNotice {
-                                message: msg,
-                                is_error: true,
-                            });
+                            let refusal = SubmitRefusal::from(&err);
+                            // A question is for whoever has the form in front of them.
+                            if matches!(refusal, SubmitRefusal::Said(_)) {
+                                s.status_notice = Some(StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                            s.work_inbox.submit_draft.refusal = Some(refusal);
                         }
                         Err(err) => {
-                            s.work_inbox.submit_draft.error =
-                                Some(format!("work.submit failed: {err}"));
+                            let why = format!("work.submit failed: {err}");
+                            s.work_inbox.submit_draft.refusal = Some(why.into());
                         }
                     }
                     cx.notify();
@@ -1795,6 +1807,18 @@ impl DaemonConnection {
             });
         })
         .detach();
+    }
+
+    /// Sends the request of the form to the place the person chose of those the server named.
+    pub fn submit_work_item_to(&self, place: PlacePick, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, _| {
+            let draft = &mut s.work_inbox.submit_draft;
+            match place {
+                PlacePick::Workspace(id) => draft.set_workspace(id),
+                PlacePick::Project(id) => draft.project = Some(id),
+            }
+        });
+        self.submit_work_item(cx);
     }
 
     /// Opens the preflight confirmation panel for a `Ready` or `Requested` Work Item and
@@ -2068,7 +2092,6 @@ impl DaemonConnection {
             id: id.clone(),
             action,
             project,
-            slack: None,
         };
         cx.spawn(async move |entity, cx| {
             let res = runtime

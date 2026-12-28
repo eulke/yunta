@@ -5,7 +5,7 @@ Use a shared daemon when the person who starts a run, the host that executes it,
 1. Choose a Unix host with repository and provider access, and verify a [local workflow](configure.md) there first.
 2. Configure TLS, start the listener, and probe `GET /healthz`.
 3. Configure OIDC login or issue scoped RBAC tokens, then connect a client and verify its role and project scope.
-4. Add [bridges](bridges.md), [organization policy](organizations.md), and [scheduled backups](recovery.md) before scaling.
+4. Install the [bridges](bridges.md) you want, and add [organization policy](organizations.md), and [scheduled backups](recovery.md) before scaling.
 
 ## Start the remote HTTP/HTTPS listener
 
@@ -35,7 +35,7 @@ yunta daemon start --listen 0.0.0.0:8443 \
 
 - **Control-plane state:** Hashed tokens, audit logs, registered projects, schedules, webhooks, public events, signed policies, web sessions, draft workflow PRs, rate-limit windows, and what each project spends in a day and a month persist in SQLite locally or PostgreSQL in clustered deployments (where `LISTEN/NOTIFY` fans out live updates across pods).
 - **Signing key:** Remote and PostgreSQL daemons persist their Ed25519 seed at `<data_dir>/signing.key` (`0600`) unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`.
-- **Rate limiting:** HTTP and WebSocket endpoints enforce `policy.rate_limit_per_minute` and return HTTP `429` JSON responses when exceeded.
+- **Rate limiting:** HTTP and WebSocket endpoints enforce `policy.rate_limit_per_minute` and return HTTP `429` JSON responses when exceeded. Each person and each bridge has the limit for itself. A bridge asks what is new 30 times a minute, and makes a few more requests for each thing it tells, so with a limit near that its messages come late.
 - **Reverse proxies:** When terminating TLS upstream, set `YUNTA_TRUSTED_PROXIES` to allowed proxy IPs or CIDRs (defaults to loopback `127.0.0.0/8,::1/128`, or `none` to disable). Only trusted proxies may assert `X-Forwarded-Proto: https` for `Secure` cookies and `wss://` CSP headers.
 
 ## OIDC authentication and `yunta login`
@@ -68,10 +68,10 @@ yunta token revoke tok-1
 | `approver` | Leave review notes and resolve human decision gates |
 | `admin` | Manage tokens, projects, policies, schedules, webhooks, and project config |
 | `worker` | Scoped strictly to its own `worker_id` for leased execution (`worker_id_mismatch` otherwise) |
-| `bridge_relay` | Relay normalized work items and mint single-use viewer `gate_link` URLs (`15m` max) |
+| `bridge_relay` | Be the [bridge](bridges.md) that the token is named after: bring work items, and act for the people whose accounts are linked, or as itself where a workspace gives it access |
 | `deployer` | Report deployment outcomes for adoption checks |
 
-Project-scoped tokens fail closed (`project_scope_denied`) outside their bound project across RPCs and live subscriptions. Remote callers cannot inspect personal host config (`scope: "person"`), arbitrary host paths, or global personal packs.
+The last three roles are for programs, so a token of theirs opens no browser session (`token_role`). Project-scoped tokens fail closed (`project_scope_denied`) outside their bound project across RPCs and live subscriptions. Remote callers cannot inspect personal host config (`scope: "person"`), arbitrary host paths, or global personal packs.
 
 ## Connect from remote hosts and Windows
 

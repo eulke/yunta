@@ -59,7 +59,7 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 
 ## Clients and integrations
 
-You can start, follow, and answer the same run from any client, or from an optional ticket or chat bridge.
+You can start, follow, and answer the same run from any client, or from a tool your team uses, with a bridge you install.
 
 ![The CLI, TUI, web app, desktop app, and MCP connect directly to the Yunta daemon. Optional bridges connect GitHub, Jira, and Slack.](assets/entry-points.svg)
 
@@ -69,6 +69,7 @@ You can start, follow, and answer the same run from any client, or from an optio
 - [Desktop app](guides/desktop.md) — Manage multiple daemons, native notifications, and embedded terminals.
 - [Claude Code and Codex (MCP)](guides/mcp.md) — Trigger and monitor Yunta workflows directly from your coding assistant.
 - [GitHub, Jira, and Slack bridges](guides/bridges.md) — Start runs from issues, tickets, or threads and route updates back.
+- [Write your own bridge](guides/writing-bridges.md) — Connect any other tool with a program in any language.
 
 ## Knowledge and team operations
 

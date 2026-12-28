@@ -985,9 +985,8 @@ impl RunWindow {
     /// window goes on with the person. `words` go with an interrupt.
     fn what_it_sends(&mut self, confirming: &Confirming, words: Option<&Outgoing>) -> Option<Call> {
         let run_id = self.id.clone();
-        let on_the_run = || RunActionParams {
+        let on_the_run = || RunIdParams {
             run_id: run_id.clone(),
-            delegated_actor: None,
         };
         let model = confirming.with.as_ref().map(|with| with.pick.clone());
         let resume = |model| ResumeSubmission {
@@ -996,7 +995,6 @@ impl RunWindow {
                 grant: None,
                 runner_override: None,
                 model,
-                delegated_actor: None,
             },
             return_after_commit: true,
         };
@@ -1014,7 +1012,6 @@ impl RunWindow {
                         answers: self.desks.get(decision)?.answers_to_send(),
                         notes,
                         model,
-                        delegated_actor: None,
                         expected_revision: confirming.revision(),
                     },
                     return_after_commit: true,
@@ -1031,7 +1028,6 @@ impl RunWindow {
                     session_id: Some(session.clone()),
                     message: None,
                     idempotency_key: None,
-                    delegated_actor: None,
                 }))
             }
             RunAct::Stop => Call::Stop(on_the_run()),
@@ -1047,7 +1043,6 @@ impl RunWindow {
                 cap: confirming.limit.cap,
                 amount: confirming.limit.sends().to_string(),
                 node: confirming.limit.node.clone(),
-                delegated_actor: None,
             }),
             RunAct::StartOver => self.next_run()?,
         })

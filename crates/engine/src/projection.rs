@@ -740,7 +740,7 @@ pub(crate) fn project_run_view_spending(
                 checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
                 interrupted_non_repeatable,
             }),
-        work_item_fingerprint: state.work_item_fingerprint,
+        external_refs: state.external_refs,
         project: state
             .target
             .map(|target| target.project_id)
@@ -3005,6 +3005,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             diff_files,
             findings: findings.listed(),
             notes,
+            opened_places: Vec::new(),
             previous_round,
             resolved_option,
             resolved_text,

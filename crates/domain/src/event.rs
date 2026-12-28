@@ -1067,6 +1067,12 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         includes: Option<RunId>,
     },
+    /// One more reference for the run, for what there is only once the run is: the place where
+    /// people talk about it, or the one its item moved to. Not [`RunFollows`](Self::RunFollows),
+    /// which is about another run.
+    RunLinked {
+        external_ref: String,
+    },
     RunStopped {
         reason: StopReason,
     },
@@ -1615,6 +1621,7 @@ impl EventBody {
             Self::RunCreated { .. } => "run_created",
             Self::RunFollows { .. } => "run_follows",
             Self::RunStopped { .. } => "run_stopped",
+            Self::RunLinked { .. } => "run_linked",
             Self::RunResumed { .. } => "run_resumed",
             Self::RunFinished { .. } => "run_finished",
             Self::RunClosed => "run_closed",
@@ -1680,6 +1687,25 @@ impl EventBody {
             Self::EngineFault { .. } => "engine_fault",
             Self::Unknown { original_kind, .. } => original_kind.as_str(),
         }
+    }
+
+    /// How somebody outside Yunta names the run from this event on: by the fingerprint of the work
+    /// item that started it, by a reference a bridge added later, or by the web address of the pull
+    /// request it opened. The store keeps each with its run and compares it as it is written.
+    ///
+    /// Not a [`RunRef`](crate::id::RunRef), which is how people name a run in Yunta.
+    #[must_use]
+    pub fn external_ref(&self) -> Option<&str> {
+        let external_ref = match self {
+            Self::RunCreated {
+                work_item_fingerprint,
+                ..
+            } => work_item_fingerprint.as_deref()?,
+            Self::RunLinked { external_ref } => external_ref,
+            Self::PullRequestOpened { url, .. } => url,
+            _ => return None,
+        };
+        Some(external_ref).filter(|named| !named.trim().is_empty())
     }
 
     /// Maps an internal event to one of the 12 coarse [`PublicEvent`] transitions if externalizable.

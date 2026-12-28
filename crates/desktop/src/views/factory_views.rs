@@ -19,6 +19,7 @@ use gpui::{
 };
 use surco_tokens::{RadiusStep, Space, Tone, TypeRole};
 use yunta_domain::event::RunStatus;
+use yunta_domain::id::BridgeName;
 use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
 use yunta_domain::learning::LearningProposalStatus;
@@ -48,6 +49,7 @@ use crate::workspace::{
     FactorySection, OperationalState, ProviderProbe, WindowOrigin, WorkSubtab,
     CONFIRMATION_ARM_LOCK_MS,
 };
+use crate::workspaces_model::WorkspaceAdminTab;
 
 /// GPU bar-chart height in logical pixels inside Health quadrant cards (`64px`).
 const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
@@ -76,6 +78,8 @@ pub enum PendingDestructiveAction {
     RemoveOrganization { id: String, revision: u64 },
     /// Removes a team by ID and revision.
     RemoveTeam { id: String, revision: u64 },
+    /// Leaves an account in the tool of a bridge without a person.
+    UnlinkAccount { bridge: BridgeName, account: String },
     /// Declines an incoming team operation Work Item.
     DeclineWorkItem(String),
 }
@@ -174,7 +178,7 @@ impl FactoryWorkspaceView {
                 .for_source()
         });
         let work_workflow_input = cx.new(|cx| {
-            TextInput::new("Workflow name (e.g. fragua)...", false, theme, cx)
+            TextInput::new("Workflow, unless a rule says it", false, theme, cx)
                 .with_submit_on_enter(false)
         });
         let work_request_input = cx.new(|cx| {
@@ -237,7 +241,7 @@ impl FactoryWorkspaceView {
                 this.last_work_workflow = text.clone();
                 store_wi_wf.update(cx, |s, cx| {
                     s.work_inbox.submit_draft.workflow = text.clone();
-                    s.work_inbox.submit_draft.error = None;
+                    s.work_inbox.submit_draft.refusal = None;
                     cx.notify();
                 });
             }
@@ -250,7 +254,7 @@ impl FactoryWorkspaceView {
                 this.last_work_request = text.clone();
                 store_wi_req.update(cx, |s, cx| {
                     s.work_inbox.submit_draft.request = text.clone();
-                    s.work_inbox.submit_draft.error = None;
+                    s.work_inbox.submit_draft.refusal = None;
                     s.work_inbox.invalidate_diagnose();
                     cx.notify();
                 });
@@ -450,8 +454,7 @@ impl FactoryWorkspaceView {
             }
             PendingDestructiveAction::RemoveWorkspace { id, revision } => {
                 self.active_section == FactorySection::Workspaces
-                    && s.workspace_admin.active_tab
-                        == crate::workspaces_model::WorkspaceAdminTab::Workspaces
+                    && s.workspace_admin.active_tab == WorkspaceAdminTab::Workspaces
                     && s.workspace_admin.workspaces.iter().any(|w| {
                         &w.id == id
                             && w.revision == *revision
@@ -464,8 +467,7 @@ impl FactoryWorkspaceView {
             }
             PendingDestructiveAction::RemoveOrganization { id, revision } => {
                 self.active_section == FactorySection::Workspaces
-                    && s.workspace_admin.active_tab
-                        == crate::workspaces_model::WorkspaceAdminTab::Organizations
+                    && s.workspace_admin.active_tab == WorkspaceAdminTab::Organizations
                     && s.workspace_admin.organizations.iter().any(|o| {
                         &o.id == id
                             && o.revision == *revision
@@ -478,8 +480,7 @@ impl FactoryWorkspaceView {
             }
             PendingDestructiveAction::RemoveTeam { id, revision } => {
                 self.active_section == FactorySection::Workspaces
-                    && s.workspace_admin.active_tab
-                        == crate::workspaces_model::WorkspaceAdminTab::Teams
+                    && s.workspace_admin.active_tab == WorkspaceAdminTab::Teams
                     && s.workspace_admin.teams.iter().any(|t| {
                         &t.id == id
                             && t.revision == *revision
@@ -489,6 +490,14 @@ impl FactoryWorkspaceView {
                                 s.maintenance_reason.is_some(),
                             )
                     })
+            }
+            PendingDestructiveAction::UnlinkAccount { bridge, account } => {
+                let admin = &s.workspace_admin;
+                self.active_section == FactorySection::Workspaces
+                    && admin.active_tab == WorkspaceAdminTab::LinkedAccounts
+                    && admin.can_link_accounts(s.connected_role, s.maintenance_reason.is_some())
+                    && (admin.account_links.iter().flatten())
+                        .any(|link| link.bridge == *bridge && link.account == *account)
             }
             PendingDestructiveAction::DeclineWorkItem(item_id) => {
                 self.active_section == FactorySection::Delivery
@@ -578,6 +587,10 @@ impl FactoryWorkspaceView {
             PendingDestructiveAction::RemoveTeam { id, revision } => {
                 self.connection
                     .update(cx, |c, cx| c.remove_team(id, revision, cx));
+            }
+            PendingDestructiveAction::UnlinkAccount { bridge, account } => {
+                self.connection
+                    .update(cx, |c, cx| c.unlink_account(bridge, account, cx));
             }
             PendingDestructiveAction::DeclineWorkItem(item_id) => {
                 self.connection.update(cx, |c, cx| {
@@ -4159,8 +4172,10 @@ pub(super) fn primary_btn(
     theme: &DesktopTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let selector = id.to_string();
     let mut btn = div()
         .id(SharedString::from(id.to_string()))
+        .debug_selector(move || selector)
         .px(theme.space(Space::Md))
         .py(theme.space(Space::Xxs))
         .rounded(theme.radius(RadiusStep::Xs))

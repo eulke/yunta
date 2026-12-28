@@ -2,6 +2,7 @@
 //! generator for the `yunta` CLI.
 
 mod args;
+mod bridges;
 mod ops;
 mod organizations;
 mod platform;
@@ -20,12 +21,13 @@ pub use self::args::{
     DeploymentOutcomeArg, GlyphsArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg,
     ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
+pub use self::bridges::{BridgeAction, IdentityAction};
+#[cfg(unix)]
+pub use self::ops::DaemonStartArgs;
 pub use self::ops::{
     AuditAction, ConfigAction, ConfigKey, DaemonAction, PackAction, PolicyAction, ProjectAction,
     ProviderAction, ScheduleAction, TokenAction, WebhookAction,
 };
-#[cfg(unix)]
-pub use self::ops::{BridgeTarget, DaemonStartArgs};
 pub use self::organizations::{OrganizationAction, TeamAction};
 pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
@@ -519,6 +521,12 @@ pub enum Command {
         action: TokenAction,
     },
 
+    /// Link accounts of other tools to people here.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
+
     /// Show JSON schemas for workflow documents.
     Schema {
         /// Optional document kind name.
@@ -617,11 +625,16 @@ pub enum Command {
     /// Clear saved credentials for a remote server.
     Logout,
 
-    /// Run a forge or chat bridge daemon.
-    #[cfg(unix)]
+    /// Manage the bridges to other tools.
+    #[cfg_attr(
+        unix,
+        command(
+            after_help = "A bridge is a program named `yunta-bridge-<name>`. None comes with Yunta.\n\n  yunta bridge install <name>\n  yunta bridge <name> --help\n\nOne that somebody else wrote runs the same way when it is in PATH, or once\nyou install it by its path. Each needs a token of the role `bridge_relay`,\nwhose name is the name of the bridge."
+        )
+    )]
     Bridge {
         #[command(subcommand)]
-        target: Box<BridgeTarget>,
+        action: BridgeAction,
     },
 
     /// Generate shell completion scripts.

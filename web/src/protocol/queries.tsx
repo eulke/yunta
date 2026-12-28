@@ -25,15 +25,18 @@ import {
   yuntaClient,
 } from "./client";
 import type {
+  AccountLink,
   AdoptionPromoteParams,
   ConfigCheckParams,
   ConfigSaveParams,
   ConfigSourceView,
   DecisionGetParams,
   InitiativeDefineParams,
+  InitiativeStartParams,
   KnowledgeGetParams,
   KnowledgeSearchParams,
   KnowledgeSyncParams,
+  KnownBridge,
   LearningDismissParams,
   LearningTriggerParams,
   MergeQueueEnqueueParams,
@@ -52,10 +55,10 @@ import type {
   ProviderProbeParams,
   Rate,
   Refresh,
-  RunActionParams,
   RunDeleteParams,
   RunGrantParams,
   RunGrantPreviewParams,
+  RunIdParams,
   RunPruneParams,
   RunRequest,
   RunResumeParams,
@@ -104,6 +107,8 @@ export const queryKeys = {
   project: (name?: string | null) => ["projects", "whole", name ?? null] as const,
   organizations: ["organizations"] as const,
   teams: ["teams"] as const,
+  bridges: ["bridges"] as const,
+  accountLinks: ["accountLinks"] as const,
   workspaces: ["workspaces"] as const,
   workspaceEnabled: ["workspaceEnabled"] as const,
   workspaceWorkflows: (workspace: string | null) => ["workspaceWorkflows", workspace] as const,
@@ -1055,6 +1060,52 @@ export function useTeamMutations() {
   };
 }
 
+/** The bridges that presented themselves to the server. */
+export function useBridges(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.bridges,
+    queryFn: () => yuntaClient.call("bridge.list", {}),
+    enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+const NO_BRIDGES: readonly KnownBridge[] = [];
+
+/** The bridges the server knows, for the words of a screen. None until it says, or when it fails. */
+export function useKnownBridges(): readonly KnownBridge[] {
+  return useBridges().data?.items ?? NO_BRIDGES;
+}
+
+/** Whose each account is. The server tells only an administrator without a project scope. */
+export function useAccountLinks(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.accountLinks,
+    queryFn: () => yuntaClient.call("identity.list", {}),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useAccountLinkMutations() {
+  const qc = useQueryClient();
+  // Also after a refusal: it says that somebody else linked or unlinked the account meanwhile.
+  const onSettled = () => qc.invalidateQueries({ queryKey: queryKeys.accountLinks });
+  return {
+    link: useMutation({
+      mutationFn: (link: AccountLink) => yuntaClient.call("identity.link", link),
+      onSettled,
+    }),
+    unlink: useMutation({
+      mutationFn: ({ bridge, account }: AccountLink) =>
+        yuntaClient.call("identity.unlink", { bridge, account }),
+      onSettled,
+    }),
+  };
+}
+
 export function useWorkspaces(enabled = true) {
   return useQuery({
     queryKey: queryKeys.workspaces,
@@ -1498,7 +1549,7 @@ export function useRunMutations() {
 
   return {
     stopRun: useMutation({
-      mutationFn: (params: RunActionParams) => yuntaClient.call("run.stop", params),
+      mutationFn: (params: RunIdParams) => yuntaClient.call("run.stop", params),
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     resumeRun: useMutation({
@@ -1517,7 +1568,7 @@ export function useRunMutations() {
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     closeRun: useMutation({
-      mutationFn: (params: RunActionParams) => yuntaClient.call("run.close", params),
+      mutationFn: (params: RunIdParams) => yuntaClient.call("run.close", params),
       onSuccess: (run) => invalidateRuns(run.id),
     }),
     deleteRun: useMutation({
@@ -1578,25 +1629,8 @@ export function useInitiativeMutations() {
       onSuccess: invalidate,
     }),
     start: useMutation({
-      mutationFn: (
-        input:
-          | string
-          | {
-              id: string;
-              workspace?: string | null | undefined;
-              work_item?: string | null | undefined;
-            },
-      ) => {
-        const id = typeof input === "string" ? input : input.id;
-        const workspace =
-          typeof input === "string" ? activeWorkspace : (input.workspace ?? activeWorkspace);
-        const workItem = typeof input === "string" ? undefined : input.work_item;
-        return yuntaClient.call("initiative.start", {
-          id,
-          ...(workspace ? { workspace } : {}),
-          ...(workItem ? { work_item: workItem } : {}),
-        });
-      },
+      mutationFn: ({ workspace = activeWorkspace, ...start }: InitiativeStartParams) =>
+        yuntaClient.call("initiative.start", { ...start, ...(workspace ? { workspace } : {}) }),
       onSuccess: invalidate,
     }),
     pause: useMutation({

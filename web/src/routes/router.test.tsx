@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// The links that a bridge writes on GitHub, in Jira and in Slack open here what they name.
+// The links that a bridge writes in its tool open here what they name.
 //
-// Reached by: `crates/client/src/bridge.rs`.
+// Reached by: `crates/bridge/src/links.rs`.
 
 import { expect, it } from "vitest";
 import { router } from "./router";

@@ -3,13 +3,12 @@
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use reqwest::{Client, StatusCode};
-use serde_json::{json, Value};
+use reqwest::{Client, ClientBuilder, StatusCode};
+use serde_json::{json, Map, Value};
 use slack_blocks::Block;
 use url::Url;
-use yunta_client::bridge::parse_retry_after_header;
-use yunta_client::http::{http_client_builder, ClientCaBundle};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::webhook::retry_after;
 
 /// Default Slack Web API base URL.
 pub const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api";
@@ -29,6 +28,36 @@ const SLACK_API_RETRY_MAX_SECS: u64 = 4;
 /// Maximum `Retry-After` wait respected on Slack 429 / 503 responses (`60` seconds).
 const SLACK_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
+/// The body of a message: its `text`, which is what a notification says when it has `blocks` too.
+fn message(
+    channel: &str,
+    thread_ts: Option<&str>,
+    text: &str,
+    blocks: &[Block<'_>],
+) -> Map<String, Value> {
+    /// Slack accepts up to 50 blocks in one message.
+    const MAX_MESSAGE_BLOCKS: usize = 50;
+    /// Plain notifications stay within the readable fallback budget.
+    const MAX_PLAIN_CHARS: usize = 4000;
+    let mut body = Map::from_iter([("channel".into(), json!(channel))]);
+    if let Some(ts) = thread_ts.filter(|ts| !ts.trim().is_empty()) {
+        body.insert("thread_ts".into(), json!(ts));
+    }
+    if blocks.is_empty() {
+        body.insert("text".into(), json!(text));
+        return body;
+    }
+    let fallback: String = text.chars().take(MAX_PLAIN_CHARS).collect();
+    body.insert("text".into(), json!(fallback));
+    let mut visible: Vec<_> = blocks.iter().take(MAX_MESSAGE_BLOCKS).collect();
+    if blocks.len() > MAX_MESSAGE_BLOCKS {
+        visible.pop();
+        visible.extend(blocks.last());
+    }
+    body.insert("blocks".into(), json!(visible));
+    body
+}
+
 /// Real Slack Web API client (`chat.postMessage`, `views.open`).
 #[derive(Clone)]
 pub struct SlackApiClient {
@@ -38,12 +67,12 @@ pub struct SlackApiClient {
 }
 
 impl SlackApiClient {
-    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`, trusting
-    /// the system's roots plus `ca_bundle`.
+    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`, over the
+    /// client that `http` starts.
     pub fn new(
         api_base_url: &str,
         bot_token: impl Into<String>,
-        ca_bundle: &ClientCaBundle,
+        http: ClientBuilder,
     ) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(api_base_url.trim()).map_err(|e| {
             ProtocolError::invalid(
@@ -57,13 +86,10 @@ impl SlackApiClient {
                 "Slack API URL must use http:// or https://",
             ));
         }
-        let http = http_client_builder(ca_bundle)
-            .and_then(|builder| {
-                builder
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
-                    .build()
-            })
+        let http = http
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
+            .build()
             .map_err(|e| {
                 ProtocolError::internal(format!("failed to build Slack HTTP client: {e}"))
             })?;
@@ -83,29 +109,7 @@ impl SlackApiClient {
         plain_fallback: &str,
         blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
-        /// Slack accepts up to 50 blocks in one message.
-        const MAX_MESSAGE_BLOCKS: usize = 50;
-        /// Plain notifications stay within the readable fallback budget.
-        const MAX_PLAIN_CHARS: usize = 4000;
-        let fallback: String = plain_fallback.chars().take(MAX_PLAIN_CHARS).collect();
-        let mut visible: Vec<_> = blocks.iter().take(MAX_MESSAGE_BLOCKS).collect();
-        if blocks.len() > MAX_MESSAGE_BLOCKS {
-            visible.pop();
-            visible.extend(blocks.last());
-        }
-        let payload = {
-            let mut body = json!({
-                "channel": channel,
-                "text": fallback,
-                "blocks": visible,
-            });
-            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("thread_ts".to_string(), json!(ts));
-                }
-            }
-            body
-        };
+        let payload = json!(message(channel, thread_ts, plain_fallback, blocks));
         let body = self.post_api_json("chat.postMessage", &payload).await?;
         body.get("ts")
             .and_then(Value::as_str)
@@ -121,27 +125,18 @@ impl SlackApiClient {
     }
 
     /// Posts a private ephemeral message visible only to `user` via `chat.postEphemeral`
-    /// and returns Slack's `message_ts` when supplied.
+    /// and returns Slack's `message_ts` when supplied. Without `blocks` it is its `text` alone.
     pub async fn post_ephemeral(
         &self,
         channel: &str,
         user: &str,
         thread_ts: Option<&str>,
         text: &str,
+        blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
-        let payload = {
-            let mut body = json!({
-                "channel": channel,
-                "user": user,
-                "text": text,
-            });
-            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("thread_ts".to_string(), json!(ts));
-                }
-            }
-            body
-        };
+        let mut payload = message(channel, thread_ts, text, blocks);
+        payload.insert("user".into(), json!(user));
+        let payload = json!(payload);
         let body = self.post_api_json("chat.postEphemeral", &payload).await?;
         Ok(body
             .get("message_ts")
@@ -234,14 +229,14 @@ impl SlackApiClient {
                         || r.status().is_server_error() =>
                 {
                     let status = r.status();
-                    let retry_after = parse_retry_after_header(
+                    let asked = retry_after(
                         r.headers()
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok()),
                         Duration::from_secs(SLACK_API_MAX_RETRY_AFTER_SECS),
                     );
                     if let Some(base_delay) = backoff.next() {
-                        let delay = retry_after.unwrap_or(base_delay);
+                        let delay = asked.unwrap_or(base_delay);
                         tokio::time::sleep(delay).await;
                         continue;
                     }

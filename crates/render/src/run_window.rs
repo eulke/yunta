@@ -58,9 +58,9 @@ use yunta_domain::meter::Meter;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
-    ProviderQuotasParams, Refresh, ResumeSubmission, Role, RunActionParams, RunDeleteParams,
-    RunGrantParams, RunGrantPreviewParams, RunIdParams, RunStartParams, RunSyncParams,
-    RunVoiceParams, SessionMessageParams, SideChatAskParams, SideChatGetParams,
+    ProviderQuotasParams, Refresh, ResumeSubmission, Role, RunDeleteParams, RunGrantParams,
+    RunGrantPreviewParams, RunIdParams, RunStartParams, RunSyncParams, RunVoiceParams,
+    SessionMessageParams, SideChatAskParams, SideChatGetParams,
 };
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, DecisionState, RunThread, ThreadEntry, ThreadEntryBody,
@@ -238,8 +238,8 @@ pub enum Call {
     /// `session.interrupt`, answered by [`RunWindow::interrupted`].
     Interrupt(SessionMessageParams),
     /// `run.stop`, answered by [`RunWindow::run_acted`], like the four below.
-    Stop(RunActionParams),
-    Close(RunActionParams),
+    Stop(RunIdParams),
+    Close(RunIdParams),
     Resume(ResumeSubmission),
     /// `run.grant`.
     Grant(RunGrantParams),
