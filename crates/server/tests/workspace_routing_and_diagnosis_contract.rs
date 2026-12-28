@@ -1,7 +1,8 @@
-//! End-to-end contract tests for workspace workflow catalogs, declarative
-//! automation routing (Slack, GitHub, Jira), read-only assisted diagnosis with
-//! gateway model sanitization and deterministic fallback, and private repo
-//! non-disclosure.
+//! End-to-end contract tests for workspace workflow catalogs, the rules that route what people and
+//! bridges ask for, read-only assisted diagnosis with gateway model sanitization and deterministic
+//! fallback, and private repo non-disclosure.
+//!
+//! No tool is behind the bridges `tracker` and `chat`, whose facts nobody but them understands.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -169,55 +170,59 @@ async fn setup_fixture() -> (TempDir, Dispatcher, Value) {
                 "id": "checkout",
                 "name": "Checkout",
                 "projects": ["shop", "mobile"],
-                "channels": [{"team_id": "T1", "channel_id": "C1", "project": "shop"}],
                 "members": [
-                    {"subject": "alice", "slack_user_id": "U_ALICE", "project": "shop", "access": "run"},
-                    {"subject": "alice", "slack_user_id": "U_ALICE", "project": "mobile", "access": "run"},
-                    {"subject": "bob", "slack_user_id": "U_BOB", "project": "shop", "access": "read"},
+                    {"subject": "alice", "project": "shop", "access": "run"},
+                    {"subject": "alice", "project": "mobile", "access": "run"},
+                    {"subject": "bob", "project": "shop", "access": "read"},
                     {"subject": "group:web", "project": "mobile", "access": "run"}
                 ],
                 "automations": [
                     {
-                        "id": "slack-checkout-retry",
-                        "source": "slack",
+                        "id": "chat-room-of-shop",
+                        "source": "chat",
+                        "pattern": "*",
+                        "project": "shop",
+                        "conditions": { "facts": { "room": "T1/C1" } }
+                    },
+                    {
+                        "id": "chat-checkout-retry",
+                        "source": "chat",
                         "pattern": "*retry*",
                         "project": "shop",
                         "workflow": "checkout-fix",
                         "enabled": true,
-                        "conditions": { "channel_id": "C1" }
+                        "conditions": { "facts": { "room": "T1/C1" } }
                     },
                     {
-                        "id": "slack-mobile-crash",
-                        "source": "slack",
+                        "id": "chat-mobile-crash",
+                        "source": "chat",
                         "pattern": "ios crash",
                         "project": "mobile",
                         "workflow": "review",
                         "enabled": true,
-                        "conditions": { "channel_id": "C1" }
+                        "conditions": { "facts": { "room": "T1/C1" } }
                     },
                     {
-                        "id": "gh-shop-retries",
-                        "source": "github",
+                        "id": "shop-retries",
+                        "source": "tracker",
                         "pattern": "*retry*",
                         "project": "shop",
                         "workflow": "checkout-fix",
                         "enabled": true,
                         "conditions": {
-                            "repository": "acme/shop",
-                            "labels": ["bug"],
-                            "issue_type": "Issue"
+                            "facts": { "repository": "acme/shop", "type": "Incident" },
+                            "labels": ["bug"]
                         }
                     },
                     {
-                        "id": "jira-mobile-crashes",
-                        "source": "jira",
+                        "id": "mobile-crashes",
+                        "source": "tracker",
                         "pattern": "*crash*",
                         "project": "mobile",
                         "workflow": "review",
                         "enabled": true,
                         "conditions": {
-                            "issue_key_prefix": "MOB-",
-                            "site_id": "acme",
+                            "facts": { "board": "MOB*" },
                             "labels": ["urgent"]
                         }
                     }
@@ -240,13 +245,13 @@ async fn setup_fixture() -> (TempDir, Dispatcher, Value) {
                 ],
                 "automations": [
                     {
-                        "id": "gh-vault-secret",
-                        "source": "github",
+                        "id": "vault-secret",
+                        "source": "tracker",
                         "pattern": "*ledger*",
                         "project": "vault",
                         "workflow": "secret-audit",
                         "enabled": true,
-                        "conditions": { "repository": "acme/vault" }
+                        "conditions": { "facts": { "repository": "acme/vault" } }
                     }
                 ]
             }
@@ -254,7 +259,33 @@ async fn setup_fixture() -> (TempDir, Dispatcher, Value) {
     )
     .await;
 
+    for (bridge, account, subject) in [
+        ("tracker", "alice-t", "alice"),
+        ("chat", "T1/U_ALICE", "alice"),
+        ("chat", "T1/U_BOB", "bob"),
+    ] {
+        let link = json!({ "bridge": bridge, "account": account, "subject": subject });
+        admin(&d, "identity.link", link).await;
+    }
     (tmp, d, checkout_ws)
+}
+
+/// What the bridge `tracker` submits for an item about the repository `facts` names, which it knows
+/// by `reference` and alice put there.
+fn tracked(reference: &str, title: &str, labels: &[&str], facts: Value) -> Value {
+    json!({
+        "envelope": {
+            "source": "tracker",
+            "external_id": reference,
+            "fingerprint": format!("tracker:{reference}"),
+            "idempotency_key": format!("{reference}-1"),
+            "target": { "project_id": "", "workflow": "" },
+            "trigger_actor": { "external_account_id": "alice-t" },
+            "content_trust": "internal",
+            "payload": { "title": title, "labels": labels, "facts": facts }
+        },
+        "cooldown_ms": 0
+    })
 }
 
 #[tokio::test]
@@ -359,96 +390,68 @@ async fn workspace_workflows_catalog_filters_by_identity_role_token_and_hides_au
         .iter()
         .find(|w| w["id"] == "checkout")
         .unwrap();
-    assert_eq!(checkout_admin["automations"].as_array().unwrap().len(), 4);
+    assert_eq!(checkout_admin["automations"].as_array().unwrap().len(), 5);
 }
 
 #[tokio::test]
-async fn automation_rules_validate_centrally_and_route_github_jira_with_traceability_and_fail_closed(
-) {
+async fn rules_are_checked_when_they_are_saved_and_start_only_what_their_person_may() {
     let (_tmp, d, mut checkout_ws) = setup_fixture().await;
 
-    let mut bad_ws = checkout_ws.clone();
-    bad_ws["automations"].as_array_mut().unwrap().push(json!({
-        "id": "invalid-cond",
-        "source": "slack",
-        "pattern": "checkout",
-        "project": "shop",
-        "workflow": "review",
-        "enabled": true,
-        "conditions": { "repository": "acme/shop" }
-    }));
-    let err = rpc(
-        &d,
-        &principal("admin", Role::Admin),
-        "workspace.save",
-        json!({ "workspace": bad_ws }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.0, ErrorCode::Invalid);
+    let to_review = |id: &str, conditions: Value| {
+        json!({
+            "id": id, "source": "tracker", "pattern": "*", "project": "shop", "workflow": "review",
+            "conditions": conditions
+        })
+    };
+    let mut without_project = to_review("nowhere", json!({ "labels": ["bug"] }));
+    without_project.as_object_mut().unwrap().remove("project");
+    let mut of_a_ghost = to_review("ghost", json!({ "labels": ["bug"] }));
+    of_a_ghost["workflow"] = json!("does-not-exist");
+    for (rule, why) in [
+        (to_review("starts-for-anything", json!({})), "workspace"),
+        (
+            to_review("mistyped", json!({ "room": "T1/C1" })),
+            "invalid_params",
+        ),
+        (
+            to_review("asks-for-nothing", json!({ "facts": { "room": " " } })),
+            "workspace",
+        ),
+        (without_project, "workspace"),
+        (of_a_ghost, "automation_workflow"),
+    ] {
+        let mut bad = checkout_ws.clone();
+        bad["automations"]
+            .as_array_mut()
+            .unwrap()
+            .push(rule.clone());
+        let admin = principal("admin", Role::Admin);
+        let refused = rpc(&d, &admin, "workspace.save", json!({ "workspace": bad })).await;
+        let (code, refused, message) = refused.unwrap_err();
+        assert_eq!(code, ErrorCode::Invalid, "{rule}");
+        assert_eq!(refused.as_deref(), Some(why), "{rule}: {message}");
+    }
 
-    let mut missing_wf_ws = checkout_ws.clone();
-    missing_wf_ws["automations"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "id": "ghost-rule",
-            "source": "github",
-            "pattern": "ghost",
-            "project": "shop",
-            "workflow": "does-not-exist",
-            "enabled": true
-        }));
-    let err = rpc(
-        &d,
-        &principal("admin", Role::Admin),
-        "workspace.save",
-        json!({ "workspace": missing_wf_ws }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.0, ErrorCode::Invalid);
-    assert_eq!(err.1.as_deref(), Some("automation_workflow"));
-
-    d.engine()
-        .set_identity_mapping("github", "gh-alice", "alice")
-        .unwrap();
-    d.engine()
-        .set_identity_mapping("jira", "jira-alice", "alice")
-        .unwrap();
-    let relay = principal("connector", Role::BridgeRelay);
-
-    let gh_payload = json!({
-        "envelope": {
-            "source": "github",
-            "external_id": "acme/shop#42",
-            "fingerprint": "github:acme/shop#42",
-            "idempotency_key": "gh-42-1",
-            "target": { "project_id": "", "workflow": "" },
-            "trigger_actor": { "external_account_id": "gh-alice" },
-            "content_trust": "internal",
-            "payload": {
-                "title": "Webhook retry loop stalls past attempt 10",
-                "body_markdown": "Repro details",
-                "issue_type": "Issue",
-                "labels": ["bug"]
-            }
-        },
-        "cooldown_ms": 0
-    });
-    let gh_res = rpc(&d, &relay, "ingestion.submit", gh_payload.clone())
+    let tracker = principal("tracker", Role::BridgeRelay);
+    let incident = json!({ "repository": "acme/shop", "type": "Incident" });
+    let stalls = tracked(
+        "acme/shop#42",
+        "Webhook retry loop stalls past attempt 10",
+        &["bug"],
+        incident.clone(),
+    );
+    let answer = rpc(&d, &tracker, "ingestion.submit", stalls.clone())
         .await
         .unwrap();
-    assert_eq!(gh_res["accepted"], true);
-    assert_eq!(gh_res["gated_untrusted"], true);
-    let gh_run_id = gh_res["run_id"].as_str().unwrap();
+    let run = &answer["runs"][0];
+    assert_eq!(run["started"], true);
+    assert_eq!(run["gated_untrusted"], true);
+    let run_id = run["run_id"].as_str().unwrap();
 
-    let gh_replay = rpc(&d, &relay, "ingestion.submit", gh_payload)
-        .await
-        .unwrap();
-    assert_eq!(gh_replay["run_id"], gh_run_id);
+    let replay = rpc(&d, &tracker, "ingestion.submit", stalls).await.unwrap();
+    assert_eq!(replay["runs"][0]["run_id"], run_id);
 
-    let events = admin(&d, "run.events", json!({ "run_id": gh_run_id })).await;
+    let events = admin(&d, "run.events", json!({ "run_id": run_id })).await;
     let created = events["items"]
         .as_array()
         .unwrap()
@@ -456,196 +459,137 @@ async fn automation_rules_validate_centrally_and_route_github_jira_with_traceabi
         .find(|e| e["body"]["kind"] == "run_created")
         .unwrap();
     assert_eq!(created["body"]["workflow"], "checkout-fix");
-    assert_eq!(
-        created["body"]["inputs"]["automation_rule"],
-        "gh-shop-retries"
-    );
+    assert_eq!(created["body"]["inputs"]["automation_rule"], "shop-retries");
     assert_eq!(
         created["body"]["inputs"]["automation_workspace"],
         "checkout"
     );
-    assert_eq!(created["body"]["inputs"]["automation_source"], "github");
+    assert_eq!(created["body"]["inputs"]["automation_source"], "tracker");
 
-    let jira_res = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "jira",
-                "external_id": "MOB-19",
-                "fingerprint": "jira:acme:MOB-19",
-                "idempotency_key": "jira-mob-19",
-                "target": { "project_id": "", "workflow": "" },
-                "trigger_actor": { "external_account_id": "jira-alice" },
-                "content_trust": "internal",
-                "payload": {
-                    "title": "App crash on launch",
-                    "body_markdown": "Stack trace",
-                    "labels": ["urgent"]
-                }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(jira_res["accepted"], true);
-    assert_eq!(jira_res["gated_untrusted"], true);
-    let jira_run = admin(&d, "run.get", json!({ "run_id": jira_res["run_id"] })).await;
-    assert_eq!(jira_run["target"]["project_id"], "mobile");
-    assert_eq!(jira_run["workflow"], "review");
+    let crash = tracked(
+        "acme:MOB-19",
+        "App crash on launch",
+        &["urgent"],
+        json!({ "board": "mob-east" }),
+    );
+    let answer = rpc(&d, &tracker, "ingestion.submit", crash).await.unwrap();
+    let run = &answer["runs"][0];
+    assert_eq!(run["started"], true);
+    assert_eq!(run["gated_untrusted"], true);
+    let run = admin(&d, "run.get", json!({ "run_id": run["run_id"] })).await;
+    assert_eq!(run["target"]["project_id"], "mobile");
+    assert_eq!(run["workflow"], "review");
 
-    let explicit_ok = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "github",
-                "external_id": "acme/shop#43",
-                "fingerprint": "github:acme/shop#43",
-                "idempotency_key": "gh-43-1",
-                "target": { "project_id": "shop", "workflow": "review" },
-                "trigger_actor": { "external_account_id": "gh-alice" },
-                "content_trust": "internal",
-                "payload": {
-                    "title": "Webhook retry loop review only",
-                    "issue_type": "Issue",
-                    "labels": ["bug"]
-                }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap();
-    let explicit_run = admin(&d, "run.get", json!({ "run_id": explicit_ok["run_id"] })).await;
-    assert_eq!(explicit_run["target"]["project_id"], "shop");
-    assert_eq!(explicit_run["workflow"], "review");
+    let title = "Webhook retry loop review only";
+    let mut commanded = tracked("acme/shop#43", title, &["bug"], incident.clone());
+    commanded["envelope"]["asked"] = json!({ "workflow": "review" });
+    let answer = rpc(&d, &tracker, "ingestion.submit", commanded)
+        .await
+        .unwrap();
+    let run = json!({ "run_id": answer["runs"][0]["run_id"] });
+    let run = admin(&d, "run.get", run).await;
+    assert_eq!(run["target"]["project_id"], "shop");
+    assert_eq!(run["workflow"], "review");
 
-    let denied_explicit = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "github",
-                "external_id": "acme/shop#44",
-                "fingerprint": "github:acme/shop#44",
-                "idempotency_key": "gh-44-1",
-                "target": { "project_id": "vault", "workflow": "secret-audit" },
-                "trigger_actor": { "external_account_id": "gh-alice" },
-                "content_trust": "internal",
-                "payload": {
-                    "title": "Webhook retry loop",
-                    "issue_type": "Issue",
-                    "labels": ["bug"]
-                }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(denied_explicit.0, ErrorCode::Forbidden);
-    assert!(!denied_explicit.2.contains("vault"));
-
-    let denied_rule = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "github",
-                "external_id": "acme/vault#1",
-                "fingerprint": "github:acme/vault#1",
-                "idempotency_key": "gh-vault-1",
-                "target": { "project_id": "", "workflow": "" },
-                "trigger_actor": { "external_account_id": "gh-alice" },
-                "content_trust": "internal",
-                "payload": { "title": "Rotate ledger key" }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(denied_rule.0, ErrorCode::Forbidden);
-    assert!(!denied_rule.2.contains("vault"));
+    let title = "Webhook retry loop";
+    let mut by_a_command = tracked("acme/shop#44", title, &["bug"], incident.clone());
+    by_a_command["envelope"]["asked"] = json!({ "project": "vault", "workflow": "secret-audit" });
+    let mut by_the_target = tracked("acme/docs#7", "Totals are off", &[], json!({}));
+    by_the_target["envelope"]["target"] =
+        json!({ "project_id": "vault", "workflow": "secret-audit" });
+    let by_a_rule = tracked(
+        "acme/vault#1",
+        "Rotate ledger key",
+        &[],
+        json!({ "repository": "acme/vault" }),
+    );
+    for elsewhere in [by_a_command, by_the_target, by_a_rule] {
+        let denied = rpc(&d, &tracker, "ingestion.submit", elsewhere)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.0, ErrorCode::Forbidden);
+        assert!(!denied.2.contains("vault"));
+    }
 
     checkout_ws["automations"]
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "id": "gh-mobile-retries-conflict",
-            "source": "github",
+            "id": "mobile-retries",
+            "source": "tracker",
             "pattern": "*retry*",
             "project": "mobile",
             "workflow": "review",
             "enabled": true,
-            "conditions": {
-                "repository": "acme/shop",
-                "labels": ["bug"],
-                "issue_type": "Issue"
-            }
+            "conditions": { "facts": incident, "labels": ["bug"] }
         }));
     admin(&d, "workspace.save", json!({ "workspace": checkout_ws })).await;
 
-    let ambiguous = rpc(
-        &d,
-        &relay,
-        "ingestion.submit",
-        json!({
-            "envelope": {
-                "source": "github",
-                "external_id": "acme/shop#45",
-                "fingerprint": "github:acme/shop#45",
-                "idempotency_key": "gh-45-1",
-                "target": { "project_id": "", "workflow": "" },
-                "trigger_actor": { "external_account_id": "gh-alice" },
-                "content_trust": "internal",
-                "payload": {
-                    "title": "Webhook retry loop conflict",
-                    "issue_type": "Issue",
-                    "labels": ["bug"]
-                }
-            },
-            "cooldown_ms": 0
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(ambiguous.0, ErrorCode::Conflict);
-    assert_eq!(ambiguous.1.as_deref(), Some("ambiguous_routing_rule"));
+    let title = "Webhook retry loop in both apps";
+    let mut for_both = tracked("acme/shop#45", title, &["bug"], incident);
+    for_both.as_object_mut().unwrap().remove("cooldown_ms");
+    let started = rpc(&d, &tracker, "ingestion.submit", for_both.clone())
+        .await
+        .unwrap();
+    assert_eq!(started["refused"], json!([]));
+    let mut traces = Vec::new();
+    for run in started["runs"].as_array().unwrap() {
+        assert_eq!(run["started"], true);
+        let events = admin(&d, "run.events", json!({ "run_id": run["run_id"] })).await;
+        let created = events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["body"]["kind"] == "run_created")
+            .unwrap();
+        let trace = &created["body"]["inputs"]["automation_rule"];
+        traces.push(json!([run["project"], run["workflow"], trace]));
+    }
+    assert_eq!(
+        traces,
+        [
+            json!(["shop", "checkout-fix", "shop-retries"]),
+            json!(["mobile", "review", "mobile-retries"]),
+        ]
+    );
+
+    for_both["envelope"]["idempotency_key"] = json!("acme/shop#45-2");
+    let joined = rpc(&d, &tracker, "ingestion.submit", for_both)
+        .await
+        .unwrap();
+    for app in 0..2 {
+        assert_eq!(joined["runs"][app]["started"], false);
+        assert_eq!(
+            joined["runs"][app]["run_id"],
+            started["runs"][app]["run_id"]
+        );
+    }
 }
 
+/// A request from a room goes where the person says, else where a rule with a workflow takes it,
+/// else to the project of the room, which is one more rule. What is left open is asked.
+/// Reached by: `crates/server/src/dispatch/routing.rs`, `crates/domain/src/routing.rs`
 #[tokio::test]
-async fn work_submit_routing_enforces_explicit_priority_ambiguity_selection_and_denied_rule_isolation(
-) {
+async fn a_request_goes_where_it_says_then_where_a_rule_does_and_nobody_is_let_in_elsewhere() {
     let (_tmp, d, mut checkout_ws) = setup_fixture().await;
-    let relay = principal("slack-bridge", Role::BridgeRelay);
-    let alice_slack = json!({
-        "team_id": "T1",
-        "channel_id": "C1",
-        "user_id": "U_ALICE",
-        "trigger_id": "trig-1",
-        "thread_ts": "1700000001.000100"
-    });
-
-    let routed = rpc(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
+    let chat = principal("chat", Role::BridgeRelay);
+    let asks = |key: &str, account: &str, request: &str, place: Value| {
+        let mut params = json!({
             "workflow": "",
-            "request": "Cap webhook retry backoff at 30s",
-            "idempotency_key": "slack-rule-1",
-            "slack": alice_slack
-        }),
-    )
-    .await
-    .unwrap();
+            "request": request,
+            "idempotency_key": key,
+            "facts": { "room": "T1/C1" },
+            "on_behalf_of": { "account": account }
+        });
+        let named = place.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(named);
+        rpc(&d, &chat, "work.submit", params)
+    };
+
+    let retries = "Cap webhook retry backoff at 30s";
+    let routed = asks("rule-1", "T1/U_ALICE", retries, json!({}))
+        .await
+        .unwrap();
     assert_eq!(routed["status"], "ready");
     assert_eq!(routed["project"], "shop");
     assert_eq!(routed["workflow"], "checkout-fix");
@@ -654,72 +598,54 @@ async fn work_submit_routing_enforces_explicit_priority_ambiguity_selection_and_
         json!([])
     );
 
-    let denied = rpc(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
-            "project": "vault",
-            "workflow": "secret-audit",
-            "request": "Cap webhook retry backoff at 30s",
-            "idempotency_key": "slack-denied-1",
-            "slack": alice_slack
-        }),
-    )
-    .await
-    .unwrap_err();
+    let in_the_room = json!({ "workflow": "review" });
+    let to_the_room = asks("room-1", "T1/U_ALICE", "Look at the totals", in_the_room)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&to_the_room["status"], &to_the_room["project"]),
+        (&json!("ready"), &json!("shop")),
+        "mobile has the workflow too, and the room is of shop"
+    );
+    let elsewhere = json!({ "workflow": "review", "project": "mobile" });
+    let elsewhere = asks("room-2", "T1/U_ALICE", "Look at the totals", elsewhere)
+        .await
+        .unwrap();
+    assert_eq!(elsewhere["project"], "mobile");
+    let without_workflow = asks("room-3", "T1/U_ALICE", "Look at the totals", json!({})).await;
+    let without_workflow = without_workflow.unwrap_err();
+    assert_eq!(without_workflow.0, ErrorCode::Invalid);
+    assert_eq!(without_workflow.1.as_deref(), Some("workflow_required"));
+
+    let vault = json!({ "project": "vault", "workflow": "secret-audit" });
+    let denied = asks("denied-1", "T1/U_ALICE", retries, vault)
+        .await
+        .unwrap_err();
     assert_eq!(denied.0, ErrorCode::Forbidden);
     assert!(!denied.2.contains("vault"));
 
-    let bob_slack = json!({
-        "team_id": "T1",
-        "channel_id": "C1",
-        "user_id": "U_BOB",
-        "trigger_id": "trig-bob",
-        "thread_ts": "1700000001.000200"
-    });
-    let bob_denied = rpc(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
-            "workflow": "",
-            "request": "Investigate ios crash on startup",
-            "idempotency_key": "slack-bob-1",
-            "slack": bob_slack
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(bob_denied.0, ErrorCode::Forbidden);
+    let crash = "Investigate ios crash on startup";
+    let reader = asks("bob-1", "T1/U_BOB", crash, json!({})).await;
+    assert_eq!(reader.unwrap_err().0, ErrorCode::Forbidden);
 
     checkout_ws["automations"]
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "id": "slack-shop-crash",
-            "source": "slack",
+            "id": "chat-shop-crash",
+            "source": "chat",
             "pattern": "ios crash",
             "project": "shop",
             "workflow": "review",
             "enabled": true,
-            "conditions": { "channel_id": "C1" }
+            "conditions": { "facts": { "room": "T1/C1" } }
         }));
     admin(&d, "workspace.save", json!({ "workspace": checkout_ws })).await;
 
-    let multi = rpc(
-        &d,
-        &relay,
-        "work.submit",
-        json!({
-            "workflow": "",
-            "request": "Investigate ios crash on checkout screen",
-            "idempotency_key": "slack-conflict-1",
-            "slack": alice_slack
-        }),
-    )
-    .await
-    .unwrap();
+    let on_checkout = "Investigate ios crash on checkout screen";
+    let multi = asks("both-1", "T1/U_ALICE", on_checkout, json!({}))
+        .await
+        .unwrap();
     assert_eq!(multi["status"], "needs_selection");
     assert_eq!(multi["choices"], json!(["mobile", "shop"]));
     assert_eq!(multi["workflow"], "review");
@@ -805,47 +731,32 @@ async fn work_diagnose_is_read_only_constrains_model_suggestions_and_falls_back_
     assert!(suggestions[0].get("matched_rule").is_none());
     assert!(!det.to_string().contains("vault"));
 
-    let slack_diag = rpc(
-        &d,
-        &principal("slack-bridge", Role::BridgeRelay),
-        "work.diagnose",
+    let chat = principal("chat", Role::BridgeRelay);
+    let in_the_room = |account: &str| {
         json!({
             "request": "Webhook retry loop in shop checkout",
-            "slack": {
-                "team_id": "T1",
-                "channel_id": "C1",
-                "user_id": "U_ALICE",
-                "trigger_id": "diag-1"
-            }
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(slack_diag["suggestions"][0]["project"], "shop");
-    assert_eq!(slack_diag["suggestions"][0]["workflow"], "checkout-fix");
+            "facts": { "room": "T1/C1" },
+            "on_behalf_of": { "account": account }
+        })
+    };
+    let from_chat = rpc(&d, &chat, "work.diagnose", in_the_room("T1/U_ALICE"))
+        .await
+        .unwrap();
+    assert_eq!(from_chat["suggestions"][0]["project"], "shop");
+    assert_eq!(from_chat["suggestions"][0]["workflow"], "checkout-fix");
     assert_eq!(
-        slack_diag["suggestions"][0]["matched_rule"],
-        "slack-checkout-retry"
+        from_chat["suggestions"][0]["matched_rule"],
+        "chat-checkout-retry"
     );
 
-    // Padded Slack identities are not silently trimmed; Caller::resolve rejects them fail-closed.
-    let padded_slack = rpc(
-        &d,
-        &principal("slack-bridge", Role::BridgeRelay),
-        "work.diagnose",
-        json!({
-            "request": "Webhook retry loop",
-            "slack": {
-                "team_id": "T1",
-                "channel_id": "C1",
-                "user_id": " U_ALICE ",
-                "trigger_id": "diag-pad"
-            }
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(padded_slack.0, ErrorCode::Forbidden);
+    let padded = rpc(&d, &chat, "work.diagnose", in_the_room(" T1/U_ALICE ")).await;
+    let padded = padded.unwrap_err();
+    assert_eq!(padded.0, ErrorCode::Forbidden);
+    assert_eq!(
+        padded.1.as_deref(),
+        Some("account_not_linked"),
+        "an account is compared as it is written"
+    );
 
     assert_eq!(
         admin(&d, "run.list", json!({ "all": true })).await["items"],
@@ -1180,8 +1091,8 @@ async fn work_diagnose_rechecks_live_grants_after_model_call_and_bounds_readme_m
     // Revoke Alice's `mobile` grant while the model call is in flight, leaving only `shop`.
     let mut reduced_ws = checkout_ws;
     reduced_ws["members"] = json!([
-        {"subject": "alice", "slack_user_id": "U_ALICE", "project": "shop", "access": "run"},
-        {"subject": "bob", "slack_user_id": "U_BOB", "project": "shop", "access": "read"},
+        {"subject": "alice", "project": "shop", "access": "run"},
+        {"subject": "bob", "project": "shop", "access": "read"},
         {"subject": "group:web", "project": "mobile", "access": "run"}
     ]);
     let saved_reduced = admin(&d, "workspace.save", json!({ "workspace": reduced_ws })).await;
@@ -1219,7 +1130,7 @@ async fn work_diagnose_rechecks_live_grants_after_model_call_and_bounds_readme_m
 
     let mut revoked_ws = saved_reduced;
     revoked_ws["members"] = json!([
-        {"subject": "bob", "slack_user_id": "U_BOB", "project": "shop", "access": "read"},
+        {"subject": "bob", "project": "shop", "access": "read"},
         {"subject": "group:web", "project": "mobile", "access": "run"}
     ]);
     admin(&d, "workspace.save", json!({ "workspace": revoked_ws })).await;

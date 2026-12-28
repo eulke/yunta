@@ -6,7 +6,7 @@
 //!    `yunta-worker` never depends on `yunta-store`, `yunta-forge`, or `yunta-engine`.
 //! 2. Presentation crates never depend on execution/core runtime crates (`exec`,
 //!    `engine`, `store`, `providers`, `sandbox`, `environments`, `workspace`, `forge`), except `yunta`
-//!    (composition root) and `yunta-bridge-github` (uses `yunta-forge` HTTP client).
+//!    (composition root).
 //! 3. The domain and provider catalog never depend on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
 //!    `reqwest`, `axum`, `sqlx`).
 //! 4. `yunta-client` depends only on `yunta-protocol` unconditionally; every transport
@@ -25,6 +25,10 @@
 //!    `ratatui` (strictly without default features or `crossterm`) and `unicode-width` are
 //!    permitted only in `yunta-tui`; `crossterm` is forbidden across all workspace crates;
 //!    `yunta-tui` and `yunta-desktop` never depend on each other or on `yunta-domain-wasm`.
+//! 9. A bridge, `yunta-bridge-<name>`, is a program of its own. No crate depends on one, and only
+//!    they depend on their toolkit, `yunta-bridge`, tests included. Of Yunta's crates a bridge uses
+//!    the toolkit alone, as somebody else's does. `yunta-bridge-github` also uses `yunta-forge`,
+//!    which knows the API of GitHub.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -57,11 +61,15 @@ const PRESENTATION_CRATES: &[&str] = &[
     "yunta-tui",
     "yunta-desktop",
     "yunta-mcp",
-    "yunta-bridge-github",
-    "yunta-bridge-jira",
-    "yunta-bridge-slack",
+    BRIDGE_TOOLKIT,
     "yunta",
 ];
+
+/// What every bridge is written with.
+const BRIDGE_TOOLKIT: &str = "yunta-bridge";
+
+/// How the name of every bridge starts.
+const BRIDGES: &str = "yunta-bridge-";
 
 const RUNTIME_CORE_FORBIDDEN_IN_UI: &[&str] = &[
     "yunta-exec",
@@ -214,8 +222,7 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         // Rule 2: presentation crates talk only through the protocol/client.
         if PRESENTATION_CRATES.contains(&pkg_name) && pkg_name != "yunta" {
             for dep in &normal_deps {
-                let allowed_forge = pkg_name == "yunta-bridge-github" && dep.name == "yunta-forge";
-                if !allowed_forge && RUNTIME_CORE_FORBIDDEN_IN_UI.contains(&dep.name.as_str()) {
+                if RUNTIME_CORE_FORBIDDEN_IN_UI.contains(&dep.name.as_str()) {
                     violations.push(format!(
                         "[rule 2] `{pkg_name}` depends on `{}`: presentation crates access runs through `yunta-client` and `yunta-protocol`",
                         dep.name
@@ -344,6 +351,26 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                     ));
                 }
             }
+        }
+
+        // Rule 9: Yunta knows no bridge, and a bridge has nothing that somebody else's would not.
+        let is_bridge = pkg_name.starts_with(BRIDGES);
+        for dep in &pkg.dependencies {
+            let name = dep.name.as_str();
+            let allowed = name == BRIDGE_TOOLKIT
+                || (pkg_name == "yunta-bridge-github" && name == "yunta-forge");
+            let why = if name.starts_with(BRIDGES) || (name == BRIDGE_TOOLKIT && !is_bridge) {
+                "Yunta knows no bridge; what a bridge needs of it is a method of the protocol"
+            } else if is_bridge
+                && dep.kind == DependencyKind::Normal
+                && name.starts_with("yunta-")
+                && !allowed
+            {
+                "a bridge uses `yunta-bridge` alone; add there what is missing, so that every bridge has it"
+            } else {
+                continue;
+            };
+            violations.push(format!("[rule 9] `{pkg_name}` depends on `{name}`: {why}"));
         }
     }
 
@@ -497,17 +524,45 @@ mod tests {
     }
 
     #[test]
-    fn planted_rule_2_tui_depending_on_engine_fails_while_github_bridge_forge_passes() {
-        let m = metadata_from_packages(
-            vec![
-                pkg("yunta-tui", vec![dep("yunta-engine")]),
-                pkg("yunta-bridge-github", vec![dep("yunta-forge")]),
-            ],
-            None,
-        );
+    fn planted_rule_2_tui_depending_on_engine_fails() {
+        let m = metadata_from_packages(vec![pkg("yunta-tui", vec![dep("yunta-engine")])], None);
         let v = check_metadata(&m);
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 2]") && v[0].contains("yunta-engine"));
+    }
+
+    /// No list says which bridges there are, so the rule holds for one that nobody wrote yet.
+    #[test]
+    fn planted_rule_9_a_bridge_known_to_yunta_or_with_more_than_the_toolkit_fails() {
+        let for_tests = |name: &str| {
+            let mut dep = dep(name);
+            dep["kind"] = json!("dev");
+            dep
+        };
+        let github = ["yunta-bridge", "yunta-forge", "tokio"].map(dep);
+        let bridge = vec![dep("yunta-bridge"), for_tests("yunta-testkit")];
+        let toolkit = ["yunta-client", "yunta-domain", "yunta-render"].map(dep);
+        let sound = vec![
+            pkg("yunta-bridge", toolkit.into()),
+            pkg("yunta-bridge-github", github.into()),
+            pkg("yunta-bridge-pager", bridge),
+        ];
+        let found = check_metadata(&metadata_from_packages(sound, None));
+        assert!(found.is_empty(), "{found:?}");
+
+        for (package, dependency) in [
+            ("yunta", dep("yunta-bridge-pager")),
+            ("yunta-mcp", dep("yunta-bridge")),
+            ("yunta-tui", for_tests("yunta-bridge-pager")),
+            ("yunta-bridge", dep("yunta-bridge-pager")),
+            ("yunta-bridge-pager", dep("yunta-forge")),
+            ("yunta-bridge-pager", dep("yunta-domain")),
+        ] {
+            let planted = vec![pkg(package, vec![dependency.clone()])];
+            let found = check_metadata(&metadata_from_packages(planted, None));
+            assert_eq!(found.len(), 1, "{package} with {dependency}: {found:?}");
+            assert!(found[0].contains("[rule 9]"), "{found:?}");
+        }
     }
 
     #[test]

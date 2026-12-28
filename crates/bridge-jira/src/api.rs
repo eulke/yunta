@@ -6,9 +6,8 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use url::Url;
-use yunta_client::bridge::parse_retry_after_header;
-use yunta_client::http::{http_client_builder, ClientCaBundle};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::webhook::retry_after;
 
 /// Timeout for each Jira REST API HTTP request (`30` seconds).
 const JIRA_API_TIMEOUT_SECS: u64 = 30;
@@ -33,10 +32,10 @@ const JIRA_COMMENT_RECONCILE_LIMIT: usize = 100;
 const MAX_JIRA_COMMENT_RECONCILE_PAGES: usize = 1_000;
 
 /// Hidden Jira comment property key marking comments written by this bridge for anti-loop immunity.
-pub const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
+pub(crate) const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
 
 /// Validates a Jira issue key so URL path segments cannot escape `/rest/api/3/issue/`.
-pub fn validate_issue_key(issue_key: &str) -> Result<&str, ProtocolError> {
+pub(crate) fn validate_issue_key(issue_key: &str) -> Result<&str, ProtocolError> {
     let key = issue_key.trim();
     if key.is_empty()
         || !key
@@ -62,32 +61,27 @@ pub struct JiraApiConfig {
 /// What a comment is about, which tells it from the other comments of its issue when Jira takes
 /// one and its answer gets lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommentCause<'a> {
-    /// An event of a run, by its position.
-    Event { run_id: &'a str, position: u64 },
+pub(crate) enum CommentCause<'a> {
+    /// An event of a run, by its name.
+    Event { name: &'a str },
     /// A command a person gave on the issue, by the delivery that brought it. It names no run,
     /// because a command can be refused for there being none.
     Command { delivery: &'a str },
 }
 
 impl CommentCause<'_> {
-    /// The members of the comment's hidden property that name it.
-    fn members(self) -> Vec<(&'static str, Value)> {
+    /// The member of the comment's hidden property that names it.
+    fn member(self) -> (&'static str, Value) {
         match self {
-            Self::Event { run_id, position } => vec![
-                ("run_id", json!(run_id)),
-                ("event_position", json!(position)),
-            ],
-            Self::Command { delivery } => vec![("webhook_event_id", json!(delivery))],
+            Self::Event { name } => ("run_event", json!(name)),
+            Self::Command { delivery } => ("webhook_event_id", json!(delivery)),
         }
     }
 
     /// Whether `property`, the hidden one of a comment, names it.
     fn is_of(self, property: &Value) -> bool {
-        let members = self.members();
-        members
-            .iter()
-            .all(|(member, named)| property.get(member) == Some(named))
+        let (member, named) = self.member();
+        property.get(member) == Some(&named)
     }
 }
 
@@ -101,9 +95,9 @@ pub struct JiraApiClient {
 }
 
 impl JiraApiClient {
-    /// Builds a validated [`JiraApiClient`] enforcing `http://` or `https://` base URL, trusting
-    /// the system's roots plus `ca_bundle`.
-    pub fn new(config: JiraApiConfig, ca_bundle: &ClientCaBundle) -> Result<Self, ProtocolError> {
+    /// Builds a validated [`JiraApiClient`] enforcing `http://` or `https://` base URL. `http` says
+    /// which certificates it trusts.
+    pub fn new(config: JiraApiConfig, http: reqwest::ClientBuilder) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(config.base_url.trim()).map_err(|e| {
             ProtocolError::invalid(
                 "invalid_jira_url",
@@ -116,13 +110,10 @@ impl JiraApiClient {
                 "Jira base URL must use http:// or https://",
             ));
         }
-        let http = http_client_builder(ca_bundle)
-            .and_then(|builder| {
-                builder
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
-                    .build()
-            })
+        let http = http
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
+            .build()
             .map_err(|e| {
                 ProtocolError::internal(format!("failed to build Jira HTTP client: {e}"))
             })?;
@@ -137,7 +128,7 @@ impl JiraApiClient {
     /// Checks whether a comment carrying `yunta.bridge` metadata for `cause`
     /// already exists on `issue_key` across all comment pages (newest-first, up to `100,000`
     /// comments) so retries after ambiguous POST failures or restarts do not duplicate comments.
-    pub async fn has_delivery_comment(
+    pub(crate) async fn has_delivery_comment(
         &self,
         issue_key: &str,
         cause: CommentCause<'_>,
@@ -243,18 +234,15 @@ impl JiraApiClient {
     ///
     /// Reconciles existing comments before retrying an ambiguous 5xx or network error so a
     /// committed comment whose response was dropped is never duplicated.
-    pub async fn post_comment(
+    pub(crate) async fn post_comment(
         &self,
         issue_key: &str,
         adf: &Value,
         cause: CommentCause<'_>,
     ) -> Result<(), ProtocolError> {
         let url = self.issue_endpoint(issue_key, "comment")?;
-        let origin = ("origin", json!("bridge-jira"));
-        let members = std::iter::once(origin).chain(cause.members());
-        let property: serde_json::Map<String, Value> = members
-            .map(|(member, named)| (member.to_owned(), named))
-            .collect();
+        let (member, named) = cause.member();
+        let property = json!({ "origin": "bridge-jira", member: named });
         let payload = json!({
             "body": adf,
             "properties": [{ "key": JIRA_BRIDGE_PROPERTY_KEY, "value": property }],
@@ -264,7 +252,7 @@ impl JiraApiClient {
     }
 
     /// Transitions a Jira issue to `transition_id`.
-    pub async fn transition_issue(
+    pub(crate) async fn transition_issue(
         &self,
         issue_key: &str,
         transition_id: &str,
@@ -277,7 +265,7 @@ impl JiraApiClient {
     }
 
     /// Attaches a remote pull request link to `issue_key`.
-    pub async fn add_remote_link(
+    pub(crate) async fn add_remote_link(
         &self,
         issue_key: &str,
         pr_url: &str,
@@ -346,7 +334,7 @@ impl JiraApiClient {
                             }
                         }
                     }
-                    let retry_after = parse_retry_after_header(
+                    let retry_after = retry_after(
                         resp.headers()
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok()),
@@ -409,8 +397,25 @@ impl JiraApiClient {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn client(base_url: String) -> JiraApiClient {
+        let config = JiraApiConfig {
+            base_url,
+            email: Some("bot@acme.test".into()),
+            api_token: "tok".into(),
+        };
+        JiraApiClient::new(config, Client::builder().no_proxy()).unwrap()
+    }
+
+    /// A client of the Jira that `app` answers for until the test ends.
+    pub(crate) async fn jira(app: axum::Router) -> JiraApiClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        client(format!("http://{address}"))
+    }
 
     #[test]
     fn validate_issue_key_blocks_url_path_traversal_and_query_injection() {
@@ -430,15 +435,7 @@ mod tests {
                 "expected invalid issue key `{bad}` to be rejected"
             );
         }
-        let client = JiraApiClient::new(
-            JiraApiConfig {
-                base_url: "https://jira.acme.test/ctx/".into(),
-                email: None,
-                api_token: "tok".into(),
-            },
-            &ClientCaBundle::default(),
-        )
-        .unwrap();
+        let client = client("https://jira.acme.test/ctx/".into());
         assert_eq!(
             client.issue_endpoint("PAY-42", "comment").unwrap().as_str(),
             "https://jira.acme.test/ctx/rest/api/3/issue/PAY-42/comment"
@@ -481,25 +478,8 @@ mod tests {
                 post_attempts: Arc::clone(&post_attempts),
             });
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = JiraApiClient::new(
-            JiraApiConfig {
-                base_url: format!("http://{addr}"),
-                email: Some("bot@acme.test".into()),
-                api_token: "tok".into(),
-            },
-            &ClientCaBundle::default(),
-        )
-        .unwrap();
-        let event = CommentCause::Event {
-            run_id: "run-123",
-            position: 7,
-        };
+        let client = jira(app).await;
+        let event = CommentCause::Event { name: "run-123/7" };
         for cause in [event, CommentCause::Command { delivery: "ev-7" }] {
             client
                 .post_comment("PAY-42", &json!({ "type": "doc" }), cause)
@@ -513,7 +493,6 @@ mod tests {
             "committed comment must not be posted a second time after reconciliation"
         );
         assert_eq!(comments.lock().unwrap().len(), 2);
-        server.abort();
     }
 
     #[tokio::test]
@@ -536,29 +515,12 @@ mod tests {
             )
             .with_state(Arc::clone(&post_attempts));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = JiraApiClient::new(
-            JiraApiConfig {
-                base_url: format!("http://{addr}"),
-                email: Some("bot@acme.test".into()),
-                api_token: "tok".into(),
-            },
-            &ClientCaBundle::default(),
-        )
-        .unwrap();
+        let client = jira(app).await;
         let err = client
             .post_comment(
                 "PAY-42",
                 &json!({ "type": "doc" }),
-                CommentCause::Event {
-                    run_id: "run-123",
-                    position: 9,
-                },
+                CommentCause::Event { name: "run-123/9" },
             )
             .await
             .expect_err("failed reconciliation lookup must abort retry rather than double-posting");
@@ -568,7 +530,6 @@ mod tests {
             1,
             "must not issue a second POST while reconciliation state is unknown"
         );
-        server.abort();
     }
 
     #[tokio::test]
@@ -610,7 +571,7 @@ mod tests {
                                     "id": idx.to_string(),
                                     "properties": [{
                                         "key": JIRA_BRIDGE_PROPERTY_KEY,
-                                        "value": { "run_id": "run-550", "event_position": 42 }
+                                        "value": { "run_event": "run-550/42" }
                                     }]
                                 })
                             } else {
@@ -631,29 +592,12 @@ mod tests {
             )
             .with_state(Arc::clone(&post_attempts));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = JiraApiClient::new(
-            JiraApiConfig {
-                base_url: format!("http://{addr}"),
-                email: Some("bot@acme.test".into()),
-                api_token: "tok".into(),
-            },
-            &ClientCaBundle::default(),
-        )
-        .unwrap();
+        let client = jira(app).await;
         client
             .post_comment(
                 "PAY-550",
                 &json!({ "type": "doc" }),
-                CommentCause::Event {
-                    run_id: "run-550",
-                    position: 42,
-                },
+                CommentCause::Event { name: "run-550/42" },
             )
             .await
             .expect("marker at comment #540 must be found across paginated GET responses");
@@ -662,6 +606,5 @@ mod tests {
             1,
             "must not duplicate POST after finding marker beyond comment 500"
         );
-        server.abort();
     }
 }

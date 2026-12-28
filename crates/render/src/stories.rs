@@ -285,6 +285,7 @@ fn verifies_total() {
                 passage_status: None,
             },
         ],
+        opened_places: Vec::new(),
         previous_round: None,
         resolved_option: None,
         resolved_text: None,
@@ -365,7 +366,7 @@ pub fn all_stories() -> Vec<Story> {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let graph = WorkflowGraphView {

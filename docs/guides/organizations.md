@@ -18,7 +18,7 @@ Organizations, teams, and workspaces are optional for solo or local use. Until t
 
 - An **organization** owns a disjoint set of registered projects and lists owners (`<user>` or `group:<name>`).
 - A **team** belongs to one organization, lists `<user>` or `group:<name>` members, and owns projects exclusively within that organization. **Team ownership or membership alone grants no project access**—grant access through a [workspace](workspace-and-knowledge.md) (for example, to `team:<id>`).
-- A **workspace** binds to at most one organization, shares projects owned by that organization across sibling workspaces, grants project access to users, `group:<name>` groups, or same-organization `team:<id>` subjects, and names delegated workspace administrators.
+- A **workspace** binds to at most one organization, shares projects owned by that organization across sibling workspaces, grants project access to users, `group:<name>` groups, same-organization `team:<id>` subjects, or a [bridge](writing-bridges.md#act-by-itself) as `bridge:<name>`, and names delegated workspace administrators.
 - The server refuses cross-organization project sharing, `team:<id>` grants, and published operation consumers, as well as organization reassignment, stale revisions, and deletions of referenced records.
 - Non-owner reads hide unrelated organizations and teams, redact owner and teammate identities, and filter projects to authorized scope. Consumer workspaces see only published operation names and declared input/output contracts—never owning workspaces, target projects, workflows, or sibling consumers.
 - Team membership updates and revocations take effect immediately across reads, runs, work requests, and live subscriptions.
@@ -27,7 +27,7 @@ Organizations, teams, and workspaces are optional for solo or local use. Until t
 
 - **Global administrator** (`Admin` role with an unscoped token) holds implicit full project rights and controls creating or deleting organizations, assigning registered projects, teams, workspaces, and server-wide policy.
 - **Organization owner** (listed in `owners` with an unscoped token) updates an organization's name and owners and manages teams and workspaces (including published operations and [automations](bridges.md#route-work-with-workspace-automations)) inside owned organizations, but cannot create or delete organizations or change registered project assignments. Ownership alone grants no project access.
-- **Delegated workspace administrator** (listed in `administrators` with an unscoped token) updates only `members` and `channels` on that workspace. Delegation grants no project access, hides automation rules, refuses changes to all other workspace fields or deletion, and blocks granting or elevating the administrator's own access directly, through a group, or through a team.
+- **Delegated workspace administrator** (listed in `administrators` with an unscoped token) updates only the `members` of that workspace and its defaults, the [rules without a workflow](bridges.md#give-a-channel-a-repository-or-a-board-its-project). Delegation grants no project access, hides the rules that start work by themselves, refuses changes to all other workspace fields or deletion, and blocks granting or elevating the administrator's own access directly, through a group, or through a team.
 - Token role, project scope, and the server-wide signed policy always cap effective access; project-scoped tokens never hold administrative rights.
 
 ### Manage organizations and teams from the CLI

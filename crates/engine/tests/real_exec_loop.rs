@@ -1490,7 +1490,6 @@ nodes:
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     let unchanged = engine2
@@ -1551,7 +1550,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -1652,7 +1650,6 @@ nodes:
                 session_id: Some(session_id),
                 message: Some("use constant-time comparison".to_string()),
                 idempotency_key: None,
-                delegated_actor: None,
             },
             true,
             Actor::person("alice", Surface::Cli),
@@ -1806,7 +1803,6 @@ nodes:
                 },
                 passage: Some(Passage { start: 11, end: 11 }),
                 text: "Verify line 11 mutation".into(),
-                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1836,7 +1832,6 @@ nodes:
                 },
                 passage: Some(Passage { start: 1, end: 1 }),
                 text: "Not in diff hunk".into(),
-                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1854,7 +1849,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -2497,7 +2491,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         };
         let reply = engine.resolve_decision(&params, Actor::person("alice", Surface::Web));
@@ -2587,7 +2580,6 @@ nodes:
                         answers: BTreeMap::new(),
                         notes: Vec::new(),
                         model: None,
-                        delegated_actor: None,
                         expected_revision: Some(waiting.revision),
                     },
                     Actor::person("alice", Surface::Web),
@@ -2606,7 +2598,6 @@ nodes:
                             grant_tokens: None,
                             runner_override: None,
                             model: None,
-                            delegated_actor: None,
                         },
                         Actor::person("alice", Surface::Web),
                     )
@@ -2703,7 +2694,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: Some(repairing.revision),
             },
             Actor::person("alice", Surface::Web),
@@ -3194,7 +3184,6 @@ nodes:
                 session_id: None,
                 message: Some("Check this".into()),
                 idempotency_key: None,
-                delegated_actor: None,
             },
             false,
             Actor::person("alice", Surface::Cli),
@@ -3213,7 +3202,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -3278,7 +3266,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -3772,7 +3759,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -3823,7 +3809,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: Some(at_ship.revision),
                 },
                 Actor::person("alice", Surface::Cli),
@@ -3864,7 +3849,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -4605,7 +4589,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -4634,7 +4617,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -4909,7 +4891,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -5432,7 +5413,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -5465,7 +5445,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
@@ -5971,7 +5950,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -6003,7 +5981,6 @@ nodes:
                     runner_override: None,
                     model: None,
                     grant_tokens: None,
-                    delegated_actor: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6060,7 +6037,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -6121,7 +6097,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -7419,7 +7394,6 @@ nodes:
                 cap: CapKind::SessionTokens,
                 amount: "10000".into(),
                 node: Some(report.clone()),
-                delegated_actor: None,
             },
             actor.clone(),
         )
@@ -7432,7 +7406,6 @@ nodes:
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     let short = engine
@@ -7587,7 +7560,6 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     let refused = engine
@@ -7780,7 +7752,6 @@ fn answer(
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     }
 }
@@ -8351,7 +8322,6 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
                     cap,
                     amount: amount.into(),
                     node: node.map(|n| NodePath::parse(n).unwrap()),
-                    delegated_actor: None,
                 },
                 actor.clone(),
             )
@@ -8401,7 +8371,6 @@ fn more_tokens(run: &yunta_domain::id::RunId) -> yunta_protocol::methods::RunGra
         cap: yunta_domain::event::CapKind::Tokens,
         amount: "500".into(),
         node: None,
-        delegated_actor: None,
     }
 }
 
@@ -8490,11 +8459,10 @@ nodes:
             runner_override,
             grant_tokens,
             model,
-            delegated_actor: None,
         };
         for round in 1..=ROUNDS {
             engine.stop_run(&run, actor.clone()).await.unwrap();
-            let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone(), None));
+            let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone()));
             let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
             let turned_down = grant_tokens.map_or(0, |_| answers.len() - 1);
             assert_eq!(refused.len(), turned_down, "{round}: {answers:?}");
@@ -9356,7 +9324,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             actor,
@@ -9974,7 +9941,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: Some(run2.revision),
             },
             Actor::person("alice", Surface::Cli),
@@ -10036,7 +10002,6 @@ nodes:
                     session_id: Some(session_id),
                     message: Some("Preserve the second instruction".into()),
                     idempotency_key: None,
-                    delegated_actor: None,
                 },
                 false,
                 actor.clone(),
@@ -10067,7 +10032,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: Some(pending.revision),
             },
             actor,
@@ -10702,7 +10666,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -10719,7 +10682,6 @@ nodes:
                     runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
                     model: None,
                     grant_tokens: None,
-                    delegated_actor: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -11006,7 +10968,6 @@ nodes:
                 model: model.to_owned(),
                 ..ModelPick::default()
             }),
-            delegated_actor: None,
             expected_revision: None,
         };
         let alice = || Actor::person("alice", Surface::Cli);
@@ -11348,7 +11309,6 @@ nodes:
             expected_revision: Some(run.revision),
             text: Some("105222".into()),
             notes: Vec::new(),
-            delegated_actor: None,
             answers: BTreeMap::new(),
             model: None,
         };
@@ -11392,7 +11352,6 @@ nodes:
             expected_revision: Some(run.revision),
             text: Some("fifty".into()),
             notes: Vec::new(),
-            delegated_actor: None,
             answers: BTreeMap::new(),
             model: None,
         };

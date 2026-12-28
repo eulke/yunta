@@ -25,7 +25,7 @@ use yunta_domain::launch::GatewaySource;
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::session_model::RelayCause;
-use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
+use yunta_engine::engine::{AskedBy, Clock, Engine, GatewayTokenRequest};
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
 use yunta_engine::tools::SessionGate;
@@ -529,7 +529,6 @@ impl World {
             answers: Default::default(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: Some(self.run.revision),
         }
     }
@@ -569,7 +568,6 @@ impl World {
             grant_tokens: None,
             runner_override: None,
             model: None,
-            delegated_actor: None,
         };
         self.driver.resume_run(&resume, alice()).await.unwrap();
     }
@@ -1016,6 +1014,29 @@ async fn whatever_takes_a_run_away_ends_its_answers_first() {
         .await
         .unwrap_err();
     assert_eq!(gone.rule.as_deref(), Some("not_found"));
+}
+
+/// A delivery that another request used up meanwhile closes nothing, so nothing of the run is taken
+/// down for it.
+///
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_close_that_is_refused_takes_nothing_of_the_run_down() {
+    let mut world = World::at_the_gate().await;
+    world.asks(&local(), "What did I miss?").await;
+    let cli = world.cli().await;
+    world.daemon.use_delivery("tracker:event-1").unwrap();
+    let asked = AskedBy {
+        actor: alice(),
+        delivery_key: Some("tracker:event-1".into()),
+    };
+    let refused = world.daemon.close_run(world.id(), asked).await;
+    assert_eq!(refused.unwrap_err().rule.as_deref(), Some("delivery_seen"));
+    assert!(!cli.is_closed());
+    cli.says("It waits for you.").await;
+    cli.ends(None).await;
+    let chat = world.sees_the_end(&local()).await;
+    assert_eq!(last(&chat).answer, "It waits for you.");
 }
 
 /// A daemon that is killed while it answers writes nothing. Two minutes after the question it

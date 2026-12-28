@@ -52,8 +52,8 @@ pub(crate) fn check_worker_usage(
 /// Error returned by storage and blob operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("delegated bridge webhook event already processed")]
-    DelegatedReplay,
+    #[error("the delivery of the bridge was used by an earlier request")]
+    DeliveryUsed,
     #[error("worker cannot authorize provider turns or replace a recorded usage receipt")]
     WorkerTurnUnsupported,
     #[error("parallel running limit reached")]
@@ -278,8 +278,8 @@ pub enum EnqueueMergeQueueOutcome {
 /// The observed lease (including absence) and log position bind the decision,
 /// any interruption and the stop to the same transaction.
 pub struct WorkerStopFence {
-    /// One-use relay key consumed atomically with a delegated stop decision.
-    pub relay_key: Option<String>,
+    /// What names the delivery of a bridge that asks for the stop, used up with it.
+    pub delivery_key: Option<String>,
     pub lease_epoch: Option<u64>,
     pub last_seq: u64,
     pub events: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,
@@ -335,6 +335,9 @@ pub trait EventStore {
         limit: u32,
     ) -> Result<Vec<PublicEventRow>, StoreError>;
 
+    /// The position of the last public event, 0 before there is any.
+    fn last_public_event(&self) -> Result<u64, StoreError>;
+
     /// Lists all run summaries from the derived `runs` table.
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError>;
 
@@ -365,8 +368,8 @@ pub trait EventStore {
     /// Returns all currently referenced object digests across all owners.
     fn referenced_objects(&self) -> Result<Vec<Digest>, StoreError>;
 
-    /// Reads a named reader cursor (`stream`, `reader`).
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError>;
+    /// Reads a named reader cursor (`stream`, `reader`), `None` for a reader nobody has heard of.
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError>;
 
     /// Advances a named reader cursor (`stream`, `reader`).
     fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError>;

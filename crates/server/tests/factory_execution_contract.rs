@@ -32,8 +32,8 @@ use yunta_domain::environment::{
 use yunta_domain::event::{Actor, ActorKind, Event, EventBody, RunOutcome, RunStatus, Surface};
 use yunta_domain::id::{Digest, PackRef, ProjectId, RunId, Seq, StepId, Timestamp, WorkflowName};
 use yunta_domain::ingestion::{
-    AdoptionLevel, ContentTrust, UntrustedMode, WorkItemEnvelope, WorkItemPayload,
-    WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+    plain_destinations, AdoptionLevel, ContentTrust, Destination, UntrustedMode, WorkItemEnvelope,
+    WorkItemPayload, WorkItemPriority, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_domain::knowledge::{KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::learning::{
@@ -42,15 +42,15 @@ use yunta_domain::learning::{
 use yunta_domain::merge_queue::{MergeQueueConfig, MergeQueueItemState, MergeQueueMode};
 use yunta_domain::policy::{OrgPolicy, PolicyKeyPair};
 use yunta_domain::rag::{RagAuthMode, RagSourceConfig, RagTransport, RagTrustLevel};
-use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::engine::{Clock, Engine, WorkToAdmit};
 use yunta_engine::knowledge::validate_git_knowledge_url;
 use yunta_engine::rag::RagQueryContext;
 use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestSpec};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    AdoptionPromoteParams, IngestionSubmitParams, IngestionSubmitResult, KnowledgeSearchParams,
-    KnowledgeSearchResult, LearningTriggerParams, LearningTriggerResult, MergeQueueEnqueueParams,
-    MergeQueueVerifyResult, MetricsFlakyResult, Role, RunRequest, TokenCreateParams, TokenPurpose,
+    AdoptionPromoteParams, KnowledgeSearchParams, KnowledgeSearchResult, LearningTriggerParams,
+    LearningTriggerResult, MergeQueueEnqueueParams, MergeQueueVerifyResult, MetricsFlakyResult,
+    Role, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport};
 use yunta_sandbox::env::SecretRedactor;
@@ -1205,7 +1205,7 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
           labels: ["bug"]
         project_id: "default"
         workflow: "routed-wf"
@@ -1315,44 +1315,45 @@ nodes:
             None,
         )
         .unwrap();
-    let ing: IngestionSubmitResult = engine
+    let envelope = WorkItemEnvelope {
+        source: "tracker".parse().unwrap(),
+        external_id: "acme/app#42".into(),
+        fingerprint: "tracker:acme/app#42".into(),
+        idempotency_key: "route-42".into(),
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: String::new(),
+            workflow: String::new(),
+            priority: WorkItemPriority::Normal,
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: "alice".into(),
+            trusted: false,
+        },
+        content_trust: ContentTrust::Internal,
+        payload: WorkItemPayload {
+            title: "Fix login".into(),
+            body_markdown: "details".into(),
+            labels: vec!["bug".into()],
+            facts: Default::default(),
+            artifacts: Vec::new(),
+        },
+        asked: None,
+        before: None,
+    };
+    let routes = &engine.load_config().run.ingestion_routes;
+    let destination = plain_destinations(routes, &envelope, false).remove(0);
+    let ing = engine
         .ingest_work_item(
-            &IngestionSubmitParams {
-                envelope: WorkItemEnvelope {
-                    source: WorkItemSource::Github,
-                    external_id: "acme/app#42".into(),
-                    fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 42),
-                    idempotency_key: "route-42".into(),
-                    target: WorkItemTarget {
-                        workspace: None,
-                        work_item: None,
-                        project_id: String::new(),
-                        workflow: String::new(),
-                        priority: WorkItemPriority::Normal,
-                    },
-                    trigger_actor: WorkItemTriggerActor {
-                        external_account_id: "alice".into(),
-                    },
-                    content_trust: ContentTrust::Internal,
-                    payload: WorkItemPayload {
-                        title: "Fix login".into(),
-                        body_markdown: "details".into(),
-                        issue_type: Some("Bug".into()),
-                        labels: vec!["bug".into()],
-                        acceptance_criteria: Vec::new(),
-                        artifacts: Vec::new(),
-                    },
-                    callback: None,
-                },
-                cooldown_ms: None,
-            },
+            &WorkToAdmit::new(envelope, destination),
             None,
             Actor::person("alice", Surface::Cli),
         )
         .await
         .unwrap();
     assert_eq!(ing.effective_level, AdoptionLevel::GuardedUnproven);
-    let rid = ing.run_id.expect("routed run id");
+    let rid = ing.run_id;
     let run_view = engine.get_run(&rid).unwrap();
     assert_eq!(run_view.workflow.as_str(), "routed-wf");
     // Level 1 forced the `ask: never` gate showing `changes` to open a human decision!
@@ -1834,37 +1835,37 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         .unwrap();
 
     // 6. Untrusted ingestion records `untrusted-entry` gate and increments `harness_health.untrusted_gated_runs == 1`.
+    let envelope = WorkItemEnvelope {
+        source: "tracker".parse().unwrap(),
+        external_id: "acme/app#999".into(),
+        fingerprint: "tracker:acme/app#999".into(),
+        idempotency_key: "untrusted-999".into(),
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: "default".into(),
+            workflow: "simple".into(),
+            priority: WorkItemPriority::Normal,
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: "outsider".into(),
+            trusted: false,
+        },
+        content_trust: ContentTrust::ExternalUntrusted,
+        payload: WorkItemPayload {
+            title: "External PR".into(),
+            body_markdown: "untrusted body".into(),
+            labels: Vec::new(),
+            facts: Default::default(),
+            artifacts: Vec::new(),
+        },
+        asked: None,
+        before: None,
+    };
+    let destination = Destination::of_target(&envelope.target);
     let untrusted_ing = engine
         .ingest_work_item(
-            &IngestionSubmitParams {
-                envelope: WorkItemEnvelope {
-                    source: WorkItemSource::Github,
-                    external_id: "acme/app#999".into(),
-                    fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 999),
-                    idempotency_key: "untrusted-999".into(),
-                    target: WorkItemTarget {
-                        workspace: None,
-                        work_item: None,
-                        project_id: "default".into(),
-                        workflow: "simple".into(),
-                        priority: WorkItemPriority::Normal,
-                    },
-                    trigger_actor: WorkItemTriggerActor {
-                        external_account_id: "outsider".into(),
-                    },
-                    content_trust: ContentTrust::ExternalUntrusted,
-                    payload: WorkItemPayload {
-                        title: "External PR".into(),
-                        body_markdown: "untrusted body".into(),
-                        issue_type: None,
-                        labels: Vec::new(),
-                        acceptance_criteria: Vec::new(),
-                        artifacts: Vec::new(),
-                    },
-                    callback: None,
-                },
-                cooldown_ms: None,
-            },
+            &WorkToAdmit::new(envelope, destination),
             None,
             Actor::person("outsider", Surface::Cli),
         )

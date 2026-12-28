@@ -265,7 +265,6 @@ async fn answer(
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&params, alice()).await
@@ -287,7 +286,6 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
             ("q-text".to_owned(), "none".into()),
         ]),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&params, alice()).await.unwrap()
@@ -306,7 +304,6 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: None,
     };
     engine.resolve_decision(&go, alice()).await.unwrap()
@@ -318,7 +315,6 @@ fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunRes
         runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
         grant_tokens: None,
-        delegated_actor: None,
     }
 }
 
@@ -2082,7 +2078,7 @@ async fn the_same_resume_sent_again_is_one_resume() {
         let stopped = stopped_in_a_session(&engine, "gated").await;
         offer(&engine, "codex", &[ASTRA, SOL]);
         let params = to_resume(&stopped, runner, model);
-        let resumes = || engine.commit_resume(&params, alice(), None).unwrap();
+        let resumes = || engine.commit_resume(&params, alice()).unwrap();
 
         let first = resumes();
         let model = first.model.as_ref().map(ToString::to_string);
@@ -2116,7 +2112,7 @@ nodes:
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let waits = start(&engine, "gated", &[]).await;
     let params = to_resume(&waits, None, Some(HAIKU));
-    let resumes = || engine.commit_resume(&params, alice(), None).unwrap();
+    let resumes = || engine.commit_resume(&params, alice()).unwrap();
 
     let first = resumes();
     let kept = "review keeps its own models: its reviewers must not share one.";
@@ -2153,14 +2149,14 @@ async fn a_resume_sent_again_as_the_first_sets_the_run_going_gets_its_answer() {
         offer(&engine, "codex", &[ASTRA, SOL]);
         let engine = Arc::new(engine);
         let params = to_resume(&engine.get_run(&run).unwrap(), runner, model);
-        let first = engine.commit_resume(&params, alice(), None).unwrap();
+        let first = engine.commit_resume(&params, alice()).unwrap();
 
         let (answers, answered) = std::sync::mpsc::channel();
         let (at_the_daemon, again) = (Arc::clone(&engine), params.clone());
         *meanwhile.lock().unwrap() = Some(Box::new(move || {
             let asked = at_the_daemon.ask_for_models_of_a_resume(&again, false);
             let asked = asked.now_or_never().expect("the lists are there");
-            let resumed = asked.and_then(|()| at_the_daemon.commit_resume(&again, alice(), None));
+            let resumed = asked.and_then(|()| at_the_daemon.commit_resume(&again, alice()));
             answers.send(resumed).unwrap();
         }));
         engine.drive_run(&run, alice()).await.unwrap();
@@ -2185,13 +2181,13 @@ async fn a_model_sent_after_another_resume_hears_that_the_run_goes_on() {
     let one_for_both = to_resume(&stopped, None, Some("review=claude-haiku-5-5"));
     let why = || {
         let checked = engine.launches_of_a_resume(&one_for_both).unwrap_err();
-        let recorded = engine.commit_resume(&one_for_both, alice(), None);
+        let recorded = engine.commit_resume(&one_for_both, alice());
         assert_eq!(recorded.unwrap_err(), checked);
         checked.rule.unwrap()
     };
     assert_eq!(why(), "reviewers_share_model");
     let plain = to_resume(&stopped, None, None);
-    engine.commit_resume(&plain, alice(), None).unwrap();
+    engine.commit_resume(&plain, alice()).unwrap();
     assert_eq!(why(), "run_not_stopped");
 }
 
@@ -2205,7 +2201,7 @@ async fn a_resume_sent_again_after_a_new_version_is_another_one() {
     let project = Project::new(&[("build", BUILD), ("gated", GATED)]);
     let picks = |engine: &Engine, run: &RunView| {
         let params = to_resume(run, None, Some("build=opus"));
-        let resumed = engine.commit_resume(&params, alice(), None)?;
+        let resumed = engine.commit_resume(&params, alice())?;
         Ok::<_, ProtocolError>(resumed.model.unwrap().id)
     };
     let newer = "claude-opus-5-7";
@@ -2404,7 +2400,6 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
-        delegated_actor: None,
         expected_revision: None,
     };
     let run = engine.resolve_decision(&send(Some("opus")), alice()).await;
@@ -4165,7 +4160,6 @@ async fn what_the_person_said_goes_to_the_next_one_once_and_in_order() {
                 session_id: Some(session_id.clone()),
                 message: Some(message.to_owned()),
                 idempotency_key: None,
-                delegated_actor: None,
             };
             for message in messages {
                 engine

@@ -116,7 +116,6 @@ async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
             grant_tokens: None,
             runner_override,
             model,
-            delegated_actor: None,
         };
         at.engine.resume_run(&resume, ana()).await.unwrap();
         at.goes_on(&run);

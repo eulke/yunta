@@ -7016,9 +7016,6 @@ dependencies = [
  "vergen-gitcl",
  "vt100",
  "walkdir",
- "yunta-bridge-github",
- "yunta-bridge-jira",
- "yunta-bridge-slack",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -7043,17 +7040,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "yunta-bridge-github"
+name = "yunta-bridge"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "backon",
+ "clap",
+ "const-hex",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",
- "surco-markdown",
+ "sha2",
+ "subtle",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "yunta-client",
  "yunta-domain",
@@ -7066,11 +7069,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-bridge-github"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "surco-markdown",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "yunta-bridge",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
+ "yunta-protocol",
+ "yunta-server",
+ "yunta-testkit",
+]
+
+[[package]]
 name = "yunta-bridge-jira"
 version = "0.2.0"
 dependencies = [
  "axum",
  "backon",
+ "clap",
  "const-hex",
  "jsonwebtoken",
  "percent-encoding",
@@ -7085,12 +7113,12 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yunta-bridge",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
  "yunta-protocol",
- "yunta-render",
  "yunta-server",
  "yunta-testkit",
 ]
@@ -7107,19 +7135,18 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "shlex",
  "slack-blocks",
  "surco-markdown",
  "tempfile",
  "tokio",
  "tracing",
  "url",
+ "yunta-bridge",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",
  "yunta-protocol",
- "yunta-render",
  "yunta-server",
  "yunta-testkit",
 ]
@@ -7131,12 +7158,9 @@ dependencies = [
  "axum",
  "backon",
  "base64 0.23.1",
- "clap",
- "const-hex",
  "directories",
  "futures-util",
  "getrandom 0.4.4",
- "hmac",
  "http",
  "jiff 1.1.1",
  "reqwest",
@@ -7146,14 +7170,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shlex",
  "subtle",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "url",
- "yunta-domain",
  "yunta-protocol",
  "zeroize",
 ]
@@ -7531,6 +7553,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
  "yunta-domain",

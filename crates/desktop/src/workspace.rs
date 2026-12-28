@@ -135,7 +135,7 @@ impl FactorySection {
             Self::Runs => "Inspect active runs, history and receipts",
             Self::Delivery => "Merge queue, work items and multi-repository initiatives",
             Self::Workspaces => {
-                "Organizations, teams, workspaces, project access, channels, operations, and automations"
+                "Organizations, teams, workspaces, project access, operations, and rules"
             }
             Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
             Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
@@ -622,7 +622,7 @@ impl WorkspaceCreationNotice {
                 "Project access checks remain active across the server. Choose registered projects, and configure members, teams, or routing rules in Workspaces."
             }
             Self::FirstWorkspace | Self::PossibleFirstWorkspace | Self::Managed => {
-                "Choose registered projects. Configure members, teams, channels, operations, and automations directly in Workspaces."
+                "Choose registered projects. Configure members, teams, operations, and rules directly in Workspaces."
             }
         }
     }
@@ -1440,6 +1440,8 @@ impl DesktopStore {
             workspaces: data.workspaces,
             can_manage_workspaces: true,
             workspace_workflows: data.workspace_workflows,
+            bridges: data.bridges,
+            account_links: Some(data.account_links),
             ..Default::default()
         };
         self.work_inbox = WorkInboxState {

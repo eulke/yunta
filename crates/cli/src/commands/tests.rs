@@ -120,7 +120,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     }
 }
 
@@ -3190,6 +3190,7 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
             preview: None,
             initiative_id: Some("rollout-1".into()),
             source: None,
+            external_ref: None,
             workspace: "checkout".into(),
             request: "Reconcile order 42".into(),
             workflow: String::new(),
@@ -3435,6 +3436,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
                 preview: None,
                 initiative_id: Some("rollout-pay".into()),
                 source: None,
+                external_ref: None,
                 workspace: "payments".into(),
                 request: "Reconcile order 42".into(),
                 workflow: "check-order".into(),
@@ -3519,6 +3521,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             diff_files: BTreeMap::new(),
             findings: vec![],
             notes: vec![],
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
@@ -5284,4 +5287,104 @@ async fn an_effort_is_judged_against_the_model_its_runner_stands_for() {
         .recorded()
         .iter()
         .all(|(method, _)| *method != Method::ConfigSave));
+}
+
+/// Runs `yunta bridge <args>` on a computer with the bridge `tracker` installed in `data`, for a
+/// server that gives `answer`.
+#[cfg(unix)]
+async fn bridge_command(
+    data: &std::path::Path,
+    args: &[&str],
+    answer: Result<Value, ProtocolError>,
+) -> (CliOutput, Vec<(Method, Value)>) {
+    use clap::Parser as _;
+
+    let folder = data.join("bridges");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("yunta-bridge-tracker"), "").unwrap();
+    std::fs::write(folder.join("notes.txt"), "").unwrap();
+
+    let written = [&["yunta", "bridge"], args].concat();
+    let cli = crate::cli::Cli::try_parse_from(written).unwrap();
+    let transport = RecordingTransport::with_responses(vec![answer]);
+    let ctx = CommandCtx {
+        flags: &cli.global_flags(),
+        stream: StreamContext::non_tty(),
+        transport: &transport,
+    };
+    let Some(Command::Bridge { action }) = cli.command else {
+        panic!("{args:?} is a command of a bridge");
+    };
+    let installed = crate::bridges::Installed::in_data(data).names();
+    let out = super::bridges::handle_bridge(&ctx, &installed, action).await;
+    (out, transport.recorded())
+}
+
+/// The server knows the bridges that run anywhere, and only this computer knows what it has.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bridges_of_the_server_and_of_this_computer_are_one_list() {
+    let data = tempfile::tempdir().unwrap();
+    let known = json!({ "items": [{ "name": "chat", "title": "Acme Chat", "version": "1.4.0" }] });
+
+    let (out, _) = bridge_command(data.path(), &["list"], Ok(known.clone())).await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let row = |name: &str| out.stdout.lines().find(|line| line.contains(name)).unwrap();
+    assert!(row("Acme Chat").contains("1.4.0"), "{out:?}");
+    assert!(!row("Acme Chat").contains("installed"), "{out:?}");
+    assert!(row("tracker").contains("installed"), "{out:?}");
+
+    let (out, _) = bridge_command(data.path(), &["list", "--json"], Ok(known.clone())).await;
+    let said: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(said["items"], known["items"]);
+    assert_eq!(said["installed"], json!(["tracker"]));
+
+    let refused = ProtocolError::new(ErrorCode::Forbidden, Some("role_denied"), "Ask an admin");
+    let (out, _) = bridge_command(data.path(), &["list"], Err(refused)).await;
+    assert_ne!(out.exit_code, 0);
+    assert!(out.stdout.contains("tracker"), "{out:?}");
+    assert!(out.stderr.contains("Ask an admin"), "{out:?}");
+}
+
+/// The server forgets a bridge that can run anywhere, so its program here stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_forgets_a_bridge_and_its_program_stays() {
+    let data = tempfile::tempdir().unwrap();
+    let ok = Ok(json!({ "ok": true }));
+    let (out, asked) = bridge_command(data.path(), &["forget", "tracker"], ok).await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let forgets = (Method::BridgeForget, json!({ "name": "tracker" }));
+    assert_eq!(asked, [forgets]);
+    assert!(data.path().join("bridges/yunta-bridge-tracker").exists());
+}
+
+#[tokio::test]
+async fn the_link_of_an_account_is_sent_as_it_was_written() {
+    let link = json!({ "bridge": "chat", "account": "U-42", "subject": "alice@acme.test" });
+    for (args, method, sent, answer) in [
+        (
+            &["identity", "link", "chat", "U-42", "alice@acme.test"][..],
+            Method::IdentityLink,
+            link.clone(),
+            link.clone(),
+        ),
+        (
+            &["identity", "unlink", "chat", "U-42"],
+            Method::IdentityUnlink,
+            json!({ "bridge": "chat", "account": "U-42" }),
+            json!({ "ok": true }),
+        ),
+        (
+            &["identity", "list", "--person", "alice@acme.test"],
+            Method::IdentityList,
+            json!({ "bridge": null, "subject": "alice@acme.test" }),
+            json!({ "items": [link] }),
+        ),
+    ] {
+        let tx = RecordingTransport::new(answer);
+        let out = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{args:?}: {out:?}");
+        assert_eq!(tx.recorded(), [(method, sent)], "{args:?}");
+    }
 }

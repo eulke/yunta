@@ -14,10 +14,13 @@
 //! What stays locked during such work is waited for as long as the work takes, so it is kept in
 //! the [`Mutex`] of this crate. That goes for what is locked while the shared store answers too,
 //! whose database is at the other end of a network.
+//!
+//! What many ask for at once and is the same for all of them is read once, with a [`SharedRead`].
 
-use std::sync::{LockResult, MutexGuard, TryLockError};
+use std::sync::{Arc, LockResult, MutexGuard, PoisonError, TryLockError};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::OnceCell;
 
 /// Runs `work` on this thread, while another takes over what this one does for the runtime.
 ///
@@ -58,12 +61,55 @@ impl<T: ?Sized> Mutex<T> {
     }
 }
 
+/// A reading that those who ask for it at once share.
+///
+/// What somebody gets was read after they asked, so it has every change they know of. Those who
+/// ask while a reading is at work wait together for the next one, so a hundred at once cost two or
+/// three readings.
+///
+/// Not a cache, which answers with what was read before somebody asked.
+#[derive(Debug)]
+pub struct SharedRead<T> {
+    /// What whoever asks now will get. Another takes its place when its reading begins.
+    next: std::sync::Mutex<Arc<OnceCell<T>>>,
+    /// Held by the reading at work.
+    at_work: tokio::sync::Mutex<()>,
+}
+
+impl<T> Default for SharedRead<T> {
+    fn default() -> Self {
+        Self {
+            next: std::sync::Mutex::default(),
+            at_work: tokio::sync::Mutex::default(),
+        }
+    }
+}
+
+impl<T: Clone> SharedRead<T> {
+    /// What `read` says, as the work of [`run`]. One of those who wait for a reading does it for
+    /// all, and when that one goes away another does.
+    pub async fn get(&self, read: impl FnOnce() -> T) -> T {
+        let mine = Arc::clone(&self.next());
+        let value = mine.get_or_init(|| async {
+            let _at_work = self.at_work.lock().await;
+            *self.next() = Arc::default();
+            run(read)
+        });
+        value.await.clone()
+    }
+
+    fn next(&self) -> MutexGuard<'_, Arc<OnceCell<T>>> {
+        self.next.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    use super::{run, Mutex};
+    use super::{run, Mutex, SharedRead};
 
     /// How long the work waits for the task that ends its wait: a green test takes no time, and
     /// a red one ends.
@@ -107,6 +153,46 @@ mod tests {
         tokio::spawn(async move { tell.send("the others went on") });
         assert_eq!(work.await.unwrap(), Ok("the others went on"));
         next.await.unwrap();
+    }
+
+    /// Nobody gets what was read before they asked, nor waits for somebody who left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn those_who_ask_during_a_reading_share_the_next_one() {
+        let shared = Arc::new(SharedRead::default());
+        let (started, reads) = tokio::sync::oneshot::channel();
+        let (tell, told) = mpsc::channel();
+        let reader = Arc::clone(&shared);
+        let first = tokio::spawn(async move {
+            let read = move || {
+                started.send(()).unwrap();
+                told.recv_timeout(WAITS_FOR).unwrap()
+            };
+            reader.get(read).await
+        });
+        reads.await.unwrap();
+
+        let readings = AtomicUsize::new(0);
+        let read = || {
+            readings.fetch_add(1, Ordering::Relaxed);
+            "after"
+        };
+        let goes_away = async {
+            tokio::select! {
+                biased;
+                _ = shared.get(|| "of somebody who left") => {}
+                () = std::future::ready(()) => {}
+            }
+        };
+        let (_, second, third, _) = tokio::join!(
+            biased;
+            goes_away,
+            shared.get(read),
+            shared.get(read),
+            async { tell.send("before").unwrap() },
+        );
+        assert_eq!(first.await.unwrap(), "before");
+        assert_eq!((second, third), ("after", "after"));
+        assert_eq!(readings.into_inner(), 1);
     }
 
     #[tokio::test]

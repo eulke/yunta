@@ -11,19 +11,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
+    BridgeName, DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp,
+    WorkflowName,
 };
+use yunta_domain::ingestion::{Cooldown, IncidentKey};
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
     PROJECTION_VERSION,
 };
+use crate::server_state::account_link;
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
@@ -43,9 +48,10 @@ const DELETED_WITH_RUN: &[&str] = &[
     "decision_runs",
     "run_open_findings",
     "run_starters",
+    "run_external_refs",
+    "incident_requests",
     "worker_leases",
     "worker_queue",
-    "active_branches",
     "active_worktrees",
     "opened_places",
     "gateway_run_usage",
@@ -66,6 +72,12 @@ fn active_worker_slots(
     Ok(counts)
 }
 
+/// How many runs go on and how many wait, read from the index of their status. One pass over the
+/// table would read every run that ended as well.
+pub(crate) const LIVE_AND_WAITING_RUNS: &str = "SELECT
+    (SELECT COUNT(*) FROM runs WHERE status = 'running'),
+    (SELECT COUNT(*) FROM runs WHERE status = 'waiting')";
+
 pub(crate) const ACTIVE_WORKER_SLOTS: &str = "SELECT rs.project_id, COUNT(*)
     FROM worker_leases wl LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
     WHERE wl.active GROUP BY rs.project_id";
@@ -81,45 +93,57 @@ pub(crate) fn add_worker_slots(
     *slots = slots.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
 }
 
-/// Result of checking and recording an inbound work-item fingerprint in `incidents`.
+/// What became of an event that asked for the work of an [`IncidentKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentCheck {
-    /// New or cooldown-expired incident accepted and bound to `run_id`.
+    /// Nothing was doing that work, or what did is over and its cooldown passed: the event's own run
+    /// does it.
     Accepted,
-    /// Duplicate delivery suppressed while an active run exists or cooldown is active.
+    /// `active_run_id` does that work, or did it a moment ago, or is what the same request got when
+    /// it came before.
     Deduplicated {
-        active_run_id: Option<RunId>,
+        active_run_id: RunId,
+        /// What the run does, which the key does not always say.
+        workflow: String,
+        /// Which of the events that asked for the work of that run this one is. The first one
+        /// started it.
         occurrence_count: u64,
     },
+}
+
+impl IncidentCheck {
+    /// The answer to the event that is the `nth` to ask for the work of `run`.
+    pub(crate) fn nth_of(run: &str, workflow: String, nth: i64) -> Result<Self, StoreError> {
+        Ok(Self::Deduplicated {
+            active_run_id: RunId::parse(run)?,
+            workflow,
+            occurrence_count: u64::try_from(nth).unwrap_or(1),
+        })
+    }
 }
 
 /// Outcome for one item committed inside [`SqliteStore::ingest_incident_and_create_run_batch`].
 pub type IngestItemOutcome = Result<(IncidentCheck, Vec<Event>), StoreError>;
 
-/// Normalizes blank or zero-ULID sentinel project identifiers to `"default"`.
-pub(crate) fn normalize_incident_project(project_id: &str) -> &str {
-    let trimmed = project_id.trim();
-    if trimmed.is_empty() || trimmed == "01J00000000000000000000000" {
-        "default"
-    } else {
-        trimmed
-    }
-}
-
-/// Computes the project-scoped `incidents` primary key so identical fingerprints across
-/// distinct repositories never suppress each other or disclose cross-project run identity.
-pub(crate) fn scoped_incident_key(project_id: &str, fingerprint: &str) -> String {
-    let proj = normalize_incident_project(project_id);
-    format!("proj:{proj}:{fingerprint}")
+/// `key` as the columns of the primary key of `incidents`, in their order. What a key leaves out is
+/// the empty string there, because two `NULL`s never are the same row.
+pub(crate) fn incident_columns(key: &IncidentKey) -> [&str; 5] {
+    [
+        &key.fingerprint,
+        &key.project_id,
+        key.workspace.as_deref().unwrap_or_default(),
+        key.workflow.as_deref().unwrap_or_default(),
+        key.words.as_ref().map(Digest::as_str).unwrap_or_default(),
+    ]
 }
 
 /// Pre-serialized payload for one work item participating in a group-committed
 /// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
 pub struct PreparedIngestItem {
-    pub(crate) project_id: String,
-    pub(crate) fingerprint: String,
+    pub(crate) key: IncidentKey,
+    pub(crate) request_key: Option<String>,
     pub(crate) now_ms: i64,
-    pub(crate) cooldown_ms: i64,
+    pub(crate) cooldown: Cooldown,
     pub(crate) created: Event,
     pub(crate) created_ser: SerializedEvent,
     pub(crate) follow_events: Vec<Event>,
@@ -129,24 +153,23 @@ pub struct PreparedIngestItem {
 
 impl PreparedIngestItem {
     /// Validates follow-up event ordering and pre-serializes event JSON outside the
-    /// SQLite connection lock.
+    /// SQLite connection lock. `request_key` is [`WorkItemEnvelope::request_key`].
+    ///
+    /// [`WorkItemEnvelope::request_key`]: yunta_domain::ingestion::WorkItemEnvelope::request_key
     pub fn prepare(
-        fingerprint: String,
+        key: IncidentKey,
+        request_key: Option<String>,
         now_ms: i64,
-        cooldown_ms: i64,
+        cooldown: Cooldown,
         mut created: Event,
         follow_up: &[(Actor, EventBody)],
-        starter_project_id: String,
     ) -> Result<Self, StoreError> {
-        let project_id = normalize_incident_project(&starter_project_id).to_string();
         if let EventBody::RunCreated {
             ref mut spend_project,
             ..
         } = created.body
         {
-            if spend_project.is_none() && !starter_project_id.trim().is_empty() {
-                *spend_project = Some(starter_project_id.trim().to_string());
-            }
+            spend_project.get_or_insert_with(|| key.project_id.clone());
         }
         let created_ser = SerializedEvent::from_event(&created)?;
         let mut next_seq = created.seq.get().saturating_add(1);
@@ -174,10 +197,10 @@ impl PreparedIngestItem {
             next_seq = next_seq.saturating_add(1);
         }
         Ok(Self {
-            project_id,
-            fingerprint,
+            key,
+            request_key,
             now_ms,
-            cooldown_ms,
+            cooldown,
             created,
             created_ser,
             follow_events,
@@ -194,6 +217,11 @@ impl PreparedIngestItem {
         self
     }
 }
+
+/// How many compiled statements a connection keeps: more than the store has, which together take
+/// less than 2 MiB. Work from outside runs more than the 16 that `rusqlite` keeps, so each one would
+/// be dropped right before the next work item asks for it, and compiled under the write lock.
+const KEPT_STATEMENTS: usize = 512;
 
 /// Bit shift packing `(running: u32, waiting: u32)` into one tear-free `AtomicU64`.
 const RUN_COUNTS_HIGH_SHIFT: u32 = 32;
@@ -271,6 +299,7 @@ impl SqliteStore {
         )
         .ok()
         .and_then(|rc| {
+            keep_statements_compiled(&rc).ok()?;
             rc.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
@@ -327,23 +356,6 @@ impl SqliteStore {
         Arc::clone(&self.failed_webhook_deliveries)
     }
 
-    /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
-    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (branch, run_s) = row?;
-            out.push((branch, RunId::parse(run_s)?));
-        }
-        Ok(out)
-    }
-
     /// Records an active worktree relative path bound to `run_id`.
     pub fn record_active_worktree(
         &self,
@@ -388,6 +400,20 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    /// The runs that any of `external_refs` names, the one that changed last first.
+    pub fn runs_named(&self, external_refs: &[String]) -> Result<Vec<RunId>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT run_id FROM runs WHERE run_id IN (
+                 SELECT run_id FROM run_external_refs
+                 WHERE external_ref IN (SELECT value FROM json_each(?1))
+             ) ORDER BY updated_at_ms DESC, run_id DESC",
+        )?;
+        let external_refs = serde_json::to_string(external_refs)?;
+        let rows = stmt.query_map([external_refs], |row| row.get::<_, String>(0))?;
+        rows.map(|run| Ok(RunId::parse(run?)?)).collect()
     }
 
     /// Lists all distinct content digests owned by `run` (`owner_kind IN ('run', 'worker_upload')`).
@@ -612,29 +638,6 @@ impl SqliteStore {
         })
     }
 
-    /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
-    /// (incrementing `occurrence_count`) or reserves `fingerprint` for `candidate_run_id`.
-    pub fn check_or_record_incident(
-        &self,
-        fingerprint: &str,
-        candidate_run_id: &RunId,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Result<IncidentCheck, StoreError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let res = check_or_record_incident_in_tx(
-            &tx,
-            "default",
-            fingerprint,
-            candidate_run_id,
-            now_ms,
-            cooldown_ms,
-        )?;
-        tx.commit()?;
-        Ok(res)
-    }
-
     /// Commits a batch of pre-serialized ingestion items inside one immediate SQLite
     /// transaction, using per-item savepoints for fault isolation while preserving exact
     /// serializable deduplication order across items in the same batch.
@@ -701,13 +704,14 @@ impl SqliteStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
-        relay_key: Option<String>,
+        delivery_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() && relay_key.is_none() {
+        if items.is_empty() && delivery_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -730,7 +734,6 @@ impl SqliteStore {
                 });
             }
         }
-        claim_relay_key(&tx, relay_key.as_deref(), at)?;
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
@@ -965,62 +968,94 @@ impl SqliteStore {
         Ok(Some(appended))
     }
 
-    /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
-    pub fn set_identity_mapping(
-        &self,
-        provider: &str,
-        external_account_id: &str,
-        oidc_subject: &str,
-    ) -> Result<(), StoreError> {
+    /// See [`ControlStore::link_account`](crate::backend::ControlStore::link_account). The update that
+    /// changes nothing is what makes the statement answer with a row that was there.
+    pub fn link_account(&self, link: &AccountLink) -> Result<String, StoreError> {
         let conn = self.lock()?;
-        conn.prepare_cached(
-            "INSERT OR IGNORE INTO identity_mappings (provider, external_account_id, oidc_subject)
-             VALUES (?1, ?2, ?3)",
-        )?
-        .execute(params![provider, external_account_id, oidc_subject])?;
-        Ok(())
+        let subject = conn
+            .prepare_cached(
+                "INSERT INTO identity_mappings (provider, external_account_id, oidc_subject)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (provider, external_account_id)
+                 DO UPDATE SET provider = excluded.provider
+                 RETURNING oidc_subject",
+            )?
+            .query_row(
+                params![link.bridge.as_str(), link.account, link.subject],
+                |r| r.get(0),
+            )?;
+        Ok(subject)
     }
 
-    /// Resolves `(provider, external_account_id)` to its mapped `oidc_subject`.
-    pub fn resolve_identity_mapping(
+    pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let gone = conn
+            .prepare_cached(
+                "DELETE FROM identity_mappings WHERE provider = ?1 AND external_account_id = ?2",
+            )?
+            .execute(params![bridge.as_str(), account])?;
+        Ok(gone > 0)
+    }
+
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let gone = conn
+            .prepare_cached("DELETE FROM identity_mappings WHERE provider = ?1")?
+            .execute([bridge.as_str()])?;
+        Ok(gone > 0)
+    }
+
+    pub fn account_links(
         &self,
-        provider: &str,
-        external_account_id: &str,
+        bridge: Option<&BridgeName>,
+        subject: Option<&str>,
+    ) -> Result<Vec<AccountLink>, StoreError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT provider, external_account_id, oidc_subject FROM identity_mappings
+             WHERE (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR oidc_subject = ?2)
+             ORDER BY provider, external_account_id",
+        )?;
+        let rows = statement.query_map(params![bridge.map(BridgeName::as_str), subject], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<Result<_, _>>()?;
+        Ok(rows.into_iter().filter_map(account_link).collect())
+    }
+
+    pub fn linked_subject(
+        &self,
+        bridge: &BridgeName,
+        account: &str,
     ) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
-        let row: Option<String> = conn
+        let row = conn
             .prepare_cached(
                 "SELECT oidc_subject FROM identity_mappings
                  WHERE provider = ?1 AND external_account_id = ?2",
             )?
-            .query_row(params![provider, external_account_id], |r| r.get(0))
+            .query_row(params![bridge.as_str(), account], |r| r.get(0))
             .optional()?;
         Ok(row)
     }
 
-    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
-    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+    pub fn delivery_used(&self, key: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let found: Option<i64> = conn
             .prepare_cached("SELECT 1 FROM delegated_approvals WHERE webhook_event_id = ?1")?
-            .query_row(params![webhook_event_id], |r| r.get(0))
+            .query_row(params![key], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
     }
 
-    /// Records `webhook_event_id` in `delegated_approvals` once, returning `false` on replay.
-    pub fn record_delegated_approval_once(
-        &self,
-        webhook_event_id: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
             .prepare_cached(
                 "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id, at_ms)
                  VALUES (?1, ?2)",
             )?
-            .execute(params![webhook_event_id, at_ms])?;
+            .execute(params![key, at_ms])?;
         Ok(changed > 0)
     }
 
@@ -3159,6 +3194,7 @@ impl SqliteStore {
     ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, fence.delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -3200,7 +3236,6 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
         }
-        claim_relay_key(&tx, fence.relay_key.as_deref(), at)?;
         for (actor, body) in fence.events {
             let event = Event {
                 run: run.clone(),
@@ -3244,9 +3279,11 @@ impl SqliteStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -3809,14 +3846,9 @@ fn event_may_change_run_status(body: &EventBody) -> bool {
 }
 
 fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT
-            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-         FROM runs",
-    )?;
-    let (running, waiting): (i64, i64) =
-        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (running, waiting): (i64, i64) = conn
+        .prepare_cached(LIVE_AND_WAITING_RUNS)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok((
         usize::try_from(running).unwrap_or(0),
         usize::try_from(waiting).unwrap_or(0),
@@ -3846,7 +3878,18 @@ fn check_its_place(
     Ok(())
 }
 
+/// Makes `conn` compile each statement once.
+fn keep_statements_compiled(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
+    // Without this, SQLite compiles a kept statement again when another value could give it a
+    // better plan, which it believes of most that sort, join or take a limit. None has one here,
+    // because the store gathers no statistics to weigh a value with.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    keep_statements_compiled(conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -3941,6 +3984,14 @@ impl EventStore for SqliteStore {
             });
         }
         Ok(out)
+    }
+
+    fn last_public_event(&self) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let last: Option<i64> = conn
+            .prepare_cached("SELECT MAX(position) FROM public_events")?
+            .query_row([], |row| row.get(0))?;
+        Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
     }
 
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
@@ -4080,13 +4131,13 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
-    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<Option<u64>, StoreError> {
         let conn = self.lock()?;
         let val: Option<i64> = conn
             .prepare_cached("SELECT cursor FROM cursors WHERE stream = ?1 AND reader = ?2")?
             .query_row(params![stream, reader], |row| row.get(0))
             .optional()?;
-        Ok(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+        Ok(val.map(|v| u64::try_from(v).unwrap_or(0)))
     }
 
     fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError> {
@@ -4179,8 +4230,8 @@ pub struct RebuildProjectionsCounts {
 }
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
-/// `decision_runs`, `run_open_findings`, `run_starters`, `active_branches`,
-/// `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
+/// `decision_runs`, `run_open_findings`, `run_starters`,
+/// `run_external_refs`, `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
 pub fn rebuild_projections_on_conn(
@@ -4210,7 +4261,7 @@ pub fn rebuild_projections_on_conn(
     tx.execute("DELETE FROM decision_runs", [])?;
     tx.execute("DELETE FROM run_open_findings", [])?;
     tx.execute("DELETE FROM run_starters", [])?;
-    tx.execute("DELETE FROM active_branches", [])?;
+    tx.execute("DELETE FROM run_external_refs", [])?;
     tx.execute("DELETE FROM active_worktrees", [])?;
     tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
 
@@ -4305,14 +4356,7 @@ fn apply_prepared_ingest_in_tx(
     tx: &Connection,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
-    let res = check_or_record_incident_in_tx(
-        tx,
-        &item.project_id,
-        &item.fingerprint,
-        &item.created.run,
-        item.now_ms,
-        item.cooldown_ms,
-    )?;
+    let res = check_or_record_incident_in_tx(tx, &item)?;
     if res == IncidentCheck::Accepted {
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
@@ -4343,85 +4387,106 @@ fn apply_prepared_ingest_in_tx(
 
 fn check_or_record_incident_in_tx(
     tx: &Connection,
-    project_id: &str,
-    fingerprint: &str,
-    candidate_run_id: &RunId,
-    now_ms: i64,
-    cooldown_ms: i64,
+    item: &PreparedIngestItem,
 ) -> Result<IncidentCheck, StoreError> {
-    let norm_proj = normalize_incident_project(project_id);
-    let scoped_fp = scoped_incident_key(norm_proj, fingerprint);
-    let existing: Option<(Option<String>, i64, Option<i64>)> = tx
+    let [fingerprint, project, workspace, workflow, words] = incident_columns(&item.key);
+    let known = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, i64)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    };
+    // No key is `NULL`, which equals nothing.
+    let before = tx
         .prepare_cached(
-            "SELECT active_run_id, occurrence_count, cooldown_until_ms
-             FROM incidents WHERE fingerprint = ?1",
+            "SELECT q.run_id, r.workflow, q.nth
+             FROM incident_requests q JOIN runs r ON r.run_id = q.run_id
+             WHERE q.request_key = ?1 AND q.fingerprint = ?2 AND q.project_id = ?3
+               AND q.workspace = ?4 AND q.workflow = ?5 AND q.words = ?6",
         )?
-        .query_row([scoped_fp.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_row(
+            params![
+                item.request_key,
+                fingerprint,
+                project,
+                workspace,
+                workflow,
+                words
+            ],
+            known,
+        )
         .optional()?;
-
-    if let Some((active_run, count, cooldown_until)) = existing {
-        let (run_still_active, active_belongs_to_project) = if let Some(ref rid) = active_run {
-            let row: Option<(String, String)> = tx
-                .prepare_cached(
-                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
-                     FROM runs r
-                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                     WHERE r.run_id = ?1",
-                )?
-                .query_row([rid.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            match row {
-                Some((status, run_proj)) => (
-                    run_proj == norm_proj
-                        && matches!(status.as_str(), "running" | "waiting" | "stopped"),
-                    run_proj == norm_proj,
-                ),
-                None => (true, true),
-            }
-        } else {
-            (false, false)
-        };
-        let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
-        if run_still_active || within_cooldown {
-            let next_count = count.saturating_add(1);
-            tx.prepare_cached("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
-                .execute(params![scoped_fp.as_str(), next_count])?;
-            let active_id = if active_belongs_to_project {
-                active_run.and_then(|s| RunId::parse(s).ok())
-            } else {
-                None
-            };
-            return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_id,
-                occurrence_count: u64::try_from(next_count).unwrap_or(1),
-            });
-        }
-        let next_until = now_ms.saturating_add(cooldown_ms);
-        tx.prepare_cached(
+    if let Some((run, workflow, nth)) = before {
+        return IncidentCheck::nth_of(&run, workflow, nth);
+    }
+    let found = tx
+        .prepare_cached(
             "UPDATE incidents
-             SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
-             WHERE fingerprint = ?1",
+             SET occurrence_count = occurrence_count + 1
+             WHERE fingerprint = ?1 AND project_id = ?2 AND workspace = ?3 AND workflow = ?4
+               AND words = ?5
+               AND EXISTS (
+                   SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
+                     AND (r.status IN ('running', 'waiting', 'stopped')
+                          OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
+                                  ELSE r.created_at_ms > ?7 END))
+             RETURNING active_run_id,
+                       (SELECT r.workflow FROM runs r WHERE r.run_id = incidents.active_run_id),
+                       occurrence_count",
         )?
-        .execute(params![
-            scoped_fp.as_str(),
-            candidate_run_id.as_str(),
-            next_until
-        ])?;
-    } else {
-        let next_until = now_ms.saturating_add(cooldown_ms);
+        .query_row(
+            params![
+                fingerprint,
+                project,
+                workspace,
+                workflow,
+                words,
+                item.now_ms,
+                item.cooldown.held_if_started_after_ms(item.now_ms),
+            ],
+            known,
+        )
+        .optional()?;
+    if found.is_none() {
         tx.prepare_cached(
-            "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
-             VALUES (?1, ?2, NULL, 1, ?3)",
+            "INSERT INTO incidents (fingerprint, project_id, workspace, workflow, words,
+                                    active_run_id, cooldown_until_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (fingerprint, project_id, workspace, workflow, words) DO UPDATE
+             SET active_run_id = excluded.active_run_id,
+                 occurrence_count = 1,
+                 cooldown_until_ms = excluded.cooldown_until_ms",
         )?
         .execute(params![
-            scoped_fp.as_str(),
-            candidate_run_id.as_str(),
-            next_until
+            fingerprint,
+            project,
+            workspace,
+            workflow,
+            words,
+            item.created.run.as_str(),
+            item.now_ms.saturating_add(item.cooldown.given_ms()),
         ])?;
     }
-    Ok(IncidentCheck::Accepted)
+    if let Some(request) = &item.request_key {
+        let its_own = (item.created.run.as_str(), 1);
+        let (run, nth) = found.as_ref().map_or(its_own, |(run, _, nth)| (run, *nth));
+        tx.prepare_cached(
+            "INSERT INTO incident_requests (request_key, fingerprint, project_id, workspace,
+                                            workflow, words, run_id, nth)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
+            request,
+            fingerprint,
+            project,
+            workspace,
+            workflow,
+            words,
+            run,
+            nth
+        ])?;
+    }
+    match found {
+        Some((run, workflow, nth)) => IncidentCheck::nth_of(&run, workflow, nth),
+        None => Ok(IncidentCheck::Accepted),
+    }
 }
 
 pub(crate) struct SerializedEvent {
@@ -4542,6 +4607,12 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
     let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
     let at_ms = event.at.as_millis();
 
+    if let Some(external_ref) = event.body.external_ref() {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO run_external_refs (external_ref, run_id) VALUES (?1, ?2)",
+        )?
+        .execute([external_ref, run_id])?;
+    }
     match &event.body {
         EventBody::RunCreated {
             project,
@@ -4597,8 +4668,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             .execute(params![run_id, outcome_s, seq, at_ms])?;
             tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
-                .execute([run_id])?;
             tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
             insert_run_object_ref(tx, run_id, receipt)?;
@@ -4610,8 +4679,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             .execute(params![run_id, seq, at_ms])?;
             tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
-                .execute([run_id])?;
             tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
         }
@@ -4621,45 +4688,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                  VALUES (?1, ?2)",
             )?
             .execute(params![tree, run_id])?;
-            tx.prepare_cached(
-                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, seq, at_ms])?;
-        }
-        EventBody::BranchBound { branch_name, .. } => {
-            let project_id: String = tx
-                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
-                .query_row([run_id], |r| r.get(0))
-                .optional()?
-                .unwrap_or_else(|| "default".to_string());
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
-                 VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![project_id, branch_name, run_id])?;
-            tx.prepare_cached(
-                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, seq, at_ms])?;
-        }
-        EventBody::BranchRebound {
-            old_branch,
-            new_branch,
-        } => {
-            let project_id: String = tx
-                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
-                .query_row([run_id], |r| r.get(0))
-                .optional()?
-                .unwrap_or_else(|| "default".to_string());
-            tx.prepare_cached(
-                "DELETE FROM active_branches WHERE project_id = ?1 AND branch_name = ?2",
-            )?
-            .execute(params![project_id, old_branch])?;
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
-                 VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![project_id, new_branch, run_id])?;
             tx.prepare_cached(
                 "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
@@ -4943,6 +4971,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         }
         EventBody::RunStopped { .. }
         | EventBody::RunFollows { .. }
+        | EventBody::RunLinked { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
@@ -5013,14 +5042,16 @@ fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
     }
 }
 
-fn claim_relay_key(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
+/// Uses up the delivery that brings what `tx` writes, before anything is checked of its run: an
+/// order sent again hears that it was applied, whatever became of the run since.
+fn use_delivery_in(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
     if let Some(key) = key {
         if tx.execute(
             "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id,at_ms) VALUES (?1,?2)",
             params![key, at.as_millis()],
         )? == 0
         {
-            return Err(StoreError::DelegatedReplay);
+            return Err(StoreError::DeliveryUsed);
         }
     }
     Ok(())
@@ -5123,7 +5154,7 @@ mod tests {
         let run = RunId::example();
         let wf_digest = Digest::of_bytes(b"workflow");
         let doc_digest = Digest::of_bytes(b"plan-doc");
-        let ing_digest = Digest::of_bytes(b"jira-attachment");
+        let ing_digest = Digest::of_bytes(b"attachment");
         let mq_digest = Digest::of_bytes(b"rejudgment-receipt");
 
         // Pre-run ingestion root and post-finish merge_queue root.
@@ -5265,10 +5296,15 @@ mod tests {
         let pubs = store.public_events_since(0, 50).unwrap();
         assert_eq!(pubs.len(), 4);
         assert_eq!(pubs[0].position, 1);
+        assert_eq!(store.last_public_event().unwrap(), pubs[3].position);
+        assert_eq!(store.get_cursor("public_events", "tracker").unwrap(), None);
         store
-            .set_cursor("public_events", "github", pubs[3].position)
+            .set_cursor("public_events", "tracker", pubs[3].position)
             .unwrap();
-        assert_eq!(store.get_cursor("public_events", "github").unwrap(), 4);
+        assert_eq!(
+            store.get_cursor("public_events", "tracker").unwrap(),
+            Some(4)
+        );
 
         let oid = store
             .enqueue_outbox("pr.opened", "{}", Timestamp::from_millis(7000))
@@ -5285,7 +5321,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SqliteStore::open(dir.path().join("yunta.db")).unwrap());
-        store.set_cursor("public_events", "github", 7).unwrap();
+        store.set_cursor("public_events", "tracker", 7).unwrap();
         let writer = store.lock().unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         writer
@@ -5307,7 +5343,10 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
 
         let copy = SqliteStore::open(copy).expect("a copy holds what was committed");
-        assert_eq!(copy.get_cursor("public_events", "github").unwrap(), 7);
+        assert_eq!(
+            copy.get_cursor("public_events", "tracker").unwrap(),
+            Some(7)
+        );
     }
 
     #[test]
@@ -5338,13 +5377,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ingest_batch_deduplicates_within_same_transaction_and_isolates_savepoint_errors() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        let r1 = RunId::from_parts(1_700_000_000_000, 1);
-        let r2 = RunId::from_parts(1_700_000_000_000, 2);
-        let r3 = RunId::from_parts(1_700_000_000_000, 3);
-        let make_created = |run: &RunId, seq: u64| Event {
+    fn run_of_an_item(run: &RunId, seq: u64) -> Event {
+        Event {
             run: run.clone(),
             seq: Seq::new(seq).unwrap(),
             at: Timestamp::from_millis(1_700_000_000_000),
@@ -5370,58 +5404,183 @@ mod tests {
                 project_config_blob: None,
                 remote_caller: false,
             },
+        }
+    }
+
+    fn question_about_an_item(decision: DecisionId) -> (Actor, EventBody) {
+        let question = EventBody::DecisionOpened {
+            decision,
+            decision_kind: DecisionKind::Gate,
+            node: NodePath::parse("gate-entry").unwrap(),
+            menu: vec![DecisionOption {
+                id: OptionId::example(),
+                label: "Approve".to_string(),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            }],
+            commit: Some("abc123".to_string()),
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
         };
+        (Actor::engine(), question)
+    }
 
-        let dec_id = DecisionId::from_parts(1_700_000_000_000, 10);
-        let follow = vec![(
-            Actor::engine(),
-            EventBody::DecisionOpened {
-                decision: dec_id,
-                decision_kind: DecisionKind::Gate,
-                node: NodePath::parse("gate-entry").unwrap(),
-                menu: vec![DecisionOption {
-                    id: OptionId::example(),
-                    label: "Approve".to_string(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                }],
-                commit: Some("abc123".to_string()),
-                expires_at: None,
-                parked_session: None,
-                discarded_auto: None,
-                allowed_approvers: None,
-            },
-        )];
+    /// Item `nth` from outside, whose `run` opens with a question.
+    fn item_from_outside(run: &RunId, nth: u128) -> PreparedIngestItem {
+        let now_ms = 1_700_000_000_000;
+        let work = IncidentKey {
+            fingerprint: format!("tracker:cart-{nth}"),
+            project_id: "shop".into(),
+            workspace: None,
+            workflow: Some("fix".into()),
+            words: None,
+        };
+        PreparedIngestItem::prepare(
+            work,
+            Some(format!("event-{nth}")),
+            now_ms,
+            Cooldown::AsGiven,
+            run_of_an_item(run, 1),
+            &[question_about_an_item(DecisionId::from_parts(
+                now_ms as u64,
+                nth,
+            ))],
+        )
+        .unwrap()
+        .with_audit_row((
+            now_ms,
+            "tracker".into(),
+            "ingestion.submit".into(),
+            "{}".into(),
+        ))
+    }
 
+    /// What a run costs the store as it starts and as it ends, in steps of SQLite, does not grow
+    /// with the runs that ended before it.
+    #[test]
+    fn a_run_costs_the_same_however_many_ended() {
+        let steps_after = |ended: usize| {
+            let store = SqliteStore::open_in_memory().unwrap();
+            store.seed_benchmark_runs(ended).unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&steps);
+            let count_each_step = move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            store
+                .lock()
+                .unwrap()
+                .progress_handler(1, Some(count_each_step))
+                .unwrap();
+
+            let run = RunId::from_parts(1_700_000_000_000, 1);
+            let started = store
+                .ingest_incident_and_create_run_batch(vec![item_from_outside(&run, 1)])
+                .unwrap();
+            assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
+            assert_eq!(store.run_counts().snapshot(), (0, 1));
+            let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+            store
+                .append_next_batch(&run, Timestamp::from_millis(1_700_000_000_000), closed)
+                .unwrap();
+            assert_eq!(store.run_counts().snapshot(), (0, 0));
+            steps.load(Ordering::Relaxed)
+        };
+        assert_eq!(steps_after(1_000), steps_after(1));
+    }
+
+    /// A connection compiles each statement once, also one that sorts, joins or takes a limit. So
+    /// an item from outside pays for what it writes and reads, and for no compilation.
+    /// Reached by: `crates/store/src/server_state.rs`
+    #[test]
+    fn a_second_item_compiles_nothing() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("yunta.db")).unwrap();
+        let compiled = Arc::new(Mutex::new(Vec::new()));
+        for conn in [&store.conn, store.read_conn.as_ref().unwrap()] {
+            let compiled = Arc::clone(&compiled);
+            let record = move |statement: AuthContext<'_>| {
+                // Nobody keeps the text that opens or ends a transaction.
+                if !matches!(
+                    statement.action,
+                    AuthAction::Transaction { .. } | AuthAction::Savepoint { .. }
+                ) {
+                    compiled
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", statement.action));
+                }
+                Authorization::Allow
+            };
+            conn.lock().unwrap().authorizer(Some(record)).unwrap();
+        }
+
+        for nth in 1..=2 {
+            compiled.lock().unwrap().clear();
+            let run = RunId::from_parts(1_700_000_000_000, nth);
+            let started = store
+                .ingest_incident_and_create_run_batch(vec![item_from_outside(&run, nth)])
+                .unwrap();
+            assert_eq!(started[0].as_ref().unwrap().0, IncidentCheck::Accepted);
+            store.events_for_run_page(&run, 0, Some(10)).unwrap();
+            store.workspace_head("item:acme/app#1").unwrap();
+        }
+        assert_eq!(*compiled.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ingest_batch_deduplicates_within_same_transaction_and_isolates_savepoint_errors() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let r1 = RunId::from_parts(1_700_000_000_000, 1);
+        let r2 = RunId::from_parts(1_700_000_000_000, 2);
+        let r3 = RunId::from_parts(1_700_000_000_000, 3);
+
+        let follow = [question_about_an_item(DecisionId::from_parts(
+            1_700_000_000_000,
+            10,
+        ))];
+
+        let work = |fingerprint: &str| IncidentKey {
+            fingerprint: fingerprint.to_string(),
+            project_id: "proj-a".to_string(),
+            workspace: None,
+            workflow: Some(WorkflowName::example().as_str().to_string()),
+            words: None,
+        };
         // Item 1 (accepted) + Item 2 (same fingerprint -> deduplicated in same tx)
         // + Item 3 (invalid seq 2 -> savepoint rolled back without harming Item 1 or Item 2).
         let items = vec![
             PreparedIngestItem::prepare(
-                "fp-shared".to_string(),
+                work("fp-shared"),
+                None,
                 1_700_000_000_000,
-                60_000,
-                make_created(&r1, 1),
+                Cooldown::AsGiven,
+                run_of_an_item(&r1, 1),
                 &follow,
-                "proj-a".to_string(),
             )
             .unwrap(),
             PreparedIngestItem::prepare(
-                "fp-shared".to_string(),
+                work("fp-shared"),
+                None,
                 1_700_000_000_000,
-                60_000,
-                make_created(&r2, 1),
+                Cooldown::AsGiven,
+                run_of_an_item(&r2, 1),
                 &[],
-                "proj-a".to_string(),
             )
             .unwrap(),
             PreparedIngestItem::prepare(
-                "fp-bad-seq".to_string(),
+                work("fp-bad-seq"),
+                None,
                 1_700_000_000_000,
-                60_000,
-                make_created(&r3, 2),
+                Cooldown::AsGiven,
+                run_of_an_item(&r3, 2),
                 &[],
-                "proj-a".to_string(),
             )
             .unwrap(),
         ];
@@ -5435,7 +5594,8 @@ mod tests {
         assert_eq!(
             *c2,
             IncidentCheck::Deduplicated {
-                active_run_id: Some(r1.clone()),
+                active_run_id: r1.clone(),
+                workflow: WorkflowName::example().as_str().to_string(),
                 occurrence_count: 2,
             }
         );
@@ -5462,12 +5622,19 @@ mod tests {
         );
         assert!(store.events_for_run(&r2).unwrap().is_empty());
         assert!(store.events_for_run(&r3).unwrap().is_empty());
-        assert_eq!(
-            store
-                .check_or_record_incident("fp-bad-seq", &r3, 1_700_000_000_000, 60_000)
-                .unwrap(),
-            IncidentCheck::Accepted
-        );
+        let again = PreparedIngestItem::prepare(
+            work("fp-bad-seq"),
+            None,
+            1_700_000_000_000,
+            Cooldown::AsGiven,
+            run_of_an_item(&r3, 1),
+            &[],
+        )
+        .unwrap();
+        let outcomes = store
+            .ingest_incident_and_create_run_batch(vec![again])
+            .unwrap();
+        assert_eq!(outcomes[0].as_ref().unwrap().0, IncidentCheck::Accepted);
     }
 
     #[test]
@@ -5789,21 +5956,6 @@ mod tests {
         assert!(
             store.load_run_snapshot(&run_a).unwrap().is_some(),
             "rebuild_projections stamps snapshot_version = PROJECTION_VERSION"
-        );
-
-        // Identity mapping immutability: second mapping for same external account must NOT overwrite first.
-        store
-            .set_identity_mapping("github", "acct-1", "alice")
-            .unwrap();
-        store
-            .set_identity_mapping("github", "acct-1", "mallory")
-            .unwrap();
-        assert_eq!(
-            store
-                .resolve_identity_mapping("github", "acct-1")
-                .unwrap()
-                .as_deref(),
-            Some("alice")
         );
 
         // Backup writes restrictive 0600 permissions on Unix.

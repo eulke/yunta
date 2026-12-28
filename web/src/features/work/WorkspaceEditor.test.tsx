@@ -46,7 +46,7 @@ function section(name: RegExp) {
 }
 
 describe("WorkspaceEditor", () => {
-  it("saves a workspace with project grants, Slack routing, knowledge, and a published operation", async () => {
+  it("saves a workspace with project grants, knowledge, and a published operation", async () => {
     const { saved, call } = editor(null);
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Payment Services" } });
     fireEvent.click(await screen.findByLabelText("api"));
@@ -55,15 +55,9 @@ describe("WorkspaceEditor", () => {
     const grants = section(/^Project access/);
     fireEvent.click(grants.getByText("Add grant"));
     fireEvent.change(grants.getByLabelText("Subject"), { target: { value: "alice" } });
-    fireEvent.change(grants.getByLabelText(/Slack user ID/), { target: { value: "U01" } });
     fireEvent.change(grants.getByLabelText("Project"), { target: { value: "api" } });
     fireEvent.change(grants.getByLabelText("Access"), { target: { value: "approve" } });
 
-    const channels = section(/^Slack channels/);
-    fireEvent.click(channels.getByText("Add channel"));
-    fireEvent.change(channels.getByLabelText("Slack team ID"), { target: { value: "T01" } });
-    fireEvent.change(channels.getByLabelText("Channel ID"), { target: { value: "C01" } });
-    fireEvent.change(channels.getByLabelText("Project"), { target: { value: "web" } });
     fireEvent.click(await section(/^Knowledge/).findByLabelText("manual"));
     expect(call).toHaveBeenCalledWith("knowledge.sources", { project_id: "api" });
     expect(call).toHaveBeenCalledWith("knowledge.sources", { project_id: "web" });
@@ -82,8 +76,7 @@ describe("WorkspaceEditor", () => {
       name: "Payment Services",
       revision: 0,
       projects: ["api", "web"],
-      members: [{ subject: "alice", slack_user_id: "U01", project: "api", access: "approve" }],
-      channels: [{ team_id: "T01", channel_id: "C01", project: "web" }],
+      members: [{ subject: "alice", project: "api", access: "approve" }],
       knowledge: ["manual"],
       operations: [
         { name: "refunds", project: "api", workflow: "approve-refund", consumers: ["shop"] },
@@ -99,15 +92,16 @@ describe("WorkspaceEditor", () => {
       name: "Payments",
       projects: ["api", "web"],
       revision: 7,
-      channels: [{ team_id: "T01", channel_id: "C01", project: "api" }],
+      members: [{ subject: "alice", project: "api", access: "run" }],
       available_operations: ["private-target"],
     });
     fireEvent.click(await screen.findByLabelText("api"));
     const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
     expect(save.disabled).toBe(true);
     expect(screen.getByRole("alert").textContent).toMatch(/removed project/);
-    const channels = section(/^Slack channels/);
-    fireEvent.change(channels.getByLabelText("Project"), { target: { value: "web" } });
+    fireEvent.change(section(/^Project access/).getByLabelText("Project"), {
+      target: { value: "web" },
+    });
     fireEvent.click(save);
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("workspace.save", {
@@ -117,9 +111,8 @@ describe("WorkspaceEditor", () => {
           revision: 7,
           projects: ["web"],
           knowledge: [],
-          members: [],
+          members: [{ subject: "alice", project: "web", access: "run" }],
           operations: [],
-          channels: [{ team_id: "T01", channel_id: "C01", project: "web" }],
         },
       }),
     );
@@ -201,7 +194,6 @@ describe("WorkspaceEditor", () => {
     const grants = section(/^Project access/);
     fireEvent.click(grants.getByText("Add grant"));
     fireEvent.change(grants.getByLabelText("Subject"), { target: { value: "team:payments" } });
-    expect((grants.getByLabelText(/Slack user ID/) as HTMLInputElement).disabled).toBe(true);
     fireEvent.change(grants.getByLabelText("Project"), { target: { value: "api" } });
     fireEvent.change(grants.getByLabelText("Access"), { target: { value: "run" } });
 
@@ -223,18 +215,17 @@ describe("WorkspaceEditor", () => {
     const automations = section(/^Automations/);
     fireEvent.click(automations.getByText("Add automation"));
     fireEvent.change(automations.getByLabelText("Automation ID"), {
-      target: { value: "gh-bugs" },
+      target: { value: "bugs" },
     });
-    fireEvent.change(automations.getByLabelText("Source"), { target: { value: "github" } });
-    fireEvent.change(automations.getByLabelText("Pattern"), { target: { value: "*" } });
-    fireEvent.change(automations.getByLabelText("Project"), { target: { value: "api" } });
-    fireEvent.change(automations.getByLabelText("Workflow"), { target: { value: "triage" } });
-    fireEvent.change(automations.getByLabelText("GitHub repository (optional)"), {
-      target: { value: "acme/api" },
+    fireEvent.change(automations.getByLabelText("Text"), { target: { value: "*" } });
+    fireEvent.change(automations.getByLabelText("Project (optional)"), {
+      target: { value: "api" },
     });
-    fireEvent.change(automations.getByLabelText("Required labels (optional)"), {
-      target: { value: "bug, urgent" },
+    fireEvent.change(automations.getByLabelText("Workflow (optional)"), {
+      target: { value: "triage" },
     });
+    fireEvent.click(automations.getByRole("button", { name: "Add label" }));
+    fireEvent.change(automations.getByLabelText("Label"), { target: { value: "bug" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
 
@@ -249,7 +240,6 @@ describe("WorkspaceEditor", () => {
           projects: ["api"],
           knowledge: [],
           members: [{ subject: "team:payments", project: "api", access: "run" }],
-          channels: [],
           operations: [
             {
               name: "refunds",
@@ -262,16 +252,12 @@ describe("WorkspaceEditor", () => {
           ],
           automations: [
             {
-              id: "gh-bugs",
-              source: "github",
+              id: "bugs",
               pattern: "*",
               project: "api",
               workflow: "triage",
               enabled: true,
-              conditions: {
-                repository: "acme/api",
-                labels: ["bug", "urgent"],
-              },
+              conditions: { labels: ["bug"] },
             },
           ],
         },
@@ -279,7 +265,7 @@ describe("WorkspaceEditor", () => {
     );
   });
 
-  it("restricts delegated workspace admins (canConfigure=false) to members and channels while preserving automations", async () => {
+  it("lets a delegated administrator edit the members and the defaults, and nothing else", async () => {
     const initialWs: Workspace = {
       id: "payments",
       name: "Payments",
@@ -288,18 +274,16 @@ describe("WorkspaceEditor", () => {
       administrators: ["carol"],
       projects: ["api"],
       members: [{ subject: "bob", project: "api", access: "read" }],
-      channels: [{ team_id: "T1", channel_id: "C1", project: "api" }],
       knowledge: ["runbook"],
       operations: [],
       automations: [
         {
-          id: "slack-ops",
-          source: "slack",
+          id: "refunds",
+          source: "chat",
           pattern: "refund*",
           project: "api",
-          workflow: "triage",
           enabled: true,
-          conditions: { channel_id: "C1" },
+          conditions: { facts: { room: "C1" } },
         },
       ],
     };
@@ -330,8 +314,15 @@ describe("WorkspaceEditor", () => {
     expect((screen.getByLabelText("Name") as HTMLInputElement).disabled).toBe(true);
     expect(screen.queryByText(/^Automations/)).toBeNull();
 
-    // Update member grant and save; existing automation & its Slack channel condition stay intact.
     fireEvent.change(screen.getByLabelText("Access"), { target: { value: "run" } });
+    const defaults = section(/^Defaults/);
+    fireEvent.click(defaults.getByText("Add default"));
+    expect(defaults.queryByLabelText("Workflow (optional)")).toBeNull();
+    const [, id] = defaults.getAllByLabelText("Automation ID");
+    const [, text] = defaults.getAllByLabelText("Text");
+    if (!id || !text) throw new Error("no new default");
+    fireEvent.change(id, { target: { value: "the-rest" } });
+    fireEvent.change(text, { target: { value: "*" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() =>
@@ -339,6 +330,10 @@ describe("WorkspaceEditor", () => {
         workspace: {
           ...initialWs,
           members: [{ subject: "bob", project: "api", access: "run" }],
+          automations: [
+            ...(initialWs.automations ?? []),
+            { id: "the-rest", pattern: "*", project: "api", enabled: true },
+          ],
         },
       }),
     );

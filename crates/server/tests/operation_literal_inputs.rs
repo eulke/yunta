@@ -9,12 +9,12 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use yunta_domain::event::{EventBody, Surface};
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::id::{FactName, RunId, Timestamp};
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
-    WorkItemTarget, WorkItemTriggerActor,
+    ContentTrust, Destination, Facts, IngestionInputBindings, WorkItemEnvelope, WorkItemPayload,
+    WorkItemPriority, WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
-use yunta_engine::engine::Engine;
+use yunta_engine::engine::{Engine, WorkToAdmit};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{IngestionSubmitParams, IngestionSubmitResult, Role};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
@@ -166,7 +166,7 @@ async fn direct_operation_preserves_reserved_expression_strings_as_literal_input
         ("ord-plain", "ORD-42"),
         ("ord-title", "payload.title"),
         ("ord-body", "payload.body_markdown"),
-        ("ord-issue-type", "payload.issue_type"),
+        ("ord-fact", "payload.facts.type"),
         ("ord-external-id", "external_id"),
         ("ord-fingerprint", "fingerprint"),
     ];
@@ -288,13 +288,13 @@ server:
   ingestion:
     routing:
       - match:
-          source: github
+          source: tracker
         project_id: default
         workflow: map-check
         input_map:
           mapped-title: payload.title
           mapped-body: payload.body_markdown
-          mapped-type: payload.issue_type
+          mapped-type: payload.facts.type
           mapped-ext: external_id
           mapped-fp: fingerprint
           mapped-const: static-tag
@@ -325,9 +325,9 @@ nodes:
     let admin = user("admin", Role::Admin);
     let params = IngestionSubmitParams {
         envelope: WorkItemEnvelope {
-            source: WorkItemSource::Github,
+            source: "tracker".parse().unwrap(),
             external_id: "acme/shop#77".into(),
-            fingerprint: WorkItemEnvelope::github_fingerprint("acme", "shop", 77),
+            fingerprint: "tracker:acme/shop#77".into(),
             idempotency_key: "route-expr-77".into(),
             target: WorkItemTarget {
                 workspace: None,
@@ -337,18 +337,19 @@ nodes:
                 priority: WorkItemPriority::Normal,
             },
             trigger_actor: WorkItemTriggerActor {
-                external_account_id: "octocat".into(),
+                external_account_id: "ana-t".into(),
+                trusted: false,
             },
             content_trust: ContentTrust::Internal,
             payload: WorkItemPayload {
                 title: "Fix checkout totals".into(),
                 body_markdown: "Totals drift by one cent".into(),
-                issue_type: Some("Bug".into()),
                 labels: vec!["billing".into()],
-                acceptance_criteria: Vec::new(),
+                facts: [("type".parse().unwrap(), "Bug".into())].into(),
                 artifacts: Vec::new(),
             },
-            callback: None,
+            asked: None,
+            before: None,
         },
         cooldown_ms: None,
     };
@@ -362,7 +363,7 @@ nodes:
         .await,
     )
     .unwrap();
-    let run_id = res.run_id.expect("run_id");
+    let run_id = res.runs[0].run_id.clone();
     let events = d.engine().events_for_run(&run_id).unwrap();
     let inputs = events
         .iter()
@@ -386,7 +387,7 @@ nodes:
     );
     assert_eq!(
         inputs.get("mapped-fp").map(String::as_str),
-        Some("github:acme/shop#77")
+        Some("tracker:acme/shop#77")
     );
     assert_eq!(
         inputs.get("mapped-const").map(String::as_str),
@@ -432,14 +433,15 @@ nodes:
     let raw_bindings: std::collections::BTreeMap<String, String> = [
         ("a-title".into(), "payload.title".into()),
         ("b-body".into(), "payload.body_markdown".into()),
-        ("c-type".into(), "payload.issue_type".into()),
+        ("c-type".into(), "payload.facts.type".into()),
         ("d-ext".into(), "external_id".into()),
         ("e-fp".into(), "fingerprint".into()),
     ]
     .into();
 
-    let make_params = |suffix: &str| IngestionSubmitParams {
-        envelope: WorkItemEnvelope {
+    let facts = Facts::from([(FactName::parse("type").unwrap(), "Order".into())]);
+    let work = |suffix: &str, inputs: IngestionInputBindings| {
+        let envelope = WorkItemEnvelope {
             source: WorkItemSource::Workspace,
             external_id: format!("ext-{suffix}"),
             fingerprint: format!("fp-{suffix}"),
@@ -456,36 +458,31 @@ nodes:
             payload: WorkItemPayload {
                 title: "Check this order".into(),
                 body_markdown: "Order body".into(),
-                issue_type: Some("Order".into()),
                 labels: Vec::new(),
-                acceptance_criteria: Vec::new(),
+                facts: facts.clone(),
                 artifacts: Vec::new(),
             },
-            callback: None,
-        },
-        cooldown_ms: None,
+            asked: None,
+            before: None,
+        };
+        let destination = Destination {
+            inputs,
+            ..Destination::of_target(&envelope.target)
+        };
+        WorkToAdmit::new(envelope, destination)
     };
+    let actor = yunta_domain::event::Actor::engine();
 
+    let literal = work(
+        "lit",
+        IngestionInputBindings::Literals(raw_bindings.clone()),
+    );
     let literal = engine
-        .admit_work_item(
-            &make_params("lit"),
-            None,
-            &yunta_domain::event::Actor::engine(),
-            None,
-            Some(yunta_engine::engine::ResolvedIngestionRoute {
-                project_id: "default".into(),
-                workflow: "echo".into(),
-                inputs: yunta_domain::ingestion::IngestionInputBindings::Literals(
-                    raw_bindings.clone(),
-                ),
-            }),
-            None,
-            false,
-        )
+        .admit_work_item(&literal, None, &actor, None, None, false)
         .await
         .unwrap();
     let literal_inputs = engine
-        .events_for_run(&literal.answer.run_id.unwrap())
+        .events_for_run(&literal.run.run_id)
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {
@@ -503,7 +500,7 @@ nodes:
     );
     assert_eq!(
         literal_inputs.get("c-type").map(String::as_str),
-        Some("payload.issue_type")
+        Some("payload.facts.type")
     );
     assert_eq!(
         literal_inputs.get("d-ext").map(String::as_str),
@@ -518,24 +515,13 @@ nodes:
         Some("Check this order\n\nOrder body")
     );
 
+    let expressions = work("expr", IngestionInputBindings::Expressions(raw_bindings));
     let expressions = engine
-        .admit_work_item(
-            &make_params("expr"),
-            None,
-            &yunta_domain::event::Actor::engine(),
-            None,
-            Some(yunta_engine::engine::ResolvedIngestionRoute {
-                project_id: "default".into(),
-                workflow: "echo".into(),
-                inputs: yunta_domain::ingestion::IngestionInputBindings::Expressions(raw_bindings),
-            }),
-            None,
-            false,
-        )
+        .admit_work_item(&expressions, None, &actor, None, None, false)
         .await
         .unwrap();
     let expr_inputs = engine
-        .events_for_run(&expressions.answer.run_id.unwrap())
+        .events_for_run(&expressions.run.run_id)
         .unwrap()
         .into_iter()
         .find_map(|ev| match ev.body {

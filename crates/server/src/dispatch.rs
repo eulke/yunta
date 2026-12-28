@@ -20,6 +20,8 @@
 //! directory has been removed.
 
 mod access;
+mod bridges;
+mod ingestion;
 mod initiative_ops;
 mod organizations;
 mod routing;
@@ -36,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::future::{join_all, BoxFuture};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -50,19 +52,19 @@ use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
-    BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams, Capability,
-    ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams, DecisionGetParams,
-    DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest, DelegatedActor,
+    AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, AuditRecord,
+    BackupParams, BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams,
+    Capability, ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams,
+    DecisionGetParams, DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest,
     DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
-    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
-    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
-    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
-    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
-    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
+    EventsSinceParams, GcParams, InitializeParams, InitializeResult, InitiativeDefineParams,
+    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
+    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
+    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, Method,
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
-    ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams,
-    RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams,
+    ProjectParams, ResumeSubmission, Role, RunChangesParams, RunDeleteParams, RunEventsParams,
+    RunGrantParams, RunIdParams, RunLinkParams, RunListParams, RunPlanParams, RunPreflightParams,
     RunPruneParams, RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunSyncParams,
     RunVoiceParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
     ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
@@ -105,6 +107,7 @@ use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
 use crate::topic::Topic;
 use crate::voice::VoiceRing;
+use bridges::{bridge_named, calling_bridge, own_reference, readers_of};
 
 /// Default poll interval in seconds for the background cron scheduler worker.
 pub const DEFAULT_SCHEDULE_POLL_SECS: u64 = 15;
@@ -302,13 +305,6 @@ impl SecretRedactorCache {
         self.cached = Some(Arc::clone(&compiled));
         compiled
     }
-}
-
-#[derive(Debug, Clone)]
-struct DelegatedReplay {
-    provider: String,
-    webhook_event_id: String,
-    replay_key: String,
 }
 
 /// RAII guard tracking one live connected client session (Unix socket or HTTP/WebSocket).
@@ -1157,37 +1153,23 @@ impl Dispatcher {
             .map_err(store_err)
     }
 
-    /// Reads the durable places, first marking `place` when supplied. External
-    /// identities use the provider namespace and mapped principal exclusively.
+    /// Reads the durable places, first marking `place` when supplied.
     pub fn opened_places_for_actor(
         &self,
         actor_id: &str,
-        external: Option<(&str, &str)>,
         decision_id: &DecisionId,
         place: Option<&str>,
     ) -> Result<BTreeSet<String>, ProtocolError> {
-        let mut keys = Vec::new();
-        if let Some((prov, ext)) = external {
-            keys.push(format!("{prov}:{ext}"));
-            if let Some(mapped) = self.engine.resolve_identity_mapping(prov, ext)? {
-                keys.push(mapped);
-            }
-        } else {
-            keys.push(actor_id.trim().to_owned());
+        let actor = actor_id.trim();
+        if let Some(place) = place {
+            self.record_opened_place(actor, decision_id, place)?;
         }
-        let mut out = BTreeSet::new();
-        let store = self.engine.store_arc();
-        for k in keys {
-            if let Some(place) = place {
-                self.record_opened_place(&k, decision_id, place)?;
-            }
-            out.extend(
-                store
-                    .opened_places_for_actor(&k, decision_id.as_str())
-                    .map_err(store_err)?,
-            );
-        }
-        Ok(out)
+        let opened = self
+            .engine
+            .store_arc()
+            .opened_places_for_actor(actor, decision_id.as_str())
+            .map_err(store_err)?;
+        Ok(opened.into_iter().collect())
     }
 
     /// Checks whether a project-scoped `auth` context is permitted to access `decision_id`.
@@ -1723,57 +1705,54 @@ impl Dispatcher {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Records in the audit that `caller` called `method`, and why it was refused if it was.
     async fn record_audit(
         &self,
-        timestamp_ms: i64,
-        actor_id: &str,
-        role: yunta_protocol::methods::Role,
+        at_ms: i64,
+        caller: &AuthContext,
         surface: Surface,
         method: &str,
-        allowed: bool,
-        error_code: Option<ErrorCode>,
-        rule: Option<String>,
+        refused: Option<&ProtocolError>,
     ) {
-        let is_read_only_allowed = allowed
-            && yunta_protocol::methods::Method::parse(method).is_some_and(|m| {
-                m.min_role() == yunta_protocol::methods::Role::Viewer
-                    && !matches!(
-                        m,
-                        yunta_protocol::methods::Method::OrganizationSave
-                            | yunta_protocol::methods::Method::OrganizationRemove
-                            | yunta_protocol::methods::Method::TeamSave
-                            | yunta_protocol::methods::Method::TeamRemove
-                            | yunta_protocol::methods::Method::WorkspaceSave
-                            | yunta_protocol::methods::Method::WorkspaceRemove
-                    )
-            });
-        if is_read_only_allowed {
-            self.audit
-                .record_async_buffered(
-                    timestamp_ms,
-                    actor_id,
-                    role,
-                    surface,
+        // A refused start is audited under the rule of the issue it speaks for, so an audit tells a
+        // policy refusal from a missing input.
+        let issue = refused.and_then(|error| {
+            let report = PreflightReport::of_refusal(error)?;
+            Some(report.leading_issue()?.kind.rule().to_owned())
+        });
+        let record = AuditRecord {
+            seq: 0,
+            timestamp_ms: at_ms,
+            actor_id: caller.actor_id.clone(),
+            relayed_by: caller.actor(surface).relayed_by,
+            role: caller.role,
+            surface,
+            method: method.to_owned(),
+            allowed: refused.is_none(),
+            error_code: refused.map(|error| error.code),
+            rule: issue.or_else(|| refused?.rule.clone()),
+            workspace: None,
+            project: None,
+            workflow: None,
+        };
+        // These say themselves who may call them, so a viewer gets as far as they do.
+        let only_reads = Method::parse(method).is_some_and(|method| {
+            method.min_role() == Role::Viewer
+                && !matches!(
                     method,
-                    allowed,
-                    error_code,
-                    rule,
+                    Method::OrganizationSave
+                        | Method::OrganizationRemove
+                        | Method::TeamSave
+                        | Method::TeamRemove
+                        | Method::WorkspaceSave
+                        | Method::WorkspaceRemove
                 )
-                .await;
+        });
+        if refused.is_none() && only_reads {
+            self.audit.record_buffered(record).await;
         } else {
-            self.audit
-                .record_async(
-                    timestamp_ms,
-                    actor_id,
-                    role,
-                    surface,
-                    method,
-                    allowed,
-                    error_code,
-                    rule,
-                )
-                .await;
+            // best-effort: durable failure is logged and failed rows stay queued for retry.
+            let _ = self.audit.record(record).await;
         }
     }
 
@@ -1800,134 +1779,99 @@ impl Dispatcher {
         allow_local_project_root: bool,
     ) -> RpcResponse {
         self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
-        let id = req.id.clone();
         let now_ms = now_epoch_ms();
-        if let Some(m) = yunta_protocol::methods::Method::parse(&req.method) {
-            if let Err(err) = auth.authorize(m) {
-                self.record_audit(
-                    now_ms,
-                    &auth.actor_id,
-                    auth.role,
-                    surface,
-                    &req.method,
-                    false,
-                    Some(err.code),
-                    err.rule.clone(),
-                )
+        let RpcRequest {
+            id,
+            method,
+            mut params,
+            ..
+        } = req;
+
+        let admitted = self.admit(auth, &method, &mut params, now_ms);
+        // From here on the request is the person's. What it may tell of this machine still depends
+        // on who gets the answer, and that is whoever holds the token.
+        let (caller, surface) = match &admitted {
+            Ok(Some(person)) => (person, Surface::Bridge),
+            Ok(None) | Err(_) => (auth, surface),
+        };
+        let allowed = match (&admitted, Method::parse(&method)) {
+            (Err(error), _) => Err(error.clone()),
+            (Ok(Some(person)), Some(method)) => person.authorize(method),
+            (Ok(_), _) => Ok(()),
+        };
+        if let Err(error) = allowed {
+            self.record_audit(now_ms, caller, surface, &method, Some(&error))
                 .await;
-                return RpcResponse::err(id, err);
-            }
+            return RpcResponse::err(id, self.told_to(auth, error));
         }
-        if req.method != "initialize" {
-            if let Err(err) = self.policy.check_rate_limit(&auth.actor_id, now_ms) {
-                self.record_audit(
-                    now_ms,
-                    &auth.actor_id,
-                    auth.role,
-                    surface,
-                    &req.method,
-                    false,
-                    Some(err.code),
-                    err.rule.clone(),
-                )
-                .await;
-                return RpcResponse::err(id, err);
-            }
-        }
-        if req.method == "ingestion.submit" {
-            let audit_row = self.audit.prepare_allowed_store_row(
-                now_ms,
-                &auth.actor_id,
-                auth.role,
+
+        let answered = if method == Method::IngestionSubmit.name() {
+            // It leaves a record in the audit for each place it sends work to.
+            Box::pin(self.submit_ingestion(params, surface, caller, local_ctx)).await
+        } else {
+            let dispatched = self.dispatch(
+                &method,
+                params,
                 surface,
-                &req.method,
+                caller,
+                local_ctx,
+                allow_local_project_root,
             );
-            let audited = audit_row.is_some();
-            match Box::pin(
-                self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
-            )
-            .await
-            {
-                Ok(val) => {
-                    if !audited {
-                        self.record_audit(
-                            now_ms,
-                            &auth.actor_id,
-                            auth.role,
-                            surface,
-                            &req.method,
-                            true,
-                            None,
-                            None,
-                        )
-                        .await;
-                    }
-                    return RpcResponse::ok(id, val);
-                }
-                Err(err) => {
-                    self.record_audit(
-                        now_ms,
-                        &auth.actor_id,
-                        auth.role,
-                        surface,
-                        &req.method,
-                        false,
-                        Some(err.code),
-                        err.rule.clone(),
-                    )
-                    .await;
-                    return RpcResponse::err(id, err);
-                }
-            }
-        }
-        match Box::pin(self.dispatch(
-            &req.method,
-            req.params,
-            surface,
-            auth,
-            local_ctx,
-            allow_local_project_root,
-        ))
-        .await
-        {
-            Ok(val) => {
-                self.record_audit(
-                    now_ms,
-                    &auth.actor_id,
-                    auth.role,
-                    surface,
-                    &req.method,
-                    true,
-                    None,
-                    None,
-                )
+            let answered = Box::pin(dispatched).await;
+            self.record_audit(now_ms, caller, surface, &method, answered.as_ref().err())
                 .await;
-                RpcResponse::ok(id, val)
-            }
-            Err(err) => {
-                // A refused start is audited under the rule of the issue it speaks for, so an
-                // audit tells a policy refusal from a missing input.
-                let rule = PreflightReport::of_refusal(&err)
-                    .and_then(|report| {
-                        report
-                            .leading_issue()
-                            .map(|issue| issue.kind.rule().to_owned())
-                    })
-                    .or_else(|| err.rule.clone());
-                self.record_audit(
-                    now_ms,
-                    &auth.actor_id,
-                    auth.role,
-                    surface,
-                    &req.method,
-                    false,
-                    Some(err.code),
-                    rule,
-                )
-                .await;
-                RpcResponse::err(id, err)
-            }
+            answered
+        };
+        match answered {
+            Ok(value) => RpcResponse::ok(id, value),
+            Err(error) => RpcResponse::err(id, self.told_to(auth, error)),
         }
+    }
+
+    /// Lets in whoever holds the token of `auth` with this request, and answers with the person a
+    /// bridge makes it for.
+    fn admit(
+        &self,
+        auth: &AuthContext,
+        method: &str,
+        params: &mut Value,
+        now_ms: i64,
+    ) -> Result<Option<AuthContext>, ProtocolError> {
+        let known = Method::parse(method);
+        if let Some(method) = known {
+            auth.authorize(method)?;
+        }
+        if known != Some(Method::Initialize) {
+            self.policy.check_rate_limit(&auth.actor_id, now_ms)?;
+        }
+        known.map_or(Ok(None), |method| self.person_behind(auth, method, params))
+    }
+
+    /// `error` as `auth` gets it. A bridge can write it where people from outside read it, so what it
+    /// gets hides the folders of this machine, and names in its data alone the teams and the
+    /// projects that a question offers.
+    fn told_to(&self, auth: &AuthContext, error: ProtocolError) -> ProtocolError {
+        if auth.role != Role::BridgeRelay {
+            return error;
+        }
+        let mut error = routing::in_public(error);
+        let engine = &self.engine;
+        let projects = engine.store_arc().list_projects().unwrap_or_default();
+        let own = [
+            engine.host_paths().home.as_path(),
+            engine.data_dir(),
+            engine.person_root(),
+            engine.project_root(),
+        ];
+        let folders = projects.iter().map(|(_, root)| Path::new(root)).chain(own);
+        let folders = folders.flat_map(|folder| {
+            let real = std::fs::canonicalize(folder).ok();
+            [Some(folder.to_path_buf()), real].into_iter().flatten()
+        });
+        let hidden = SecretRedactor::of_folders(folders);
+        error.fix = hidden.redact(&error.fix);
+        redact_json_value(&mut error.data, &hidden);
+        error
     }
 
     fn method_accepts_run_ref(method: &str) -> bool {
@@ -1940,6 +1884,7 @@ impl Dispatcher {
                 | "run.delete"
                 | "run.grant"
                 | "run.sync"
+                | "run.link"
                 | "run.events"
                 | "run.receipt"
                 | "run.stats"
@@ -2037,6 +1982,12 @@ impl Dispatcher {
                 return self.workspace_method(method, params, auth)
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
+            "bridge.list" | "bridge.register" | "bridge.forget" | "delivery.claim" => {
+                return self.bridge_method(method, params, auth)
+            }
+            "identity.link" | "identity.unlink" | "identity.list" => {
+                return self.identity_method(method, params)
+            }
             "work.list" => return self.work_list(parse_params(params)?, auth),
             "work.submit" => return self.work_submit(parse_params(params)?, auth),
             "work.diagnose" => {
@@ -2051,7 +2002,8 @@ impl Dispatcher {
         let catalog = self.catalog()?;
         let managed = catalog.scope_request(self, auth, method, &params)?;
         let auth = managed.as_ref().unwrap_or(auth);
-        let actor = Actor::person(auth.actor_id.clone(), surface);
+        self.check_its_run(auth, method, &params)?;
+        let actor = auth.actor(surface);
 
         match method {
             "initialize" => {
@@ -2816,12 +2768,12 @@ impl Dispatcher {
                 if let Some(ref exp) = explicit_proj {
                     require_project_access(auth, exp, "list runs in project")?;
                 }
-                let mut runs = self.engine.list_runs()?;
-                runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
+                let runs = match p.external_refs.as_slice() {
+                    [] => self.engine.list_runs()?,
+                    refs => self.engine.runs_named(refs)?,
+                };
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                if let Some(scoped) = project_filter {
-                    runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
-                }
+                let mut runs = self.readable_runs(&catalog, auth, project_filter, runs)?;
                 if !p.all {
                     runs.retain(|r| !r.status.is_final());
                 }
@@ -2851,17 +2803,11 @@ impl Dispatcher {
                 })
             }
             "run.stop" => {
-                let p: RunActionParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "stop run")?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_stop_or_close_run(&p.run_id, "stopped")?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let run = eng.stop_run(&p.run_id, effective_actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let run = eng.stop_run(&p.run_id, asked).await?;
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
                 to_val(run)
@@ -2871,14 +2817,13 @@ impl Dispatcher {
                     resume: p,
                     return_after_commit,
                 } = parse_params(params)?;
-                let (effective_actor, approver_id, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
+                let asked = self.asked_by(auth, &actor)?;
                 if p.grant_tokens.is_some() {
-                    auth.authorize(yunta_protocol::methods::Method::RunGrant)?;
+                    auth.authorize(Method::RunGrant)?;
                     let starter = self.resolve_run_starter(&p.run_id)?;
                     self.policy
-                        .check_decision_approver(starter.as_deref(), &approver_id)?;
+                        .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
                 }
                 let project_id = self
                     .resolve_run_spend_project(&p.run_id)
@@ -2893,33 +2838,19 @@ impl Dispatcher {
                     auth.remote,
                     now_epoch_ms(),
                 )?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                let relay_key = replay.map(|r| r.replay_key);
-                let mut resumed = eng.commit_resume(&p, effective_actor.clone(), relay_key)?;
+                let mut resumed = eng.commit_resume(&p, asked)?;
                 resumed.run = self
-                    .drive_on(
-                        &eng,
-                        &p.run_id,
-                        effective_actor,
-                        auth.remote,
-                        return_after_commit,
-                    )
+                    .drive_on(&eng, &p.run_id, actor, auth.remote, return_after_commit)
                     .await?;
                 to_val(resumed)
             }
             "run.close" => {
-                let p: RunActionParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let p: RunIdParams = parse_params(params)?;
                 let (eng, repo_available) =
                     self.engine_for_run_with_availability_authorized(auth, &p.run_id, "close run")?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_stop_or_close_run(&p.run_id, "closed")?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
+                let asked = self.asked_by(auth, &actor)?;
                 let run = eng
-                    .close_run_with_repo_available(&p.run_id, effective_actor, repo_available)
+                    .close_run_with_repo_available(&p.run_id, asked, repo_available)
                     .await?;
                 self.voice.clear(&p.run_id);
                 self.gateway.evict_run(p.run_id.as_str());
@@ -2993,20 +2924,23 @@ impl Dispatcher {
             }
             "run.grant" => {
                 let p: RunGrantParams = parse_params(params)?;
-                let (effective_actor, approver_id, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "grant run")?;
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
-                    .check_decision_approver(starter.as_deref(), &approver_id)?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_grant_run(&p)?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let granted = eng.grant_run(&p, effective_actor)?;
+                    .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
+                let granted = eng.grant_run(&p, self.asked_by(auth, &actor)?)?;
                 self.publish_run_change(&granted.run);
                 to_val(granted)
+            }
+            "run.link" => {
+                let p: RunLinkParams = parse_params(params)?;
+                let bridge = match &auth.relayed {
+                    Some(by) => Some(by.bridge.clone()),
+                    None => calling_bridge(auth)?,
+                };
+                own_reference(bridge.as_ref(), &p.external_ref)?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "link run")?;
+                to_val(eng.link_run(&p.run_id, &p.external_ref, &actor)?)
             }
             "run.sync" => {
                 let p: RunSyncParams = parse_params(params)?;
@@ -3216,13 +3150,8 @@ impl Dispatcher {
                     )?;
                     vec![eng.get_run(&id)?]
                 } else {
-                    let mut all_runs = self.engine.list_runs()?;
-                    all_runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                     let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
-                    if let Some(scoped) = project_filter {
-                        all_runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
-                    }
-                    all_runs
+                    self.readable_runs(&catalog, auth, project_filter, self.engine.list_runs()?)?
                 };
                 let mut items = Vec::new();
                 for mut r in runs {
@@ -3258,7 +3187,7 @@ impl Dispatcher {
                     &p.run_id,
                     &mut decision,
                 )?;
-                self.mark_own_notes(auth, &mut decision);
+                self.show_what_is_theirs(auth, &mut decision)?;
                 to_val(decision)
             }
             "decision.note" => {
@@ -3284,51 +3213,26 @@ impl Dispatcher {
                                     "all notes in an atomic batch must target the same `decision_id`",
                                 ));
                             }
-                            if item.delegated_actor != first.delegated_actor {
-                                return Err(ProtocolError::invalid(
-                                    "mixed_delegated_actor",
-                                    "all notes in an atomic batch must share the same `delegated_actor`",
-                                ));
-                            }
                         }
-                        let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
-                            auth,
-                            actor,
-                            first.delegated_actor.as_ref(),
-                        )?;
                         let eng = self.engine_for_run_authorized(
                             auth,
                             &first.run_id,
                             "note decision for run",
                         )?;
-                        self.check_delegated_replay_not_seen(replay.as_ref())?;
-                        if replay.is_some() {
-                            eng.validate_note_decision_batch(&batch)?;
-                            self.commit_delegated_approval_replay(replay.as_ref())?;
-                        }
-                        let dec = eng.note_decision_batch(&batch, effective_actor)?;
+                        let asked = self.asked_by(auth, &actor)?;
+                        let dec = eng.note_decision_batch(&batch, asked)?;
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
                         to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
-                        let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
-                            auth,
-                            actor,
-                            p.delegated_actor.as_ref(),
-                        )?;
                         let eng = self.engine_for_run_authorized(
                             auth,
                             &p.run_id,
                             "note decision for run",
                         )?;
-                        self.check_delegated_replay_not_seen(replay.as_ref())?;
-                        if replay.is_some() {
-                            eng.validate_note_decision_batch(std::slice::from_ref(&p))?;
-                            self.commit_delegated_approval_replay(replay.as_ref())?;
-                        }
-                        let dec = eng.note_decision(&p, effective_actor)?;
+                        let dec = eng.note_decision(&p, self.asked_by(auth, &actor)?)?;
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
@@ -3351,39 +3255,9 @@ impl Dispatcher {
                     "mark decision place opened",
                 )?;
                 let _decision = eng.get_decision(&p.run_id, &p.decision_id)?;
-                let external = if let Some(ref delegated) = p.delegated_actor {
-                    if auth.role != yunta_protocol::methods::Role::BridgeRelay {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("delegated_actor_forbidden"),
-                            "only `bridge_relay` callers may supply `delegated_actor` on `decision.mark_opened`",
-                        ));
-                    }
-                    let prov = delegated.provider.trim();
-                    let ext = delegated.external_account_id.trim();
-                    if prov.is_empty() || ext.is_empty() {
-                        return Err(ProtocolError::invalid(
-                            "invalid_delegated_actor",
-                            "`delegated_actor` requires non-empty `provider` and `external_account_id`",
-                        ));
-                    }
-                    Some((prov, ext))
-                } else {
-                    if auth.role == yunta_protocol::methods::Role::BridgeRelay {
-                        return Err(ProtocolError::invalid(
-                            "missing_delegated_actor",
-                            "`bridge_relay` callers must specify `delegated_actor` on `decision.mark_opened`",
-                        ));
-                    }
-                    None
-                };
+                let opened_by = self.canonical_actor_key(auth);
                 let places: Vec<_> = self
-                    .opened_places_for_actor(
-                        &self.canonical_actor_key(auth),
-                        external,
-                        &p.decision_id,
-                        Some(place),
-                    )?
+                    .opened_places_for_actor(&opened_by, &p.decision_id, Some(place))?
                     .into_iter()
                     .collect();
                 to_val(AckResult {
@@ -3394,14 +3268,12 @@ impl Dispatcher {
             "decision.resolve" => {
                 let request: yunta_protocol::methods::DecisionSubmission = parse_params(params)?;
                 let p = &request.answer;
-                let (effective_actor, approver_id, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng =
                     self.engine_for_run_authorized(auth, &p.run_id, "resolve decision for run")?;
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
-                    .check_decision_approver(starter.as_deref(), &approver_id)?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                    .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
+                let asked = self.asked_by(auth, &actor)?;
                 self.authorize_handoff_entry_gate_resolve(&catalog, auth, &eng, p)?;
                 // Another model and a runner's new definition are fixed from the lists there are
                 // when the answer is written.
@@ -3410,13 +3282,8 @@ impl Dispatcher {
                     eng.ask_for_models_to_go_on(&p.run_id, provider, auth.remote)
                         .await?;
                 }
-                let continue_run = eng.commit_decision(
-                    &request,
-                    effective_actor.clone(),
-                    &auth.groups,
-                    replay.map(|r| r.replay_key),
-                    auth.remote,
-                )?;
+                let continue_run =
+                    eng.commit_decision(&request, asked, &auth.groups, auth.remote)?;
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
                 let answered = eng.get_run(&p.run_id)?;
                 self.outbox.notify_deliveries();
@@ -3425,7 +3292,7 @@ impl Dispatcher {
                     self.drive_on(
                         &eng,
                         &p.run_id,
-                        effective_actor,
+                        actor,
                         auth.remote,
                         request.return_after_commit,
                     )
@@ -3443,15 +3310,9 @@ impl Dispatcher {
             }
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "steer session")?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_steer_session(&p)?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let lease = eng.steer_session(&p, false, effective_actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let lease = eng.steer_session(&p, false, asked).await?;
                 let detail = if lease.is_some() {
                     "Yunta records the message and requests worker delivery. Agent receipt is unconfirmed."
                 } else {
@@ -3471,15 +3332,9 @@ impl Dispatcher {
             }
             "session.interrupt" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "interrupt session")?;
-                self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_steer_session(&p)?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let lease = eng.steer_session(&p, true, effective_actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let lease = eng.steer_session(&p, true, asked).await?;
                 self.broadcast_worker_control(&p.run_id, lease, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
@@ -4047,9 +3902,7 @@ impl Dispatcher {
                 let p: yunta_protocol::methods::ProviderModelsParams = parse_params(params)?;
                 // A CLI starts on this machine for its own people and for an administrator of the
                 // whole server. Everyone else reads the lists it has.
-                let may_ask = !auth.remote
-                    || (auth.role == yunta_protocol::methods::Role::Admin
-                        && auth.project.is_none());
+                let may_ask = !auth.remote || (auth.role == Role::Admin && auth.project.is_none());
                 let refresh = if may_ask {
                     p.refresh
                 } else {
@@ -4639,7 +4492,7 @@ impl Dispatcher {
                     )
                 };
                 let mut warnings = Vec::new();
-                if !auth.remote || auth.role == yunta_protocol::methods::Role::Admin {
+                if !auth.remote || auth.role == Role::Admin {
                     let cfg = self.engine.load_config_scoped(!auth.remote);
                     if cfg.host.upstream_proxy.is_none() {
                         for var in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
@@ -5029,9 +4882,16 @@ impl Dispatcher {
             }
             "token.create" => {
                 let mut p: TokenCreateParams = parse_params(params)?;
+                let is_a_link = p.purpose != yunta_protocol::methods::TokenPurpose::Service;
+                if is_a_link && p.role.is_of_a_program() {
+                    return Err(ProtocolError::invalid(
+                        "token_role",
+                        "a link that opens Yunta in a browser is for a person: give it the role `viewer`, `runner`, `approver` or `admin`",
+                    ));
+                }
                 match p.purpose {
                     yunta_protocol::methods::TokenPurpose::Web => {
-                        if auth.remote || auth.role != yunta_protocol::methods::Role::Admin {
+                        if auth.remote || auth.role != Role::Admin {
                             return Err(ProtocolError::new(
                                 ErrorCode::Forbidden,
                                 Some("local_only"),
@@ -5072,12 +4932,23 @@ impl Dispatcher {
                         to_val(created)
                     }
                     yunta_protocol::methods::TokenPurpose::Service => {
-                        if auth.role != yunta_protocol::methods::Role::Admin {
+                        if auth.role != Role::Admin {
                             return Err(ProtocolError::new(
                                 ErrorCode::Forbidden,
                                 Some("admin_only"),
                                 "service tokens can only be created by an admin",
                             ));
+                        }
+                        if p.role == Role::BridgeRelay {
+                            bridge_named(&p.name)?;
+                            // It speaks for everybody whose account is linked under its name.
+                            if auth.project.is_some() {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("project_scope_denied"),
+                                    "only an administrator of the whole server creates the token of a bridge",
+                                ));
+                            }
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
                         let created = self.tokens.create(&p)?;
@@ -5095,24 +4966,11 @@ impl Dispatcher {
                         to_val(created)
                     }
                     yunta_protocol::methods::TokenPurpose::GateLink => {
-                        if !matches!(
-                            auth.role,
-                            yunta_protocol::methods::Role::Admin
-                                | yunta_protocol::methods::Role::BridgeRelay
-                        ) {
+                        if auth.role != Role::Admin {
                             return Err(ProtocolError::new(
                                 ErrorCode::Forbidden,
-                                Some("role_denied"),
-                                "gate_link tokens require `bridge_relay` or `admin` role",
-                            ));
-                        }
-                        if auth.role == yunta_protocol::methods::Role::BridgeRelay
-                            && p.role != yunta_protocol::methods::Role::Viewer
-                        {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("role_escalation"),
-                                "bridge_relay can only mint viewer-scoped gate_link tokens",
+                                Some("admin_only"),
+                                "gate_link tokens can only be created by an admin",
                             ));
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
@@ -5282,20 +5140,15 @@ impl Dispatcher {
             }
             "events.since" => {
                 let p: EventsSinceParams = parse_params(params)?;
-                // Workspace relays act on behalf of a verified caller. Their background
-                // reader has no such caller, so it may advance without seeing run events.
-                let private_relay = auth.role == yunta_protocol::methods::Role::BridgeRelay
-                    && catalog.restricted(auth);
                 let scope = auth.project.as_deref();
-                to_val(self.outbox.since_for_project_filtered(&p, scope, |rid| {
-                    !private_relay
-                        && scope.is_none_or(|project| self.run_belongs_to_project(rid, project))
+                to_val(self.outbox.since_filtered(&p, &readers_of(auth)?, |rid| {
+                    scope.is_none_or(|project| self.run_belongs_to_project(rid, project))
+                        && self.run_visible(&catalog, auth, rid)
                 })?)
             }
             "events.ack" => {
                 let p: EventsAckParams = parse_params(params)?;
-                self.outbox
-                    .ack_for_project(auth.project.as_deref(), &p.reader, p.cursor)?;
+                self.outbox.ack(&readers_of(auth)?, &p.reader, p.cursor)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", p.reader, p.cursor)),
@@ -5580,10 +5433,6 @@ impl Dispatcher {
                     }
                 }
                 to_val(target_engine.sync_knowledge(&p)?)
-            }
-            "ingestion.submit" => {
-                Box::pin(self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None))
-                    .await
             }
             "adoption.status" => {
                 let mut p: AdoptionStatusParams = parse_params(params)?;
@@ -6094,16 +5943,6 @@ impl Dispatcher {
                     detail: Some(format!("appended {count} events")),
                 })
             }
-            "delegation.claim" => {
-                let person: DelegatedActor = parse_params(params)?;
-                let (_, _, replay) =
-                    self.prepare_delegated_bridge_actor(auth, actor, Some(&person))?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
-                to_val(AckResult {
-                    ok: true,
-                    detail: None,
-                })
-            }
             "worker.voice_stream" => {
                 let p: WorkerVoiceStreamParams = parse_params(params)?;
                 enforce_worker_actor_binding(auth, &p.worker_id)?;
@@ -6206,7 +6045,7 @@ impl Dispatcher {
                 ),
             ));
         }
-        let is_worker = auth.role == yunta_protocol::methods::Role::Worker;
+        let is_worker = auth.role == Role::Worker;
         if is_worker
             || (params.run_id.is_some()
                 && params.worker_id.is_some()
@@ -6282,7 +6121,7 @@ impl Dispatcher {
         auth: &AuthContext,
         params: &BlobPresignGetParams,
     ) -> Result<BlobPresignResult, ProtocolError> {
-        let is_worker = auth.role == yunta_protocol::methods::Role::Worker;
+        let is_worker = auth.role == Role::Worker;
         if is_worker
             || (params.run_id.is_some()
                 && params.worker_id.is_some()
@@ -6819,411 +6658,6 @@ impl Dispatcher {
         Ok(rev)
     }
 
-    /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
-    /// transaction to avoid a second serial SQLite/PostgreSQL commit round-trip. It answers once
-    /// the run exists: whoever sends a work item, such as a webhook, does not wait for an agent.
-    async fn dispatch_ingestion_submit(
-        &self,
-        params: serde_json::Value,
-        surface: Surface,
-        auth: &AuthContext,
-        local_ctx: Option<&LocalProjectContext>,
-        audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<serde_json::Value, ProtocolError> {
-        let mut p: IngestionSubmitParams = parse_params(params)?;
-        let actor = Actor::person(&auth.actor_id, surface);
-        let active_policy = self.policy.active_policy();
-        let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
-        let catalog = self.catalog()?;
-        if p.envelope.target.work_item.is_some()
-            || p.envelope.fingerprint.starts_with("workspace:")
-            || p.envelope.source == yunta_domain::ingestion::WorkItemSource::Workspace
-            || (p.envelope.source == yunta_domain::ingestion::WorkItemSource::Slack
-                && (catalog.revision > 0
-                    || auth.role != yunta_protocol::methods::Role::BridgeRelay))
-        {
-            return Err(workspaces::denied());
-        }
-        let target_proj_trimmed = p.envelope.target.project_id.trim().to_string();
-        p.envelope.target.project_id = target_proj_trimmed.clone();
-        let scoped_project = auth.project.as_deref();
-        if let Some(scoped) = scoped_project {
-            if !target_proj_trimmed.is_empty()
-                && target_proj_trimmed != "default"
-                && target_proj_trimmed != scoped
-            {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("project_scope_denied"),
-                    format!(
-                        "token is scoped to project `{scoped}`; cannot submit ingestion for `{target_proj_trimmed}`"
-                    ),
-                ));
-            }
-            if target_proj_trimmed.is_empty() || target_proj_trimmed == "default" {
-                p.envelope.target.project_id = scoped.to_string();
-            }
-        }
-        let effective_target = p.envelope.target.project_id.trim();
-        let local_routed = !auth.remote
-            && scoped_project.is_none()
-            && local_ctx.is_some()
-            && (effective_target.is_empty() || effective_target == "default");
-        let explicit_non_default = !effective_target.is_empty() && effective_target != "default";
-        let needs_routing_or_policy = catalog.revision > 0
-            || p.envelope.target.workspace.is_some()
-            || active_policy.is_some()
-            || self.has_non_default_projects.load(Ordering::Acquire)
-            || scoped_project.is_some()
-            || explicit_non_default
-            || local_routed;
-        let (engine, admitted) = if !needs_routing_or_policy {
-            let engine = self.active_default_engine();
-            let admitted = engine
-                .admit_work_item(&p, None, &ingest_actor, None, None, audit_row, !auth.remote)
-                .await?;
-            (engine, admitted)
-        } else {
-            let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
-                (scoped.to_string(), self.engine_for_project(scoped)?)
-            } else if local_routed {
-                self.resolve_request_project_engine(auth, local_ctx, true)?
-            } else {
-                ("default".to_string(), self.active_default_engine())
-            };
-            if local_routed && base_project_id != "default" {
-                p.envelope.target.project_id = base_project_id;
-            }
-            let allow_person = !auth.remote;
-            let is_remote = auth.remote;
-            let (resolved_project, resolved_wf, resolved_prio, resolved_inputs) = if catalog
-                .revision
-                > 0
-            {
-                let mut principal = auth.clone();
-                if auth.role == yunta_protocol::methods::Role::BridgeRelay {
-                    if !matches!(
-                        p.envelope.source,
-                        yunta_domain::ingestion::WorkItemSource::Github
-                            | yunta_domain::ingestion::WorkItemSource::Jira
-                    ) || ingest_actor.relayed_by.is_none()
-                    {
-                        return Err(workspaces::denied());
-                    }
-                    principal.actor_id = ingest_actor.id.clone();
-                    principal.groups.clear();
-                    p.envelope.content_trust =
-                        yunta_domain::ingestion::ContentTrust::ExternalUntrusted;
-                }
-                let routed = self.resolve_workspace_ingestion(
-                    &catalog,
-                    &principal,
-                    scoped_project,
-                    &p.envelope,
-                    BTreeMap::new(),
-                )?;
-                p.envelope.target.workspace = routed.workspace;
-                p.envelope.target.project_id = routed.project_id.clone();
-                if !routed.workflow.trim().is_empty() {
-                    p.envelope.target.workflow = routed.workflow.clone();
-                }
-                p.envelope.target.priority = routed.priority;
-                (
-                    routed.project_id,
-                    routed.workflow,
-                    routed.priority,
-                    yunta_domain::ingestion::IngestionInputBindings::Literals(routed.input_map),
-                )
-            } else {
-                let env_for_route = p.envelope.clone();
-                let route_engine = Arc::clone(&root_engine);
-                let resolved = tokio::task::spawn_blocking(move || {
-                    let report = route_engine.load_config_report_scoped(allow_person);
-                    yunta_engine::engine::Engine::resolve_envelope_with_config(
-                        &report.effective,
-                        &env_for_route,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })?;
-                if let Some(scoped) = scoped_project {
-                    if resolved.0 != scoped {
-                        return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("project_scope_denied"),
-                                format!(
-                                    "token is scoped to project `{scoped}`; ingestion route resolved to `{}`",
-                                    resolved.0
-                                ),
-                            ));
-                    }
-                }
-                if p.envelope.target.workspace.is_some() {
-                    return Err(workspaces::denied());
-                }
-                (
-                    resolved.0,
-                    resolved.1,
-                    resolved.2,
-                    yunta_domain::ingestion::IngestionInputBindings::Expressions(resolved.3),
-                )
-            };
-            let target_engine = self.engine_for_project(&resolved_project)?;
-            let same_engine = target_engine.project_root() == root_engine.project_root();
-            if !same_engine {
-                p.envelope.target.project_id = resolved_project.clone();
-                if !resolved_wf.trim().is_empty() {
-                    p.envelope.target.workflow = resolved_wf.clone();
-                }
-                p.envelope.target.priority = resolved_prio;
-            }
-            let target_clone = Arc::clone(&target_engine);
-            let target_validated = tokio::task::spawn_blocking(move || {
-                let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
-                Ok::<_, ProtocolError>(yunta_engine::engine::PreloadedStartConfig {
-                    config: rep.effective,
-                    revision: rep.revision,
-                    project_raw_bytes: rep.project_raw_bytes,
-                })
-            })
-            .await
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-            })??;
-            let live_policy = target_engine
-                .active_policy()
-                .or_else(|| self.policy.active_policy());
-            let ingested = RunRequest {
-                workflow: resolved_wf.trim().to_owned(),
-                ..RunRequest::default()
-            };
-            self.check_unattended_start(
-                &resolved_project,
-                &target_engine,
-                &target_validated.config,
-                &ingested,
-                !auth.remote,
-                auth.remote,
-            )
-            .await?;
-            let preloaded = Some(target_validated);
-            let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
-                project_id: resolved_project,
-                workflow: resolved_wf,
-                inputs: resolved_inputs,
-            };
-            let admitted = target_engine
-                .admit_work_item(
-                    &p,
-                    live_policy.as_ref(),
-                    &ingest_actor,
-                    preloaded,
-                    Some(resolved_route),
-                    audit_row,
-                    !auth.remote,
-                )
-                .await?;
-            (target_engine, admitted)
-        };
-        if let Some(run_id) = &admitted.to_drive {
-            self.drive_on(&engine, run_id, ingest_actor, auth.remote, true)
-                .await?;
-        }
-        let answer = admitted.answer;
-        if let Some(id) = &answer.run_id {
-            self.link_ingestion(&catalog, &p.envelope, id)?;
-        }
-        if answer.accepted {
-            self.outbox.notify_deliveries();
-        }
-        to_val(answer)
-    }
-
-    /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
-    /// `bridge_relay` token, mapping `trigger_actor.external_account_id` through
-    /// `identity_mappings` so `run_starters` and `RunCreated.actor` record the human
-    /// initiator rather than the relay service account.
-    fn resolve_ingestion_actor(
-        &self,
-        auth: &AuthContext,
-        actor: Actor,
-        envelope: &yunta_domain::ingestion::WorkItemEnvelope,
-    ) -> Result<Actor, ProtocolError> {
-        if auth.role != yunta_protocol::methods::Role::BridgeRelay {
-            return Ok(actor);
-        }
-        let ext_id = envelope.trigger_actor.external_account_id.trim();
-        if ext_id.is_empty() {
-            return Ok(actor);
-        }
-        let provider = match envelope.source {
-            yunta_domain::ingestion::WorkItemSource::Schedule => {
-                if envelope.fingerprint.starts_with("slack:")
-                    || envelope.external_id.starts_with("slack:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("slack"))
-                {
-                    "slack"
-                } else if envelope.fingerprint.starts_with("github:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("github"))
-                {
-                    "github"
-                } else if envelope.fingerprint.starts_with("jira:")
-                    || envelope
-                        .callback
-                        .as_ref()
-                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("jira"))
-                {
-                    "jira"
-                } else {
-                    envelope.source.as_str()
-                }
-            }
-            other => other.as_str(),
-        };
-        let resolved_id = match self.engine.resolve_identity_mapping(provider, ext_id)? {
-            Some(oidc_subject) => oidc_subject,
-            None => format!("{provider}:{ext_id}"),
-        };
-        Ok(Actor {
-            kind: ActorKind::Person,
-            id: resolved_id,
-            via: Surface::Bridge,
-            relayed_by: Some(auth.actor_id.clone()),
-        })
-    }
-
-    /// Validates `bridge_relay` delegated-actor rules on human-triggered mutations WITHOUT
-    /// consuming `webhook_event_id` yet: only `Role::BridgeRelay` may supply `delegated_actor`,
-    /// and `Role::BridgeRelay` cannot act as itself and must carry a `DelegatedActor` verified
-    /// against `policy.trusted_identity_mapping` and `identity_mappings`.
-    ///
-    /// Callers must validate target authorization, approver policy, and mutation preconditions
-    /// before calling [`Self::commit_delegated_approval_replay`] so invalid or unauthorized
-    /// requests never burn a `webhook_event_id`.
-    fn prepare_delegated_bridge_actor(
-        &self,
-        auth: &AuthContext,
-        actor: Actor,
-        delegated: Option<&DelegatedActor>,
-    ) -> Result<(Actor, String, Option<DelegatedReplay>), ProtocolError> {
-        if let Some(da) = delegated {
-            if auth.role != yunta_protocol::methods::Role::BridgeRelay {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("delegated_actor_bridge_only"),
-                    "only `bridge_relay` callers may supply `delegated_actor`",
-                ));
-            }
-            let provider = da.provider.trim();
-            let external_account_id = da.external_account_id.trim();
-            let webhook_event_id = da.webhook_event_id.trim();
-            if provider.is_empty() || external_account_id.is_empty() || webhook_event_id.is_empty()
-            {
-                return Err(ProtocolError::invalid(
-                    "invalid_delegated_actor",
-                    "delegated_actor requires non-empty provider, external_account_id, and webhook_event_id",
-                ));
-            }
-            let active_policy = self.policy.active_policy();
-            if !active_policy
-                .as_ref()
-                .is_some_and(|pol| pol.trusted_identity_mapping)
-            {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("trusted_identity_mapping"),
-                    "delegated bridge actions require `policy.trusted_identity_mapping: true`",
-                ));
-            }
-            let Some(oidc_subject) = self
-                .engine
-                .resolve_identity_mapping(provider, external_account_id)?
-            else {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("unmapped_bridge_actor"),
-                    format!(
-                        "external account `{external_account_id}` on `{provider}` is not mapped in `identity_mappings`"
-                    ),
-                ));
-            };
-            let replay = DelegatedReplay {
-                provider: provider.to_string(),
-                webhook_event_id: webhook_event_id.to_string(),
-                replay_key: format!("{}:{webhook_event_id}", provider.to_ascii_lowercase()),
-            };
-            return Ok((
-                Actor {
-                    kind: ActorKind::Person,
-                    id: oidc_subject.clone(),
-                    via: Surface::Bridge,
-                    relayed_by: Some(auth.actor_id.clone()),
-                },
-                oidc_subject,
-                Some(replay),
-            ));
-        }
-        if auth.role == yunta_protocol::methods::Role::BridgeRelay {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                Some("bridge_delegated_actor_required"),
-                "bridge_relay must supply `delegated_actor` and cannot approve or mutate runs as itself",
-            ));
-        }
-        Ok((actor, auth.actor_id.clone(), None))
-    }
-
-    fn check_delegated_replay_not_seen(
-        &self,
-        replay: Option<&DelegatedReplay>,
-    ) -> Result<(), ProtocolError> {
-        let Some(r) = replay else {
-            return Ok(());
-        };
-        if self.engine.has_delegated_approval(&r.replay_key)? {
-            return Err(ProtocolError::conflict(
-                "delegated_approval_replay",
-                json!({
-                    "webhook_event_id": r.webhook_event_id,
-                    "provider": r.provider,
-                }),
-                "delegated bridge webhook event was already processed",
-            ));
-        }
-        Ok(())
-    }
-
-    fn commit_delegated_approval_replay(
-        &self,
-        replay: Option<&DelegatedReplay>,
-    ) -> Result<(), ProtocolError> {
-        let Some(r) = replay else {
-            return Ok(());
-        };
-        let first_seen = self
-            .engine
-            .record_delegated_approval_once(&r.replay_key, now_epoch_ms())?;
-        if !first_seen {
-            return Err(ProtocolError::conflict(
-                "delegated_approval_replay",
-                json!({
-                    "webhook_event_id": r.webhook_event_id,
-                    "provider": r.provider,
-                }),
-                "delegated bridge webhook event was already processed",
-            ));
-        }
-        Ok(())
-    }
-
     /// Resolves who started `run_id` from durable `run_starters`, falling back
     /// to `RunCreated.actor.id` in the event log when absent.
     fn resolve_run_starter(&self, run_id: &RunId) -> Result<Option<String>, ProtocolError> {
@@ -7243,19 +6677,22 @@ impl Dispatcher {
         Ok(from_log)
     }
 
+    /// [`Self::project_of_run`], with a run the store does not answer about taken for one that
+    /// nobody knows.
+    fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
+        self.project_of_run(run_id).ok()?
+    }
+
     /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
     /// falling back to `RunCreated.spend_project` and then `RunCreated.project` when non-placeholder.
-    fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
-        if let Some(proj) = self
-            .engine
-            .store_arc()
-            .get_run_project(run_id.as_str())
-            .ok()?
-        {
-            return Some(yunta_domain::cluster::worker_project(Some(&proj)).to_owned());
+    fn project_of_run(&self, run_id: &RunId) -> Result<Option<String>, ProtocolError> {
+        let started = self.engine.store_arc().get_run_project(run_id.as_str());
+        if let Some(proj) = started.map_err(store_err)? {
+            let project = yunta_domain::cluster::worker_project(Some(&proj));
+            return Ok(Some(project.to_owned()));
         }
-        let events = self.engine.events_for_run(run_id).ok()?;
-        events.into_iter().find_map(|ev| match ev.body {
+        let events = self.engine.events_for_run(run_id)?;
+        Ok(events.into_iter().find_map(|ev| match ev.body {
             EventBody::RunCreated {
                 project,
                 spend_project,
@@ -7271,7 +6708,7 @@ impl Dispatcher {
                 Some(yunta_domain::cluster::worker_project(Some(project.as_str())).to_owned())
             }
             _ => None,
-        })
+        }))
     }
 
     /// Inspects project (when `include_project` is true) and person (when `allow_person` is true)
@@ -8126,7 +7563,7 @@ impl Dispatcher {
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
 
         // Enforce per-project `runner` authorization and tenant project scope on every stage.
-        if auth.role < yunta_protocol::methods::Role::Runner {
+        if auth.role < Role::Runner {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
                 Some("initiative_role_denied"),
@@ -9299,7 +8736,10 @@ self.engine.person_root(),
             );
             return engine.get_run(run_id);
         }
-        engine.drive_run(run_id, actor).await?;
+        // Its type stays out of the callers' own: a drive awaits so many things inside each other
+        // that the compiler stops short of proving that a caller can move to another thread.
+        let drive: BoxFuture<'_, _> = Box::pin(engine.drive_run(run_id, actor));
+        drive.await?;
         let run = engine.get_run(run_id)?;
         self.tell_after_a_drive(&run, remote);
         Ok(run)
@@ -9855,7 +9295,7 @@ fn require_initiative_spec_project_access(
 /// Ensures `Role::Worker` callers can only register, heartbeat, claim, stream, or release
 /// using the exact `worker_id` bound to their authenticated token identity (`auth.actor_id`).
 fn enforce_worker_actor_binding(auth: &AuthContext, worker_id: &str) -> Result<(), ProtocolError> {
-    if auth.role == yunta_protocol::methods::Role::Worker && worker_id.trim() != auth.actor_id {
+    if auth.role == Role::Worker && worker_id.trim() != auth.actor_id {
         return Err(ProtocolError::new(
             ErrorCode::Forbidden,
             Some("worker_id_mismatch"),
@@ -10537,7 +9977,7 @@ mod run_change_tests {
             pull_request: None,
             receipt: None,
             worker_recovery: None,
-            work_item_fingerprint: None,
+            external_refs: Vec::new(),
             project: None,
             stopped_on: None,
             target: None,

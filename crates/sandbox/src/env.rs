@@ -6,7 +6,7 @@
 //! secrets. The launcher binds operator cache directories at process creation.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexSet};
@@ -322,6 +322,21 @@ impl SecretRedactor {
     /// Creates a redactor from resolved secret strings.
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         Self::with_patterns(values, &[])
+    }
+
+    /// Creates a redactor of `folders`. A folder is hidden where a path begins, so `/shop` leaves
+    /// the repository `acme/shop` whole.
+    pub fn of_folders(folders: impl IntoIterator<Item = PathBuf>) -> Self {
+        let named = folders.into_iter().filter(|it| it.parent().is_some());
+        let mut names: Vec<_> = named
+            .map(|folder| regex::escape(&folder.to_string_lossy()))
+            .collect();
+        if names.is_empty() {
+            return Self::default();
+        }
+        // The first name that matches is the one that is hidden.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        Self::with_patterns([], &[format!(r"\B(?:{})", names.join("|"))])
     }
 
     /// Creates a redactor from resolved secret strings plus organization policy regex patterns,
@@ -942,6 +957,17 @@ mod tests {
             r.redact("auth=sk-1234567890 short=sk-1234 custom=ACME_9988AABB"),
             "auth=[REDACTED] short=[REDACTED] custom=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn a_folder_is_hidden_where_a_path_begins() {
+        let folders = ["/", "/shop", "/home/alice", "/home/alice/shop"];
+        let hidden = SecretRedactor::of_folders(folders.map(PathBuf::from));
+        assert_eq!(
+            hidden.redact("`acme/shop` (/shop), /home/alice/shop/fix.yaml, https://git.example/acme/shop/pull/3"),
+            "`acme/shop` ([REDACTED]), [REDACTED]/fix.yaml, https://git.example/acme/shop/pull/3"
+        );
+        assert_eq!(SecretRedactor::of_folders([]).redact("/shop"), "/shop");
     }
 
     #[test]

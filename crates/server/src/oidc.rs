@@ -752,6 +752,7 @@ impl OidcVerifier {
             remote: true,
             groups,
             oidc_token: Some(raw_token.to_string()),
+            relayed: None,
         })
     }
 }

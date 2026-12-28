@@ -30,11 +30,11 @@ use crate::environment::{
     DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
 use crate::id::{
-    ByteSize, CommandName, DurationSpec, EnvName, McpServerName, ProjectId, ProviderId, RunnerName,
-    SecretName, SkillName, SourceId,
+    BridgeName, ByteSize, CommandName, DurationSpec, EnvName, FactName, McpServerName, ProjectId,
+    ProviderId, RunnerName, SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
-    IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, WorkItemSource, MAX_ADOPTION_LEVEL,
+    IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, MAX_ADOPTION_LEVEL,
 };
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
@@ -3408,7 +3408,14 @@ fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Resu
         let rmap = item.as_mapping("server.ingestion.routing[]")?;
         reject_unknown_keys(
             rmap,
-            &["match", "project_id", "workflow", "priority", "input_map"],
+            &[
+                "match",
+                "project_id",
+                "workflow",
+                "priority",
+                "input_map",
+                "continue",
+            ],
             "server.ingestion.routing[]",
         )?;
         let mut rmatch = IngestionRouteMatch::default();
@@ -3416,38 +3423,29 @@ fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Resu
             let mmap = mnode.as_mapping("server.ingestion.routing[].match")?;
             reject_unknown_keys(
                 mmap,
-                &["source", "repo_or_project", "labels", "issue_type"],
+                &["source", "project", "labels", "facts"],
                 "server.ingestion.routing[].match",
             )?;
             if let Some((_, src)) = mmap.get("source") {
-                rmatch.source = Some(match src.as_str("match.source")? {
-                    "github" => WorkItemSource::Github,
-                    "jira" => WorkItemSource::Jira,
-                    "sentry" => WorkItemSource::Sentry,
-                    "datadog" => WorkItemSource::Datadog,
-                    "snyk" => WorkItemSource::Snyk,
-                    "zendesk" => WorkItemSource::Zendesk,
-                    "schedule" => WorkItemSource::Schedule,
-                    other => {
-                        return Err(YamlError::at(
-                            "invalid-value",
-                            src.span,
-                            format!("unknown ingestion source `{other}`"),
-                            None,
-                        ));
-                    }
-                });
+                let name = BridgeName::parse(src.as_str("match.source")?)
+                    .map_err(|e| YamlError::at("invalid-value", src.span, e.to_string(), None))?;
+                rmatch.source = Some(name);
             }
-            if let Some((_, rp)) = mmap.get("repo_or_project") {
-                rmatch.repo_or_project = Some(rp.as_str("match.repo_or_project")?.to_string());
+            if let Some((_, project)) = mmap.get("project") {
+                rmatch.project = Some(project.as_str("match.project")?.to_string());
             }
             if let Some((_, labels)) = mmap.get("labels") {
                 for l in labels.as_seq("match.labels")? {
                     rmatch.labels.push(l.as_str("match.labels[]")?.to_string());
                 }
             }
-            if let Some((_, it)) = mmap.get("issue_type") {
-                rmatch.issue_type = Some(it.as_str("match.issue_type")?.to_string());
+            if let Some((_, facts)) = mmap.get("facts") {
+                for (name, (at, fact)) in facts.as_mapping("match.facts")? {
+                    let name = FactName::parse(name)
+                        .map_err(|e| YamlError::at("invalid-value", *at, e.to_string(), None))?;
+                    let fact = fact.as_str("match.facts value")?.to_string();
+                    rmatch.facts.insert(name, fact);
+                }
             }
         }
         let project_id = rmap
@@ -3499,12 +3497,17 @@ fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Resu
                 input_map.insert(k.clone(), v.as_str("route.input_map value")?.to_string());
             }
         }
+        let r#continue = match rmap.get("continue") {
+            Some((_, node)) => node.as_bool("route.continue")?,
+            None => false,
+        };
         layer.config.run.ingestion_routes.push(IngestionRouteRule {
             r#match: rmatch,
             project_id,
             workflow,
             priority,
             input_map,
+            r#continue,
         });
     }
     Ok(())
@@ -5571,6 +5574,58 @@ mod tests {
                 parse_config(raw, ConfigScope::Person).is_err(),
                 "expected config rejection for `{raw}`"
             );
+        }
+    }
+
+    #[test]
+    fn an_ingestion_rule_says_whether_the_ones_after_it_count_too() {
+        let with = |keys: &str| {
+            let raw = format!(
+                "version: 1\nserver:\n  ingestion:\n    routing:\n      - {{ project_id: shop, workflow: fix{keys} }}\n"
+            );
+            parse_config(&raw, ConfigScope::Project).map(|layer| {
+                let rules = resolve_layers(&[layer]).run.ingestion_routes;
+                rules.iter().map(|rule| rule.r#continue).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(with("").unwrap(), [false]);
+        assert_eq!(with(", continue: true").unwrap(), [true]);
+        assert_eq!(with(", continue: sometimes").unwrap_err().rule, "yaml-type");
+    }
+
+    /// No list of bridges or of facts is written here, so a rule for a new one needs no new Yunta.
+    #[test]
+    fn an_ingestion_rule_asks_for_any_bridge_and_any_fact() {
+        let matching = |asked: &str| {
+            let raw = format!(
+                "version: 1\nserver:\n  ingestion:\n    routing:\n      - {{ project_id: shop, workflow: fix, match: {asked} }}\n"
+            );
+            parse_config(&raw, ConfigScope::Project).map(|layer| {
+                resolve_layers(&[layer])
+                    .run
+                    .ingestion_routes
+                    .remove(0)
+                    .r#match
+            })
+        };
+        let asked =
+            "{ source: tracker, project: shop, labels: [web], facts: { found-in: \"*/shop\" } }";
+        assert_eq!(
+            matching(asked).unwrap(),
+            IngestionRouteMatch {
+                source: Some(BridgeName::parse("tracker").unwrap()),
+                project: Some("shop".into()),
+                labels: vec!["web".into()],
+                facts: [(FactName::parse("found-in").unwrap(), "*/shop".into())].into(),
+            }
+        );
+        for refused in [
+            "{ source: workspace }",
+            "{ facts: { Found: shop } }",
+            "{ facts: [shop] }",
+            "{ repository: acme/shop }",
+        ] {
+            assert!(matching(refused).is_err(), "{refused}");
         }
     }
 

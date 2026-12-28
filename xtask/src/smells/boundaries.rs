@@ -1,7 +1,8 @@
 //! Architectural boundary smells enforced via `syn` AST visitors:
 //! process-spawning ownership, HTTP client ownership, the daemon's one home and `PATH` lookup,
 //! UI domain isolation, Surco type shadowing, sleep in tests, a test on the real home, discarded
-//! results, and fold wildcards.
+//! results, and fold wildcards. One reads the text, because it looks at every kind of file: the
+//! tools that only their bridges know.
 
 use std::path::Path;
 
@@ -12,7 +13,7 @@ use syn::{
     Pat, Path as SynPath, Stmt, UseTree,
 };
 
-use super::corpus::{crate_src_dirs, entries, is_test_source, rs_files};
+use super::corpus::{crate_src_dirs, entries, is_test_source, rs_files, walk_files};
 use super::read_corpus;
 use super::shape::is_cfg_test;
 
@@ -115,6 +116,67 @@ pub(super) fn discarded_results(text: &str) -> usize {
         return visitor.count;
     }
     0
+}
+
+/// The tools that only their bridges know. Not GitHub, where Yunta itself opens pull requests.
+const TOOLS_OF_BRIDGES: &[&str] = &["jira", "slack"];
+
+/// What a tool calls the work it brings, and Yunta a work item. A screen says it of something else,
+/// so only the crates behind the screens are read for it.
+const TICKET: &str = "ticket";
+
+/// The crates behind the screens.
+const CORE_CRATES: &[&str] = &[
+    "domain",
+    "engine",
+    "protocol",
+    "server",
+    "store",
+    "workspace",
+];
+
+/// Counts the lines outside the bridges that say what only a bridge knows: the name of its tool,
+/// and in the core also a ticket. What is there for one tool, anybody else's bridge cannot use.
+pub(super) fn bridge_tool_outside_bridge(root: &Path) -> Result<usize, String> {
+    let says = |line: &str, words: &[&str]| {
+        let line = line.to_lowercase();
+        words.iter().any(|word| {
+            // The path of a bridge's crate only says where a rule is used.
+            let its_crate = format!("crates/bridge-{word}");
+            line.replace(&its_crate, "").contains(word)
+        })
+    };
+    let is_text = |path: &Path| {
+        path.extension().is_some_and(|ext| {
+            matches!(
+                ext.to_str(),
+                Some("rs" | "toml" | "json" | "yaml" | "yml" | "ts" | "tsx" | "css" | "svg")
+            )
+        })
+    };
+    let mut total = 0;
+    let mut read = |dir: &Path, words: &[&str], production_only: bool| -> Result<(), String> {
+        for path in walk_files(dir, is_text) {
+            if !production_only || !is_test_source(&path) {
+                let text = read_corpus(&path)?;
+                total += text.lines().filter(|line| says(line, words)).count();
+            }
+        }
+        Ok(())
+    };
+    for crate_dir in entries(&root.join("crates")) {
+        let name = crate_dir.file_name().unwrap_or_default().to_string_lossy();
+        if !name.starts_with("bridge-") {
+            read(&crate_dir, TOOLS_OF_BRIDGES, false)?;
+        }
+    }
+    for shared in ["web/src", "schemas"] {
+        read(&root.join(shared), TOOLS_OF_BRIDGES, false)?;
+    }
+    for name in CORE_CRATES {
+        read(&root.join("crates").join(name).join("src"), &[TICKET], true)?;
+    }
+    Ok(total)
 }
 
 /// Enforces subprocess spawning ownership across production crates via `syn`:
@@ -881,6 +943,33 @@ mod tests {
             discarded_results("// best-effort: cleanup\nlet _ = foo();\n"),
             0
         );
+    }
+
+    #[test]
+    fn planted_bridge_tool_outside_bridge_fires() {
+        let root = scratch_tree(
+            "bridge-tool",
+            &[
+                ("crates/bridge-jira/src/lib.rs", "//! A ticket of Jira.\n"),
+                (
+                    "crates/domain/src/ingestion.rs",
+                    "/// Reached by: `crates/bridge-jira/src/lib.rs`\n\
+                     const SLACK_CHANNEL: &str = \"C1\";\n\
+                     /// The Ticket.\n\
+                     struct WorkItem;\n",
+                ),
+                ("crates/bridge/src/lib.rs", "//! For Jira.\n"),
+                ("crates/render/src/ask.rs", "struct Ticket;\n"),
+                (
+                    "crates/server/src/new_run/tests.rs",
+                    "const INPUT: &str = \"ticket\";\n",
+                ),
+                ("web/src/rules.tsx", "<Channel />\nconst slack = 1;\n"),
+                ("schemas/rule.json", "{ \"jira_status\": 1 }\n"),
+                ("web/tests/manual.spec.ts", "slack\n"),
+            ],
+        );
+        assert_eq!(bridge_tool_outside_bridge(root.path()).unwrap(), 5);
     }
 
     #[test]

@@ -602,13 +602,14 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
         .expect("bind remote server");
     let endpoint = server.local_addr().to_string();
 
-    // Mint one token per role in Role::ALL.
+    // Mint one token per role in Role::ALL. That of a bridge has the name of the bridge, which is in
+    // lowercase.
     let mut tokens_by_role: Vec<(Role, String)> = Vec::new();
     for &role in Role::ALL {
         let created = disp
             .tokens()
             .create(&TokenCreateParams {
-                name: format!("actor-{role:?}"),
+                name: format!("actor-{role:?}").to_lowercase(),
                 role,
                 project: None,
                 purpose: TokenPurpose::Service,
@@ -1342,7 +1343,9 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
     remote.stop().await;
 }
 
-#[tokio::test]
+/// On several threads, as the daemon runs. On the single thread of a plain test, what holds one call
+/// up holds up all of them and their clients, so the time is that of a busy machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_http_rpc_p95_latency_stays_under_100ms() {
     let (_tmp, _forge, disp) = setup_server_fixture();
     let remote = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
@@ -1756,7 +1759,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             "ingestion.submit",
             &yunta_protocol::methods::IngestionSubmitParams {
                 envelope: yunta_domain::ingestion::WorkItemEnvelope {
-                    source: yunta_domain::ingestion::WorkItemSource::Github,
+                    source: "tracker".parse().unwrap(),
                     external_id: "probe-person-1".into(),
                     fingerprint: "probe:person:1".into(),
                     idempotency_key: "probe-person-idem-1".into(),
@@ -1769,6 +1772,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                     },
                     trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
                         external_account_id: "u1".into(),
+                        trusted: false,
                     },
                     content_trust: yunta_domain::ingestion::ContentTrust::Internal,
                     payload: yunta_domain::ingestion::WorkItemPayload {
@@ -1776,7 +1780,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                         body_markdown: "Probe".into(),
                         ..Default::default()
                     },
-                    callback: None,
+                    asked: None,
+                    before: None,
                 },
                 cooldown_ms: None,
             },

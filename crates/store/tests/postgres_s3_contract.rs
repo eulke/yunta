@@ -7,16 +7,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::slice;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
-use yunta_domain::event::{Actor, Event, EventBody};
+use yunta_domain::event::{Actor, Event, EventBody, RunTarget};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
-    WorkflowName,
+    BridgeName, DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind,
+    Timestamp, WorkflowName,
 };
+use yunta_domain::ingestion::{Cooldown, IncidentKey};
+use yunta_store::backend::ControlStore;
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
 use yunta_store::postgres::{
@@ -304,7 +308,7 @@ fn sqlite_rusqlite_migration_upgrades_schema_4_with_backup_and_verifies_checksum
 }
 
 #[test]
-fn postgres_real_migrations_events_concurrency_gc_and_p95() {
+fn postgres_real_migrations_events_concurrency_gc_and_p95_under_15ms() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
@@ -413,13 +417,13 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
                     .enumerate()
                     .map(|(idx, key)| {
                         let id = RunId::from_parts(1_700_000_501_000, batch * 2 + idx as u128);
-                        yunta_store::sqlite::PreparedIngestItem::prepare(
-                            key.into(),
+                        PreparedIngestItem::prepare(
+                            work(key),
+                            None,
                             1_700_000_501_000,
-                            60_000,
+                            Cooldown::AsGiven,
                             run_created_event(&id),
                             &[],
-                            "default".into(),
                         )
                         .unwrap()
                     })
@@ -435,32 +439,7 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
     });
     assert_eq!(pg_isolated.list_runs().unwrap().len(), 2);
 
-    // 3d. Verify concurrent same-fingerprint incident dedup (advisory lock prevents PK errors)
-    //     and `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
-    let results: Vec<IncidentCheck> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for idx in 0..4u128 {
-            let store_ref = &pg_isolated;
-            handles.push(scope.spawn(move || {
-                let rid = RunId::from_parts(1_700_000_500_000, idx + 1);
-                store_ref
-                    .check_or_record_incident("fp-race-test", &rid, 1_700_000_000_000, 60_000)
-                    .unwrap()
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let accepted = results
-        .iter()
-        .filter(|r| matches!(r, IncidentCheck::Accepted))
-        .count();
-    let deduped = results
-        .iter()
-        .filter(|r| matches!(r, IncidentCheck::Deduplicated { .. }))
-        .count();
-    assert_eq!(accepted, 1);
-    assert_eq!(deduped, 3);
-
+    // 3d. Verify `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
     pg_isolated
         .record_deployment_event(&DeploymentStatusRecord {
             project_id: "proj-deploy".to_string(),
@@ -637,18 +616,777 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(live_refs.contains(&ingest_blob));
 }
 
-/// The ticket `key` with its `run`, where one run goes on at a time, and what that run does at once.
-fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIngestItem {
+/// The item `key` with its `run`, where one run goes on at a time, and what that run does at once.
+fn item(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIngestItem {
     let mut created = run_created_event(run);
     if let EventBody::RunCreated { config, .. } = &mut created.body {
         config.limits.parallel_runs = 1;
     }
-    let (now, project) = (created.at.as_millis(), "default".to_owned());
-    PreparedIngestItem::prepare(key.into(), now, 60_000, created, at_once, project).unwrap()
+    let now = created.at.as_millis();
+    PreparedIngestItem::prepare(work(key), None, now, Cooldown::AsGiven, created, at_once).unwrap()
 }
 
+/// What the item `fingerprint` asks for when only the default project has work in it.
+fn work(fingerprint: &str) -> IncidentKey {
+    IncidentKey {
+        fingerprint: fingerprint.to_owned(),
+        project_id: "default".to_owned(),
+        workspace: None,
+        workflow: Some(WorkflowName::example().as_str().to_owned()),
+        words: None,
+    }
+}
+
+/// What an event is told that joins `run` as the `nth` one of its work.
+fn joined(run: &RunId, nth: u64) -> IncidentCheck {
+    IncidentCheck::Deduplicated {
+        active_run_id: run.clone(),
+        workflow: WorkflowName::example().as_str().to_owned(),
+        occurrence_count: nth,
+    }
+}
+
+/// Asks `store` for the work of `key` with a run `run` of its own.
+fn ask(store: &ControlStore, key: &IncidentKey, run: &RunId) -> IncidentCheck {
+    ask_after(store, 0, Cooldown::AsGiven, key, run)
+}
+
+/// Like [`ask`], `after_ms` later and held for `cooldown`.
+fn ask_after(
+    store: &ControlStore,
+    after_ms: i64,
+    cooldown: Cooldown,
+    key: &IncidentKey,
+    run: &RunId,
+) -> IncidentCheck {
+    request(store, None, after_ms, cooldown, key, run)
+}
+
+/// Like [`ask_after`], in the request `named`.
+fn request(
+    store: &ControlStore,
+    named: Option<&str>,
+    after_ms: i64,
+    cooldown: Cooldown,
+    key: &IncidentKey,
+    run: &RunId,
+) -> IncidentCheck {
+    let mut created = run_created_event(run);
+    created.at = Timestamp::from_millis(created.at.as_millis() + after_ms);
+    if let EventBody::RunCreated { config, .. } = &mut created.body {
+        config.limits.parallel_runs = 100;
+    }
+    let now = created.at.as_millis();
+    let named = named.map(str::to_owned);
+    let item =
+        PreparedIngestItem::prepare(key.clone(), named, now, cooldown, created, &[]).unwrap();
+    let mut answers = store
+        .ingest_incident_and_create_run_batch(vec![item])
+        .unwrap();
+    answers.pop().unwrap().unwrap().0
+}
+
+/// One item asks for the work of each project, team and workflow, of what somebody unknown chose,
+/// and of each person's words.
+/// Each work gets its run, a repeat of it joins that run and no other, and a run that is deleted
+/// leaves its work free.
+fn check_each_work_of_an_item(store: &ControlStore) {
+    let run = |nth: usize| RunId::from_parts(1_700_000_330_000, nth as u128);
+    let item = work("tracker:cart-1");
+    let in_words = |words: &str| Some(Digest::of_bytes(words.as_bytes()));
+    let works = [
+        item.clone(),
+        IncidentKey {
+            workflow: Some("yunta/review".to_owned()),
+            ..item.clone()
+        },
+        IncidentKey {
+            workflow: None,
+            ..item.clone()
+        },
+        IncidentKey {
+            workspace: Some("checkout".to_owned()),
+            ..item.clone()
+        },
+        IncidentKey {
+            workspace: Some("platform".to_owned()),
+            ..item.clone()
+        },
+        IncidentKey {
+            project_id: "mobile".to_owned(),
+            ..item.clone()
+        },
+        IncidentKey {
+            words: in_words("Do the shop app"),
+            ..item.clone()
+        },
+        IncidentKey {
+            words: in_words("Do the mobile app"),
+            ..item.clone()
+        },
+    ];
+    for (nth, key) in works.iter().enumerate() {
+        let answer = ask(store, key, &run(nth));
+        assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
+    }
+    for (nth, key) in works.iter().enumerate() {
+        let answer = ask(store, key, &run(100 + nth));
+        assert_eq!(answer, joined(&run(nth), 2), "{key:?}");
+    }
+
+    let at = Timestamp::from_millis(1_700_000_330_001);
+    let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+    store.append_next_batch(&run(0), at, closed).unwrap();
+    let held = ask(store, &item, &run(200));
+    assert!(
+        matches!(held, IncidentCheck::Deduplicated { active_run_id, .. } if active_run_id == run(0))
+    );
+    store
+        .delete_runs_records_with_public_event(&[run(0)], false, None)
+        .unwrap();
+    assert_eq!(ask(store, &item, &run(201)), IncidentCheck::Accepted);
+    let other = ask(store, &works[1], &run(202));
+    assert!(
+        matches!(other, IncidentCheck::Deduplicated { active_run_id, .. } if active_run_id == run(1))
+    );
+}
+
+#[test]
+fn sqlite_each_work_of_an_item_has_its_run() {
+    on_sqlite(check_each_work_of_an_item);
+}
+
+#[test]
+fn postgres_each_work_of_an_item_has_its_run() {
+    on_postgres("works", check_each_work_of_an_item);
+}
+
+/// A run that is over holds the events of its work for the time it was given. It does not hold
+/// somebody known who asks for the work now, and an event that names a time of its own counts that
+/// one from the start of the run. A run that is not over holds them all.
+fn check_what_a_run_holds(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_360_000, nth);
+    let item = work("tracker:cart-3");
+    let starts = |nth, minute: i64, cooldown| {
+        let answer = ask_after(store, minute * 60_000, cooldown, &item, &run(nth));
+        answer == IncidentCheck::Accepted
+    };
+    let close = |nth| {
+        let at = Timestamp::from_millis(1_700_000_360_000);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(&run(nth), at, closed).unwrap();
+    };
+    let named = |minutes: i64| Cooldown::Named(minutes * 60_000);
+
+    assert!(starts(1, 0, Cooldown::AsGiven));
+    for cooldown in [Cooldown::AsGiven, Cooldown::Skipped, named(0)] {
+        assert!(!starts(2, 1, cooldown), "run 1 is at work: {cooldown:?}");
+    }
+    close(1);
+    assert!(!starts(2, 29, Cooldown::AsGiven));
+    assert!(!starts(2, 29, named(30)));
+    assert!(starts(2, 29, Cooldown::Skipped));
+    close(2);
+    assert!(
+        !starts(3, 30, Cooldown::AsGiven),
+        "run 2 started a minute ago"
+    );
+    assert!(starts(3, 30, named(0)));
+    close(3);
+    assert!(starts(4, 31, Cooldown::AsGiven), "run 3 was given no time");
+    close(4);
+    assert!(!starts(5, 60, Cooldown::AsGiven));
+    assert!(starts(5, 61, Cooldown::AsGiven), "the time of run 4 is up");
+}
+
+#[test]
+fn sqlite_a_run_that_is_over_holds_its_work_for_a_while() {
+    on_sqlite(check_what_a_run_holds);
+}
+
+#[test]
+fn postgres_a_run_that_is_over_holds_its_work_for_a_while() {
+    on_postgres("cooldown", check_what_a_run_holds);
+}
+
+/// The first event of `run`, which the work item `fingerprint` starts.
+fn started_by(run: &RunId, fingerprint: &str) -> Event {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated {
+        work_item_fingerprint,
+        ..
+    } = &mut created.body
+    {
+        *work_item_fingerprint = Some(fingerprint.to_owned());
+    }
+    created
+}
+
+/// The second event of `run`, which opens the pull request at `url`, `after_ms` later.
+fn opens(run: &RunId, after_ms: i64, url: &str) -> Event {
+    Event {
+        run: run.clone(),
+        seq: Seq::new(2).unwrap(),
+        at: Timestamp::from_millis(1_700_000_000_000 + after_ms),
+        actor: Actor::engine(),
+        body: EventBody::PullRequestOpened {
+            number: 7,
+            url: url.to_owned(),
+            receipt: Digest::of_bytes(b"receipt"),
+            head_branch: "yunta/fix".to_owned(),
+            base_branch: "main".to_owned(),
+        },
+    }
+}
+
+/// The runs `store` finds under any of `external_refs`.
+fn runs_named(store: &ControlStore, external_refs: &[&str]) -> Vec<RunId> {
+    let external_refs = external_refs.iter().map(ToString::to_string);
+    store
+        .runs_named(&external_refs.collect::<Vec<_>>())
+        .unwrap()
+}
+
+/// A run is found by the item that started it and by the address of its pull request, each as it was
+/// written, and by several of them at once. The run that changed last comes first, a run that two of
+/// them name is there once, and a run that is deleted is gone. A rebuild from the logs finds the
+/// same ones.
+fn check_runs_by_their_external_refs(store: &ControlStore) {
+    let [in_shop, in_mobile, opened_it, both, of_another, in_another_case] =
+        [1, 2, 3, 4, 5, 6].map(|nth| RunId::from_parts(1_700_000_370_000, nth));
+    let request = "https://forge.test/acme/app/pull/7";
+    for event in [
+        started_by(&in_shop, "tracker:cart-7"),
+        started_by(&in_mobile, "tracker:cart-7"),
+        started_by(&opened_it, "tracker:cart-3"),
+        started_by(&both, "tracker:cart-7"),
+        started_by(&of_another, "tracker:cart-70"),
+        started_by(&in_another_case, "tracker:Cart-7"),
+        opens(&opened_it, 1, request),
+        opens(&both, 2, request),
+        opens(&of_another, 3, "https://forge.test/acme/app/pull/70"),
+    ] {
+        store.append(&event).unwrap();
+    }
+
+    let check = || {
+        assert_eq!(
+            runs_named(store, &["tracker:cart-7"]),
+            [&both, &in_mobile, &in_shop].map(Clone::clone)
+        );
+        assert_eq!(
+            runs_named(store, &["tracker:cart-7", request, "tracker:nothing"]),
+            [&both, &opened_it, &in_mobile, &in_shop].map(Clone::clone)
+        );
+        assert_eq!(
+            runs_named(store, &["tracker:cart-3"]),
+            slice::from_ref(&opened_it)
+        );
+        assert_eq!(runs_named(store, &["tracker:cart-8"]), []);
+        assert_eq!(runs_named(store, &[]), []);
+    };
+    check();
+    store.rebuild_projections().unwrap();
+    check();
+
+    for run in [&both, &in_shop] {
+        let at = Timestamp::from_millis(1_700_000_000_010);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(run, at, closed).unwrap();
+    }
+    store
+        .delete_runs_records_with_public_event(&[both, in_shop], false, None)
+        .unwrap();
+    assert_eq!(
+        runs_named(store, &["tracker:cart-7", request]),
+        [opened_it, in_mobile]
+    );
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/domain/src/event.rs`
+#[test]
+fn sqlite_a_run_is_found_by_its_names_outside() {
+    on_sqlite(check_runs_by_their_external_refs);
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/domain/src/event.rs`
+#[test]
+fn postgres_a_run_is_found_by_its_names_outside() {
+    on_postgres("lookup", check_runs_by_their_external_refs);
+}
+
+/// A request gets the run it got the first time whenever it is sent again, also when that run is over
+/// and another one did the work since, and counts once. A request with another key is another event,
+/// and so is each one without a key.
+fn check_the_same_request(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_370_000, nth);
+    let item = work("tracker:cart-6");
+    let sends = |named, minute: i64, cooldown, nth| {
+        let after_ms = minute * 60_000;
+        request(store, named, after_ms, cooldown, &item, &run(nth))
+    };
+    let close = |nth| {
+        let at = Timestamp::from_millis(1_700_000_370_000);
+        let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+        store.append_next_batch(&run(nth), at, closed).unwrap();
+    };
+    let known = Cooldown::Skipped;
+
+    assert_eq!(sends(Some("a"), 0, known, 1), IncidentCheck::Accepted);
+    for _ in 0..2 {
+        assert_eq!(sends(Some("a"), 1, known, 2), joined(&run(1), 1));
+        assert_eq!(sends(Some("b"), 1, known, 2), joined(&run(1), 2));
+    }
+    let mobile = IncidentKey {
+        project_id: "mobile".to_owned(),
+        ..item.clone()
+    };
+    let there = request(store, Some("a"), 60_000, known, &mobile, &run(9));
+    assert_eq!(there, IncidentCheck::Accepted, "it had no run there");
+
+    close(1);
+    assert_eq!(sends(Some("c"), 60, known, 2), IncidentCheck::Accepted);
+    close(2);
+    for cooldown in [Cooldown::AsGiven, known, Cooldown::Named(0)] {
+        assert_eq!(sends(Some("a"), 120, cooldown, 3), joined(&run(1), 1));
+        assert_eq!(sends(Some("b"), 120, cooldown, 3), joined(&run(1), 2));
+        assert_eq!(sends(Some("c"), 120, cooldown, 3), joined(&run(2), 1));
+    }
+
+    assert_eq!(sends(None, 121, known, 3), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 122, known, 4), joined(&run(3), 2));
+    close(3);
+    assert_eq!(sends(None, 123, known, 4), IncidentCheck::Accepted);
+
+    store
+        .delete_runs_records_with_public_event(&[run(1)], false, None)
+        .unwrap();
+    assert_eq!(
+        sends(Some("a"), 124, known, 5),
+        joined(&run(4), 2),
+        "the run it had is deleted, so it asks again"
+    );
+}
+
+#[test]
+fn sqlite_the_same_request_gets_the_run_it_started() {
+    on_sqlite(check_the_same_request);
+}
+
+#[test]
+fn postgres_the_same_request_gets_the_run_it_started() {
+    on_postgres("request", check_the_same_request);
+}
+
+/// A run counts the events that asked for its own work, and none of the run that did it before.
+fn check_a_run_counts_its_own_events(store: &ControlStore) {
+    let run = |nth| RunId::from_parts(1_700_000_380_000, nth);
+    let item = work("tracker:cart-8");
+    let sends = |named, nth| request(store, named, 0, Cooldown::Skipped, &item, &run(nth));
+    assert_eq!(sends(None, 1), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 2), joined(&run(1), 2));
+    assert_eq!(sends(None, 2), joined(&run(1), 3));
+    let at = Timestamp::from_millis(1_700_000_380_000);
+    let closed = vec![(Actor::engine(), EventBody::RunClosed)];
+    store.append_next_batch(&run(1), at, closed).unwrap();
+
+    assert_eq!(sends(None, 2), IncidentCheck::Accepted);
+    assert_eq!(sends(None, 3), joined(&run(2), 2));
+}
+
+#[test]
+fn sqlite_a_run_counts_its_own_events() {
+    on_sqlite(check_a_run_counts_its_own_events);
+}
+
+#[test]
+fn postgres_a_run_counts_its_own_events() {
+    on_postgres("counts", check_a_run_counts_its_own_events);
+}
+
+/// Events that ask for one work at the same moment give one run, which the others join.
+fn check_one_work_asked_for_at_once(store: &ControlStore) {
+    let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
+    let barrier = std::sync::Barrier::new(runs.len());
+    let answers = std::thread::scope(|scope| {
+        let asking = runs.each_ref().map(|run| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                (run, ask(store, &work("tracker:cart-2"), run))
+            })
+        });
+        asking.map(|thread| thread.join().unwrap())
+    });
+    let started: Vec<_> = answers
+        .iter()
+        .filter(|(_, answer)| *answer == IncidentCheck::Accepted)
+        .map(|(run, _)| *run)
+        .collect();
+    assert_eq!(started.len(), 1, "{answers:?}");
+    for (_, answer) in &answers {
+        if let IncidentCheck::Deduplicated { active_run_id, .. } = answer {
+            assert_eq!(started.first(), Some(&active_run_id));
+        }
+    }
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+}
+
+#[test]
+fn sqlite_one_work_asked_for_at_once_gives_one_run() {
+    on_sqlite(check_one_work_asked_for_at_once);
+}
+
+#[test]
+fn postgres_one_work_asked_for_at_once_gives_one_run() {
+    on_postgres("race", check_one_work_asked_for_at_once);
+}
+
+/// A store whose items were kept by project alone goes on: the run of an item holds its own
+/// work, and a row that names no run, or says something else than its run does, is left behind.
+/// `lose_first_event` makes the first event of a run unreadable, and `go_back` sets the version of
+/// the store. The first of `older` is the last one that kept the items that way, and each of them
+/// can come back over the table of today, whose rows stay.
+fn check_items_kept_by_project(
+    open: impl Fn() -> ControlStore,
+    sql: impl Fn(&str),
+    lose_first_event: impl Fn(&RunId) -> String,
+    go_back: impl Fn(u32) -> String,
+    older: [u32; 2],
+) {
+    let run = |nth| RunId::from_parts(1_700_000_350_000, nth);
+    let [of_a_team, alone, unreadable, gone] = [1, 2, 3, 4].map(run);
+    // What a starter without a project says, each with a run.
+    let no_project = ["", "  ", "01J00000000000000000000000"];
+    let no_project: Vec<_> = no_project.into_iter().zip((5..).map(run)).collect();
+    let created = |run: &RunId, project: &str, workspace: Option<&str>| {
+        let mut created = run_created_event(run);
+        if let EventBody::RunCreated {
+            target,
+            spend_project,
+            ..
+        } = &mut created.body
+        {
+            *spend_project = Some(project.to_owned());
+            *target = workspace.map(|workspace| {
+                Box::new(RunTarget {
+                    project_id: project.to_owned(),
+                    repository_id: ProjectId::example(),
+                    repository: None,
+                    workspace: Some(workspace.to_owned()),
+                    work_item: None,
+                    read_mode: None,
+                    read_paths: Vec::new(),
+                    knowledge_sources: Vec::new(),
+                    writable_paths: Vec::new(),
+                    dynamic_scope: false,
+                    protected_paths: Vec::new(),
+                    delivery_conditions: Vec::new(),
+                    changed_paths: Vec::new(),
+                    rejected_paths: Vec::new(),
+                })
+            });
+        }
+        created
+    };
+    {
+        let store = open();
+        for event in [
+            created(&of_a_team, "shop", Some("checkout")),
+            created(&alone, "default", None),
+            created(&unreadable, "default", None),
+        ] {
+            store.append(&event).unwrap();
+        }
+        for (_, run) in &no_project {
+            store.append(&created(run, "default", None)).unwrap();
+        }
+    }
+    sql(&lose_first_event(&unreadable));
+    for (said, run) in &no_project {
+        sql(&format!(
+            "UPDATE run_starters SET project_id = '{said}' WHERE run_id = '{run}'"
+        ));
+    }
+    sql(&format!(
+        "DROP TABLE incidents;
+         CREATE TABLE incidents (
+             fingerprint TEXT PRIMARY KEY,
+             active_run_id TEXT,
+             active_pr_number BIGINT,
+             occurrence_count BIGINT NOT NULL DEFAULT 1,
+             cooldown_until_ms BIGINT
+         );
+         INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms) VALUES
+             ('proj:shop:tracker:cart-1', '{of_a_team}', 4, 1700000060000),
+             ('proj:default:tracker:acme:SHOP-7', '{alone}', 1, NULL),
+             ('proj:default:tracker:cart-3', '{unreadable}', 1, 1700000060000),
+             ('proj:default:tracker:cart-4', '{gone}', 1, 1700000060000),
+             ('proj:default:tracker:cart-5', NULL, 1, NULL),
+             ('proj:mobile:tracker:cart-1', '{of_a_team}', 1, 1700000060000),
+             ('tracker:cart-1', '{of_a_team}', 1, 1700000060000);
+         {}",
+        go_back(older[0])
+    ));
+    for (_, run) in &no_project {
+        sql(&format!(
+            "INSERT INTO incidents (fingerprint, active_run_id)
+             VALUES ('proj:default:tracker:acme:{run}', '{run}')"
+        ));
+    }
+
+    let store = open();
+    let of_the_team = IncidentKey {
+        project_id: "shop".to_owned(),
+        workspace: Some("checkout".to_owned()),
+        ..work("tracker:cart-1")
+    };
+    assert_eq!(ask(&store, &of_the_team, &run(10)), joined(&of_a_team, 5));
+    let cooldown = Cooldown::AsGiven;
+    assert_eq!(
+        request(&store, Some("7"), 0, cooldown, &of_the_team, &run(10)),
+        joined(&of_a_team, 6),
+        "nothing says which request started it"
+    );
+    assert_eq!(
+        ask(&store, &work("tracker:acme:SHOP-7"), &run(11)),
+        joined(&alone, 2)
+    );
+    for (said, active) in no_project {
+        assert_eq!(
+            ask(&store, &work(&format!("tracker:acme:{active}")), &run(12)),
+            joined(&active, 2),
+            "{said:?}"
+        );
+    }
+    let left_behind = [
+        work("tracker:cart-3"),
+        work("tracker:cart-4"),
+        work("tracker:cart-5"),
+        IncidentKey {
+            project_id: "mobile".to_owned(),
+            ..of_the_team.clone()
+        },
+    ];
+    for (nth, key) in left_behind.iter().enumerate() {
+        let answer = ask(&store, key, &run(20 + nth as u128));
+        assert_eq!(answer, IncidentCheck::Accepted, "{key:?}");
+    }
+    drop(store);
+
+    for (nth, version) in older.into_iter().enumerate() {
+        sql(&go_back(version));
+        let answer = ask(&open(), &of_the_team, &run(30));
+        assert_eq!(answer, joined(&run(1), 7 + nth as u64), "from {version}");
+    }
+}
+
+/// Reached by: `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_items_kept_by_project_keep_their_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("yunta.db");
+    let open = || ControlStore::open_sqlite(path.clone()).unwrap();
+    let sql = |batch: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(batch)
+            .unwrap()
+    };
+    let go_back = |version: u32| {
+        format!(
+            "UPDATE meta SET value = '{version}' WHERE key = 'schema_version';
+             PRAGMA user_version = {version};"
+        )
+    };
+    check_items_kept_by_project(
+        open,
+        sql,
+        |run| format!("UPDATE events SET body_json = '{{' WHERE run_id = '{run}'"),
+        go_back,
+        [13, 8],
+    );
+}
+
+/// Reached by: `crates/store/src/postgres/migrations.rs`
+#[test]
+fn postgres_items_kept_by_project_keep_their_runs() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("items");
+    check_items_kept_by_project(
+        || {
+            ControlStore::connect_postgres(PostgresConfig {
+                dsn: dsn.clone(),
+                schema: schema.clone(),
+                ..PostgresConfig::default()
+            })
+            .unwrap()
+        },
+        |batch| {
+            postgres_sql(&dsn, &schema, batch);
+        },
+        |run| format!("DELETE FROM events WHERE run_id = '{run}'"),
+        |version| {
+            format!(
+                "UPDATE meta SET value = '{version}' WHERE key = 'schema_version';
+                 DELETE FROM schema_migrations WHERE version > {version};"
+            )
+        },
+        [9, 6],
+    );
+}
+
+/// Runs `batch` in `schema` behind the back of its store, and answers the text it selects last.
+fn postgres_sql(dsn: &str, schema: &str, batch: &str) -> Option<String> {
+    let batch = format!("SET search_path TO {schema}; {batch}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let said = client.simple_query(&batch).await.unwrap();
+        said.iter().rev().find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+    })
+}
+
+/// The database at `path` as a release with `schema` and `projection` left it, with `log` in it.
+fn sqlite_of_an_earlier_release(
+    path: &std::path::Path,
+    schema: u32,
+    projection: u32,
+    log: &[Event],
+) {
+    let mut conn = Connection::open(path).unwrap();
+    sqlite_migrations()
+        .to_version(&mut conn, schema as usize)
+        .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO meta (key, value) VALUES
+             ('schema_version', '{schema}'), ('projection_version', '{projection}')"
+    ))
+    .unwrap();
+    for event in log {
+        conn.execute(
+            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                event.run.as_str(),
+                i64::try_from(event.seq.get()).unwrap(),
+                event.at.as_millis(),
+                event.body.kind_name(),
+                serde_json::to_string(&event.actor).unwrap(),
+                serde_json::to_string(&event.body).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// The schema and the projection of the last release and of the store this one replaces.
+const EARLIER_SQLITE: [(u32, u32); 2] = [(11, 2), (13, 3)];
+
+/// The log of a run that an item started, and of one that opened a pull request, with the names
+/// both have outside.
+fn runs_known_outside() -> ([RunId; 2], [&'static str; 2], [Event; 3]) {
+    let [started, opened] = [1, 2].map(|nth| RunId::from_parts(1_700_000_380_000, nth));
+    let named = ["tracker:cart-7", "https://forge.test/acme/app/pull/7"];
+    let log = [
+        started_by(&started, named[0]),
+        started_by(&opened, "tracker:cart-3"),
+        opens(&opened, 1, named[1]),
+    ];
+    ([opened, started], named, log)
+}
+
+/// A store that knew no run by its names outside finds the runs it already had, and loses the table of
+/// branches, which nobody reads.
+/// Reached by: `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_a_store_of_an_earlier_release_finds_its_runs_by_their_names_outside() {
+    for (schema, projection) in EARLIER_SQLITE {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("yunta.db");
+        let (runs, named, log) = runs_known_outside();
+        sqlite_of_an_earlier_release(&path, schema, projection, &log);
+
+        let store = ControlStore::open_sqlite(path.clone()).unwrap();
+        assert_eq!(runs_named(&store, &named), runs, "from {schema}");
+        let tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'active_branches'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "from {schema}");
+    }
+}
+
+/// The same on PostgreSQL, where an operator applies the rebuild.
+/// Reached by: `crates/store/src/postgres/migrations.rs`
+#[test]
+fn postgres_a_store_of_an_earlier_release_finds_its_runs_by_their_names_outside() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn: dsn.clone(),
+        schema: unique_test_schema("earlier"),
+        ..PostgresConfig::default()
+    };
+    let (runs, named, log) = runs_known_outside();
+    {
+        let store = PostgresStore::connect(config.clone()).unwrap();
+        for event in &log {
+            store.append(event).unwrap();
+        }
+    }
+    postgres_sql(&dsn, &config.schema, POSTGRES_OF_THE_STORE_BEFORE);
+
+    let refused = PostgresStore::connect(config.clone()).err().unwrap();
+    assert!(
+        matches!(refused, StoreError::MaintenanceRequired { .. }),
+        "{refused:?}"
+    );
+    PostgresStore::apply_admin_migrations(config.clone(), true).unwrap();
+    let store = ControlStore::connect_postgres(config.clone()).unwrap();
+    assert_eq!(runs_named(&store, &named), runs);
+    let table = postgres_sql(
+        &dsn,
+        &config.schema,
+        "SELECT to_regclass('active_branches')",
+    );
+    assert_eq!(table, None);
+}
+
+/// Takes a PostgreSQL store back to the one this store replaces, with the runs it has.
+const POSTGRES_OF_THE_STORE_BEFORE: &str = "DROP TABLE incidents;
+    CREATE TABLE incidents (
+        fingerprint TEXT PRIMARY KEY,
+        active_run_id TEXT,
+        active_pr_number BIGINT,
+        occurrence_count BIGINT NOT NULL DEFAULT 1,
+        cooldown_until_ms BIGINT
+    );
+    CREATE TABLE IF NOT EXISTS active_branches (
+        project_id TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (project_id, branch_name)
+    );
+    DROP TABLE IF EXISTS run_external_refs;
+    UPDATE meta SET value = '9' WHERE key = 'schema_version';
+    UPDATE meta SET value = '3' WHERE key = 'projection_version';
+    DELETE FROM schema_migrations WHERE version = 10;";
+
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {
-    let prepare = |key: &str, n| ticket(key, &RunId::from_parts(1_700_000_310_000, n), &[]);
+    let prepare = |key: &str, n| item(key, &RunId::from_parts(1_700_000_310_000, n), &[]);
     let outcomes = store
         .ingest_incident_and_create_run_batch(vec![
             prepare("first", 1),
@@ -819,11 +1557,11 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
     assert_eq!(store.events_for_run(&asks).unwrap().len(), 4);
     writes(&asks, 4, vec![answered(), stopped]).expect("the answer stops the run");
 
-    let tickets = vec![
-        ticket("works", &works, &[]),
-        ticket("asks first", &asks_first, &[(Actor::engine(), opened())]),
+    let items = vec![
+        item("works", &works, &[]),
+        item("asks first", &asks_first, &[(Actor::engine(), opened())]),
     ];
-    let taken_in = store.ingest_incident_and_create_run_batch(tickets).unwrap();
+    let taken_in = store.ingest_incident_and_create_run_batch(items).unwrap();
     assert!(matches!(
         &taken_in[..],
         [
@@ -834,7 +1572,8 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
 }
 
 /// The delivery of a bridge is spent by the batch it brings, also by one that has nothing to
-/// write. A batch the store turns down leaves it for the next try.
+/// write. A batch the store turns down leaves it for the next try. One that comes again hears that
+/// it was spent, also when the run it was for is over.
 fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
     let [goes_on, waits] = [1, 2].map(|nth| RunId::from_parts(1_700_000_330_000, nth));
     let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>, delivery: Option<&str>| {
@@ -846,7 +1585,7 @@ fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
     let created = |run: &RunId| vec![run_created_event(run).body];
     let is_spent = |delivery| {
         let answered = writes(&goes_on, 1, Vec::new(), Some(delivery));
-        matches!(answered, Err(StoreError::DelegatedReplay))
+        matches!(answered, Err(StoreError::DeliveryUsed))
     };
     writes(&goes_on, 0, created(&goes_on), None).unwrap();
 
@@ -858,8 +1597,49 @@ fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
     assert_eq!(nothing.unwrap(), Some(Vec::new()));
     assert!(is_spent("turned down"));
 
+    assert!(store.delivery_used("turned down").unwrap());
+    assert!(!store.delivery_used("told").unwrap());
+    assert!(store.use_delivery("told", 0).unwrap());
+    assert!(!store.use_delivery("told", 0).unwrap());
+    assert!(is_spent("told"));
+
     assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 1);
     assert!(store.events_for_run(&waits).unwrap().is_empty());
+
+    let at = Timestamp::from_millis(1_700_000_330_000);
+    let noted = |last_seq, delivery: &str| {
+        let resumed = EventBody::RunResumed {
+            runner_override: None,
+            step: None,
+            versions: BTreeMap::new(),
+        };
+        let batch = vec![(Actor::engine(), resumed)];
+        store.append_delivered_batch(&goes_on, last_seq, at, batch, Some(delivery.into()))
+    };
+    noted(1, "a batch").unwrap();
+    assert!(matches!(noted(2, "a batch"), Err(StoreError::DeliveryUsed)));
+    let stops = |delivery: &str| {
+        let fence = yunta_store::traits::WorkerStopFence {
+            delivery_key: Some(delivery.into()),
+            lease_epoch: None,
+            last_seq: 2,
+            events: Vec::new(),
+        };
+        let reason = yunta_domain::event::StopReason::Person;
+        store.stop_run_and_fence_workers_atomic(&goes_on, at, Actor::engine(), reason, fence)
+    };
+    stops("a stop").unwrap();
+    assert!(matches!(stops("a stop"), Err(StoreError::DeliveryUsed)));
+    let closes = |delivery: &str| {
+        let key = Some(delivery.to_owned());
+        store.close_run_and_fence_workers_atomic(&goes_on, at, Actor::engine(), key)
+    };
+    closes("a close").unwrap();
+    assert!(matches!(closes("a close"), Err(StoreError::DeliveryUsed)));
+    let late = closes("too late");
+    assert!(matches!(late, Err(StoreError::RunFinalized { .. })));
+    assert!(!store.delivery_used("too late").unwrap());
+    assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 4);
 }
 
 #[test]
@@ -870,6 +1650,65 @@ fn sqlite_a_delivery_is_spent_with_what_it_brings() {
 #[test]
 fn postgres_a_delivery_is_spent_with_what_it_brings() {
     on_postgres("deliveries", check_what_spends_a_delivery);
+}
+
+/// An account belongs to one person until it is unlinked. Another bridge can have an account
+/// written the same way, and nobody else gets it by asking for it.
+fn check_linked_accounts(store: &yunta_store::backend::ControlStore) {
+    let bridge = |name: &str| BridgeName::parse(name).unwrap();
+    let link = |of: &str, account: &str, subject: &str| AccountLink {
+        bridge: bridge(of),
+        account: account.into(),
+        subject: subject.into(),
+    };
+    let (chat, tracker) = (bridge("chat"), bridge("tracker"));
+    let ana = link("chat", "T1/ana", "ana");
+    assert_eq!(store.linked_subject(&chat, "T1/ana").unwrap(), None);
+    for _ in 0..2 {
+        assert_eq!(store.link_account(&ana).unwrap(), "ana");
+    }
+    let taken = link("chat", "T1/ana", "bo");
+    assert_eq!(store.link_account(&taken).unwrap(), "ana");
+    let elsewhere = link("tracker", "T1/ana", "bo");
+    assert_eq!(store.link_account(&elsewhere).unwrap(), "bo");
+    let also = link("tracker", "ana@acme.test", "ana");
+    store.link_account(&also).unwrap();
+
+    let names = |bridge, account| store.linked_subject(bridge, account).unwrap();
+    assert_eq!(names(&chat, "T1/ana").as_deref(), Some("ana"));
+    assert_eq!(names(&tracker, "T1/ana").as_deref(), Some("bo"));
+    assert_eq!(names(&chat, "T1/Ana"), None);
+    for (of, whose, found) in [
+        (None, None, vec![&ana, &elsewhere, &also]),
+        (Some(&tracker), None, vec![&elsewhere, &also]),
+        (None, Some("ana"), vec![&ana, &also]),
+        (Some(&chat), Some("bo"), vec![]),
+    ] {
+        let links = store.account_links(of, whose).unwrap();
+        assert_eq!(links.iter().collect::<Vec<_>>(), found);
+    }
+
+    assert!(store.unlink_account(&chat, "T1/ana").unwrap());
+    assert!(!store.unlink_account(&chat, "T1/ana").unwrap());
+    assert_eq!(names(&chat, "T1/ana"), None);
+    assert_eq!(names(&tracker, "T1/ana").as_deref(), Some("bo"));
+    assert_eq!(store.link_account(&taken).unwrap(), "bo");
+
+    // A bridge that is removed leaves its accounts to nobody, and those of another as they are.
+    assert!(store.unlink_accounts_of(&tracker).unwrap());
+    assert!(!store.unlink_accounts_of(&tracker).unwrap());
+    let left = store.account_links(None, None).unwrap();
+    assert_eq!(left, [taken]);
+}
+
+#[test]
+fn sqlite_an_account_is_linked_to_one_person() {
+    on_sqlite(check_linked_accounts);
+}
+
+#[test]
+fn postgres_an_account_is_linked_to_one_person() {
+    on_postgres("accounts", check_linked_accounts);
 }
 
 /// Runs `check` on a store in memory.

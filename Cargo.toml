@@ -21,6 +21,7 @@ members = [
     "crates/render",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge",
     "crates/bridge-github",
     "crates/bridge-jira",
     "crates/bridge-slack",
@@ -51,6 +52,7 @@ default-members = [
     "crates/render",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge",
     "crates/bridge-github",
     "crates/bridge-jira",
     "crates/bridge-slack",
@@ -89,9 +91,7 @@ yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
 yunta-tui = { path = "crates/tui" }
 yunta-mcp = { path = "crates/mcp" }
-yunta-bridge-github = { path = "crates/bridge-github" }
-yunta-bridge-jira = { path = "crates/bridge-jira" }
-yunta-bridge-slack = { path = "crates/bridge-slack" }
+yunta-bridge = { path = "crates/bridge" }
 yunta-testkit = { path = "crates/testkit" }
 
 agent-client-protocol = { version = "5", default-features = false, features = ["unstable_end_turn_token_usage"] }
