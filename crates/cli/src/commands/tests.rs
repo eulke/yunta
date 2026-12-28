@@ -3219,6 +3219,9 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
     );
 }
 
+/// The fields come in the order of the answer on every platform.
+///
+/// Reached by: `crates/cli/Cargo.toml`
 #[test]
 fn a_value_inside_another_says_its_place_in_tsv() {
     let summary = json!({
