@@ -16,9 +16,10 @@ use yunta_domain::document::SpecDocument;
 use yunta_domain::id::{TaskId, Timestamp, SECS_PER_DAY};
 use yunta_domain::outline::TaskProof;
 use yunta_domain::plan::card::{
-    LaneMark, Painted, PlanBlockBody, PlanCard, PlanFact, PlanStepState, PlanTarget, RouteMap,
-    Share, StepLine, StepRow, StepsView,
+    LaneMark, OutcomeStands, Painted, PlanBlockBody, PlanCard, PlanFact, PlanStepState, PlanTarget,
+    RouteMap, Share, StepLine, StepRow, StepsView,
 };
+use yunta_domain::plan::check::{faults, PlanRule};
 use yunta_domain::plan::figures::{self, Scale};
 use yunta_domain::plan::forecast::{Built, Forecast, Said, WorkCost};
 use yunta_domain::plan::schedule::{Began, Stretch};
@@ -255,6 +256,14 @@ fn move_waits_for_a_person() -> Progress {
     }
 }
 
+/// The move as its run left it when it ended in the middle of the copy.
+fn move_cut_short() -> Progress {
+    let mut progress = move_waits_for_a_person();
+    progress.over = true;
+    progress.steps.insert(id("copy"), worked(20 * HOUR, None));
+    progress
+}
+
 /// The move with its first six steps done, each when it was.
 fn move_done_to_the_report() -> BTreeMap<TaskId, StepProgress> {
     let steps = [
@@ -424,13 +433,60 @@ fn cards() -> BTreeMap<String, Value> {
     let progress = move_waits_for_a_day();
     let telling = at(Stands::Building(&progress));
     cards.insert("move/waits".to_owned(), told("move", &telling));
+    let progress = move_cut_short();
+    let telling = at(Stands::Building(&progress));
+    cards.insert("move/stopped".to_owned(), told("move", &telling));
     let progress = move_built_with_steps_left_out();
     let telling = at(Stands::Built(&progress));
     cards.insert("move/built".to_owned(), opened("move", &telling));
+
+    // What its author did not say to look at: a step nothing takes back, which also changes a test
+    // that was there.
+    let plan = changed("move", |plan| {
+        plan["look_first"].as_array_mut().unwrap().remove(0);
+        let change = json!({
+            "at": "tests/old_table.rs",
+            "what": "It counts the invoices of the new table",
+        });
+        plan["steps"][6]["changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(change);
+    });
+    let there = BTreeSet::from(["tests/old_table.rs".to_owned()]);
+    let telling = Telling {
+        existing_tests: Some(&there),
+        ahead: Some(&builds),
+        ..Telling::alone(&plan)
+    };
+    cards.insert("move/unsaid".to_owned(), told("move", &telling));
+
+    // More ways than fit side by side.
+    let plan = changed("shop", |plan| {
+        let others = plan["choices"][0]["others"].as_array_mut().unwrap();
+        let more = [
+            (
+                "Market hall, stand 14",
+                ["$1,150", "890", "none", "6 months"],
+            ),
+            (
+                "The corner of the station",
+                ["$5,300", "1,240", "2 weeks", "5 years"],
+            ),
+            (
+                "Two rooms on the first floor",
+                ["$1,900", "35", "8 weeks", "2 years"],
+            ),
+        ];
+        others.extend(more.map(|(name, values)| json!({ "name": name, "values": values })));
+    });
+    let telling = Telling::alone(&plan);
+    cards.insert("shop/more-ways".to_owned(), told("shop", &telling));
     cards
 }
 
-/// The drawings none of the seven plans has, over the steps of a small one.
+/// The drawings none of the seven plans has, over the steps of a small one, and each kind again with
+/// the most a plan may hold of it: `parts-full`.
 fn drawings() -> BTreeMap<String, Value> {
     let step = |id: &str, title: &str, who: &str| {
         json!({
@@ -496,7 +552,9 @@ fn drawings() -> BTreeMap<String, Value> {
         "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 60\"><title>The room</title><rect x=\"2\" y=\"2\" width=\"116\" height=\"56\" fill=\"none\" stroke=\"currentColor\"/><circle cx=\"60\" cy=\"30\" r=\"14\" fill=\"none\" stroke=\"currentColor\"/></svg>",
         "says": "The round table goes in the middle of the room, 1 m from each wall.",
     });
-    let drawn = [tree, amounts, parts, image].map(|draw| {
+    let plain = [tree, amounts, parts, image].map(|draw| ("", draw));
+    let full = full_drawings().map(|draw| ("-full", draw));
+    let drawn = plain.into_iter().chain(full).map(|(suffix, draw)| {
         let plan = json!({
             "claim": "New people stay",
             "why": { "reason": "Four of ten leave", "from": ["Exit talks"] },
@@ -506,12 +564,210 @@ fn drawings() -> BTreeMap<String, Value> {
             "sources": { "read": ["Exit talks"] },
         });
         let plan: PlanDocument = serde_json::from_value(plan).unwrap();
+        let refused = faults(&plan).into_iter();
+        let refused: Vec<_> = refused.filter(|it| it.rule == PlanRule::Picture).collect();
+        assert!(refused.is_empty(), "{refused:?}");
         let card = Telling::alone(&plan).card();
         let painted = painted(&card).clone();
         let painted = serde_json::to_value(painted).unwrap();
-        (painted["kind"].as_str().unwrap().to_owned(), painted)
+        let kind = painted["kind"].as_str().unwrap();
+        (format!("{kind}{suffix}"), painted)
     });
-    drawn.into()
+    drawn.collect()
+}
+
+/// Drawings with as many things as a plan may have, and names as long as people write them.
+fn full_drawings() -> [Value; 8] {
+    let part = |name: &str, is: &str, does: &str, steps: &[&str]| json!({ "name": name, "is": is, "does": does, "steps": steps });
+    let parts = json!({ "kind": "parts", "parts": [
+        part(
+            "Customer notifications service",
+            "changes",
+            "asks each customer how they want to hear about their invoices",
+            &["first-week", "person", "computer"],
+        ),
+        part("Queue", "new", "holds each request", &["person"]),
+        part("File store", "as_today", "keeps it for 7 days", &[]),
+        part(
+            "Internationalization",
+            "changes",
+            "puts the words of each language in their place",
+            &["accounts"],
+        ),
+        part("Mail", "as_today", "sends it", &[]),
+        part("Audit log", "new", "says who asked for what, and when", &["half-hour"]),
+        part("Monthly reports", "changes", "count them", &["first-week", "half-hour"]),
+    ]});
+    let result = |what: &str, measure: &str, steps: &[&str]| json!({ "what": what, "measure": measure, "steps": steps });
+    let tree = json!({
+        "kind": "tree",
+        "goal": "9 of 10 new people stay after three months, in every team and in every country",
+        "today": "today, 6 of 10",
+        "results": [
+            result(
+                "They know what to do from day one",
+                "2 of 10 say so today, 9 after",
+                &["first-week", "person", "first-week"],
+            ),
+            result("Everything works when they arrive", "5 of 10 today, all after", &["computer", "accounts"]),
+            result("They talk with their lead every week", "3 of 10 today, 9 after", &["half-hour"]),
+            result("Somebody outside their team knows them", "nobody counts it today, 8 after", &["person"]),
+            result("They ship something in their first month", "4 of 10 today, 8 after", &["first-week"]),
+            result("Their pay arrives whole", "9 of 10 today, all after", &["accounts"]),
+            result("They say what went wrong", "1 of 10 today, all after", &["half-hour", "person"]),
+        ],
+    });
+    let amount = |what: &str, today: i64, after: i64, steps: &[&str]| json!({ "what": what, "today": today, "after": after, "steps": steps });
+    let amounts = json!({
+        "kind": "amounts",
+        "sign": "US$",
+        "rows": [
+            amount("Databases, with the copy of every night", 1_250_000, 640_000, &["first-week", "person"]),
+            amount("Servers", 2_480_500, 2_480_500, &[]),
+            amount("Internationalization", 0, 118_250, &["accounts"]),
+            amount("Mail", 86_400, 0, &["computer"]),
+            amount("Searching", 412_000, 398_750, &["half-hour"]),
+            amount("Support", 975_300, 1_020_000, &[]),
+            amount("Everything else that nobody looks at", 1, 1, &["person"]),
+        ],
+        "total": "A year, for the three countries",
+    });
+    let lane = |name: &str, says: &str, every: u64, after: bool, steps: &[&str]| {
+        let at: Vec<u64> = (0..=1_000 / every).map(|nth| nth * every).collect();
+        json!({ "name": name, "says": says, "at": at, "after": after, "steps": steps })
+    };
+    let lanes = json!({
+        "kind": "lanes",
+        "end": 1_000,
+        "ticks": [
+            { "at": 0, "label": "Monday" }, { "at": 250, "label": "Tuesday" },
+            { "at": 500, "label": "Wednesday" }, { "at": 750, "label": "Thursday" },
+            { "at": 1_000, "label": "Friday" },
+        ],
+        "lanes": [
+            lane("Today", "3 tries", 500, false, &[]),
+            lane("After the first of the changes", "11 tries", 100, true, &["first-week", "person"]),
+            lane("After all of them", "201 tries", 5, true, &["first-week", "person", "computer", "accounts"]),
+            lane("If nobody answers", "401 tries, and then an email to who set the address up", 3, true, &["half-hour"]),
+        ],
+    });
+    let places = [
+        "Main database",
+        "New database",
+        "Search",
+        "Reports of the month",
+    ];
+    let flow = |from: &str, to: &str, does: &str| json!({ "from": from, "to": to, "does": does });
+    let moment = |name: &str, steps: &[&str], way_back: Value| {
+        let flows = [
+            flow("Your site", places[0], "writes"),
+            flow("Your site", places[1], "writes"),
+            flow(places[1], "Your site", "reads"),
+            flow(places[0], places[1], "copies"),
+            flow(places[1], places[0], "compares"),
+            flow(places[1], places[2], "announces"),
+            flow(places[0], places[3], "copies"),
+        ];
+        json!({
+            "name": name, "says": "The old invoices are copied at night, and compared by day.",
+            "flows": flows, "steps": steps, "way_back": way_back,
+        })
+    };
+    let open = json!({ "open": "One switch goes back, in a minute" });
+    let stages = json!({
+        "kind": "stages",
+        "user": "Your site",
+        "places": places,
+        "stages": [
+            moment("Today", &[], Value::Null),
+            moment("Write to both of them", &["first-week", "person", "computer"], open.clone()),
+            moment("Compare what they have", &["accounts"], open.clone()),
+            moment("Read from the new one, 5% of customers first", &["half-hour"], open.clone()),
+            moment("Read from the new one, everybody", &[], open),
+            moment("Stop writing to the old one", &[], json!({ "closed": "No way back from here" })),
+            moment("After", &[], json!({ "closed": "No way back from here" })),
+        ],
+    });
+    let town = |name: &str, lat: f64, lon: f64| json!({ "name": name, "lat": lat, "lon": lon });
+    let towns = [
+        town("Airport", -32.83, -68.79),
+        town("City", -32.89, -68.845),
+        town("Potrerillos lake", -32.955, -69.2),
+        town("Luján de Cuyo", -33.04, -68.885),
+        town("Maipú", -32.98, -68.78),
+        town("Chacras de Coria", -32.98, -68.87),
+        town("Villavicencio", -32.53, -69.02),
+        town("Uspallata", -32.59, -69.35),
+        town("Cacheuta hot springs", -33.03, -69.12),
+        town("Tupungato", -33.37, -69.15),
+        town("San Martín", -33.08, -68.47),
+        town("Lavalle", -32.72, -68.59),
+    ];
+    let stop =
+        |at: &str, what: &str, place: &str| json!({ "at": at, "what": what, "place": place });
+    let day = |name: &str, path: &[&str]| {
+        let ends = path.last().unwrap();
+        let path: Vec<_> = [&["City"], path, &["City"]].concat();
+        json!({ "name": name, "path": path, "rows": [
+            stop("9:00", "Breakfast where everybody sleeps", "City"),
+            stop("10:30", "On the road", ends),
+            stop("Afternoon", "Talk about the first month, in two groups", "City"),
+            stop("20:30", "Dinner for nine", "City"),
+        ]})
+    };
+    let route = json!({
+        "kind": "route",
+        "places": towns,
+        "days": [
+            day("Monday 12", &["Airport"]),
+            day("Tuesday 13", &["Cacheuta hot springs", "Potrerillos lake"]),
+            day("Wednesday 14", &["Chacras de Coria", "Luján de Cuyo"]),
+            day("Thursday 15", &["Lavalle", "Villavicencio"]),
+            day("Friday 16", &["Tupungato"]),
+            day("Saturday 17", &["Uspallata"]),
+            day("Sunday 18", &["Maipú", "San Martín"]),
+        ],
+    });
+    let screen = |lines: usize| {
+        let rows = (0..lines).map(|nth| {
+            json!({ "is": "row", "says": [format!("No. {}", 4_412 - nth), "29 Dec", "US$1,180.00", "waits for payment"] })
+        });
+        let top = [
+            json!({ "is": "button", "says": ["Download the invoices of these months"], "step": "first-week" }),
+            json!({ "is": "field", "says": ["From October to December"], "step": "person" }),
+            json!({ "is": "link", "says": ["invoices-from-october-to-december-2026.pdf"], "step": "computer" }),
+            json!({ "is": "text", "says": ["The link works for 7 days."] }),
+        ];
+        json!({ "name": "Invoices", "items": top.into_iter().chain(rows).collect::<Vec<_>>() })
+    };
+    let case = |when: &str, lines: usize| json!({ "when": when, "screen": screen(lines) });
+    let screens = json!({
+        "kind": "screens",
+        "today": screen(8),
+        "after": [
+            case("the file is ready", 8),
+            case("there is nothing in those months", 0),
+            case("it takes more than a minute, so an email says when it is ready", 4),
+            case("it fails", 2),
+        ],
+    });
+    let branch =
+        |answer: &str, then: &str, odd: bool| json!({ "answer": answer, "then": then, "odd": odd });
+    let fork = json!({
+        "kind": "fork",
+        "question": "What did 40% or more of the 1,054 people who left in the last quarter do before they left?",
+        "step": "half-hour",
+        "branches": [
+            branch("They never got to their first report", "Make the setup shorter. First idea.", false),
+            branch("They used little and left at the prices", "Try a smaller plan. Second idea.", false),
+            branch("They only looked around", "Change nothing in the product.", false),
+            branch("They asked for help and nobody answered in the same day", "Answer first and build later.", false),
+            branch("They moved to something their company already pays for", "Nothing to do.", false),
+            branch("No reason reaches 40%", "Say so. More conversations would be another plan.", true),
+            branch("Two reasons do", "The bigger one goes first, and the page shows both.", true),
+        ],
+    });
+    [parts, tree, amounts, lanes, stages, route, screens, fork]
 }
 
 /// `value` with its keys in alphabetical order. Built with the whole workspace, an object keeps
@@ -1096,10 +1352,7 @@ fn a_run_that_ended_says_its_plan_stopped() {
 #[test]
 fn what_a_run_cut_is_not_finished_and_what_it_never_began_asks_nothing() {
     let plan = plan("move");
-    let mut progress = move_waits_for_a_person();
-    progress.over = true;
-    let copying = progress.steps.get_mut(&id("copy")).unwrap();
-    *copying = worked(20 * HOUR, None);
+    let progress = move_cut_short();
     let telling = Telling {
         stands: Stands::Building(&progress),
         ahead: Some(&build_review_ship()),
@@ -1629,6 +1882,37 @@ fn an_outcome_no_step_brings_any_more_says_so() {
     assert_eq!(after, ["Step 8 was left out", "Step 8 was left out"]);
 }
 
+/// It gets worse where it comes true. Without the step that brings it, it stays as it is today.
+#[test]
+fn what_does_not_come_true_is_no_worse() {
+    let plan = plan("fix-round-2");
+    let worse = |left_out: &[&str]| {
+        let by = LeftOutBy {
+            who: "You".to_owned(),
+            words: None,
+        };
+        let left_out = left_out.iter().map(|step| (id(step), by.clone()));
+        let progress = Progress {
+            left_out: left_out.collect(),
+            ..Progress::default()
+        };
+        let card = Telling {
+            stands: Stands::Building(&progress),
+            ..Telling::alone(&plan)
+        }
+        .card();
+        let PlanBlockBody::Outcomes { rows, .. } = body(&card, "outcomes") else {
+            panic!("not the outcomes");
+        };
+        let mut rows = rows.iter();
+        let row = rows.find(|row| row.what == "Tries in 3 days, if nobody answers");
+        let row = row.unwrap();
+        (row.worse, row.stands)
+    };
+    assert_eq!(worse(&[]), (true, OutcomeStands::Open));
+    assert_eq!(worse(&["cap"]), (false, OutcomeStands::Dropped));
+}
+
 #[test]
 fn a_test_the_plan_changes_is_told_before_the_yes() {
     let mut fix = plan("fix");
@@ -1651,7 +1935,7 @@ fn a_test_the_plan_changes_is_told_before_the_yes() {
         rows.collect::<Vec<_>>()
     };
     let told = (
-        "Step 1 changes an existing test".to_owned(),
+        "Step 1 changes an existing test.".to_owned(),
         format!("`{path}`: The tenth try comes after 30 seconds."),
     );
     assert!(first(&[path.to_owned()].into()).contains(&told));
@@ -1855,7 +2139,7 @@ fn what_nothing_takes_back_goes_first_when_its_author_does_not_name_it() {
     plan.look_first.remove(0);
     assert_eq!(
         first(&plan),
-        "Nothing takes back step 7: Stop writing to the old one"
+        "Nothing takes back step 7: Stop writing to the old one."
     );
     // The mark says whether this round brought it.
     let marked = |was: &PlanDocument| {
@@ -1912,14 +2196,13 @@ fn what_is_left_starts_after_what_already_happened() {
 
 /// How far two places of a map are, in kilometres, by the map's own scale.
 fn km(map: &RouteMap, from: &str, to: &str) -> f64 {
-    let place = |name: &str| map.places.iter().find(|place| place.name == name).unwrap();
-    let (from, to) = (place(from), place(to));
-    let wide = 10.0 / f64::from(map.scale.width.fraction());
-    let high = wide / (f64::from(map.shape) / 10_000.0);
-    let part = |a: f32, b: f32| f64::from(a - b);
-    let east = part(from.x.fraction(), to.x.fraction()) * wide;
-    let south = part(from.y.fraction(), to.y.fraction()) * high;
-    east.hypot(south)
+    let spot = |name: &str| {
+        let place = map.places.iter().find(|place| place.name == name).unwrap();
+        (f64::from(place.at.x), f64::from(place.at.y))
+    };
+    let (from, to) = (spot(from), spot(to));
+    let of_a_point = 10.0 / f64::from(map.scale.as_ref().unwrap().wide);
+    (from.0 - to.0).hypot(from.1 - to.1) * of_a_point
 }
 
 #[test]
@@ -1928,7 +2211,9 @@ fn a_map_keeps_the_distances_of_the_ground() {
     let Painted::Route(map) = painted(&card) else {
         panic!("the trip has no map");
     };
-    assert_eq!(map.scale.says, "10 km");
+    assert_eq!(map.scale.as_ref().unwrap().says, "10 km");
+    let named = map.places.iter().filter(|place| place.label.is_some());
+    assert_eq!(named.count(), 4, "there is room for every name");
     // As a line over the ground gives them, to half a kilometre.
     for (from, to, expected) in [
         ("Airport", "City", 8.4),

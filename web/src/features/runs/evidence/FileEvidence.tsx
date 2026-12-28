@@ -6,6 +6,7 @@ import { useRunScreen } from "../runScreen";
 import { Counts } from "../thread/ChangesCard";
 import { useOfWindow } from "../useLiveRun";
 import type { Chosen } from "./evidence";
+import { NotesOn } from "./PlaceActs";
 import { QuotableCode } from "./QuotableCode";
 import { Reading } from "./Reading";
 
@@ -34,6 +35,7 @@ export const FileEvidence = memo(function FileEvidence({
 
 function Change({ file, chosen }: { file: FileChange; chosen: Chosen | null }) {
   const { path, previous_path: before, lines, cut } = file;
+  const part = { kind: "changed_file", path } as const;
   return (
     <>
       <p>
@@ -53,11 +55,12 @@ function Change({ file, chosen }: { file: FileChange; chosen: Chosen | null }) {
       <QuotableCode
         path={path}
         code={{ kind: "change", lines }}
-        part={{ kind: "changed_file", path }}
+        part={part}
         document={null}
         block=""
         chosen={chosen}
       />
+      <NotesOn part={part} document={null} />
       {cut > 0 ? <p className="run-quiet">{cutSays(cut)}</p> : null}
     </>
   );

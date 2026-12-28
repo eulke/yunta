@@ -5,13 +5,15 @@
 //! the plan, and what a review or a person said of it from the gate that shows it. A line of code
 //! keeps the number a note names it by.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use surco_core::{Block, KeyValueRow, ListItem, RichText, TextRun};
 use surco_tokens::Tone;
 use yunta_domain::document::{FindingSeverity, Part, TaskCriterion};
 use yunta_domain::plan::card::{CostPane, PlanPanes, SourcesPane, StepPane, TouchRow, TouchesPane};
-use yunta_domain::plan::{PlanChoice, PlanDocument, PlanPlace, PlanStep, PlannedChange};
+use yunta_domain::plan::{
+    PlanChoice, PlanDocument, PlanPlace, PlanStep, PlannedFile, PlannedPiece,
+};
 use yunta_protocol::views::{BaseCriterionView, FindingView, NoteView};
 
 use super::card::{list, paragraphs, sentences, subsection, Words};
@@ -20,7 +22,7 @@ use super::{
     author_note_label, base_judgment_text, change_block, finding_severity_label, proof_block,
 };
 use crate::blocks::{col_left, section_of_words, table_block};
-use crate::run_window::evidence::{finding_is_about, heading};
+use crate::run_window::evidence::{files_that_prove, finding_is_about, heading};
 
 /// A plan with everything a page shows beside its card. A gate has notes and findings; a plan
 /// read on its own has only what its proofs said.
@@ -63,8 +65,17 @@ impl Opened<'_> {
         says
     }
 
+    fn of_part<'n>(&'n self, part: &'n Part) -> impl Iterator<Item = &'n NoteView> + 'n {
+        self.notes.iter().filter(move |note| note.part == *part)
+    }
+
     fn notes_on<'n>(&'n self, part: &'n Part) -> impl Iterator<Item = Block> + 'n {
-        let notes = self.notes.iter().filter(move |note| note.part == *part);
+        self.of_part(part).map(note_line)
+    }
+
+    /// The notes on a whole file. The ones on its lines stand by them.
+    fn notes_on_all_of<'n>(&'n self, part: &'n Part) -> impl Iterator<Item = Block> + 'n {
+        let notes = self.of_part(part).filter(|note| note.passage.is_none());
         notes.map(note_line)
     }
 
@@ -127,7 +138,7 @@ impl Opened<'_> {
             };
             line.trimmed().paragraph()
         }));
-        says.extend(self.changes(step, pane));
+        says.extend(self.changes(pane));
         says.extend(self.proven(step));
         section_of_words(
             Words::new()
@@ -139,40 +150,37 @@ impl Opened<'_> {
         )
     }
 
-    /// What a step changes, file by file. A plan can show two pieces of one file, and what it
-    /// says of a piece is often what the step does, which is just above.
-    fn changes(&self, step: &PlanStep, pane: &StepPane) -> Vec<Block> {
-        let mut files: Vec<(&str, Vec<&PlannedChange>)> = Vec::new();
-        for change in &step.changes {
-            match files.iter_mut().find(|(path, _)| *path == change.at) {
-                Some((_, pieces)) => pieces.push(change),
-                None => files.push((&change.at, vec![change])),
-            }
-        }
-        let file = |(path, pieces): (&str, Vec<&PlannedChange>)| {
+    /// What a step changes, file by file.
+    fn changes(&self, pane: &StepPane) -> Vec<Block> {
+        let file = |file: &PlannedFile| {
             let part = Part::Change {
-                step: step.id.clone(),
-                path: path.to_owned(),
+                step: pane.step.id.clone(),
+                path: file.path.clone(),
             };
-            let mut told = pane.does.as_str();
-            let mut has_code = false;
             let mut shown = Vec::new();
-            for piece in pieces {
-                let code = piece.code.as_deref().filter(|it| !it.trim().is_empty());
-                if code.is_none() || piece.what != told {
-                    shown.push(Words::new().plain(&piece.what).paragraph());
+            for piece in &file.pieces {
+                match piece {
+                    PlannedPiece::Code { what, .. } => {
+                        let what = what.iter();
+                        shown.extend(what.map(|what| Words::new().plain(what).paragraph()));
+                        shown.push(change_block(&file.path, piece, &part, self.notes));
+                    }
+                    PlannedPiece::Words { words, .. } => {
+                        shown.push(Words::new().plain(words).paragraph());
+                        let is_here = |note: &&NoteView| {
+                            let ends = note.passage.map(|at| at.end);
+                            piece.lines().any(|(number, _)| Some(number) == ends)
+                        };
+                        let notes = self.of_part(&part).filter(is_here);
+                        shown.extend(notes.map(note_line));
+                    }
                 }
-                told = &piece.what;
-                has_code |= code.is_some();
-                shown.extend(code.map(|code| change_block(path, code, &part, self.notes)));
             }
-            if !has_code {
-                shown.extend(self.notes_on(&part));
-            }
-            let title = Words::new().heading("Changes ").code(path).dot();
+            shown.extend(self.notes_on_all_of(&part));
+            let title = Words::new().heading("Changes ").code(&file.path).dot();
             subsection(title.code(part.to_string()), shown)
         };
-        files.into_iter().map(file).collect()
+        pane.changes.iter().map(file).collect()
     }
 
     /// What proves a step: what its checks said of the base, each check with its command, and
@@ -206,45 +214,18 @@ impl Opened<'_> {
         if !says.is_empty() {
             blocks.push(subsection(title, says));
         }
-        blocks.extend(self.proof_files_of(step).into_iter().map(|(path, source)| {
+        let files = files_that_prove(step, self.plan, self.base_criteria, self.proof_files);
+        blocks.extend(files.into_iter().map(|(path, source)| {
             let part = Part::ProofFile {
                 step: step.id.clone(),
                 path: path.to_owned(),
             };
             let title = Words::new().heading("Proof ").code(path).dot();
-            let shown = proof_block(path, source, &part, self.notes);
-            subsection(title.code(part.to_string()), vec![shown])
+            let mut shown = vec![proof_block(path, source, &part, self.notes)];
+            shown.extend(self.notes_on_all_of(&part));
+            subsection(title.code(part.to_string()), shown)
         }));
         blocks
-    }
-
-    /// The files that prove a step. The ones no step names can prove any step an agent builds
-    /// that names none.
-    fn proof_files_of(&self, step: &PlanStep) -> Vec<(&str, &str)> {
-        let own = self.proof_files_named_by(step);
-        let of_nobody = |path: &str| {
-            let mut steps = self.plan.steps.iter();
-            step.is_built() && !steps.any(|it| self.proof_files_named_by(it).contains(path))
-        };
-        let files = self.proof_files.iter();
-        files
-            .filter(|(path, _)| match own.is_empty() {
-                true => of_nobody(path),
-                false => own.contains(path.as_str()),
-            })
-            .map(|(path, source)| (path.as_str(), source.as_str()))
-            .collect()
-    }
-
-    fn proof_files_named_by<'s>(&'s self, step: &'s PlanStep) -> BTreeSet<&'s str> {
-        let named = step.criteria.iter().flat_map(|it| match it {
-            TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof.as_slice(),
-            TaskCriterion::Gone { .. } => &[],
-        });
-        let checks = self.base_criteria.iter();
-        let checks = checks.filter(|check| check.task_id == step.id.as_str());
-        let named = named.chain(checks.flat_map(|check| &check.proof_files));
-        named.map(String::as_str).collect()
     }
 }
 

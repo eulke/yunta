@@ -15,7 +15,7 @@ use crate::desk::{Desk, Outcome, Painted, TALL, WIDE};
 use crate::window::{Seen, SMALLEST};
 
 /// The session that caps the delay, and the entry of its step.
-const CAP: &str = "01J000000000000000000S0CAP";
+pub const CAP: &str = "01J000000000000000000S0CAP";
 const STEP: &str = "step:build:cap";
 
 const RELAY: &str = "Opus 5.6 then Opus 4.8, flagged request";
@@ -164,8 +164,8 @@ fn cap() -> SessionId {
     CAP.parse().expect("the script has a session that caps")
 }
 
-/// The thread shows the plan, with the session that caps at work on its first task.
-fn is_at_the_task(daemon: &ScriptDaemon) {
+/// The thread shows the plan, whose first step is the work of the session that caps.
+fn has_the_plan(daemon: &ScriptDaemon) {
     let gate = daemon.script().moment("plan_gate");
     let gate = gate.expect("the script has the plan");
     let is_the_plan = |entry: &ThreadEntry| matches!(entry.body, ThreadEntryBody::Plan { .. });
@@ -174,7 +174,6 @@ fn is_at_the_task(daemon: &ScriptDaemon) {
     let after_the_step = 2;
     let entries = &mut served.at.thread.entries;
     entries.insert(after_the_step, plan.expect("the gate is about a plan"));
-    served.at_the_task = Some(cap());
 }
 
 /// The name of something the agent says in its step.
@@ -469,16 +468,16 @@ fn a_relay_at_the_edge_opens_in_sight() -> Outcome {
     Ok(())
 }
 
-/// What a person opens in the evidence of a task stays closed in the thread. The talk of a task
+/// What a person opens in the evidence of a step stays closed in the thread. The talk of a step
 /// starts at the same place with a relay in it or not.
 ///
 /// Reached by: `crates/render/src/run_window/listening.rs`
 #[test]
-fn the_evidence_of_a_task_opens_its_own_relay() -> Outcome {
-    let mut run = Cap::after("building", Role::Approver, is_at_the_task)?;
+fn the_evidence_of_a_step_opens_its_own_relay() -> Outcome {
+    let mut run = Cap::after("building", Role::Approver, has_the_plan)?;
     run.says("I read the policy first.", None)?;
-    let task = run.desk.find(|at| at.id.ends_with("/task:cap"));
-    run.desk.click(&task.ok_or("the plan has the task")?.id)?;
+    let step = run.desk.find(|at| at.id.ends_with("/step:cap#open"));
+    run.desk.click(&step.ok_or("the plan has the step")?.id)?;
     let talk = format!("page/{CAP}/talk#0");
     let before = run.bounds(&talk)?;
     run.says("The limit lives in one place.", Some(&opus_4_8()))?;
@@ -623,7 +622,7 @@ fn a_long_name_breaks_inside_the_smallest_window() -> Outcome {
     };
     let other = stand_in(&long("claude-opus-5-6"), &long("claude-opus-4-8"));
     let mut run = Cap::after("building", Role::Approver, |daemon| {
-        is_at_the_task(daemon);
+        has_the_plan(daemon);
         let mut served = daemon.served();
         let mut sessions = served.at.run.sessions.iter_mut();
         let session = sessions.find(|session| session.id == cap());
@@ -646,8 +645,8 @@ fn a_long_name_breaks_inside_the_smallest_window() -> Outcome {
     };
     let relay = run.relay()?.id;
     inside(&mut run, "run-thread", &[relay, named("say:1:0/by")])?;
-    let task = run.desk.find(|at| at.id.ends_with("/task:cap"));
-    run.desk.click(&task.ok_or("the plan has the task")?.id)?;
+    let step = run.desk.find(|at| at.id.ends_with("/step:cap#open"));
+    run.desk.click(&step.ok_or("the plan has the step")?.id)?;
     let relay = run.relays("run-evidence").pop().ok_or("no relay")?.id;
     let name = format!("page/{CAP}/say:1:0/by");
     inside(&mut run, "run-evidence", &[relay, name])?;

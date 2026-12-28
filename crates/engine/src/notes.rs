@@ -202,17 +202,15 @@ pub(crate) fn part_lines_with_task_proofs(
                 .steps
                 .iter()
                 .find(|t| &t.id == task)
-                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
-            let ch = item
-                .changes
-                .iter()
-                .find(|c| &c.at == path)
-                .ok_or_else(|| ProtocolError::not_found("change", path))?;
-            let code = ch.code.as_deref().unwrap_or(&ch.what);
-            Ok(split_lines(code)
+                .ok_or_else(|| ProtocolError::not_found("step", task.as_str()))?;
+            let file = item
+                .by_file()
                 .into_iter()
-                .enumerate()
-                .map(|(i, s)| (i + 1, s.to_string()))
+                .find(|file| &file.path == path)
+                .ok_or_else(|| ProtocolError::not_found("change", path))?;
+            Ok(file
+                .lines()
+                .map(|(number, line)| (number as usize, line.to_string()))
                 .collect())
         }
         Part::Shape { name } => {
@@ -239,7 +237,7 @@ pub(crate) fn part_lines_with_task_proofs(
                 .steps
                 .iter()
                 .find(|t| &t.id == task)
-                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
+                .ok_or_else(|| ProtocolError::not_found("step", task.as_str()))?;
             Ok(item
                 .criteria
                 .iter()
@@ -411,7 +409,7 @@ pub(crate) fn validate_part_exists_with_task_proofs(
             if doc.steps.iter().any(|t| &t.id == task) {
                 Ok(())
             } else {
-                Err(ProtocolError::not_found("task", task.as_str()))
+                Err(ProtocolError::not_found("step", task.as_str()))
             }
         }
         Part::Choice { id } => {
@@ -905,6 +903,31 @@ mod tests {
     use super::*;
     use yunta_domain::plan::PlannedChange;
     use yunta_testkit::plans;
+
+    #[test]
+    fn a_note_on_the_second_piece_of_a_file_quotes_that_piece() {
+        let mut plan = plans::parser();
+        let piece = |what: &str, code: &str| PlannedChange {
+            at: "src/parse.rs".into(),
+            what: what.into(),
+            code: Some(code.into()),
+        };
+        plan.steps[0].changes = vec![
+            piece("Read the head", "head1\nhead2\n"),
+            piece("Read the tail", "tail1\ntail2\n"),
+        ];
+        let part = Part::Change {
+            step: plan.steps[0].id.clone(),
+            path: "src/parse.rs".into(),
+        };
+        let quoted = |line: u32| {
+            let at = Passage::new(line, line).unwrap();
+            let none = BTreeMap::new();
+            extract_passage(&part, Some(at), Some(&plan), &none, &BTreeMap::new())
+        };
+        assert_eq!(quoted(3).unwrap(), vec![(3, "tail1".to_string())]);
+        assert!(quoted(5).unwrap_err().fix.contains("4 lines"));
+    }
 
     #[test]
     fn extracts_lines_rejects_out_of_bounds_and_tracks_shifted_lines_across_rounds() {

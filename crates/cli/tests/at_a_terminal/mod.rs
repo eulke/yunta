@@ -100,13 +100,12 @@ impl Person {
         }
     }
 
-    /// Keeps `words` as a note on the plan, and says `also` with the approval.
+    /// Keeps `words` as a note on how the plan works, and says `also` with the approval.
     pub async fn approves_with_a_note(&mut self, words: &str, also: &str) {
-        self.reads(&["How it works", "Approve →"]).await;
-        self.goes_to("How it works");
-        self.presses(KeyCode::Enter);
-        self.reads(&["n Quote in note"]).await;
-        self.presses(KeyCode::Char('n'));
+        let how = "Keep edits minimal and verify all guards.";
+        self.reads(&[how, "Approve →"]).await;
+        self.goes_to(how);
+        self.takes("Quote in note");
         self.types(words);
         self.takes("Keep note");
         self.reads_until("the note, kept", |grid| {

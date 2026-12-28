@@ -1190,7 +1190,7 @@ impl<'a> Progress<'a> {
             builds |= does.builds;
         }
         if builds {
-            return Moment::at(Stage::Working, "Building the plan");
+            return Moment::at(Stage::Working, "Plan in progress");
         }
         let step = at_work
             .first()
@@ -2798,7 +2798,7 @@ nodes:
         run.is_answered("approve");
         run.finishes("approve-plan");
         run.starts("implement");
-        says(&run, "Building the plan", "Nothing for you until ship");
+        says(&run, "Plan in progress", "Nothing for you until ship");
         run.finishes("implement");
         run.starts("review-thorough");
         says(&run, "At review-thorough", "Nothing for you until ship");
@@ -2813,7 +2813,7 @@ nodes:
         run.starts("fix");
         says(&run, "Planning", "Nothing for you until ship");
         run.plans("fix");
-        says(&run, "Building the plan", "Nothing for you until ship");
+        says(&run, "Plan in progress", "Nothing for you until ship");
     }
 
     #[test]

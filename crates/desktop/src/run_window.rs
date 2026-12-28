@@ -12,12 +12,14 @@
 //! The alternative, a call at each of those places, misses the next one somebody adds.
 //!
 //! What a person opened stays open: [`RunScreen`] keeps it by the ids of the thread, which do not
-//! change while the run moves. A row that opened by itself, because its step works, stays open
-//! when the step ends if somebody reads there: see [`RunScreen::reads_the_thread`].
+//! change while the run moves. What stood open by itself, such as a step at work or the last round
+//! of a plan, and would close under somebody who reads, closes once they go back to the end: see
+//! [`RunScreen::reads_the_thread`].
 //!
 //! The calls themselves are `connection::run_window`'s, and the paint is `views::run_window`'s.
 
 mod evidence;
+pub(crate) mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
@@ -37,8 +39,9 @@ use crate::workspace::{
     ConnectionState, DesktopStore, EditorTab, OperationalState, TabKind, WindowOrigin,
 };
 
-pub use evidence::{Evidence, Paper, Pointed, RecordSection};
+pub use evidence::{Evidence, Paper, PlanPage, Pointed, RecordSection};
 pub(crate) use evidence::{EvidenceRead, Shelf};
+pub use plan::CardPart;
 
 /// The run a window is about. Two daemons can hold a run of the same id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,6 +60,8 @@ pub enum Goal {
     Answered(Focus),
     /// What lies beside the thread, at the line pointed at.
     Evidence,
+    /// A part of a plan's card, which the thread brings.
+    Card(CardPart),
 }
 
 /// One run's window, with what a person opened in it.
@@ -71,12 +76,16 @@ pub struct RunScreen {
     voices: BTreeMap<SessionId, u64>,
     /// The rows a person opened or closed, by id. A row in neither follows its own rule.
     rows: BTreeMap<String, bool>,
+    /// What was open by itself and would have closed under who reads the thread.
+    stands: BTreeSet<String>,
     listens: BTreeSet<SessionId>,
     evidence: Option<Evidence>,
     pointed: Option<Pointed>,
     pub(crate) shelf: Shelf,
     /// The place of a decision to open once the thread says which plan it is of.
     opens_place: Option<(DecisionId, String)>,
+    /// The part of a plan's card that place is, until the person is sent there.
+    goes_to_part: Option<CardPart>,
     goal: Option<(u64, Goal)>,
     /// The last time the thread was sent to its end, by the same count as the goals.
     to_the_end: Option<u64>,
@@ -92,7 +101,7 @@ pub struct RunScreen {
 pub(crate) struct Attended {
     pub(crate) place: RunPlace,
     pub(crate) reactions: Vec<Reaction>,
-    pub(crate) reads: Vec<EvidenceRead>,
+    pub(crate) read: Option<EvidenceRead>,
     /// The daemon answers again.
     pub(crate) catches_up: bool,
 }
@@ -118,11 +127,13 @@ impl RunScreen {
             revision: 0,
             voices: BTreeMap::new(),
             rows: BTreeMap::new(),
+            stands: BTreeSet::new(),
             listens: BTreeSet::new(),
             evidence: None,
             pointed: None,
             shelf: Shelf::default(),
             opens_place: None,
+            goes_to_part: None,
             goal: None,
             to_the_end: None,
             reads_the_thread: false,
@@ -165,7 +176,7 @@ impl RunScreen {
         self.evidence.as_ref()
     }
 
-    /// The line, the task or the choice the person chose in the evidence.
+    /// The lines the person chose in the evidence.
     #[must_use]
     pub const fn pointed(&self) -> Option<&Pointed> {
         self.pointed.as_ref()
@@ -184,7 +195,8 @@ impl RunScreen {
     /// Whether a row of the thread is open. `rests` is how it is when nobody touched it.
     #[must_use]
     pub fn is_row_open(&self, row: &str, rests: bool) -> bool {
-        self.rows.get(row).copied().unwrap_or(rests)
+        let by_itself = rests || self.stands.contains(row);
+        self.rows.get(row).copied().unwrap_or(by_itself)
     }
 
     #[must_use]
@@ -192,7 +204,7 @@ impl RunScreen {
         self.is_row_open(&entry.id, opens_by_itself(entry))
     }
 
-    fn entries(&self) -> &[ThreadEntry] {
+    pub(crate) fn entries(&self) -> &[ThreadEntry] {
         (self.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
     }
 
@@ -245,10 +257,13 @@ impl RunScreen {
             ThreadEntryBody::Step { sessions, .. } => Some(sessions),
             _ => None,
         });
-        let of_task = (self.evidence.iter())
-            .flat_map(|evidence| evidence.task_in(self.entries()))
-            .map(|task| &task.sessions);
-        of_rows.chain(of_task).flatten().cloned().collect()
+        let mut on_show: BTreeSet<SessionId> = of_rows.flatten().cloned().collect();
+        if let Some(evidence @ Evidence::Step { step, .. }) = &self.evidence {
+            let plan = evidence.plan_in(self.entries());
+            let work = plan.map(|plan| plan::work_on(self.entries(), plan.entry, step));
+            on_show.extend(work.unwrap_or_default().sessions);
+        }
+        on_show
     }
 
     fn listen(&mut self, now: Timestamp) -> Vec<Reaction> {
@@ -278,8 +293,17 @@ impl RunScreen {
         for id in before {
             let closes = self.entry(id).is_some_and(|entry| !opens_by_itself(entry));
             if closes {
-                self.rows.entry(id.clone()).or_insert(true);
+                self.stands.insert(id.clone());
             }
+        }
+    }
+
+    /// Whoever goes back to the end is done with what stood open for them.
+    fn reads(&mut self, reads: bool) {
+        self.reads_the_thread = reads;
+        if !reads && !self.stands.is_empty() {
+            self.stands.clear();
+            self.changed();
         }
     }
 
@@ -318,7 +342,9 @@ impl RunScreen {
     fn open_the_place_asked_for(&mut self, now: Timestamp) -> Option<Reaction> {
         let (decision, place) = self.opens_place.as_ref()?;
         self.window.thread()?;
-        let evidence = Evidence::of_place(decision, place, self.entries());
+        let of = self.window.plan_of(decision);
+        let evidence = Evidence::of_place(decision, of, place);
+        self.goes_to_part = plan::card_part_of(self.entries(), of, place);
         self.opens_place = None;
         let evidence = evidence?;
         self.show(evidence, None, now)
@@ -330,28 +356,26 @@ impl RunScreen {
         at: Option<Pointed>,
         now: Timestamp,
     ) -> Option<Reaction> {
-        let parts = evidence.parts();
+        let part = evidence.part();
+        let document = evidence.document().cloned();
         self.evidence = Some(evidence);
         self.pointed = at;
         self.changed();
-        let marks = parts.into_iter().map(|part| {
-            let opened = Action::Opened(part);
-            self.window.act(opened, now)
-        });
-        marks.reduce(Reaction::and)
+        let part = part?;
+        Some(self.window.act(Action::Opened { part, document }, now))
     }
 }
 
-/// Whether `entry` is a step that shows what it holds when nobody touched it: somebody works in it
-/// now, or it failed and what it did says why.
+/// Whether `entry` shows what it holds when nobody touched it: a step somebody works in now, or
+/// that failed and what it did says why, and a plan that no other round replaced.
 const fn opens_by_itself(entry: &ThreadEntry) -> bool {
-    matches!(
-        &entry.body,
-        ThreadEntryBody::Step {
-            state: StepState::Working | StepState::Failed,
-            ..
+    match &entry.body {
+        ThreadEntryBody::Step { state, .. } => {
+            matches!(state, StepState::Working | StepState::Failed)
         }
-    )
+        ThreadEntryBody::Plan { card, .. } => card.replaced_by.is_none(),
+        _ => false,
+    }
 }
 
 /// What a list offers to do to a run. The run's window asks before it does it.
@@ -473,7 +497,7 @@ impl DesktopStore {
         for (place, screen) in &mut self.run_windows.screens {
             if screen.open && !(place.daemon == here && on_show.contains(&place.run)) {
                 screen.leave(now);
-                screen.reads_the_thread = false;
+                screen.reads(false);
                 // Whoever comes back starts where the run needs them, not where they went before.
                 screen.goal = None;
                 screen.to_the_end = None;
@@ -532,11 +556,14 @@ impl DesktopStore {
             }
         }
         reactions.retain(|reaction| *reaction != Reaction::default());
-        let reads = screen.evidence_to_read();
+        let read = screen.evidence_to_read();
+        if let Some(part) = screen.goes_to_part.take() {
+            self.send_to(&place, Goal::Card(part));
+        }
         Some(Attended {
             place,
             reactions,
-            reads,
+            read,
             catches_up,
         })
     }
@@ -641,7 +668,7 @@ impl DesktopStore {
     pub(crate) fn reading_run_thread(&mut self, run: &RunId, reads: bool) {
         let place = self.run_place(run);
         if let Some(screen) = self.run_screen_at(&place) {
-            screen.reads_the_thread = reads;
+            screen.reads(reads);
         }
     }
 

@@ -1454,7 +1454,7 @@ fn what_follows(
         }
         (DecisionKind::Scope | DecisionKind::Contest, _) => {
             lines.push(TonedLine::plain(view.question.clone()));
-            let resumes = "The agent receives your answer when the task resumes.";
+            let resumes = "The agent receives your answer when the step resumes.";
             lines.push(TonedLine::plain(resumes));
         }
         _ => {}
@@ -1478,12 +1478,12 @@ fn what_follows(
         lines.push(TonedLine::plain(format!("Goes back to {back}.{left}")));
     } else if !entry.next_nodes.is_empty() && !is_said {
         let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
-        let tasks = entry.next_task_count;
-        let tasks = tasks.map(|count| format!(" ({})", counted(count, "task", "tasks")));
+        let steps = entry.next_task_count;
+        let steps = steps.map(|count| format!(" ({})", counted(count, "step", "steps")));
         lines.push(TonedLine::plain(format!(
             "Goes on to {}{}.",
             next.join(", "),
-            tasks.unwrap_or_default()
+            steps.unwrap_or_default()
         )));
     }
     if !entry.settles_findings.is_empty() {
@@ -1548,7 +1548,7 @@ fn notes_going(
 /// `by` wrote it, or the reader did.
 fn note_going(to: &NoteDestination, by: Option<&str>, words: &str) -> NoteGoing {
     let mut goes = match (to.target_kind.as_str(), &to.target_name) {
-        ("task", Some(name)) => TonedLine::plain(format!("Goes to task {name}.")),
+        ("task", Some(name)) => TonedLine::plain(format!("Goes to step {name}.")),
         ("no_session" | "none", _) | (_, None) => TonedLine::caution("Reaches nobody."),
         (_, Some(name)) => TonedLine::plain(format!("Goes to {name}.")),
     };

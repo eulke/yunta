@@ -1,26 +1,26 @@
 //! What opens beside the thread, one thing at a time, and what was read for it.
 //!
 //! An [`Evidence`] says what is open and where its reader is in it. Its rows are painted from
-//! [`Reads`], which keeps every answer and what it was read at: a plan is read again when one of
-//! its proofs is judged, and a change when the run moves to another commit. What was there stays
+//! [`Reads`], which keeps every answer and what it was read at: a plan is read again when its card
+//! says something else, and a change when the run moves to another commit. What was there stays
 //! on screen meanwhile.
 //!
 //! The keys move over [`Item`]s, the smallest things a person can point at: a line of a file, a
 //! criterion, a risk, an event. An item carries the [`Mark`] a quote of it takes, so what a note
 //! is about is what the painter showed and nothing worked out again from a row number.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::text::Line;
 use serde_json::Value;
 use yunta_domain::document::{Part, Passage, Receipt};
-use yunta_domain::id::{DecisionId, Digest, RunId, TaskId, Timestamp};
+use yunta_domain::id::{Digest, RunId, TaskId, Timestamp};
+use yunta_domain::plan::card::PlanCard;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{
-    DecisionGetParams, RunChangesParams, RunEventsParams, RunIdParams, RunPlanParams,
-};
+use yunta_protocol::methods::{RunChangesParams, RunEventsParams, RunIdParams, RunPlanParams};
 use yunta_protocol::thread::{RunChanges, RunPlan};
-use yunta_protocol::views::{DecisionView, VerifyReport};
+use yunta_protocol::views::VerifyReport;
 use yunta_render::run_window::record::event_says;
 use yunta_render::run_window::{KeptNote, Quoted};
 
@@ -62,23 +62,31 @@ impl Section {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum About {
-    Task {
+    /// A step of a plan: what it does, its files with their code, its proof, and what came of it.
+    Step {
         document: Digest,
-        task: TaskId,
+        step: TaskId,
     },
-    /// What a plan says besides its tasks: how it works, its choices, what it leaves out, its
-    /// risks.
-    RestOfPlan {
+    /// How each step of a plan is proven.
+    Proofs {
+        document: Digest,
+    },
+    /// What a plan touches, and what leaves the branch.
+    Touches {
+        document: Digest,
+    },
+    /// What the cost of a plan pays for.
+    Cost {
+        document: Digest,
+    },
+    /// What the author of a plan read, and what they could not.
+    Sources {
         document: Digest,
     },
     File {
         path: String,
     },
     Findings,
-    /// What the last answer to this decision asked for, and what came of it.
-    RoundBefore {
-        decision: DecisionId,
-    },
     Record(Section),
 }
 
@@ -102,11 +110,26 @@ pub(crate) struct Evidence {
     pub(crate) arrived: bool,
     /// The row on top. The painter keeps the item with the keys in view.
     pub(crate) top: usize,
-    /// What a person opened of what rests folded, by the names the painter gives.
-    pub(crate) unfolded: BTreeSet<String>,
+    /// What a person opened or closed of what can rest folded, by the names the painter gives. The
+    /// rest stands as the painter has it.
+    pub(crate) folds: BTreeMap<String, bool>,
     /// The events of this step, or of this kind, alone.
     pub(crate) step: Option<String>,
     pub(crate) kind: Option<String>,
+}
+
+impl About {
+    /// The plan whose words it shows.
+    pub(crate) const fn plan(&self) -> Option<&Digest> {
+        match self {
+            Self::Step { document, .. }
+            | Self::Proofs { document }
+            | Self::Touches { document }
+            | Self::Cost { document }
+            | Self::Sources { document } => Some(document),
+            Self::File { .. } | Self::Findings | Self::Record(_) => None,
+        }
+    }
 }
 
 impl Evidence {
@@ -118,7 +141,7 @@ impl Evidence {
             aim: None,
             arrived: false,
             top: 0,
-            unfolded: BTreeSet::new(),
+            folds: BTreeMap::new(),
             step: None,
             kind: None,
         }
@@ -137,16 +160,23 @@ impl Evidence {
         from.min(self.on)..=from.max(self.on)
     }
 
+    /// Whether the fold called `name` is open. `by_itself` says how it stands until a person turns
+    /// it.
+    pub(crate) fn is_unfolded(&self, name: &str, by_itself: bool) -> bool {
+        self.folds.get(name).copied().unwrap_or(by_itself)
+    }
+
     /// The parts of a decision that opening this shows.
     pub(crate) fn opens(&self) -> Vec<Part> {
         match &self.about {
-            About::Task { task, .. } => vec![Part::Step { step: task.clone() }],
-            About::RestOfPlan { .. } => {
-                vec![Part::Plan, Part::Choices, Part::LeftOut, Part::Risks]
-            }
+            About::Step { step, .. } => vec![Part::Step { step: step.clone() }],
             About::File { path } => vec![Part::ChangedFile { path: path.clone() }],
             About::Findings => vec![Part::Findings],
-            About::RoundBefore { .. } | About::Record(_) => Vec::new(),
+            About::Proofs { .. }
+            | About::Touches { .. }
+            | About::Cost { .. }
+            | About::Sources { .. }
+            | About::Record(_) => Vec::new(),
         }
     }
 }
@@ -163,8 +193,11 @@ pub(crate) struct Mark {
 /// What Enter does on an item.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ItemAct {
-    /// Opens or closes something that rests folded: the JSON of an event, a stretch of a file.
-    Fold(String),
+    /// Opens or closes something that can rest folded: the JSON of an event, a stretch of a file.
+    Fold {
+        name: String,
+        open: bool,
+    },
     EventsFurtherBack,
     /// Goes to the next step, or kind, the events can be filtered by.
     NextStep,
@@ -201,7 +234,7 @@ pub(crate) struct Item {
 pub(crate) struct Shown {
     pub(crate) about: About,
     pub(crate) aim: Option<Aim>,
-    pub(crate) unfolded: BTreeSet<String>,
+    pub(crate) folds: BTreeMap<String, bool>,
     pub(crate) step: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) look: Look,
@@ -297,35 +330,40 @@ impl Sheet {
 
 /// Something read for the evidence, and what it was read at.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Held<T> {
+pub(crate) struct Held<T, At = String> {
     pub(crate) here: Option<T>,
     /// Why the last read brought nothing.
     pub(crate) problem: Option<ProtocolError>,
-    /// What names the state of the run it is of. Another one makes it old.
-    at: String,
+    /// The state of the run it is of, when something tells it. Another one makes it old.
+    at: Option<At>,
     asked: bool,
 }
 
-impl<T> Default for Held<T> {
+impl<T, At> Default for Held<T, At> {
     fn default() -> Self {
         Self {
             here: None,
             problem: None,
-            at: String::new(),
+            at: None,
             asked: false,
         }
     }
 }
 
-impl<T> Held<T> {
+impl<T, At> Held<T, At> {
     /// Whether to read it now, at `at`. A read that failed is tried again when the run moves, or
     /// when somebody opens it again.
-    fn ask(&mut self, at: &str) -> bool {
-        let known = self.at == at && (self.here.is_some() || self.problem.is_some());
+    fn ask<Same>(&mut self, at: Option<&Same>) -> bool
+    where
+        At: Borrow<Same>,
+        Same: ToOwned<Owned = At> + PartialEq + ?Sized,
+    {
+        let is_of_now = self.at.as_ref().map(At::borrow) == at;
+        let known = is_of_now && (self.here.is_some() || self.problem.is_some());
         if self.asked || known {
             return false;
         }
-        self.at = at.to_string();
+        self.at = at.map(ToOwned::to_owned);
         self.asked = true;
         true
     }
@@ -442,11 +480,11 @@ impl Events {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Reads {
-    /// Each plan by its digest, read at how its proofs stand.
-    pub(crate) plans: BTreeMap<Digest, Held<RunPlan>>,
+    /// Each plan by its digest, read at what its card says: another card says something else of
+    /// what opens beside it.
+    pub(crate) plans: BTreeMap<Digest, Held<RunPlan, PlanCard>>,
     /// The lines of each file, read at the commit of the run.
     pub(crate) files: BTreeMap<String, Held<RunChanges>>,
-    pub(crate) rounds: BTreeMap<DecisionId, Held<DecisionView>>,
     pub(crate) receipt: Held<Receipt>,
     pub(crate) check: Held<VerifyReport>,
     pub(crate) events: Events,
@@ -457,15 +495,15 @@ impl Reads {
         self.plans.get(document)?.here.as_ref()
     }
 
-    /// Asks for the plan `document` unless it is here as `proofs` stand, or on its way.
+    /// Asks for the plan `document` unless it is here as `card` tells it, or on its way.
     pub(crate) fn ask_plan(
         &mut self,
         run: &RunId,
         document: &Digest,
-        proofs: &str,
+        card: Option<&PlanCard>,
     ) -> Option<RunCall> {
         let held = self.plans.entry(document.clone()).or_default();
-        held.ask(proofs).then(|| {
+        held.ask(card).then(|| {
             RunCall::Plan(RunPlanParams {
                 run_id: run.clone(),
                 document: document.clone(),
@@ -475,7 +513,7 @@ impl Reads {
 
     pub(crate) fn ask_file(&mut self, run: &RunId, path: &str, head: &str) -> Option<RunCall> {
         let held = self.files.entry(path.to_string()).or_default();
-        held.ask(head).then(|| {
+        held.ask(Some(head)).then(|| {
             RunCall::Changes(RunChangesParams {
                 run_id: run.clone(),
                 path: Some(path.to_string()),
@@ -483,21 +521,8 @@ impl Reads {
         })
     }
 
-    pub(crate) fn ask_round(&mut self, run: &RunId, decision: &DecisionId) -> Option<RunCall> {
-        let held = self.rounds.entry(decision.clone()).or_default();
-        // A round that is over stays as it was.
-        held.ask("once").then(|| {
-            RunCall::Round(DecisionGetParams {
-                run_id: run.clone(),
-                decision_id: decision.clone(),
-                text: None,
-                notes: Vec::new(),
-            })
-        })
-    }
-
     pub(crate) fn ask_receipt(&mut self, run: &RunId, receipt: &Digest) -> Option<RunCall> {
-        self.receipt.ask(receipt.as_str()).then(|| {
+        self.receipt.ask(Some(receipt.as_str())).then(|| {
             RunCall::Receipt(RunIdParams {
                 run_id: run.clone(),
             })
@@ -545,9 +570,6 @@ impl Reads {
     pub(crate) fn try_again(&mut self) {
         self.plans.values_mut().for_each(|held| held.problem = None);
         self.files.values_mut().for_each(|held| held.problem = None);
-        self.rounds
-            .values_mut()
-            .for_each(|held| held.problem = None);
         self.receipt.problem = None;
         self.events.problem = None;
     }
@@ -556,7 +578,6 @@ impl Reads {
     pub(crate) fn forget_what_was_asked(&mut self) {
         self.plans.values_mut().for_each(Held::forget_the_read);
         self.files.values_mut().for_each(Held::forget_the_read);
-        self.rounds.values_mut().for_each(Held::forget_the_read);
         self.receipt.forget_the_read();
         self.check.forget_the_read();
         self.events.asked = false;

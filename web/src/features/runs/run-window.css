@@ -993,50 +993,16 @@
   color: var(--s-ink-muted);
   overflow-wrap: anywhere;
 }
-.run-row > small > code + span:not(:empty)::before {
-  content: " · ";
-}
 .run-row > em {
   font-size: 12px;
   font-style: normal;
   white-space: nowrap;
   color: var(--s-ink-muted);
 }
-.run-row > em[data-changed="true"] {
-  font-weight: 600;
-  color: var(--s-tone-accent-fg);
-}
 .run-row > svg:first-child {
   width: 16px;
   height: 16px;
   color: var(--s-ink-muted);
-}
-.run-number {
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  color: var(--s-ink-muted);
-}
-.run-row.run-choice {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-.run-choice > small {
-  grid-column: 1 / -1;
-}
-.run-row.run-rest {
-  display: block;
-  font-size: 13px;
-  color: var(--s-ink-muted);
-}
-.run-rest:hover {
-  color: var(--s-ink-primary);
-}
-.run-more {
-  display: grid;
-  gap: 4px;
-  font-size: 13px;
-}
-.run-card > .run-more {
-  padding: 0 14px 12px;
 }
 .run-row.run-finding {
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1582,8 +1548,8 @@
 .run-side-body > section:first-child > h3 {
   padding-top: 0;
 }
-.run-side-body > :is(.run-acts, .run-button, .run-link, .run-noted, .run-more, .run-facts),
-.run-side-body section > :is(.run-acts, .run-noted, .run-items, .run-choice-whole, .run-row),
+.run-side-body > :is(.run-acts, .run-button, .run-link, .run-noted, .run-facts),
+.run-side-body section > :is(.run-acts, .run-noted, .run-items, .run-row),
 .run-side-body > .run-items,
 .run-side-body .run-inside > :not(h3) {
   margin-inline: 16px;
@@ -1607,9 +1573,6 @@
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 12px;
-}
-.run-more > .run-acts {
-  margin: 6px 0 0;
 }
 .code-under .run-acts {
   margin: 0;
@@ -1643,35 +1606,6 @@
   display: block;
   font-size: 12.5px;
   color: var(--s-ink-muted);
-}
-.run-items > li > button {
-  width: calc(100% + 16px);
-  margin-inline: -8px;
-  padding: 4px 8px;
-  border-radius: var(--s-radius-sm);
-  text-align: left;
-}
-.run-items > li > button:hover {
-  background: var(--hover);
-}
-.run-items > li > button[aria-pressed="true"] {
-  background: var(--s-tone-accent-bg);
-  color: var(--s-ink-primary);
-}
-.run-items .run-acts {
-  margin: 6px 0;
-}
-.run-choice-whole {
-  padding-bottom: 12px;
-}
-.run-choice-whole > small {
-  display: block;
-  font-size: 12.5px;
-  color: var(--s-ink-muted);
-}
-.run-choice-whole > strong {
-  font-weight: 500;
-  color: var(--s-ink-primary);
 }
 
 /* The record. */

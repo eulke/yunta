@@ -581,6 +581,7 @@ pub(super) fn whole_row(stop: Stop, row: Row) -> Row {
             stop,
             column: 0,
             cells,
+            goes_on: false,
         }],
         ..row
     }

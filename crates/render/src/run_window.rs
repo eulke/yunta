@@ -50,7 +50,7 @@ use std::fmt;
 
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
@@ -80,15 +80,14 @@ pub use deciding::{
 };
 pub use going_on::ModelAct;
 pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS};
-pub(crate) use saying::due;
 pub use saying::{
-    changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
-    lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
+    changes_say, checks_say, decision_says, due, failure_says, files_say, followed_says,
+    follows_say, lines_changed, message_says, moved_says, opened_says, outcome_rows, reading_says,
     span, unread_says,
 };
 pub use writing::{
-    AmountField, Asks, Button, MessageState, OutgoingMessage, Press, Quoted, Quoting, Recipient,
-    Writing, WritingBox,
+    AmountField, Asks, Button, MessageState, NoteOn, OutgoingMessage, Press, Quoted, Quoting,
+    Recipient, Writing, WritingBox,
 };
 
 /// The button of the row of an open decision that is not in the box.
@@ -144,7 +143,13 @@ pub enum Action {
     Quote(Quoted),
     DropQuote,
     KeepNote,
-    /// Brings a private note back to the box.
+    /// What a link of a plan's card does: leaves the note `text` on `place` for the answer to its
+    /// gate, and takes it out when it is there.
+    Note {
+        place: Quoted,
+        text: String,
+    },
+    /// Brings a note of the reader back to the box.
     OpenNote(KeptNote),
     RemoveNote(KeptNote),
     /// Answers a question of a decision, or takes the answer back.
@@ -174,7 +179,12 @@ pub enum Action {
     /// Puts a message that did not arrive back in the box.
     TakeBack(Ticket),
     /// A place of what a decision shows is open in the evidence.
-    Opened(Part),
+    Opened {
+        part: Part,
+        /// The plan it is of, when the screen knows it. The same part of another round is another
+        /// place.
+        document: Option<Digest>,
+    },
     /// The row of this session is open: what it says shows.
     ListenTo(SessionId),
     StopListening(SessionId),
@@ -568,6 +578,7 @@ impl RunWindow {
             Action::Quote(quoted) => self.quote(quoted),
             Action::DropQuote => self.drop_quote(),
             Action::KeepNote => self.keep_note(),
+            Action::Note { place, text } => self.leave_note(place, text),
             Action::OpenNote(note) => self.open_note(&note),
             Action::RemoveNote(note) => self.remove_note(&note),
             Action::AnswerQuestion {
@@ -598,7 +609,7 @@ impl RunWindow {
             Action::ReadAgain => self.read_again(now),
             Action::SendAgain(ticket) => self.send_again(ticket),
             Action::TakeBack(ticket) => self.take_back(ticket),
-            Action::Opened(part) => self.opened(&part),
+            Action::Opened { part, document } => self.opened(&part, document.as_ref()),
             Action::ListenTo(session) => self.listen_to(session, now),
             Action::StopListening(session) => {
                 if let Some(listening) = self.listening.get_mut(&session) {

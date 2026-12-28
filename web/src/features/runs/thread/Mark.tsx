@@ -1,16 +1,15 @@
 import {
   Check,
   CircleAlert,
-  CircleDashed,
   CirclePause,
   LoaderCircle,
   type LucideIcon,
   Minus,
   X,
 } from "lucide-react";
-import type { FactTone, StepState, ThreadTaskState } from "../../../protocol/generated";
+import type { FactTone, StepState } from "../../../protocol/generated";
 
-type State = StepState | ThreadTaskState | FactTone;
+type State = StepState | FactTone;
 
 const MARKS: Record<State, readonly [LucideIcon, string]> = {
   working: [LoaderCircle, "working"],
@@ -18,7 +17,6 @@ const MARKS: Record<State, readonly [LucideIcon, string]> = {
   done: [Check, "done"],
   failed: [X, "failed"],
   stopped: [Minus, "stopped"],
-  proposed: [CircleDashed, "proposed"],
   good: [Check, ""],
   bad: [CircleAlert, ""],
   neutral: [Minus, ""],

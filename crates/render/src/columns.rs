@@ -14,8 +14,8 @@ use surco_core::{
 use surco_term::{display_width, truncate_graphemes};
 use surco_tokens::Tone;
 
-/// A stretch of text with one style.
-pub(crate) trait Styled: Clone {
+/// A stretch of text with one style, whatever a style is for whoever prints it.
+pub trait Styled: Clone {
     fn text(&self) -> &str;
     /// Other words in the same style.
     #[must_use]
@@ -41,7 +41,8 @@ impl Styled for surco_core::TextRun {
 }
 
 /// The columns `line` takes.
-pub(crate) fn columns<S: Styled>(line: &[S]) -> usize {
+#[must_use]
+pub fn columns<S: Styled>(line: &[S]) -> usize {
     line.iter().map(|run| display_width(run.text())).sum()
 }
 
@@ -95,38 +96,50 @@ fn longest_word<S: Styled>(runs: &[S]) -> usize {
     words.max().unwrap_or(0)
 }
 
-/// `word` cut every `width` columns, for one no line has room for.
+/// `word` in lines of `width` columns, for one no line has room for.
 fn cut<S: Styled>(word: &[S], width: usize) -> Vec<Vec<S>> {
-    let mut lines: Vec<Vec<S>> = vec![Vec::new()];
-    let mut used = 0;
-    for run in word {
-        let mut rest = run.text();
-        while !rest.is_empty() {
-            let fits = truncate_graphemes(rest, width.saturating_sub(used), "");
-            let (now, later) = match rest.split_at_checked(fits.len()) {
-                // One sign wider than a whole line still goes somewhere.
-                Some(("", _)) | None if used == 0 => (rest, ""),
-                Some(split) => split,
-                None => ("", rest),
-            };
-            if !now.is_empty() {
-                used += display_width(now);
-                if let Some(line) = lines.last_mut() {
-                    line.push(run.saying(now.to_owned()));
-                }
-            }
-            if !later.is_empty() {
-                lines.push(Vec::new());
-                used = 0;
-            }
-            rest = later;
-        }
+    let whole: String = word.iter().map(Styled::text).collect();
+    let mut lines = Vec::new();
+    let mut from = 0;
+    while let Some(rest) = whole.get(from..).filter(|rest| !rest.is_empty()) {
+        let to = from + first_line(rest, width).len();
+        let mut start = 0;
+        let parts = word.iter().filter_map(|run| {
+            let text = run.text();
+            let here = |at: usize| at.saturating_sub(start).min(text.len());
+            let part = text.get(here(from)..here(to)).filter(|it| !it.is_empty());
+            start += text.len();
+            part.map(|part| run.saying(part.to_owned()))
+        });
+        lines.push(parts.collect());
+        from = to;
     }
     lines
 }
 
+/// What of `word` goes on its first line of `width` columns. It ends after a sign that joins two
+/// parts of the word when that fills over half of the line, as a person would break a path.
+fn first_line(word: &str, width: usize) -> &str {
+    let fits = word.get(..truncate_graphemes(word, width, "").len());
+    match fits {
+        // One sign wider than a whole line still goes somewhere.
+        None | Some("") => word,
+        Some(fits) if fits.len() == word.len() => word,
+        Some(fits) => {
+            let after = |signs: &[char]| {
+                let end = fits.rfind(signs).map(|at| at + 1);
+                end.filter(|end| end * 2 > fits.len())
+            };
+            // A dot comes last, because it holds a name and its ending together.
+            let end = after(&['/', '-', '_']).or_else(|| after(&['.']));
+            end.and_then(|end| fits.get(..end)).unwrap_or(fits)
+        }
+    }
+}
+
 /// Neighbours of the same style as one run.
-pub(crate) fn joined<S: Styled>(line: Vec<S>) -> Vec<S> {
+#[must_use]
+pub fn joined<S: Styled>(line: Vec<S>) -> Vec<S> {
     let mut joined: Vec<S> = Vec::new();
     for run in line {
         match joined.last_mut() {
@@ -142,7 +155,8 @@ pub(crate) fn joined<S: Styled>(line: Vec<S>) -> Vec<S> {
 
 /// `runs` in lines of `width` columns at most. A new line in the text starts one. Nothing to say
 /// takes no line.
-pub(crate) fn wrapped<S: Styled>(runs: &[S], width: usize) -> Vec<Vec<S>> {
+#[must_use]
+pub fn wrapped<S: Styled>(runs: &[S], width: usize) -> Vec<Vec<S>> {
     let width = width.max(1);
     let mut lines: Vec<Vec<S>> = Vec::new();
     let mut line: Vec<S> = Vec::new();
@@ -508,6 +522,27 @@ mod tests {
         assert_eq!(plain("", 20), Vec::<String>::new());
         // Two columns for each sign: four of them do not fit in seven.
         assert_eq!(plain("発票発票", 7), ["発票発", "票"]);
+    }
+
+    #[test]
+    fn a_word_no_line_has_room_for_breaks_where_its_parts_join() {
+        assert_eq!(
+            plain("see invoices-from-october-to-december-2026.pdf", 40),
+            ["see", "invoices-from-october-to-december-", "2026.pdf"]
+        );
+        assert_eq!(
+            plain("com.example.invoices.Exporter", 22),
+            ["com.example.invoices.", "Exporter"]
+        );
+        // One that joins too early would leave the line almost empty.
+        assert_eq!(plain("/abcdefghijkl", 8), ["/abcdefg", "hijkl"]);
+        let styles = [
+            TextRun::plain("src/"),
+            TextRun::plain("a_long_name").strong(),
+        ];
+        let lines = wrapped(&styles, 12);
+        assert_eq!(texts(lines.clone()), ["src/a_long_", "name"]);
+        assert_eq!(lines[0].len(), 2, "the styles stay: {lines:?}");
     }
 
     #[test]

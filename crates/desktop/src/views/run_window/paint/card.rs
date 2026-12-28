@@ -4,29 +4,23 @@ use gpui::{
     div, prelude::*, AnyElement, Context, Div, FontWeight, HighlightStyle, Hsla, Role,
     SharedString, Stateful, StyledText,
 };
-use yunta_domain::document::Part;
-use yunta_domain::id::{DecisionId, Digest};
-use yunta_domain::plan::PlanChoice;
-use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
+use yunta_domain::id::DecisionId;
+use yunta_protocol::thread::ChangedFile;
 use yunta_protocol::views::FindingView;
-use yunta_render::run_window::evidence::short_commit;
 use yunta_render::run_window::{
     moved_says, Action, QuestionControl, QuestionRow, WaitingDecision, ANSWER,
 };
 
-use super::{chevron, round_as_its_card, severity};
+use super::{round_as_its_card, severity};
 use crate::run_window::Evidence;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::run_window::fields::Field;
-use crate::views::run_window::piece::{Does, Mark, Piece, Title};
+use crate::views::run_window::piece::{Does, Piece, Title};
 use crate::views::run_window::roll::Row;
 use crate::views::run_window::text::with_code;
 use crate::views::run_window::RunWindowView;
-
-/// The start of a row, where its number or its mark stands.
-const SIGN_WIDTH: f32 = 18.;
 
 pub(super) fn rule(
     key: &SharedString,
@@ -169,193 +163,6 @@ impl RunWindowView {
             .border_color(t.border_subtle())
             .hover(|row| row.bg(t.control_highlight()));
         round_as_its_card(pressed, row.frame, t)
-    }
-
-    pub(super) fn task(
-        &mut self,
-        row: &Row<Piece>,
-        document: &Digest,
-        task: &ThreadTask,
-        number: usize,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        // One that waits its turn asks nothing of the reader, so it has no mark.
-        let number = || {
-            div()
-                .text_size(t.scaled(13.))
-                .text_color(t.ink_muted())
-                .child(SharedString::from(number.to_string()))
-                .into_any_element()
-        };
-        let (sign, state) = match task.state {
-            ThreadTaskState::Proposed => (number(), ""),
-            ThreadTaskState::Waiting => (number(), "waiting"),
-            ThreadTaskState::Working => (self.mark(Mark::Working, 15., t), "working"),
-            ThreadTaskState::Done => (self.mark(Mark::Done, 15., t), "done"),
-            ThreadTaskState::Failed => (self.mark(Mark::Failed, 15., t), "failed"),
-        };
-        let works = task.state == ThreadTaskState::Working;
-        let who = task.by.clone().filter(|_| works);
-        let at = task.commit.as_deref().map(short_commit).or(who);
-        let change = task.change.as_deref().unwrap_or_default();
-        // `changed` stands where the eye goes for what is new. The rest reads after it.
-        let covers = if change == "changed" { "" } else { change };
-        let is_new = at.is_none() && !change.is_empty();
-        let beside = match at {
-            Some(at) => at,
-            None if is_new => "changed".to_string(),
-            None => String::new(),
-        };
-        let says = [task.proof.words(), covers];
-        let says: Vec<&str> = says.into_iter().filter(|part| !part.is_empty()).collect();
-        let says = says.join(" · ");
-        let paths = task.paths.join(", ");
-        let said = [state, &*beside, &*paths, &*says];
-        let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
-        let shows = Does::Show(
-            Evidence::Task {
-                document: document.clone(),
-                task: task.id.clone(),
-            },
-            None,
-        );
-        let here = self.is_on_show(&shows, cx);
-        let beside_paths = if paths.is_empty() || says.is_empty() {
-            says.clone()
-        } else {
-            format!("· {says}")
-        };
-        let paths = (!paths.is_empty()).then(|| {
-            div()
-                .font_family(mono_font_family())
-                .text_size(t.scaled(12.))
-                .child(SharedString::from(paths.clone()))
-        });
-        self.card_row(row, task.title.clone(), &shows, t, cx)
-            .aria_description(said.join(", "))
-            .when(here, |row| row.bg(t.control_selected()))
-            .flex()
-            .gap(t.scaled(10.))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(t.scaled(SIGN_WIDTH))
-                    .h(t.scaled(21.))
-                    .flex()
-                    .items_center()
-                    .child(sign),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(t.scaled(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink_primary())
-                                    .child(SharedString::from(task.title.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(t.scaled(12.))
-                                    .map(|beside| {
-                                        if is_new {
-                                            beside
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.tone_accent_fg())
-                                        } else {
-                                            beside.text_color(t.ink_muted())
-                                        }
-                                    })
-                                    .child(SharedString::from(beside.clone())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap_x(t.scaled(5.))
-                            .mt(t.scaled(2.))
-                            .text_size(t.scaled(12.5))
-                            .line_height(t.scaled(18.))
-                            .text_color(t.ink_muted())
-                            .children(paths)
-                            .child(SharedString::from(beside_paths)),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn choice(
-        &mut self,
-        row: &Row<Piece>,
-        choice: &PlanChoice,
-        open: bool,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        // Its reason is all there is to read of it, so it counts as opened here too.
-        let opens = Does::Unfold {
-            row: row.key.clone(),
-            open: !open,
-            part: Part::Choice {
-                id: choice.id.clone(),
-            },
-        };
-        self.card_row(row, choice.picked.name.clone(), &opens, t, cx)
-            .aria_description(choice.question.clone())
-            .aria_expanded(open)
-            .flex()
-            .items_center()
-            .gap(t.scaled(10.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(t.scaled(12.5))
-                            .line_height(t.scaled(18.))
-                            .text_color(t.ink_muted())
-                            .child(SharedString::from(choice.question.clone())),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.ink_primary())
-                            .child(SharedString::from(choice.picked.name.clone())),
-                    ),
-            )
-            .child(chevron(open, t))
-            .into_any_element()
-    }
-
-    pub(super) fn rest(
-        &mut self,
-        row: &Row<Piece>,
-        document: &Digest,
-        says: &SharedString,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let document = document.clone();
-        let shows = Does::Show(Evidence::Plan { document }, None);
-        self.card_row(row, says.clone(), &shows, t, cx)
-            .aria_description("The rest of the plan")
-            .text_size(t.scaled(13.))
-            .text_color(t.ink_muted())
-            .child(says.clone())
-            .into_any_element()
     }
 
     pub(super) fn file(

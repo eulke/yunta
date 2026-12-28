@@ -2,7 +2,7 @@
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Delivered  Pull request #1 is open                                           r Record  a Side chat
       ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
-───────────────────────────────────────────────────────────────────────────────────────────── 38 more above ──
+───────────────────────────────────────────────────────────────────────────────────────────── 73 more above ──
       thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
       could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
       test result: FAILED. 213 passed; 1 failed

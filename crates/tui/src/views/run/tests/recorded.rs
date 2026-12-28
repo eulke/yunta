@@ -181,8 +181,19 @@ impl Watched {
     }
 
     /// The effects of the app reach the daemon, and so do those of what it answers. Then the
-    /// window is painted.
+    /// window is painted, and its clock beats once: what the paint put in front of the person is
+    /// told then.
     pub(super) fn gets(&mut self, effects: Vec<Effect>) {
+        self.reaches_the_daemon(effects);
+        let _ = self.at.paint();
+        let told = self.at.app.tick();
+        if !told.is_empty() {
+            self.reaches_the_daemon(told);
+            let _ = self.at.paint();
+        }
+    }
+
+    fn reaches_the_daemon(&mut self, effects: Vec<Effect>) {
         let mut answered = 0;
         let mut effects = VecDeque::from(effects);
         while let Some(effect) = effects.pop_front() {
@@ -207,7 +218,6 @@ impl Watched {
                 None => self.asked.push(call),
             }
         }
-        let _ = self.at.paint();
     }
 
     /// The answer to a read, or `None` when `call` asks for something to be done.
@@ -249,7 +259,6 @@ impl Watched {
                 })),
                 None => none("The run changed no file."),
             },
-            RunCall::Round(_) => none("The round before is not recorded."),
             RunCall::Receipt(_) | RunCall::Verify(_) if self.run.run.receipt.is_none() => {
                 none("The run has no receipt until it ends.")
             }

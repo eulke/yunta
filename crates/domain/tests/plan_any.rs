@@ -10,13 +10,13 @@ use jiff::civil::{date, Date};
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use yunta_domain::document::TaskCriterion;
 use yunta_domain::id::{DurationSpec, TaskId};
 use yunta_domain::outline::TaskProof;
 use yunta_domain::plan::card::{
-    LaneBar, LaneMark, PlanBlockBody, PlanCard, PlanPanes, PlanStepState, PlanTarget, Share,
-    StepRow,
+    Anchor, LaneBar, LaneMark, Painted, PlanBlockBody, PlanCard, PlanPanes, PlanStepState,
+    PlanTarget, RouteMap, Share, StepRow,
 };
 use yunta_domain::plan::check::faults;
 use yunta_domain::plan::forecast::{Built, Forecast, Said, WorkCost};
@@ -442,6 +442,159 @@ fn could_begin(plan: &PlanDocument, schedule: &Schedule, step: &PlanStep) -> u64
     answered.max(step.not_before.map_or(0, day))
 }
 
+/// The most places a map may have.
+const PLACES: usize = 12;
+
+/// A trip of up to a week, over places that are in one spot, in a town, in a country or anywhere,
+/// with some of them close together in one corner of the ground.
+fn trips() -> impl Strategy<Value = Value> {
+    let place = (
+        "[A-Za-z ]{1,28}",
+        -100..=100_i32,
+        -100..=100_i32,
+        any::<bool>(),
+    );
+    let degrees = prop::sample::select(vec![0.0, 0.0001, 0.01, 0.3]);
+    let row = prop::option::of(0..PLACES);
+    let day = (
+        prop::collection::vec(0..PLACES, 0..6),
+        prop::collection::vec(row, 0..8),
+    );
+    let places = prop::collection::vec(place, 1..=PLACES);
+    let days = prop::collection::vec(day, 1..=7);
+    (places, degrees, days).prop_map(|(places, degrees, days)| {
+        let names = places.iter().enumerate();
+        let names: Vec<_> = names
+            .map(|(nth, (name, ..))| format!("{name}{nth}"))
+            .collect();
+        let name = |place: &usize| &names[place % names.len()];
+        let gone: BTreeSet<usize> = days
+            .iter()
+            .flat_map(|(path, rows)| path.iter().chain(rows.iter().flatten()))
+            .map(|place| place % names.len())
+            .collect();
+        // A place no day goes to is refused, so the first one goes by the ones that are left.
+        let left: Vec<usize> = (0..names.len()).filter(|at| !gone.contains(at)).collect();
+        let days = days.iter().enumerate().map(|(nth, (path, rows))| {
+            let left = left.iter().filter(|_| nth == 0);
+            let path = path.iter().chain(left);
+            let rows = rows.iter().map(|place| match place {
+                Some(place) => json!({ "at": "9:00", "what": "Meet", "place": name(place) }),
+                None => json!({ "at": "9:00", "what": "Rest" }),
+            });
+            json!({
+                "name": format!("Day {nth}"),
+                "path": path.map(name).collect::<Vec<_>>(),
+                "rows": rows.collect::<Vec<_>>(),
+            })
+        });
+        let places = places
+            .iter()
+            .zip(&names)
+            .map(|((_, north, east, in_the_corner), name)| {
+                let from = |middle: i32| match in_the_corner {
+                    true => 100.0 + f64::from(middle) / 10_000.0,
+                    false => f64::from(middle),
+                };
+                let (north, east) = (from(*north) * degrees, from(*east) * degrees);
+                // Some of them are at the other side of where the day changes.
+                let east = (350.0 + east).rem_euclid(360.0) - 180.0;
+                json!({ "name": name, "lat": 40.0 + north, "lon": east })
+            });
+        let places: Vec<_> = places.collect();
+        json!({ "kind": "route", "places": places, "days": days.collect::<Vec<_>>() })
+    })
+}
+
+/// The map of a plan that is the trip somebody drew.
+fn map_of(trip: Value) -> RouteMap {
+    let mut plan: Value =
+        serde_json::from_str(include_str!("../../testkit/data/plans/trip.json")).unwrap();
+    plan["picture"]["draw"] = trip;
+    let plan: PlanDocument = serde_json::from_value(plan).unwrap();
+    assert_eq!(faults(&plan), []);
+    let blocks = Telling::alone(&plan).card().blocks;
+    let painted = blocks.into_iter().find_map(|block| match block.body {
+        PlanBlockBody::Picture { painted, .. } => Some(painted),
+        _ => None,
+    });
+    match painted {
+        Some(Painted::Route(map)) => map,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Something of a map: what it says, and the points it takes from left to right and down.
+#[derive(Debug, Clone)]
+struct OnTheMap {
+    says: String,
+    across: (i32, i32),
+    down: (i32, i32),
+    is_round: bool,
+}
+
+impl OnTheMap {
+    /// How many points of the two share, along the side where they share least.
+    fn shares_with(&self, other: &Self) -> i32 {
+        let shared = |one: (i32, i32), other: (i32, i32)| one.1.min(other.1) - one.0.max(other.0);
+        if !self.is_round || !other.is_round {
+            let across = shared(self.across, other.across);
+            return across.min(shared(self.down, other.down));
+        }
+        let middle = |(from, to): (i32, i32)| f64::from(from + to) / 2.0;
+        let apart = |one, other| middle(one) - middle(other);
+        let far = apart(self.across, other.across).hypot(apart(self.down, other.down));
+        let radius = |of: &Self| of.across.1 - middle(of.across) as i32;
+        radius(self) + radius(other) - far.floor() as i32
+    }
+}
+
+/// Every number, dot, name and scale of `map`, with a letter of 6 points by 13 as the words have.
+fn on_the_map(map: &RouteMap) -> Vec<OnTheMap> {
+    let wide = |text: &str| i32::try_from(text.chars().count()).unwrap() * 6;
+    let mut all = Vec::new();
+    for place in &map.places {
+        let (x, y) = (i32::from(place.at.x), i32::from(place.at.y));
+        let radius = match (&place.pin, &place.label) {
+            (Some(_), _) => 10,
+            (None, Some(_)) => 4,
+            (None, None) => continue,
+        };
+        all.push(OnTheMap {
+            says: format!("the mark of {}", place.name),
+            across: (x - radius, x + radius),
+            down: (y - radius, y + radius),
+            is_round: true,
+        });
+        if let Some(label) = &place.label {
+            let (x, y) = (i32::from(label.at.x), i32::from(label.at.y));
+            let left = match label.anchor {
+                Anchor::Start => x,
+                Anchor::Middle => x - wide(&place.name) / 2,
+                Anchor::End => x - wide(&place.name),
+            };
+            all.push(OnTheMap {
+                says: place.name.clone(),
+                across: (left, left + wide(&place.name)),
+                down: (y - 10, y + 3),
+                is_round: false,
+            });
+        }
+    }
+    all.extend(map.scale.as_ref().map(|scale| {
+        let (x, y) = (i32::from(scale.at.x), i32::from(scale.at.y));
+        let middle = x + i32::from(scale.wide) / 2;
+        let half = i32::from(scale.wide).max(wide(&scale.says)) / 2;
+        OnTheMap {
+            says: scale.says.clone(),
+            across: (middle - half, middle + half),
+            down: (y - 19, y + 3),
+            is_round: false,
+        }
+    }));
+    all
+}
+
 proptest! {
     #[test]
     fn a_plan_reads_well_before_the_yes(plan in plans(), agents in agents(), known in any::<bool>()) {
@@ -496,6 +649,45 @@ proptest! {
             ..Telling::alone(&now)
         };
         holds_together(&now, &telling.card());
+    }
+
+    /// Nothing on a map covers another thing or goes out of it, and each row leads to the number of
+    /// its place, which is one however many rows go there.
+    #[test]
+    fn a_map_shows_each_thing_whole(trip in trips()) {
+        /// Points two things may share: each of them stands on a whole one.
+        const ROUND: i32 = 1;
+        let map = map_of(trip);
+        let all = on_the_map(&map);
+        let (wide, high) = (i32::from(map.wide), i32::from(map.high));
+        for (nth, one) in all.iter().enumerate() {
+            let inside = one.across.0 >= 0 && one.across.1 <= wide && one.down.0 >= 0 && one.down.1 <= high;
+            prop_assert!(inside, "{} goes out of {wide} by {high}: {one:?}", one.says);
+            for other in &all[nth + 1..] {
+                let is_apart = one.shares_with(other) <= ROUND;
+                prop_assert!(is_apart, "{} is over {}: {one:?} {other:?}", one.says, other.says);
+            }
+        }
+        let rows = map.days.iter().flat_map(|day| &day.rows);
+        let numbers: Vec<u32> = rows
+            .filter_map(|row| row.place)
+            .map(|place| map.places[place as usize].pin.unwrap().number)
+            .collect();
+        let mut seen = BTreeSet::new();
+        for number in numbers {
+            let next = u32::try_from(seen.len()).unwrap() + 1;
+            prop_assert!(seen.contains(&number) || number == next, "{number} after {seen:?}");
+            seen.insert(number);
+        }
+        let marked = map.places.iter().filter(|place| place.pin.is_some());
+        prop_assert_eq!(marked.count(), seen.len());
+        // Whatever the map and the rows leave out of a path, the day says.
+        for day in &map.days {
+            let path: Vec<_> = day.path.iter().map(|place| &map.places[*place as usize]).collect();
+            let unsaid = path.iter().any(|place| place.pin.is_none() && place.label.is_none());
+            let names: Vec<_> = path.iter().map(|place| place.name.as_str()).collect();
+            prop_assert_eq!(day.goes.clone(), unsaid.then(|| names.join(" → ")));
+        }
     }
 
     /// Every step begins as soon as it can. Only one that agents build may wait for more than its

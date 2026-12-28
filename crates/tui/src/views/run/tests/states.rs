@@ -6,8 +6,8 @@
 
 use std::path::Path;
 
-use yunta_protocol::thread::{DecisionState, PlanStanding, ThreadEntryBody};
-use yunta_render::run_window::evidence::short_commit;
+use yunta_protocol::thread::{DecisionState, ThreadEntryBody};
+use yunta_render::run_window::evidence::{short_commit, steps_of};
 use yunta_render::run_window::{checks_say, failure_says};
 use yunta_testkit::run_thread::RecordedRun;
 
@@ -85,7 +85,6 @@ fn what_opens_beside_a_run_reads_as_its_grid() {
         watched.at.look().grid()
     };
     let is_file = |stop: &Stop| matches!(stop, Stop::File { .. });
-    let is_task = |stop: &Stop| matches!(stop, Stop::Task { .. });
     let ascii = Watched::open("ship", SMALL, &TuiTheme::plain_ascii())
         .at
         .look()
@@ -98,7 +97,7 @@ fn what_opens_beside_a_run_reads_as_its_grid() {
         holds("file-110x34", &evidence("ship", &is_file, WIDE)),
         holds("file-160x34", &evidence("ship", &is_file, BESIDE)),
         holds("file-60x24", &evidence("ship", &is_file, SMALL)),
-        holds("task-110x34", &evidence("building", &is_task, WIDE)),
+        holds("step-110x34", &evidence("building", &is_a_step, WIDE)),
         holds("ship-ascii-60x24", &ascii),
     ]);
 }
@@ -133,6 +132,7 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             });
             short.collect()
         }
+        ThreadEntryBody::Plan { .. } => Vec::new(),
         _ => entry_lines(entry),
     };
     match entry {
@@ -140,23 +140,14 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             words.push(text.clone());
         }
         ThreadEntryBody::Step { label, .. } => words.push(label.clone()),
-        ThreadEntryBody::Plan {
-            standing,
-            headline,
-            summary,
-            tasks,
-            choices,
-            ..
-        } => {
-            words.push(headline.clone());
-            if *standing != PlanStanding::Replaced {
-                words.push(summary.clone());
-                words.extend(
-                    tasks
-                        .iter()
-                        .flat_map(|task| [task.title.clone(), task.proof.words().to_string()]),
-                );
-                words.extend(choices.iter().map(|choice| choice.picked.name.clone()));
+        ThreadEntryBody::Plan { card, .. } => {
+            words.push(card.title.clone());
+            words.extend(card.says.clone());
+            // A round that another one replaced is a line until somebody opens it.
+            if card.replaced_by.is_none() {
+                let blocks = card.blocks.iter();
+                words.extend(blocks.filter_map(|block| block.heading.clone()));
+                words.extend(steps_of(card).map(|line| line.title.text.clone()));
             }
         }
         ThreadEntryBody::Changes { files, .. } => {

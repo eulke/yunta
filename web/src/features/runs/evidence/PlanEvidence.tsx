@@ -1,189 +1,72 @@
-import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
-import type { Part, PlanShape } from "../../../protocol/generated";
+import { memo, useMemo } from "react";
+import type { FindingView, RunPlan } from "../../../protocol/generated";
 import { useRunPlan } from "../../../protocol/queries";
-import { type Plan, proofsSay } from "../evidenceWords";
-import { PlainText } from "../PlainText";
+import { SENTENCES } from "../evidenceWords";
+import { CardOnScreenContext, versionOf } from "../plan/card";
 import { useRunScreen } from "../runScreen";
-import { ChoiceWords } from "./ChoiceWords";
-import { type Chosen, type PlanSection, proofsOf } from "./evidence";
-import { NotesOn, PlaceActs } from "./PlaceActs";
-import { QuotableCode } from "./QuotableCode";
+import { CostEvidence } from "./CostEvidence";
+import type { Chosen, Evidence, PlanInThread } from "./evidence";
+import { ProofsEvidence } from "./ProofsEvidence";
 import { Reading } from "./Reading";
+import { SourcesEvidence } from "./SourcesEvidence";
+import { StepEvidence } from "./StepEvidence";
+import { TouchesEvidence } from "./TouchesEvidence";
 
-/** What a plan says besides its tasks: how it works, what it leaves out, what can go wrong. */
-export const PlanEvidence = memo(function PlanEvidence({
-  plan: { document, choices, tasks },
-  preparedBy,
-  section,
-  chosen,
-}: {
-  plan: Plan;
-  preparedBy: string | null;
-  /** The one the person asked for, which comes into sight. */
-  section: PlanSection | null;
-  chosen: Chosen | null;
-}) {
+/** The plan `of` with what it says beside its card. Another card of it reads it again. */
+export function useReadPlan(of: PlanInThread | null) {
   const { live } = useRunScreen();
-  const query = useRunPlan(live.model.id, document, proofsOf(tasks));
-  return (
-    <Reading query={query} what="the plan">
-      {(read) => {
-        const { plan } = read;
-        const { shapes = [], risks = [] } = plan;
-        const how = plan.how?.text;
-        const left = plan.limits.left_out ?? [];
-        const asked = (one: PlanSection) => one === section;
-        const items = (one: "risks" | "left_out", all: readonly { readonly what: string }[]) => (
-          <Items
-            document={document}
-            section={one}
-            items={all.map(({ what }) => what)}
-            chosen={section === one && !chosen?.block ? chosen : null}
+  return useRunPlan(live.model.id, of?.plan.document ?? null, of ? versionOf(of.plan.card) : 0);
+}
+
+/** What stands beside a plan's card: one of its steps, or what one of its links leads to. */
+export const PlanEvidence = memo(function PlanEvidence({
+  of,
+  evidence,
+  chosen,
+  findings,
+}: {
+  of: PlanInThread;
+  evidence: Extract<Evidence, { document: string | null }>;
+  chosen: Chosen | null;
+  findings: readonly FindingView[];
+}) {
+  const query = useReadPlan(of);
+  const {
+    entry,
+    plan: { document },
+  } = of;
+  const on = useMemo(() => ({ entry, document }), [entry, document]);
+  const shown = (read: RunPlan) => {
+    switch (evidence.kind) {
+      case "step": {
+        const pane = read.panes.steps.find(({ step }) => step.id === evidence.step);
+        return pane ? (
+          <StepEvidence
+            plan={of.plan}
+            pane={pane}
+            read={read}
+            chosen={chosen}
+            findings={findings}
           />
+        ) : (
+          <p className="run-quiet">{SENTENCES.no_step}</p>
         );
-        return (
-          <>
-            <Section title="How it works" asked={asked("design")} empty={!how}>
-              <p>
-                <PlainText text={how ?? ""} />
-              </p>
-              <NotesOn part={{ kind: "plan" }} />
-              <PlaceActs
-                place={{
-                  part: { kind: "plan" },
-                  passage: null,
-                  document,
-                  removed: false,
-                  words: how || plan.claim,
-                }}
-              />
-            </Section>
-            <Section title="Shapes" empty={shapes.length === 0}>
-              {shapes.map((shape) => (
-                <Shape key={shape.name} document={document} shape={shape} chosen={chosen} />
-              ))}
-            </Section>
-            <Section
-              title="Choices made for you"
-              asked={asked("choices")}
-              empty={choices.length === 0}
-            >
-              {choices.map((choice) => (
-                <div key={choice.id} className="run-choice-whole">
-                  <small>{choice.question}</small>
-                  <strong>{choice.picked.name}</strong>
-                  <ChoiceWords document={document} choice={choice} />
-                </div>
-              ))}
-            </Section>
-            <Section title="Out of scope" asked={asked("left_out")} empty={left.length === 0}>
-              {items("left_out", left)}
-            </Section>
-            <Section title="Risks" asked={asked("risks")} empty={risks.length === 0}>
-              {items("risks", risks)}
-            </Section>
-            <Section title="Its proofs">
-              <p>{proofsSay(read)}</p>
-            </Section>
-            {preparedBy ? <p className="run-quiet">Prepared by {preparedBy}</p> : null}
-          </>
-        );
-      }}
-    </Reading>
+      }
+      case "proofs":
+        return <ProofsEvidence read={read} chosen={chosen} />;
+      case "touches":
+        return <TouchesEvidence touches={read.panes.touches} />;
+      case "cost":
+        return <CostEvidence cost={read.panes.cost} />;
+      case "sources":
+        return <SourcesEvidence sources={read.panes.sources} />;
+    }
+  };
+  return (
+    <CardOnScreenContext value={on}>
+      <Reading query={query} what="the plan">
+        {shown}
+      </Reading>
+    </CardOnScreenContext>
   );
 });
-
-function Section({
-  title,
-  asked = false,
-  empty = false,
-  children,
-}: {
-  title: string;
-  asked?: boolean;
-  empty?: boolean;
-  children: ReactNode;
-}) {
-  const section = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    if (asked) section.current?.scrollIntoView?.({ block: "start" });
-  }, [asked]);
-  if (empty) return null;
-  return (
-    <section ref={section}>
-      <h3>{title}</h3>
-      {children}
-    </section>
-  );
-}
-
-/** What a plan lists, one line each. The one a person points at offers what to do with it. */
-function Items({
-  document,
-  section,
-  items,
-  chosen,
-}: {
-  document: string;
-  section: "risks" | "left_out";
-  items: readonly string[];
-  chosen: Chosen | null;
-}) {
-  const { open } = useRunScreen();
-  const part: Part = { kind: section };
-  return (
-    <ul className="run-items">
-      {items.map((item, at) => {
-        const passage = { start: at + 1, end: at + 1 };
-        const isChosen = chosen?.passage.start === at + 1;
-        return (
-          <li key={item}>
-            <button
-              type="button"
-              aria-pressed={isChosen}
-              onClick={() =>
-                open({ kind: "plan", document, section }, isChosen ? null : { block: "", passage })
-              }
-            >
-              <PlainText text={item} />
-            </button>
-            <NotesOn part={part} passage={passage} />
-            {isChosen ? (
-              <PlaceActs place={{ part, passage, document, removed: false, words: item }} />
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-/** A type or a signature the plan fixes, for its tasks to agree on. */
-function Shape({
-  document,
-  shape: { name, file, code },
-  chosen,
-}: {
-  document: string;
-  shape: PlanShape;
-  chosen: Chosen | null;
-}) {
-  const block = `shape:${name}`;
-  return (
-    <>
-      <p>
-        <b>{name}</b> in <code>{file}</code>
-      </p>
-      {code ? (
-        <QuotableCode
-          path={file}
-          code={{ kind: "planned", text: code }}
-          part={{ kind: "shape", name }}
-          document={document}
-          block={block}
-          chosen={chosen?.block === block ? chosen : null}
-        />
-      ) : null}
-    </>
-  );
-}

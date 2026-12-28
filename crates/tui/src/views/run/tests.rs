@@ -21,6 +21,7 @@ use ratatui::layout::Position;
 use ratatui::Terminal as Drawn;
 use serde_json::{json, Value};
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
+use yunta_domain::document::Part;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::DaemonStatusView;
 
@@ -34,6 +35,7 @@ use crate::views::tests::painted::{Grid, PaintedPicker, PaintedPopup};
 mod answering;
 mod keys;
 mod models;
+mod plans;
 mod reading;
 mod recorded;
 mod relay;
@@ -55,8 +57,14 @@ const PICKER_ROWS: u16 = 120;
 /// The first column a frame over the window starts at: one past the frame of the box.
 const PICKER_EDGE: usize = 2;
 
-/// The most keys that go to one place: more than any window here has to stop at.
-const MOST_KEYS: usize = 90;
+/// The most keys that go to one place: more than any window here has to stop at, with the most a
+/// drawing may hold in it.
+const MOST_KEYS: usize = 400;
+
+/// Whether `stop` is the title of a step on the card of a plan.
+fn is_a_step(stop: &Stop) -> bool {
+    matches!(stop, Stop::PlanPlace { place, .. } if matches!(place.part, Part::Step { .. }))
+}
 
 /// What keeps a step from holding.
 type Outcome = Result<(), String>;
@@ -86,6 +94,8 @@ struct Seen {
     cursor: Option<Position>,
     /// The words the keys are on.
     lit: String,
+    /// The row of the line under the header.
+    line: usize,
     theme: TuiTheme,
 }
 
@@ -103,20 +113,24 @@ impl Seen {
         let mut rows = crate::views::buffer_to_plain_lines(buffer);
         rows.iter_mut()
             .for_each(|row| row.truncate(row.trim_end().len()));
+        // The parts of the card that is read stand on the line once they left the thread, and the
+        // one that is read is underlined.
+        let whole = theme.border_set().horizontal_top.repeat(8);
+        let width = usize::from(buffer.area.width).max(1);
+        let mut cells = buffer.content().chunks(width);
+        let is_line = |row: &String| {
+            let underlined = ratatui::style::Modifier::UNDERLINED;
+            let mut cells = cells.next().into_iter().flatten();
+            row.starts_with(&whole) || cells.any(|cell| cell.modifier.contains(underlined))
+        };
+        let line = rows.iter().position(is_line).unwrap_or(0);
         Self {
             rows,
+            line,
             cursor: backend.cursor_visible().then(|| backend.cursor_position()),
             lit: lit.map(ratatui::buffer::Cell::symbol).collect(),
             theme: theme.clone(),
         }
-    }
-
-    /// The row of the line under the header.
-    fn line(&self) -> usize {
-        let line = self.theme.border_set().horizontal_top.repeat(8);
-        let mut rows = self.rows.iter().enumerate().skip(1);
-        rows.find(|(_, row)| row.starts_with(&line))
-            .map_or(0, |(at, _)| at)
     }
 
     /// The rows of the frame of the box, from its top to its bottom.
@@ -137,13 +151,13 @@ impl Seen {
 
     /// The title, how the run stands and the rail.
     fn header(&self) -> String {
-        self.joined(1..self.line())
+        self.joined(1..self.line)
     }
 
     /// The thread, or what is open over it.
     fn thread(&self) -> String {
         let end = self.frame().map_or(self.rows.len(), |frame| frame.start);
-        self.joined(self.line()..end)
+        self.joined(self.line..end)
     }
 
     /// The box, with its frame.
@@ -156,7 +170,7 @@ impl Seen {
     /// What stands between the box and the keys.
     fn over_the_keys(&self) -> String {
         let last = self.rows.len().saturating_sub(1);
-        let from = self.frame().map_or(self.line() + 1, |frame| frame.end);
+        let from = self.frame().map_or(self.line + 1, |frame| frame.end);
         self.joined(from.min(last)..last)
     }
 

@@ -111,11 +111,11 @@ Stays the same
 
 Left out
 
-- **Selling online from the new shop**. After the first three months, if it covers its costs.
-- **Insurance against opening late**. (leaves a risk) It costs $420. Without it, each late week costs about $1,500 and nobody pays it back.
+- **Selling online from the new shop.** After the first three months, if it covers its costs.
+- **Insurance against opening late.** (leaves a risk) It costs $420. Without it, each late week costs about $1,500 and nobody pays it back.
 
 Not checked
 
-- **That the building has power for the oven**. The oven needs 380 volts. Without it, a new line costs about $4,000 and three weeks: ask the owner to pay it, or choose Bolívar. · step 1
+- **That the building has power for the oven.** The oven needs 380 volts. Without it, a new line costs about $4,000 and three weeks: ask the owner to pay it, or choose Bolívar. · step 1
 
 Could not read the plan of the building’s wiring.

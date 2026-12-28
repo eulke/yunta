@@ -380,6 +380,7 @@
               "type": "string"
             },
             "places": {
+              "description": "The places the days go to. One that none of them names is refused.",
               "items": {
                 "$ref": "#/$defs/Place"
               },

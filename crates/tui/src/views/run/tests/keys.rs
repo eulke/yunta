@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use yunta_domain::plan::card::{PlanEvidence, PlanTarget};
 use yunta_testkit::run_thread::RecordedRun;
 
 use super::recorded::{one_answer, Watched};
@@ -95,9 +96,25 @@ fn places(run: &RecordedRun, size: (u16, u16)) -> Vec<Place> {
     let mut cards = Vec::new();
     along_the_column(&opened, |stop, watched| {
         let what = match stop {
-            Stop::Task { .. } => "opens a task",
+            Stop::PlanPlace { place, .. } => match place.part {
+                Part::Step { .. } => "opens a step",
+                _ => "writes about a place of a plan",
+            },
+            Stop::PlanLink { to, .. } => match to {
+                PlanTarget::Block { .. } => "goes to another part of a plan",
+                PlanTarget::Note { .. } => "leaves a note a link has",
+                PlanTarget::Evidence { evidence } => match evidence {
+                    PlanEvidence::Step { .. } => "opens a step by its number",
+                    PlanEvidence::Proofs => "opens the proofs of a plan",
+                    PlanEvidence::Touches => "opens what a plan touches",
+                    PlanEvidence::Cost => "opens what a plan costs",
+                    PlanEvidence::Sources => "opens where a plan comes from",
+                    PlanEvidence::Change { .. } => "opens a change by its outcome",
+                },
+            },
+            Stop::PlanPart { .. } => "goes to a part of a plan",
+            Stop::PlanRound(_) => "opens a round of a plan",
             Stop::File { .. } => "opens a file",
-            Stop::RestOfPlan(_) => "opens the rest of the plan",
             Stop::Finding { .. } => "opens a finding",
             Stop::Recipient => "chooses whom to write to",
             _ => return,
@@ -119,21 +136,22 @@ fn places(run: &RecordedRun, size: (u16, u16)) -> Vec<Place> {
 }
 
 /// Goes with Tab through the run's column, from where it opens to where it is again, and shows
-/// `on` each stop with the window there. Gives back all of them.
-fn along_the_column(from: &Watched, mut on: impl FnMut(&Stop, &Watched)) -> Vec<Stop> {
+/// `on` each stop with the window there. Gives back all of them. Tab that comes back to any other
+/// one goes no further than that.
+pub(super) fn along_the_column(from: &Watched, mut on: impl FnMut(&Stop, &Watched)) -> Vec<Stop> {
     let mut watched = from.clone();
     let mut stops: Vec<Stop> = Vec::new();
     for _ in 0..MOST_KEYS {
         watched.press(KeyCode::Tab);
-        match watched.screen().on.clone() {
-            Some(stop) if !stops.contains(&stop) => {
-                on(&stop, &watched);
-                stops.push(stop);
-            }
-            _ => break,
-        }
+        let stop = watched.screen().on.clone();
+        let Some(stop) = stop.filter(|stop| stops.first() != Some(stop)) else {
+            return stops;
+        };
+        assert!(!stops.contains(&stop), "Tab goes around {stop:?}");
+        on(&stop, &watched);
+        stops.push(stop);
     }
-    stops
+    panic!("Tab has more stops than keys to press: {}", stops.len());
 }
 
 /// Runs `holds` on every recorded run at both sizes, a thread for each, and says each that fails.
@@ -316,9 +334,8 @@ fn tab_goes_to_everything_and_enter_does_what_it_says_there() {
         let stops = along_the_column(&watched, |stop, watched| {
             let place = format!("{} at {size:?}, on {stop:?}", run.state);
             let laid = &watched.screen().laid;
-            let shown = (laid.thread.roll.row_with(stop)).is_none_or(|row| {
-                (laid.thread.top..laid.thread.top + laid.thread.height).contains(&row)
-            });
+            let row = laid.thread.roll.row_with(stop);
+            let shown = row.is_none_or(|row| laid.thread.shown().contains(&row));
             if !shown {
                 failed.push(format!("{place}: it is out of sight"));
             }

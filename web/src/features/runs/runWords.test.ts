@@ -20,12 +20,13 @@ import type {
   RunThread,
   RunView,
   ThreadEntry,
-  ThreadTask,
 } from "../../protocol/generated";
 import { caseTitle } from "../inbox/inbox";
 import { alone, figureOf, plainFigure, stepAgents } from "../models/relay";
 import * as evidence from "./evidenceWords";
+import { SIGNS } from "./plan/card";
 import * as record from "./recordWords";
+import { stepsBlock } from "./runWindowPlan";
 
 interface State {
   readonly state: string;
@@ -35,13 +36,17 @@ interface State {
   readonly plan: RunPlan | null;
 }
 type Json = Readonly<Record<string, unknown>>;
+type RunWords = Json & { readonly state: string };
 interface Words {
-  readonly runs: readonly (Json & { readonly state: string })[];
-  readonly tasks: readonly { readonly task: ThreadTask; readonly says: string }[];
+  readonly runs: readonly RunWords[];
   readonly judged: readonly { readonly criterion: BaseCriterionView; readonly says: string }[];
   readonly locations: {
     readonly task: PlanStep;
     readonly at: readonly { readonly location: string; readonly is_of_it: boolean }[];
+  };
+  readonly proof_files: {
+    readonly read: Pick<RunPlan, "plan" | "base_criteria" | "proof_files">;
+    readonly steps: readonly { readonly step: string; readonly files: readonly string[] }[];
   };
   readonly rounds: readonly {
     readonly decision: DecisionView;
@@ -67,6 +72,8 @@ interface Words {
   readonly events: readonly { readonly event: Event["body"]; readonly says: string }[];
   readonly failures: readonly { readonly run: RunView; readonly says: string }[];
   readonly sentences: Readonly<Record<string, string>>;
+  readonly headings: Readonly<Record<string, string>>;
+  readonly signs: Readonly<Record<string, string>>;
   readonly code: readonly CodeCase[];
 }
 type CodeCase = { readonly name: string; readonly in_sight: readonly number[] } & {
@@ -87,30 +94,13 @@ const words = recorded<Words>("run_words.json");
 
 const bodies = (entries: readonly ThreadEntry[]) => entries.map(({ body }) => body);
 
-function plansSay(entries: readonly ThreadEntry[]) {
-  return bodies(entries).flatMap((body) =>
-    body.kind === "plan"
-      ? [
-          {
-            document: body.document,
-            prepared_by: evidence.preparedBy(entries, body.document),
-            tasks: body.tasks.map((task) => ({ task: task.id, says: evidence.proofSays(task) })),
-          },
-        ]
-      : [],
-  );
-}
-
 function planSays(plan: RunPlan, entries: readonly ThreadEntry[]) {
   const open = evidence.findingsOf(entries).filter(({ settled }) => !settled);
   return {
-    rest: evidence.restSays(plan),
-    proofs: evidence.proofsSay(plan),
     tasks: plan.plan.steps.map((task) => ({
       task: task.id,
       criteria: evidence.provesOf(task, plan),
       proof_files: evidence.proofFilesOf(task, plan),
-      waits_for: evidence.waitsFor(task, plan),
       findings: open.filter((one) => evidence.isAbout(one.location, task)).map(({ id }) => id),
     })),
   };
@@ -173,7 +163,6 @@ describe("the words of a recorded run", () => {
     const { entries } = thread;
     expect({
       state,
-      plans: plansSay(entries),
       plan: plan && planSays(plan, entries),
       findings: findingsSay(entries),
       round: decision && evidence.roundBefore(decision, entries),
@@ -194,10 +183,6 @@ describe("the words of a recorded run", () => {
 });
 
 describe("the words no recorded run reaches", () => {
-  it.each(words.tasks)("say how a proof stands: $says", ({ task, says }) => {
-    expect(evidence.proofSays(task)).toBe(says);
-  });
-
   it.each(words.judged)("say what a check gave: $says", ({ criterion, says }) => {
     expect(evidence.baseSays(criterion)).toBe(says);
   });
@@ -206,9 +191,24 @@ describe("the words no recorded run reaches", () => {
     expect(evidence.isAbout(location, words.locations.task)).toBe(is_of_it);
   });
 
+  it("tell which files prove each step, and which steps the ones of nobody could prove", () => {
+    const { read, steps } = words.proof_files;
+    const files = read.plan.steps.map((step) => ({
+      step: step.id,
+      files: evidence.proofFilesOf(step, read),
+    }));
+    expect(files).toEqual(steps);
+  });
+
   it("tell what became of the round before", () => {
-    for (const { decision, entries, round } of words.rounds)
-      expect(evidence.roundBefore(decision, entries)).toEqual(round);
+    for (const { decision, entries, round } of words.rounds) {
+      // The recorded words name each step by its title, which is on the card of its plan.
+      const card = { title: "Plan", blocks: [stepsBlock(decision.plan?.steps ?? [], "proposed")] };
+      const shown = entries.map((entry: ThreadEntry) =>
+        entry.body.kind === "plan" ? { ...entry, body: { ...entry.body, card } } : entry,
+      );
+      expect(evidence.roundBefore(decision, shown)).toEqual(round);
+    }
   });
 
   it.each(words.costs)("price $tokens tokens: $says", ({ shows, tokens, says }) => {
@@ -239,6 +239,8 @@ describe("the words no recorded run reaches", () => {
 
   it("are the same sentences", () => {
     expect({ ...evidence.SENTENCES, ...record.SENTENCES }).toEqual(words.sentences);
+    expect(evidence.HEADINGS).toEqual(words.headings);
+    expect(SIGNS).toEqual(words.signs);
   });
 });
 

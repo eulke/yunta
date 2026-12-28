@@ -13,18 +13,19 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use yunta_domain::code_folds::{self, LineKind};
 use yunta_domain::config::ReadMode;
-use yunta_domain::document::{Part, Passage};
+use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{NodePath, TaskId};
-use yunta_domain::outline::{BaseStatus, TaskProof};
+use yunta_domain::outline::BaseStatus;
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind, RunPlan, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
     DecisionView, NoteAnswerView, NoteState, PartDiffState, RunTargetView, RunView,
 };
+use yunta_render::plan::card::sign;
 use yunta_render::relay::step_agents;
-use yunta_render::run_window::evidence::{self, RoundBefore};
+use yunta_render::run_window::evidence::{self, heading, RoundBefore};
 use yunta_render::run_window::record::{self, Count, Fact, ReceiptStanding};
-use yunta_render::run_window::{LineTone, TonedLine};
+use yunta_render::run_window::{LineTone, NoteOn, TonedLine};
 use yunta_render::views::checks_failed;
 use yunta_testkit::run_thread::RecordedRun;
 
@@ -41,9 +42,9 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
     let runs = RecordedRun::all().unwrap();
     let words = json!({
         "runs": runs.iter().map(run_says).collect::<Vec<_>>(),
-        "tasks": tasks(),
         "judged": judged(),
         "locations": locations(),
+        "proof_files": proof_files(),
         "rounds": rounds(),
         "costs": costs(),
         "steps": steps(),
@@ -56,6 +57,13 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
         "events": events(),
         "failures": failures(),
         "sentences": sentences(),
+        "headings": headings(),
+        "signs": {
+            "changed": sign::CHANGED,
+            "worse": sign::WORSE,
+            "unprotected": sign::UNPROTECTED,
+            "in_the_box": NoteOn::Held.says(""),
+        },
         "code": code(),
     });
     if std::env::var_os(RECORDS).is_some() {
@@ -88,19 +96,6 @@ fn run_says(state: &RecordedRun) -> Value {
     } = state;
     let entries = &thread.entries;
     let bodies = || entries.iter().map(|entry| &entry.body);
-    let plans = bodies().filter_map(|body| match body {
-        ThreadEntryBody::Plan {
-            document, tasks, ..
-        } => Some(json!({
-            "document": document,
-            "prepared_by": evidence::prepared_by(entries, document),
-            "tasks": tasks.iter().map(|task| json!({
-                "task": task.id,
-                "says": evidence::proof_says(task),
-            })).collect::<Vec<_>>(),
-        })),
-        _ => None,
-    });
     let findings = evidence::findings_of(entries).into_iter().map(|finding| {
         let place = evidence::place_in_a_change(entries, finding);
         json!({
@@ -127,7 +122,6 @@ fn run_says(state: &RecordedRun) -> Value {
     });
     json!({
         "state": state,
-        "plans": plans.collect::<Vec<_>>(),
         "plan": plan.as_ref().map(|plan| plan_says(plan, entries)),
         "findings": findings.collect::<Vec<_>>(),
         "round": round.map(round_says),
@@ -163,15 +157,10 @@ fn plan_says(read: &RunPlan, entries: &[ThreadEntry]) -> Value {
                 "before": one.before,
             })).collect::<Vec<_>>(),
             "proof_files": files.map(|(path, _)| path).collect::<Vec<_>>(),
-            "waits_for": evidence::waits_for(task, read),
             "findings": about.map(|finding| &finding.id).collect::<Vec<_>>(),
         })
     });
-    json!({
-        "rest": evidence::rest_says(&read.plan),
-        "proofs": evidence::proofs_say(read),
-        "tasks": tasks.collect::<Vec<_>>(),
-    })
+    json!({ "tasks": tasks.collect::<Vec<_>>() })
 }
 
 fn round_says(round: RoundBefore) -> Value {
@@ -281,29 +270,6 @@ fn recorded(state: &str) -> RecordedRun {
     RecordedRun::in_state(state).unwrap()
 }
 
-fn tasks() -> Value {
-    let built = recorded("ship");
-    let task = built
-        .thread
-        .entries
-        .iter()
-        .find_map(|entry| match &entry.body {
-            ThreadEntryBody::Plan { tasks, .. } => tasks.first(),
-            _ => None,
-        });
-    let task = task.unwrap();
-    let commit = "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a".to_string();
-    let cases = TaskProof::ALL.into_iter().flat_map(|proof| {
-        [Some(commit.clone()), None].map(|commit| {
-            let mut task = task.clone();
-            task.proof = proof;
-            task.commit = commit;
-            json!({ "task": task, "says": evidence::proof_says(&task) })
-        })
-    });
-    cases.collect()
-}
-
 fn judged() -> Value {
     let plan = recorded("ship").plan.unwrap();
     let criterion = plan.base_criteria.first().unwrap();
@@ -352,6 +318,41 @@ fn locations() -> Value {
         json!({ "location": place, "is_of_it": evidence::finding_is_about(&finding, &task) })
     });
     json!({ "task": task, "at": at })
+}
+
+/// A plan with a file that no step names. Its first step names one of its own, the next ones name
+/// none, and the last one is for somebody who is no agent.
+fn proof_files() -> Value {
+    let mut read = recorded("ship").plan.unwrap();
+    read.proof_files
+        .insert("tests/of_nobody.sh".to_string(), "exit 0\n".to_string());
+    read.base_criteria.clear();
+    for (at, step) in read.plan.steps.iter_mut().enumerate() {
+        step.criteria.truncate(usize::from(at == 0));
+        for criterion in &mut step.criteria {
+            if let TaskCriterion::Cmd { proof, .. } = criterion {
+                *proof = vec!["tests/caps_at_thirty_seconds.sh".to_string()];
+            }
+        }
+    }
+    let mut last = read.plan.steps[1].clone();
+    last.id = TaskId::parse("by-hand").unwrap();
+    last.who = Some("You".to_string());
+    read.plan.steps.push(last);
+    let steps = read.plan.steps.iter().map(|step| {
+        let files = evidence::proof_files_of(step, &read).into_iter();
+        let files: Vec<&str> = files.map(|(path, _)| path).collect();
+        json!({ "step": step.id, "files": files })
+    });
+    let steps: Vec<Value> = steps.collect();
+    json!({
+        "read": {
+            "plan": read.plan,
+            "base_criteria": read.base_criteria,
+            "proof_files": read.proof_files,
+        },
+        "steps": steps,
+    })
 }
 
 fn rounds() -> Value {
@@ -545,7 +546,7 @@ fn sentences() -> Value {
     json!({
         "nothing_before_this_round": evidence::NOTHING_BEFORE_THIS_ROUND,
         "no_findings": evidence::NO_FINDINGS,
-        "no_task": evidence::NO_TASK,
+        "no_step": evidence::NO_STEP,
         "no_plan": evidence::NO_PLAN,
         "no_change": evidence::NO_CHANGE,
         "no_lines": evidence::NO_LINES,
@@ -556,6 +557,32 @@ fn sentences() -> Value {
         "no_receipt": record::NO_RECEIPT,
         "receipt_comes": record::RECEIPT_COMES,
         "no_events": record::NO_EVENTS,
+    })
+}
+
+/// What stands over each thing that opens beside a card, and over each part of a step.
+fn headings() -> Value {
+    json!({
+        "proofs": heading::PROOFS,
+        "touches": heading::TOUCHES,
+        "sources": heading::SOURCES,
+        "findings": heading::FINDINGS,
+        "round": heading::ROUND,
+        "changes": heading::CHANGES,
+        "leaves": heading::LEAVES,
+        "risks": heading::RISKS,
+        "choices": heading::CHOICES,
+        "proof": heading::PROOF,
+        "invariants": heading::INVARIANTS,
+        "scope": heading::SCOPE,
+        "uses": heading::USES,
+        "shapes": heading::SHAPES,
+        "notes": heading::NOTES,
+        "talk": heading::TALK,
+        "outside": heading::OUTSIDE,
+        "read": heading::READ,
+        "missed": heading::MISSED,
+        "planned_by": heading::PLANNED_BY,
     })
 }
 

@@ -9,15 +9,20 @@
 //! The web says the same from `web/src/features/runs/evidenceWords.ts`. What both say of every
 //! recorded run is in `crates/testkit/data/run_words.json`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use yunta_domain::code_folds::{self, Fold, LineKind};
 use yunta_domain::document::{Part, Passage, TaskCriterion};
 use yunta_domain::event::FailureKind;
-use yunta_domain::id::{Digest, NodePath};
-use yunta_domain::outline::{BaseStatus, TaskProof};
-use yunta_domain::plan::{PlanChoice, PlanDocument, PlanStep};
+use yunta_domain::id::NodePath;
+use yunta_domain::outline::BaseStatus;
+use yunta_domain::plan::card::{
+    Painted, PlanBlockBody, PlanCard, PlanEvidence, PlanFact, StepLine, StepRow,
+};
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_protocol::thread::{
     ChangedLine, ChangedLineKind, DecisionState, RunPlan, StepDoes, StepState, ThreadEntry,
-    ThreadEntryBody, ThreadTask,
+    ThreadEntryBody,
 };
 use yunta_protocol::views::{
     BaseCriterionView, DecisionView, FindingView, NodeFailureView, NoteState, NoteView,
@@ -31,9 +36,9 @@ use crate::words::counted;
 /// Where the round before would be, on the first round of a plan.
 pub const NOTHING_BEFORE_THIS_ROUND: &str = "Nothing came before this round.";
 pub const NO_FINDINGS: &str = "No reviewer found anything.";
-/// Where a task would be, in a plan another one took the place of.
-pub const NO_TASK: &str = "This plan does not have the task.";
-/// Where a task would be that no plan of the thread names.
+/// Where a step would be, in a plan another one took the place of.
+pub const NO_STEP: &str = "This plan does not have the step.";
+/// Where a step would be that no plan of the thread names.
 pub const NO_PLAN: &str = "No plan of this run has it.";
 pub const NO_CHANGE: &str = "This run does not change the file.";
 /// Where the lines of a changed file would be, when it has none to show.
@@ -84,111 +89,7 @@ pub fn short_commit(commit: &str) -> String {
     commit.chars().take(SHORT_COMMIT).collect()
 }
 
-// A plan.
-
-/// Who wrote the plan `document`: the last step of its node before it.
-#[must_use]
-pub fn prepared_by<'a>(entries: &'a [ThreadEntry], document: &Digest) -> Option<&'a str> {
-    let plan = |(at, entry): (usize, &'a ThreadEntry)| match &entry.body {
-        ThreadEntryBody::Plan {
-            document: of, node, ..
-        } if of == document => Some((at, node)),
-        _ => None,
-    };
-    let (at, node) = entries.iter().enumerate().rev().find_map(plan)?;
-    let wrote = |entry: &'a ThreadEntry| match &entry.body {
-        ThreadEntryBody::Step { node: of, by, .. } if of == node => Some(by.as_deref()),
-        _ => None,
-    };
-    entries.iter().take(at).rev().find_map(wrote)?
-}
-
-/// The last line of a plan.
-#[must_use]
-pub fn prepared_says(by: &str) -> String {
-    format!("Prepared by {by}")
-}
-
-/// What stands under why an agent chose something for the person: what it passed over, and the
-/// questions its choice answers.
-#[must_use]
-pub fn choice_adds(choice: &PlanChoice) -> Vec<String> {
-    let others: Vec<&str> = choice.others.iter().map(|one| one.name.as_str()).collect();
-    let others =
-        (!others.is_empty()).then(|| format!("Alternatives considered: {}", others.join(" · ")));
-    let answers = choice.answers.join(", ");
-    let answers = (!answers.is_empty()).then(|| format!("Answers {answers}"));
-    others.into_iter().chain(answers).collect()
-}
-
-/// What a plan says besides its tasks: `How it works · 2 risks · 1 left out`. `None` when it says
-/// nothing else.
-#[must_use]
-pub fn rest_says(plan: &PlanDocument) -> Option<String> {
-    let explains = plan.how.as_ref().is_some_and(|how| how.text.is_some());
-    let (risks, left) = (plan.risks.len(), plan.limits.left_out.len());
-    let says = [
-        explains.then(|| "How it works".to_string()),
-        (risks > 0).then(|| counted(risks, "risk", "risks")),
-        (left > 0).then(|| format!("{left} left out")),
-    ];
-    let says: Vec<String> = says.into_iter().flatten().collect();
-    (!says.is_empty()).then(|| says.join(" · "))
-}
-
-/// What the proofs of a plan add up to: `3 of 3 tasks have a proof. Of their checks, 3 fail before
-/// the work.`
-#[must_use]
-pub fn proofs_say(read: &RunPlan) -> String {
-    let tasks = &read.plan.steps;
-    let proven = tasks.iter();
-    let proven = proven.filter(|task| !task.criteria.is_empty() && task.unproven.is_none());
-    let proven = proven.count();
-    let says = format!(
-        "{proven} of {} a proof.",
-        counted(tasks.len(), "task has", "tasks have")
-    );
-    let known = [
-        (BaseStatus::Red, "fail before the work"),
-        (BaseStatus::Green, "pass before it"),
-        (BaseStatus::Pending, "wait for somebody to judge them"),
-    ];
-    let known = known.iter().filter_map(|(status, words)| {
-        let judged = read.base_criteria.iter();
-        let some = judged.filter(|one| one.base_status == *status).count();
-        (some > 0).then(|| format!("{some} {words}"))
-    });
-    let known: Vec<String> = known.collect();
-    if known.is_empty() {
-        says
-    } else {
-        format!("{says} Of their checks, {}.", known.join(", "))
-    }
-}
-
-// A task.
-
-#[must_use]
-pub fn proof_says(task: &ThreadTask) -> String {
-    let commit = task.commit.as_deref().map(short_commit);
-    let commit = |before: &str| {
-        let said = commit.map(|commit| format!("{before}{commit}"));
-        said.unwrap_or_default()
-    };
-    match task.proof {
-        TaskProof::Missing => {
-            "It has no proof. Nothing but a reader can tell whether it is done.".to_string()
-        }
-        TaskProof::Unjudged => {
-            "Nobody has judged its proof yet. The task closes when it passes.".to_string()
-        }
-        TaskProof::FailsToday => {
-            "Its proof fails today. The task closes when it passes.".to_string()
-        }
-        TaskProof::Passes => format!("Its proof passes{}.", commit(" since commit ")),
-        TaskProof::Fails => format!("Its proof fails{}.", commit(", at commit ")),
-    }
-}
+// A step of a plan.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proves {
@@ -205,7 +106,7 @@ pub fn proves_of(task: &PlanStep, read: &RunPlan) -> Vec<Proves> {
     let proves = criteria.map(|(at, criterion)| {
         // The engine numbers the criteria of a task from one, after the plan and the task.
         let id = format!(":c{}", at + 1);
-        let mut judged = judged_of(task, read);
+        let mut judged = judged_of(task, &read.base_criteria);
         let judged = judged.find(|one| one.criterion_id.ends_with(&id));
         let (proves, how) = match criterion {
             TaskCriterion::Cmd { cmd, proves, .. } => (proves, cmd.clone()),
@@ -227,9 +128,9 @@ pub fn proves_of(task: &PlanStep, read: &RunPlan) -> Vec<Proves> {
 
 fn judged_of<'a>(
     task: &'a PlanStep,
-    read: &'a RunPlan,
+    judged: &'a [BaseCriterionView],
 ) -> impl Iterator<Item = &'a BaseCriterionView> {
-    let judged = read.base_criteria.iter();
+    let judged = judged.iter();
     judged.filter(|one| one.task_id == task.id.as_str())
 }
 
@@ -251,35 +152,42 @@ pub fn base_says(judged: &BaseCriterionView) -> String {
 }
 
 /// The files that show the proof of `task`, path and text, once each: the ones its criteria name
-/// and then the ones that were judged.
+/// and then the ones that were judged. The ones no step names can prove any step an agent builds
+/// that names none.
 #[must_use]
 pub fn proof_files_of<'a>(task: &PlanStep, read: &'a RunPlan) -> Vec<(&'a str, &'a str)> {
+    files_that_prove(task, &read.plan, &read.base_criteria, &read.proof_files)
+}
+
+/// The same, for who has the parts of a plan apart.
+pub(crate) fn files_that_prove<'a>(
+    task: &PlanStep,
+    plan: &PlanDocument,
+    judged: &[BaseCriterionView],
+    files: &'a BTreeMap<String, String>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut paths: Vec<&String> = proofs_named_by(task, judged).collect();
+    if paths.is_empty() && task.is_built() {
+        let steps = plan.steps.iter();
+        let named = steps.flat_map(|step| proofs_named_by(step, judged));
+        let named: BTreeSet<&String> = named.collect();
+        paths.extend(files.keys().filter(|path| !named.contains(path)));
+    }
+    let mut met = BTreeSet::new();
+    paths.retain(|path| met.insert(*path));
+    let files = paths.into_iter().filter_map(|it| files.get_key_value(it));
+    files.map(|(path, text)| (&**path, &**text)).collect()
+}
+
+fn proofs_named_by<'a>(
+    task: &'a PlanStep,
+    judged: &'a [BaseCriterionView],
+) -> impl Iterator<Item = &'a String> {
     let named = task.criteria.iter().flat_map(|criterion| match criterion {
         TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof.as_slice(),
         TaskCriterion::Gone { .. } => &[],
     });
-    let judged = judged_of(task, read).flat_map(|one| &one.proof_files);
-    let mut files: Vec<(&str, &str)> = Vec::new();
-    for path in named.chain(judged) {
-        let Some((path, text)) = read.proof_files.get_key_value(path) else {
-            continue;
-        };
-        if !files.iter().any(|(held, _)| held == path) {
-            files.push((path, text));
-        }
-    }
-    files
-}
-
-/// What `task` waits for, by the title its plan gives each.
-#[must_use]
-pub fn waits_for(task: &PlanStep, read: &RunPlan) -> Vec<String> {
-    let waits = task.depends_on.iter().map(|id| {
-        let mut tasks = read.plan.steps.iter();
-        let named = tasks.find(|task| task.id == *id);
-        named.map_or_else(|| id.to_string(), |task| task.title.clone())
-    });
-    waits.collect()
+    named.chain(judged_of(task, judged).flat_map(|one| &one.proof_files))
 }
 
 // What the reviewers found.
@@ -476,19 +384,48 @@ const fn came_of_it(state: PartDiffState) -> &'static str {
     }
 }
 
+/// What `card` calls the cost of its plan, for the pane of it until the plan is read.
+#[must_use]
+pub fn name_of_the_cost(card: &PlanCard) -> Option<String> {
+    let facts = card.blocks.iter().filter_map(|block| match &block.body {
+        PlanBlockBody::Facts { facts } => Some(facts),
+        _ => None,
+    });
+    let of_the_cost = |fact: &&PlanFact| fact.evidence == Some(PlanEvidence::Cost);
+    let cost = facts.flatten().find(of_the_cost)?;
+    Some(cost.name.clone())
+}
+
+/// The steps of `card`, in its order.
+pub fn steps_of(card: &PlanCard) -> impl Iterator<Item = &StepLine> {
+    let views = card.blocks.iter().filter_map(|block| match &block.body {
+        PlanBlockBody::Steps(view)
+        | PlanBlockBody::Picture {
+            painted: Painted::Calendar(view),
+            ..
+        } => Some(view),
+        _ => None,
+    });
+    let rows = views.flat_map(|view| &view.rows);
+    rows.filter_map(|row| match row {
+        StepRow::Step(line) => Some(line),
+        _ => None,
+    })
+}
+
 /// `step:cap` by the title its card gives it, which the last plan that has it says.
 fn name_of_a_part(part: &str, entries: &[ThreadEntry]) -> String {
     let task = part.strip_prefix("step:");
     let plans = entries.iter().rev().filter_map(|entry| match &entry.body {
-        ThreadEntryBody::Plan { tasks, .. } => Some(tasks),
+        ThreadEntryBody::Plan { card, .. } => Some(card),
         _ => None,
     });
     let named = plans
-        .flatten()
-        .find(|held| Some(held.id.as_str()) == task)
-        .map(|held| held.title.clone());
+        .flat_map(steps_of)
+        .find(|line| Some(line.step.id.as_str()) == task)
+        .map(|line| line.title.text.clone());
     named.unwrap_or_else(|| {
-        let said = task.map_or_else(|| part.replacen(':', " ", 1), |task| format!("task {task}"));
+        let said = task.map_or_else(|| part.replacen(':', " ", 1), |task| format!("step {task}"));
         said.replace('_', " ")
     })
 }
@@ -570,7 +507,6 @@ pub fn recovery_says(entry: &ThreadEntryBody) -> &'static [&'static str] {
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
-    use yunta_domain::plan::PlanOption;
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -621,26 +557,6 @@ mod tests {
             says(StepState::Working),
             ["Attempt 1 failed · exit 3", "Attempt 2 failed"]
         );
-    }
-
-    #[test]
-    fn a_choice_adds_only_what_its_agent_told() {
-        let recorded = RecordedRun::in_state("plan_gate").unwrap();
-        let plan = recorded.plan.unwrap().plan;
-        let mut choice = plan.choices[0].clone();
-        choice.others.clear();
-        choice.answers.clear();
-        assert_eq!(choice_adds(&choice), [""; 0]);
-        choice.others = ["Read it", "Skip it"]
-            .map(|name| PlanOption {
-                name: name.to_string(),
-                says: String::new(),
-                values: Vec::new(),
-            })
-            .to_vec();
-        choice.answers = vec!["wait".to_string()];
-        let adds = ["Alternatives considered: Read it · Skip it", "Answers wait"];
-        assert_eq!(choice_adds(&choice), adds);
     }
 
     #[test]

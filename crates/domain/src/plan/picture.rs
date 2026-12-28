@@ -254,6 +254,7 @@ pub struct LaneGap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
+    /// The places the days go to. One that none of them names is refused.
     pub places: Vec<Place>,
     pub days: Vec<RouteDay>,
 }

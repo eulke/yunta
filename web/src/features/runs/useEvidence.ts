@@ -90,28 +90,32 @@ function pair({ evidence, chosen }: Shown): [Evidence | null, Chosen | null] {
  */
 export function useMarkOpened(live: LiveRun, evidence: Evidence | null): void {
   const read = useOfWindow(live, (model) =>
-    (model.run?.decisions ?? []).map(({ id }) => model.places(id).length).join(),
+    (model.run?.decisions ?? [])
+      .map(({ id }) => `${model.places(id).length} of ${model.planOf(id)}`)
+      .join(),
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another decision read marks them again
   useEffect(() => {
     if (!evidence) return;
-    for (const part of partsOf(evidence)) live.act({ kind: "opened", part });
+    const document = "document" in evidence ? evidence.document : null;
+    for (const part of partsOf(evidence)) live.act({ kind: "opened", part, document });
   }, [live, evidence, read]);
 }
 
 /** The parts of what a decision shows that `evidence` puts on screen. */
 function partsOf(evidence: Evidence): readonly Part[] {
   switch (evidence.kind) {
-    case "task":
-      return [{ kind: "step", step: evidence.task }];
-    case "choice":
-      return [{ kind: "choice", id: evidence.choice }];
-    case "plan":
-      return [{ kind: "choices" }, { kind: "left_out" }, { kind: "risks" }];
+    case "step":
+      return [{ kind: "step", step: evidence.step }];
     case "file":
       return [{ kind: "changed_file", path: evidence.path }];
     case "findings":
       return [{ kind: "findings" }];
+    // What a plan's card says is opened by reading the card.
+    case "proofs":
+    case "touches":
+    case "cost":
+    case "sources":
     case "round":
     case "record":
       return [];

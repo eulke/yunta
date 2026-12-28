@@ -20,6 +20,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { partKey } from "../../lib/format";
 import type { ErrorCode, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
@@ -44,6 +45,7 @@ import {
   RUN_ADDRESS,
   RunDaemon,
   renderRunApp,
+  type Sight,
   settle,
 } from "./runWindowApp";
 import {
@@ -281,6 +283,7 @@ class Driver {
   constructor(
     { at, role }: ScriptCase,
     readonly byHand: boolean,
+    private readonly sight: Sight,
   ) {
     this.daemon = new RunDaemon(at, role);
     this.app = renderRunApp(this.daemon);
@@ -402,13 +405,13 @@ class Driver {
     switch (part.kind) {
       case "step":
         await this.uncover();
-        await this.click(this.inTheThread(part));
+        await this.click(one("button", this.inTheThread(part)));
         return;
       case "choice":
+        // It is read where it stands: having it in front of them is all a person does.
         await this.uncover();
-        if (this.inTheThread(part).getAttribute("aria-expanded") !== "true") {
-          await this.click(this.inTheThread(part));
-        }
+        await this.sight.comes(found(this.inTheThread(part).closest(".plan-block"), "the choices"));
+        await settle();
         return;
       case "changed_file":
         await this.goTo(this.place, {
@@ -434,26 +437,14 @@ class Driver {
   }
 
   private inTheThread(part: Extract<Part, { kind: "step" | "choice" }>): HTMLElement {
-    const title = {
-      cap: "Cap the delay at one minute",
-      overflow: "Stop the overflow at attempt 64",
-    };
-    const says =
-      part.kind === "step" ? title[part.step as keyof typeof title] : "Where does the cap live?";
-    const rows = all(".run-card button.run-row");
-    return found(
-      rows.find((row) => words(row).includes(says)),
-      says,
-    );
+    return one(`.plan-card [data-place="${partKey(part)}"]`);
   }
 
   /** What can be done with the place that is open: `Quote in note`, `Ask about this`. */
   private acts(place: ScriptPlace): HTMLElement[] {
-    const where =
-      place.part.kind === "choice"
-        ? found(this.inTheThread(place.part).nextElementSibling, "the choice")
-        : one(".run-side");
-    const rows = all(".run-acts", where);
+    if (place.part.kind === "choice")
+      return all("button", one(".plan-acts", this.inTheThread(place.part)));
+    const rows = all(".run-acts", one(".run-side"));
     // Under the chosen lines there are some of their own.
     return all("button", found(place.passage ? rows.at(-1) : rows[0], "what can be done"));
   }
@@ -493,18 +484,18 @@ class Driver {
         return this.write(this.text, step.text);
       case "quote": {
         await this.open(step);
-        const quotes = this.acts(step).find((act_) => words(act_).startsWith("Quote in "));
+        const quotes = this.acts(step).find((act_) => labelOf(act_).startsWith("Quote in "));
         // Where nothing can be quoted there is nothing to press.
         return quotes && this.click(quotes);
       }
       case "ask_about": {
         await this.open(step);
-        const asks = this.acts(step).find((act_) => words(act_) === "Ask about this");
+        const asks = this.acts(step).find((act_) => labelOf(act_) === "Ask about this");
         return this.click(found(asks, "Ask about this"));
       }
       case "quote_offers": {
         await this.open(step);
-        const offers = this.acts(step).map(words);
+        const offers = this.acts(step).map(labelOf);
         expect(offers.filter((says) => says.startsWith("Quote"))).toEqual(
           step.says ? [step.says] : [],
         );
@@ -1215,9 +1206,9 @@ afterEach(() => {
 
 describe.each(WAYS)("the window of a run, by its script, on $name", ({ byHand }) => {
   it.each(SCRIPT.cases)("$name", async (scriptCase) => {
-    onScreen({ byHand });
+    const sight = onScreen({ byHand });
     new Layout();
-    const driver = new Driver(scriptCase, byHand);
+    const driver = new Driver(scriptCase, byHand, sight);
     await settle();
     for (const [at, step] of scriptCase.steps.entries()) {
       try {

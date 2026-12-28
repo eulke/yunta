@@ -30,7 +30,6 @@ import {
   type Opens,
   type OutgoingMessage,
   outcomeRows,
-  planSays,
   type Quoted,
   type Reaction,
   RunWindow,
@@ -266,7 +265,7 @@ class Screen {
       case "take_back":
         return this.act({ kind: "take_back", ticket: this.message(step.text, () => true) });
       case "open_place":
-        return this.act({ kind: "opened", part: step.part });
+        return this.act({ kind: "opened", part: step.part, document: null });
       case "open_row":
         return this.act({ kind: "listen_to", session: step.session });
       case "close_row":
@@ -786,8 +785,6 @@ function entryLines(entry: ThreadEntryBody): string[] {
   switch (entry.kind) {
     case "request":
       return entry.follows ? [...followsSay(entry.follows)] : [];
-    case "plan":
-      return [planSays(entry.standing, entry.round)];
     case "changes":
       return [changesSay(entry.files)];
     case "checks":
@@ -797,6 +794,10 @@ function entryLines(entry: ThreadEntryBody): string[] {
       ];
     case "message":
       return [messageSays(entry.to, entry.interrupts)];
+    case "plan": {
+      const { title, says } = entry.card;
+      return [says ? `${title} · ${says}` : title];
+    }
     case "decision": {
       const says = decisionSays(entry.state);
       return says === null ? [] : [says];
@@ -1121,7 +1122,7 @@ const RELOADS: readonly Reload[] = [
         step: "box_shows",
         notes: [
           {
-            place: "task cap",
+            place: "step cap",
             words: "Name the constant.",
             says: "Not kept. The connection dropped before Yunta answered.",
           },

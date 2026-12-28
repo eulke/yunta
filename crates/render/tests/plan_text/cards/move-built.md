@@ -142,11 +142,11 @@ Stays the same
 
 Left out
 
-- **The payments table**. The same problem, but 9% of the space.
-- **A copy of the old table after step 8**. (leaves a risk) It costs $14 a month for 90 days. Without it, step 8 is final.
+- **The payments table.** The same problem, but 9% of the space.
+- **A copy of the old table after step 8.** (leaves a risk) It costs $14 a month for 90 days. Without it, step 8 is final.
 
 Not checked
 
-- **That nothing else reads invoices**. 214 files were searched. Two scripts on the finance server could not be opened. Step 5 would show it, because it counts who still reads the old table. · step 5
+- **That nothing else reads invoices.** 214 files were searched. Two scripts on the finance server could not be opened. Step 5 would show it, because it counts who still reads the old table. · step 5
 
 Could not read two scripts on the finance server.

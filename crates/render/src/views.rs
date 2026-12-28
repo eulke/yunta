@@ -343,7 +343,7 @@ pub fn render_run_status(run: &RunView) -> Document {
     if !conversations.is_empty() {
         let table = table_block(
             vec![
-                col_left("Task or role"),
+                col_left("Step or role"),
                 col_left("Model"),
                 col_right("Weighted"),
                 col_left("State"),
@@ -1460,7 +1460,7 @@ pub fn render_receipt_pr_document(
             "Step Verification (base -> proof -> head -> delivered)",
             vec![table_block(
                 vec![
-                    col_left("Task"),
+                    col_left("Step"),
                     col_left("Base"),
                     col_left("Proof"),
                     col_left("Head"),

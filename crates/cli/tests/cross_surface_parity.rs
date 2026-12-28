@@ -263,7 +263,7 @@ nodes:
         let run_id = run["id"].as_str().unwrap().to_string();
 
         let noted = run_cli_with_transport(
-            &argv(&["--json", "decide", &run_id, "--note", "plan", "Looks sharp"]),
+            &argv(&["--json", "decide", &run_id, "--note", "how", "Looks sharp"]),
             &tx,
         )
         .await;
@@ -385,7 +385,7 @@ nodes:
                 json!({
                     "run_id": run_id,
                     "decision_id": dec_id,
-                    "part": { "kind": "plan" },
+                    "part": { "kind": "how" },
                     "passage": null,
                     "text": "Looks sharp"
                 }),
@@ -597,7 +597,7 @@ nodes:
             json!({
                 "run_id": run_id,
                 "decision_id": dec_id,
-                "part": { "kind": "plan" },
+                "part": { "kind": "how" },
                 "passage": null,
                 "text": "Looks sharp"
             }),
@@ -683,7 +683,7 @@ nodes:
                 &DecisionNoteParams {
                     run_id: run_id.clone(),
                     decision_id: dec_id.clone(),
-                    part: Part::Plan,
+                    part: Part::How,
                     passage: None,
                     text: "Looks sharp".into(),
                     delegated_actor: None,

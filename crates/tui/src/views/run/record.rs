@@ -140,7 +140,7 @@ impl Tells<'_> {
     fn event(&mut self, event: &Recorded, step: Option<&str>) {
         let theme = self.pen.theme;
         let name = event.seq.to_string();
-        let open = self.open.unfolded.contains(&name);
+        let open = self.open.is_unfolded(&name, false);
         let left = (self.pen.row())
             .say(format!("{name:<EVENT_NUMBER$}"), theme.muted())
             .say(self.pen.clean(&event.title), theme.body());
@@ -157,7 +157,7 @@ impl Tells<'_> {
                 .into_iter()
                 .map(|row| row.line),
         );
-        self.press(rows, ItemAct::Fold(name));
+        self.press(rows, ItemAct::Fold { name, open: !open });
         if open {
             let json = pen.verbatim(&event.json, theme.body());
             let json = super::pen::indented(EVENT_NUMBER, json);
@@ -232,7 +232,7 @@ impl Tells<'_> {
         self.act("Save it in this folder", ItemAct::SaveReceipt);
         let accepted = receipt.accepted_without_evidence.iter();
         let accepted: Vec<String> = accepted.map(accepted_says).collect();
-        self.list("Accepted without evidence", &accepted, None);
+        self.list("Accepted without evidence", &accepted);
         self.audited(run);
         self.heading("Its digest and its JSON");
         let theme = self.pen.theme;
@@ -244,8 +244,8 @@ impl Tells<'_> {
     /// What the run changed and what it was refused, as the audit saw it.
     fn audited(&mut self, run: &RunView) {
         if let Some(target) = &run.target {
-            self.list("Paths it audited", &target.changed_paths, None);
-            self.list("Attempts it rejected", &target.rejected_paths, None);
+            self.list("Paths it audited", &target.changed_paths);
+            self.list("Attempts it rejected", &target.rejected_paths);
         }
     }
 
@@ -369,8 +369,8 @@ impl Tells<'_> {
         };
         self.act("Copy run id", copy);
         if let Some(target) = &run.target {
-            self.list("Protected paths", &target.protected_paths, None);
-            self.list("Delivery conditions", &target.delivery_conditions, None);
+            self.list("Protected paths", &target.protected_paths);
+            self.list("Delivery conditions", &target.delivery_conditions);
         }
         self.audited(run);
     }

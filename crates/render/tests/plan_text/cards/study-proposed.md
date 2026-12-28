@@ -103,11 +103,11 @@ Stays the same
 
 Left out
 
-- **Customers who stayed**. A different question.
-- **Permission to record**. (leaves a risk) It is one more question in the email. Without it there is no audio to go back to, only notes.
+- **Customers who stayed.** A different question.
+- **Permission to record.** (leaves a risk) It is one more question in the email. Without it there is no audio to go back to, only notes.
 
 Not checked
 
-- **That an ended trial is a person who left**. Some may have paid later with another email.
+- **That an ended trial is a person who left.** Some may have paid later with another email.
 
 Could not read the survey of 2025.

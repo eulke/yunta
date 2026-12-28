@@ -3,8 +3,8 @@
  Needs you  No pull request until you answer              r Record  a Side chat │───────────────────────────────────────────────────────────────────────────────
  ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ──    │▸+1 −1
  ◆ ship ── pr                                                                   │
-─────────────────────────────────────────────────────────────── 30 more above ──│ 1   ## Retries
-    How it works · 1 risk · 1 left out                                          │ 2
+ What changes  How  Steps  Choices  Risks  Limits ───────────── 70 more above ──│ 1   ## Retries
+ Read 1 source  Where this comes from                                           │ 2
                                                                                 │ 3 - Each retry waits twice as long as the one before.
  ✓ review · reviewer No major findings, 1 minor                          24 s ▾ │ 3 + Each retry waits twice as long as the one before, up to 30 seconds.
  ✓ review · reviewer-alt No findings                                     24 s ▾ │

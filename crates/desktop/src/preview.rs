@@ -7,6 +7,7 @@
 
 pub(crate) mod models;
 pub(crate) mod new_run;
+mod plans;
 mod relays;
 pub(crate) mod run_window;
 mod stopped;
@@ -695,7 +696,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let sample_workflow_yaml = "\
 # Fragua engineering workflow with human plan gate
 version: 1
-description: Plan, gate review, task implementation, and independent verification.
+description: Plan, gate review, implementation, and independent verification.
 defaults:
   runner: builder
   on_failure: { \"*\": ask }
@@ -714,12 +715,12 @@ nodes:
     options:
       - { id: approve, label: Approve & Proceed, to: implement }
       - { id: adjust, label: Request Adjustment, to: plan, max: 3 }
-  # Execute approved tasks with pre-written proofs
+  # Builds the approved steps with pre-written proofs
   implement:
     kind: tasks
     after: [plan-gate]
     plan: nodes.plan.tasks
-    prompt: Execute each approved task with its proofs.
+    prompt: Build each approved step with its proofs.
   # Independent verification suite
   verify:
     kind: command
@@ -1084,8 +1085,7 @@ nodes:
             WorkspaceWorkflowEntry {
                 project: "payments-api".to_string(),
                 workflow: "fragua".to_string(),
-                description: "Plan, gate review, task implementation, and verification."
-                    .to_string(),
+                description: "Plan, gate review, implementation, and verification.".to_string(),
                 access: Access::Approve,
                 can_run: true,
             },

@@ -23,8 +23,8 @@ use yunta_render::model_picker::PickerAction;
 use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, KeptNote,
-    Link, ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, TalkLine, Ticket,
+    Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, KeptNote, Link,
+    ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, TalkLine, Ticket,
     TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
@@ -310,7 +310,10 @@ impl<'a> Screen<'a> {
                 let ticket = self.message(text, |_| true)?;
                 self.act(Action::TakeBack(ticket))
             }
-            Step::OpenPlace { part } => self.act(Action::Opened(part.clone())),
+            Step::OpenPlace { part } => self.act(Action::Opened {
+                part: part.clone(),
+                document: None,
+            }),
             Step::OpenRow { session } => self.act(Action::ListenTo(session.clone())),
             Step::CloseRow { session } => self.act(Action::StopListening(session.clone())),
             Step::ReadFurtherBack { session } => {
@@ -1073,9 +1076,10 @@ fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
         ThreadEntryBody::Request { follows, .. } => {
             follows.as_ref().map(follows_say).unwrap_or_default()
         }
-        ThreadEntryBody::Plan {
-            standing, round, ..
-        } => vec![plan_says(*standing, *round)],
+        ThreadEntryBody::Plan { card, .. } => {
+            let says = card.says.as_ref().map(|says| format!(" · {says}"));
+            vec![format!("{}{}", card.title, says.unwrap_or_default())]
+        }
         ThreadEntryBody::Changes { files, .. } => vec![changes_say(files)],
         ThreadEntryBody::Checks {
             label,

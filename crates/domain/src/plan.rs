@@ -34,6 +34,7 @@ pub mod check;
 mod example;
 #[cfg(feature = "full")]
 pub mod figures;
+mod files;
 pub mod forecast;
 pub mod picture;
 pub mod rounds;
@@ -42,6 +43,7 @@ pub mod schedule;
 pub mod telling;
 mod written;
 
+pub use files::{PlannedFile, PlannedPiece};
 pub use picture::Picture;
 pub use written::Amount;
 

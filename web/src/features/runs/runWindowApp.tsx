@@ -30,6 +30,7 @@ import { queryKeys, RealtimeProvider } from "../../protocol/queries";
 import { draftsOf } from "../new-run/drafts";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { RunWindowPage } from "./RunWindowPage";
+import { planOfScript } from "./runWindowPlan";
 import {
   type Moment,
   momentCalled,
@@ -55,20 +56,6 @@ const RUN = SCRIPT.run.id;
 /** The line of code the script quotes, and the number it has on both sides of the change. */
 const QUOTED_LINE = 8;
 const QUOTED_CODE = "    .min(MAX_RETRY_DELAY_MS)";
-
-/** The parts of the plan the script points at. Its thread leaves them out, and a page shows them. */
-const TASKS = [
-  { id: "cap", title: "Cap the delay at one minute", path: "src/retry.rs" },
-  { id: "overflow", title: "Stop the overflow at attempt 64", path: "src/attempt.rs" },
-];
-const CHOICES = [
-  {
-    id: "where",
-    question: "Where does the cap live?",
-    picked: { name: "In a constant", says: "Every caller goes through one function." },
-    others: [],
-  },
-];
 
 export interface Asked {
   readonly method: string;
@@ -142,7 +129,7 @@ export class RunDaemon {
   readonly answers: Record<string, (params: never) => unknown> = {
     "daemon.status": () => ({ version: "0.1.0", live_runs: 1, waiting_runs: 0 }),
     "run.list": () => ({ items: [this.at.run] }),
-    "run.plan": () => plan(),
+    "run.plan": () => planOfScript(),
     "run.changes": () => ({ base: "abc1234", head: "def5678", files: [changedFile()] }),
     "run.events": () => ({ items: [] }),
     "workflow.list": () => ({ items: [this.workflow] }),
@@ -248,7 +235,7 @@ export class RunDaemon {
   }
 
   protected thread(): RunThread {
-    return this.words.thread(withParts(this.at));
+    return this.words.thread(this.at);
   }
 
   protected voice({ session_id, before }: { session_id: string; before?: string }): VoicePage {
@@ -357,60 +344,6 @@ export class RunDaemon {
     else this.comesBack = true;
     this.caught = null;
   }
-}
-
-function withParts(moment: Moment): Moment {
-  const entries = moment.thread.entries.map((entry) => {
-    const { body } = entry;
-    if (body.kind !== "plan" || body.standing === "replaced") return entry;
-    const state = body.standing === "proposed" ? ("proposed" as const) : ("waiting" as const);
-    const tasks = TASKS.map(({ id, title, path }) => ({
-      id,
-      title,
-      paths: [path],
-      proof: "with a proof" as const,
-      state,
-      sessions: [],
-    }));
-    return { ...entry, body: { ...body, tasks, choices: CHOICES } };
-  });
-  return { ...moment, thread: { ...moment.thread, entries } };
-}
-
-function plan() {
-  return {
-    plan: {
-      claim: "Caps the delay and stops the overflow.",
-      why: { reason: "Each delay doubles with no limit.", from: ["The request"] },
-      how: { text: "The wait is the smaller of the two." },
-      risks: [
-        {
-          what: "A customer who relies on longer waits.",
-          shows: "They write to support.",
-          // biome-ignore lint/suspicious/noThenProperty: the protocol names what is done then
-          then: "Raise the constant.",
-        },
-      ],
-      limits: {
-        same: ["The first delays."],
-        left_out: [{ what: "How many times it retries.", why: "Nobody asked for it." }],
-      },
-      sources: { read: ["src/retry.rs"] },
-      choices: CHOICES,
-      shapes: [],
-      steps: TASKS.map(({ id, title, path }) => ({
-        id,
-        title,
-        does: title,
-        takes: "9m",
-        scope: [path],
-        criteria: [{ proves: title, run: "cargo test cap", proof: ["tests/retry.rs"] }],
-        changes: [{ at: path, what: title, code: "const CAP: u64 = 60;" }],
-      })),
-    },
-    base_criteria: [],
-    proof_files: { "tests/retry.rs": "#[test]\nfn caps() {\n    assert!(true);\n}" },
-  };
 }
 
 /** A change with the line the script quotes at both of its sides. */
@@ -580,6 +513,15 @@ export async function passes(ms: number) {
   });
 }
 
+/**
+ * Lets the pane an address opens read what it shows. It asks once the thread is there, inside a
+ * turn of the clock, and a timer set inside a turn is due a millisecond after it.
+ */
+export async function paneIsRead() {
+  await passes(1);
+  await settle();
+}
+
 /** The height every entry of the thread has here, and the pane that shows one of them. */
 export const ROW = 300;
 const PANE_TOP = 100;
@@ -587,7 +529,8 @@ const PANE_TOP = 100;
 /**
  * Gives the thread the layout jsdom does not have: entries of one height, one under the other, in
  * a pane as tall as `pane`. Every other element stands nowhere. `heights` holds the ones that
- * differ, by id.
+ * differ, by id. An entry with a block of a plan's card named there is as tall as its blocks, each
+ * of them one under the other.
  */
 export class Layout {
   readonly heights = new Map<string, number>();
@@ -595,7 +538,13 @@ export class Layout {
 
   constructor(public pane = ROW) {
     const { heights } = this;
-    const heightOf = (entry: Element) => heights.get(entry.id) ?? ROW;
+    const blocksOf = (entry: Element) => {
+      const blocks = [...entry.querySelectorAll(".plan-block")];
+      return blocks.some(({ id }) => heights.has(id)) ? blocks : [];
+    };
+    const sumOf = (elements: readonly Element[]) =>
+      elements.reduce((sum, { id }) => sum + (heights.get(id) ?? 0), 0);
+    const heightOf = (entry: Element) => heights.get(entry.id) ?? (sumOf(blocksOf(entry)) || ROW);
     const entriesOf = (scroll: Element) => [...(scroll.firstElementChild?.children ?? [])];
     const kept = (list: Element | null) =>
       list instanceof HTMLElement ? Number.parseFloat(list.style.minHeight || "0") : 0;
@@ -630,6 +579,15 @@ export class Layout {
       if (!scroll || at < 0) return new DOMRect();
       const over = entries.slice(0, at).reduce((sum, entry) => sum + heightOf(entry), 0);
       const top = PANE_TOP + over - scroll.scrollTop;
+      // The header of a card stays over its blocks, and here it is a line with no height.
+      if (this.matches("[data-covers]")) return new DOMRect(0, Math.max(top, PANE_TOP), ROW, 0);
+      const blocks = blocksOf(entries[at] as Element);
+      const block = blocks.findIndex((one) => one.contains(this));
+      if (block >= 0) {
+        const { id } = blocks[block] as Element;
+        const first = top + sumOf(blocks.slice(0, block));
+        return new DOMRect(0, first, ROW, heights.get(id) ?? 0);
+      }
       return new DOMRect(0, top, ROW, heightOf(entries[at] as Element));
     });
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
@@ -677,7 +635,7 @@ export class Layout {
 }
 
 /** Everything else a browser has and jsdom does not. `byHand` is a phone: narrow, with a finger. */
-export function onScreen({ byHand = false }: { byHand?: boolean } = {}) {
+export function onScreen({ byHand = false }: { byHand?: boolean } = {}): Sight {
   vi.useFakeTimers({
     now: SCRIPT.now,
     toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
@@ -693,6 +651,41 @@ export function onScreen({ byHand = false }: { byHand?: boolean } = {}) {
   Element.prototype.scrollBy = () => {};
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.releasePointerCapture = () => {};
+  return new Sight();
+}
+
+/** What of the thread is in sight, which jsdom never says by itself. */
+export class Sight {
+  private readonly watched = new Map<Set<Element>, IntersectionObserverCallback>();
+
+  constructor() {
+    const { watched } = this;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private readonly elements = new Set<Element>();
+        constructor(told: IntersectionObserverCallback) {
+          watched.set(this.elements, told);
+        }
+        observe(element: Element) {
+          this.elements.add(element);
+        }
+        disconnect() {
+          watched.delete(this.elements);
+        }
+      },
+    );
+  }
+
+  /** The reader scrolls to `element`, or away from it. */
+  async comes(element: Element, isIntersecting = true) {
+    await act(async () => {
+      const seen = { target: element, isIntersecting } as IntersectionObserverEntry;
+      for (const [elements, tell] of [...this.watched]) {
+        if (elements.has(element)) tell([seen], {} as IntersectionObserver);
+      }
+    });
+  }
 }
 
 export function offScreen() {

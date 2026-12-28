@@ -143,7 +143,7 @@ fn a_place_opened_on_another_screen_is_open_here() {
 /// A terminal made narrower breaks the lines in more rows, and the ones nobody saw are read.
 #[test]
 fn rows_nobody_saw_are_read_after_the_terminal_shrinks() {
-    let mut watched = about_to_sign((WIDE.0, 60));
+    let mut watched = signs_from(Watched::open("plan_gate_round_2", (WIDE.0, 60), &plain()));
     assert_eq!(reads_on(&mut watched), 0);
     watched.at.size = SMALL;
     watched.at.app.on_resize(SMALL.0, SMALL.1);
@@ -217,13 +217,12 @@ fn a_choice_shows_the_answer_in_force() {
     stands(&mut watched, "▸(●) Yes ( ) No", "Assumed");
 }
 
-/// On a terminal where a task lies over the thread, who signs with it open sees the thread again:
+/// On a terminal where a step lies over the thread, who signs with it open sees the thread again:
 /// what comes of their answer is there.
 #[test]
 fn who_signs_sees_the_thread() {
     let mut watched = Watched::open("plan_gate", SMALL, &plain());
-    let task = |stop: &Stop| matches!(stop, Stop::Task { .. });
-    watched.walk("a task", &task);
+    watched.walk("a step", &is_a_step);
     watched.press(KeyCode::Enter);
     let covered = |watched: &mut Watched| watched.at.look().grid().contains("Esc Close");
     assert!(covered(&mut watched));

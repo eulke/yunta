@@ -15,6 +15,7 @@ use super::roll::Row;
 use super::text::{Spot, Words};
 use super::writing::{chip, keeps_the_focus};
 use super::{Lies, RunWindowView, Side};
+use crate::run_window::plan::choice_part_in;
 use crate::run_window::{Evidence, RunScreen};
 use crate::theme::DesktopTheme;
 use crate::views::components::Icon;
@@ -77,7 +78,7 @@ fn exchange(tell: &mut Telling, it: &ExchangeView, copied: Option<&str>) {
     }
     if !it.cites.is_empty() {
         let cites: Vec<(SharedString, Option<Does>)> = (it.cites.iter())
-            .map(|cite| (cite.label.clone().into(), goes_to(&cite.to)))
+            .map(|cite| (cite.label.clone().into(), goes_to(tell.screen, &cite.to)))
             .collect();
         let mut row = tell.row("cites", NEXT, Piece::Cites(cites.clone()));
         for (at, _) in cites
@@ -124,12 +125,18 @@ fn exchange(tell: &mut Telling, it: &ExchangeView, copied: Option<&str>) {
     }
 }
 
-fn goes_to(to: &ReferenceTarget) -> Option<Does> {
-    if let ReferenceTarget::Entry { id } = to {
-        return Some(Does::GoTo(id.to_string().into()));
+fn goes_to(screen: &RunScreen, to: &ReferenceTarget) -> Option<Does> {
+    match to {
+        ReferenceTarget::Entry { id } => Some(Does::GoTo(id.to_string().into())),
+        // It stands whole in the card of its plan.
+        ReferenceTarget::Choice { document, choice } => {
+            choice_part_in(screen.entries(), document, choice).map(Does::GoToPart)
+        }
+        _ => {
+            let (evidence, at) = Evidence::of_reference(to)?;
+            Some(Does::Show(evidence, at))
+        }
     }
-    let (evidence, at) = Evidence::of_reference(to)?;
-    Some(Does::Show(evidence, at))
 }
 
 impl RunWindowView {

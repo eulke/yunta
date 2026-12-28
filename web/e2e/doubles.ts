@@ -51,11 +51,12 @@ const CODEX_MODELS: DoubleModel[] = [
 /** What a session does: hands in `summary`, or ends because the quota is spent. */
 type Session = "hands in" | "out of quota";
 
-const HANDS_IN = {
+const handsIn = (output: string, value: unknown) => ({
   action: "call_bridge_tool",
   tool: "submit",
-  arg: JSON.stringify({ output: "summary", value: "Done." }),
-};
+  arg: JSON.stringify({ output, value }),
+});
+const HANDS_IN = handsIn("summary", "Done.");
 
 const TURNS: Record<Session, unknown[]> = {
   "hands in": [HANDS_IN],
@@ -82,6 +83,8 @@ export interface Clis {
   flagged?: string;
   /** The ID of the model that goes on. Haiku 5.5 when none is said. */
   standIn?: string;
+  /** The plan every session of Claude Code hands in, for a workflow that plans and no more. */
+  plan?: unknown;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
   /**
@@ -115,8 +118,12 @@ export function plantClis(homeDir: string, clis: Clis = {}): string {
   return dir;
 }
 
-function plantClaude(dir: string, { spent, flagged, standIn = "claude-haiku-5-5" }: Clis): void {
+function plantClaude(
+  dir: string,
+  { spent, flagged, standIn = "claude-haiku-5-5", plan }: Clis,
+): void {
   const sessionOf = (id: string | undefined): Session | unknown[] => {
+    if (plan) return [handsIn("tasks", plan)];
     if (id && id === spent) return "out of quota";
     return id && id === flagged ? goesOnWith(standIn) : "hands in";
   };

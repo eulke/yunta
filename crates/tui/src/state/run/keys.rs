@@ -16,11 +16,13 @@
 use std::borrow::Cow;
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
+use yunta_domain::document::Part;
 use yunta_domain::id::DecisionId;
+use yunta_domain::plan::card::PlanTarget;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
 use yunta_render::run_window::{
-    Action, Button, ChatAct, MenuAct, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
+    Action, Button, ChatAct, MenuAct, NoteOn, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
     RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
@@ -65,6 +67,9 @@ const fn shift(code: KeyCode) -> Chord {
 
 /// Why an Enter did nothing. A terminal does not tell a key held down from one pressed twice.
 const TOO_SOON: &str = "Enter came too soon after the last one. Press it again.";
+
+/// What the key that starts a question about what the cursor is on says.
+const ASK_ABOUT_THIS: &str = "Ask about this";
 
 /// The option of a failure that opens the session that stopped again.
 const RETRY: &str = "retry";
@@ -112,6 +117,8 @@ pub(crate) enum Does {
     Extend(isize),
     Quote,
     AskAbout,
+    /// To the part of a plan's card so many places away.
+    Part(isize),
     OpenFile,
     Beside(isize),
     CloseEvidence,
@@ -149,6 +156,10 @@ impl Does {
                         | Stop::AskAgain(_)
                         | Stop::EndAnswer
                         | Stop::ChatText
+                        | Stop::PlanLink {
+                            to: PlanTarget::Note { .. },
+                            ..
+                        }
                 )
         )
     }
@@ -375,6 +386,7 @@ impl RunScreen {
                 Does::Press(stop.clone()),
             );
         }
+        self.place_keys(table);
         if let Some(choice) = self.choice_in_sight() {
             let choose = Does::Press(choice.clone());
             table.row("f", &[letter('f')], CHOOSE_WHO_TAKES_OVER, choose);
@@ -398,7 +410,11 @@ impl RunScreen {
                 Does::Previous,
             );
         }
-        Self::what_opens_beside(table);
+        self.part_keys(table);
+        if self.quoted().is_none() {
+            table.row("a", &[letter('a')], "Side chat", Does::SideChat);
+        }
+        table.row("r", &[letter('r')], "Record", Does::Record);
         // One thing at a time, the last one opened first.
         let closes = if self.evidence.is_some() {
             Some(Does::CloseEvidence)
@@ -429,6 +445,43 @@ impl RunScreen {
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
+    }
+
+    /// The ways to write about the place of a plan's card under the cursor.
+    fn place_keys(&self, table: &mut Table) {
+        let Some(place) = self.quoted() else {
+            return;
+        };
+        let opens = matches!(place.part, Part::Step { .. });
+        if let Some(quoting) = self.window.quoting() {
+            // Enter says it already where the place has nothing to open.
+            let shown = if opens { Shown::Row } else { Shown::List };
+            table.add(
+                shown,
+                "n",
+                &[letter('n')],
+                quoting.words(&place),
+                Does::Quote,
+            );
+        }
+        table.row("a", &[letter('a')], ASK_ABOUT_THIS, Does::AskAbout);
+    }
+
+    /// The ways between the parts of the card that is read.
+    fn part_keys(&self, table: &mut Table) {
+        let before = self.part_beside(-ONE).is_some();
+        let after = self.part_beside(ONE).is_some();
+        if before || after {
+            table.add(Shown::RowAlone, "[ ]", &[], "Parts", Does::Part(ONE));
+        }
+        if before {
+            let chords = [letter('['), key(KeyCode::Left)];
+            table.list("[ ←", &chords, "Previous part", Does::Part(-ONE));
+        }
+        if after {
+            let chords = [letter(']'), key(KeyCode::Right)];
+            table.list("] →", &chords, "Next part", Does::Part(ONE));
+        }
     }
 
     /// The way to who takes over that is on the screen, the last one where there are several.
@@ -677,7 +730,7 @@ impl RunScreen {
             table.row("n", &[letter('n')], quoting.words(&place), Does::Quote);
         }
         if marked {
-            table.row("a", &[letter('a')], "Ask about this", Does::AskAbout);
+            table.row("a", &[letter('a')], ASK_ABOUT_THIS, Does::AskAbout);
         } else {
             table.list("a", &[letter('a')], "Side chat", Does::SideChat);
         }
@@ -691,7 +744,7 @@ impl RunScreen {
             on: open.on < last,
         };
         table.moves(way, page, Does::Line);
-        if matches!(&open.about, About::File { .. } | About::Task { .. }) {
+        if matches!(&open.about, About::File { .. } | About::Step { .. }) {
             if way.back {
                 table.list(
                     "Shift+↑",
@@ -878,25 +931,44 @@ impl RunScreen {
                 let fold = Fold::Call(session.clone(), *call);
                 Some(open(self.is_open(&fold, false)))
             }
-            Stop::Choice { entry, choice } => {
-                let fold = Fold::Choice(entry.clone(), choice.clone());
-                Some(open(self.is_open(&fold, false)))
+            Stop::PlanRound(entry) => {
+                let held = self.held_open.contains(entry);
+                Some(open(self.is_open(&Fold::Round(entry.clone()), held)))
             }
+            Stop::PlanPart { .. } => words("Go to it"),
+            Stop::PlanPlace {
+                entry,
+                block,
+                place,
+                nth,
+            } => {
+                if matches!(place.part, Part::Step { .. }) {
+                    return words("Open");
+                }
+                let place = self.quoted_place(entry, block, (place, *nth))?;
+                let quotes = self.window.quoting().map(|it| it.words(&place).into());
+                quotes.or_else(|| words(ASK_ABOUT_THIS))
+            }
+            Stop::PlanLink {
+                entry, block, to, ..
+            } => match to {
+                PlanTarget::Block { .. } => words("Go to it"),
+                PlanTarget::Evidence { .. } => {
+                    let named = self.name_of_the_sources(entry, block);
+                    named.map(Cow::from).or_else(|| words("Open"))
+                }
+                PlanTarget::Note { .. } => match self.note_of_the_link(entry, to)? {
+                    NoteOn::Offered => self.label_of_the_link(entry, block, to).map(Cow::from),
+                    NoteOn::Held => words("Remove"),
+                },
+            },
             Stop::Finding { .. }
-            | Stop::Task { .. }
-            | Stop::RestOfPlan(_)
             | Stop::File { .. }
             | Stop::Receipt
             | Stop::OpenNote(_)
             | Stop::Place(_) => words("Open"),
             Stop::SendAgain(_) => words(SEND_AGAIN),
             Stop::TakeBack(_) => words(TAKE_BACK),
-            Stop::RoundBefore(_) => words("Open the round before"),
-            Stop::QuoteChoice { entry, choice } => {
-                let place = self.quoted_choice(entry, choice)?;
-                Some(self.window.quoting()?.words(&place).into())
-            }
-            Stop::AskChoice { .. } => words("Ask about this"),
             Stop::Question { .. } => words("Write the answer"),
             Stop::Value { chosen, .. } => words(if *chosen { "Take it back" } else { "Choose" }),
             Stop::Answer(_) => words(ANSWER),
@@ -937,11 +1009,7 @@ impl RunScreen {
 
     fn item_word(&self, does: &ItemAct) -> Cow<'static, str> {
         match does {
-            ItemAct::Fold(name) => {
-                let open = self.evidence.as_ref();
-                let shown = open.is_some_and(|open| open.unfolded.contains(name));
-                if shown { "Close" } else { "Open" }.into()
-            }
+            ItemAct::Fold { open, .. } => if *open { "Open" } else { "Close" }.into(),
             ItemAct::EventsFurtherBack => "Read further back".into(),
             ItemAct::NextStep => "Another step".into(),
             ItemAct::NextKind => "Another kind".into(),
@@ -1083,6 +1151,7 @@ impl RunScreen {
                     return self.act(Action::Chat(ChatAct::About(quoted)));
                 }
             }
+            Does::Part(by) => self.go_to_the_part_beside(by),
             Does::OpenFile => {
                 if let Some(wants) = self.file_of_the_evidence() {
                     return Turn::wants(wants);

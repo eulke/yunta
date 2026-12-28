@@ -10,8 +10,8 @@ use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, radians, size, AnyElement, App, Bounds, Context, Div,
-    FontWeight, Pixels, Render, Role, SharedString, Stateful, Transformation, Window,
+    canvas, div, fill, point, prelude::*, px, radians, size, AnyElement, AnyView, App, Bounds,
+    Context, Div, FontWeight, Pixels, Render, Role, SharedString, Stateful, Transformation, Window,
 };
 use surco_tokens::CubicBezier;
 use yunta_domain::relay::{Figure, Joint};
@@ -338,16 +338,24 @@ pub(in crate::views::run_window) fn room_for(by: &str) -> String {
 pub(super) fn changed(key: &SharedString, who: SharedString, t: &DesktopTheme) -> Stateful<Div> {
     let id = SharedString::from(format!("{key}/changed"));
     let selector = id.to_string();
-    let theme = *t;
     div()
         .id(id)
         .debug_selector(move || selector)
         .flex_shrink_0()
         .child(Icon::Swap.draw(t, 13., t.ink_muted()))
-        .tooltip(move |_, cx| {
-            let words = who.clone();
-            cx.new(|_| Tip { words, theme }).into()
-        })
+        .tooltip(tip(who, t))
+}
+
+/// Says `words` beside a sign that has none, to whoever stops over it.
+pub(super) fn tip(
+    words: SharedString,
+    t: &DesktopTheme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let theme = *t;
+    move |_, cx| {
+        let words = words.clone();
+        cx.new(|_| Tip { words, theme }).into()
+    }
 }
 
 /// What a sign with no words of its own says to whoever stops over it.

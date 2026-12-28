@@ -86,12 +86,12 @@ function row(kind: CodeRow["kind"], number: number, text: string): CodeRow {
 }
 
 /**
- * The lines of the code a plan proposes, which can be a patch. They keep the number they have in
- * that text, since it is what a note on them names.
+ * The lines of the code a plan proposes, which can be a patch. They count from `from`, the number
+ * the plan gives the first one, since it is what a note on them names.
  */
-export function rowsOfPlannedCode(code: string, reader: CodeReader): CodeRow[] {
+export function rowsOfPlannedCode(code: string, from: number, reader: CodeReader): CodeRow[] {
   return withEmphasis(
-    reader.plannedLines(code).map(({ kind, text }, at) => row(kind, at + 1, text)),
+    reader.plannedLines(code).map(({ kind, text }, at) => row(kind, from + at, text)),
   );
 }
 
@@ -182,7 +182,8 @@ export function foldRows(rows: readonly CodeRow[], folds: readonly Fold[]): read
 
 /** The code a person reads: a proof, what a plan writes, or what the run changed in a file. */
 export type Code =
-  | { readonly kind: "proof" | "planned"; readonly text: string }
+  | { readonly kind: "proof"; readonly text: string }
+  | { readonly kind: "planned"; readonly text: string; readonly from: number }
   | { readonly kind: "change"; readonly lines: readonly ChangedLine[] };
 
 /** The lines of a piece of code, and what of them rests folded while others stay in sight. */
@@ -200,7 +201,9 @@ export function readCode(path: string, code: Code, reader: CodeReader): ReadCode
     };
   }
   const rows =
-    code.kind === "change" ? rowsOfChange(code.lines) : rowsOfPlannedCode(code.text, reader);
+    code.kind === "change"
+      ? rowsOfChange(code.lines)
+      : rowsOfPlannedCode(code.text, code.from, reader);
   const changed = rows.flatMap(({ kind }, at) => (kind === "context" ? [] : [at + 1]));
   return { rows, folds: (inSight) => reader.foldsOfChange(rows.length, changed, inSight) };
 }

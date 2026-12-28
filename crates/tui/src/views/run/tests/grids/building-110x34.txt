@@ -2,21 +2,21 @@
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Running  Nothing for you until ship                                          r Record  a Side chat
       ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ── review ── tests ── ◆ ship ── pr
-───────────────────────────────────────────────────────────────────────────────────────────── 17 more above ──
-      ✓  Cap the delay at 30 seconds                                                             8b3e2f2
-         src/retry.rs · proof passes · covers your note
-      ●  Stop attempt 64 from overflowing                                      builder · Opus 5.6 · High
-         src/attempt.rs · with a proof
-      ●  State the cap in the webhook guide                                    builder · Opus 5.6 · High
-         docs/webhooks.md · with a proof
+───── Steps  How  Choices  Risks  Limits ──────────────────────────────────────────────────── 52 more above ──
+      ○ Stop retrying  Nobody asked for it
+      ○ Return an error  Nobody asked for it
 
-      Choices made for you
-         Where does the cap live?
-         One constant in src/retry.rs                                                                  ▾
-         What happens from attempt 64 on?
-         It keeps waiting 30 seconds                                                                   ▾
+      What could go wrong
+      What happens                     How it shows                     What is done then
+      A customer that relies on waits  A test fails                     Somebody mends it
+      above 30 seconds sees more
+      requests.
 
-         How it works · 1 risk · 1 left out
+      Limits
+      Stays the same  Everything the steps do not name
+      Left out        Jitter between customers. Nobody asked for it
+
+      Read 1 source  Where this comes from
 
       ● overflow builder · Opus 5.6 · High                                                         5 s ▴
         A shift by 64 has no result in 64 bits. checked_shl says so, and the largest number stands in
@@ -31,4 +31,4 @@
      │ Message builder…                                                                                 │
      │ To overflow · builder ▾                                                [Interrupt turn…]  [Send] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-  m Message  Tab Next  a Side chat  r Record  Esc Back  ? Keys
+  m Message  Tab Next  [ ] Parts  a Side chat  r Record  Esc Back  ? Keys

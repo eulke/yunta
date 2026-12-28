@@ -10,7 +10,7 @@ export const adoptionLevels = [
   {
     id: "guarded_unproven",
     label: "Level 1 · Guarded",
-    effect: "Require review of tasks and changes at internal gates.",
+    effect: "Require review of steps and changes at internal gates.",
   },
   {
     id: "full_evidence",

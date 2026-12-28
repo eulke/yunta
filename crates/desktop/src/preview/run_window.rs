@@ -5,7 +5,8 @@
 //! several moments. Each state gets a run and decisions of its own here, whose last act was moments
 //! ago. The palette brings one at a time, so the lists of the preview stay as a day's work looks.
 //!
-//! No recorded run had another model come in, so [`relays`] writes that into one of them.
+//! No recorded run had another model come in, so [`relays`] writes that into one of them. The cards
+//! of other plans than the one they build are recorded apart, and [`plans`] puts each in a run.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use yunta_protocol::thread::{
 };
 use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
 
-use super::{models, relays};
+use super::{models, plans, relays};
 use crate::clock::Clock;
 use crate::workspace::DesktopStore;
 
@@ -48,7 +49,7 @@ pub(crate) struct RecordedRun {
     #[serde(default)]
     pub(crate) decision: Option<DecisionView>,
     #[serde(default)]
-    plan: Option<RunPlan>,
+    pub(super) plan: Option<RunPlan>,
     #[serde(default)]
     changes: Option<RunChanges>,
     #[serde(default)]
@@ -76,13 +77,25 @@ pub(crate) fn runs() -> &'static [RecordedRun] {
 
 fn read(recorded: &str, now: i64) -> serde_json::Result<Vec<RecordedRun>> {
     let states: Vec<Value> = serde_json::from_str(recorded)?;
-    let count = states.len();
-    let at_work = |state: &&Value| state.get("state").is_some_and(|state| state == AT_WORK);
-    let at_work = states.iter().find(at_work).cloned();
-    let states = states.into_iter().enumerate();
-    let runs = states.map(|(at, state)| one_run(state, at, now));
-    let other = at_work.map(|state| one_run(state, count, now).map(relays::answered_by_others));
-    runs.chain(other).collect()
+    let called = |name: &str| {
+        let mut states = states.iter();
+        states.find(|state| state.get("state").is_some_and(|state| state == name))
+    };
+    let mut runs = Vec::new();
+    for state in &states {
+        runs.push(one_run(state.clone(), runs.len(), now)?);
+    }
+    if let Some(state) = called(AT_WORK) {
+        let run = one_run(state.clone(), runs.len(), now)?;
+        runs.push(relays::answered_by_others(run));
+    }
+    for shown in plans::cards(now)? {
+        if let Some(state) = called(shown.base) {
+            let run = one_run(state.clone(), runs.len(), now)?;
+            runs.push(plans::shows(run, shown));
+        }
+    }
+    Ok(runs)
 }
 
 /// `state` as a run of its own that goes on at `now`.
@@ -345,18 +358,49 @@ mod tests {
         let took_over = sessions.iter().filter(|it| it.took_over.is_some());
         assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
 
-        let plans = of_others.thread.entries.iter().filter_map(|entry| {
-            let ThreadEntryBody::Plan { tasks, .. } = &entry.body else {
+        let works = of_others.thread.entries.iter().filter_map(|entry| {
+            let ThreadEntryBody::Step {
+                by, model_changed, ..
+            } = &entry.body
+            else {
                 return None;
             };
-            Some(tasks)
+            by.as_deref().filter(|_| *model_changed)
         });
-        let works: Vec<_> = plans.flatten().filter_map(|it| it.by.as_deref()).collect();
         let relays = [
-            "builder · Opus 5.6 · High",
+            "builder · Opus 5.6 + Opus 4.8",
             "builder · Opus 5.6 → Opus 4.8",
             "builder · Opus 5.6 → GPT 6.3 Astra",
         ];
-        assert_eq!(works, relays, "a task says who its step says");
+        assert_eq!(works.collect::<Vec<_>>(), relays);
+    }
+
+    /// Reached by: `crates/testkit/data/plan_cards.json`
+    #[test]
+    fn every_recorded_card_has_a_run_that_shows_it() {
+        let now = 1_900_000_000_000;
+        let held = read(RECORDED, now).expect("the recording reads");
+        let shown = plans::cards(now).expect("the cards read");
+        assert!(shown.len() > 12, "{} cards", shown.len());
+        for shown in shown {
+            let run = held.iter().find(|held| held.state == shown.state);
+            let run = run.unwrap_or_else(|| panic!("no run shows {}", shown.state));
+            let mut cards = run
+                .thread
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.body {
+                    ThreadEntryBody::Plan { card, .. } => Some(card),
+                    _ => None,
+                });
+            assert_eq!(cards.next_back(), Some(&shown.card), "{}", shown.state);
+            let plan = run.plan.as_ref().expect("a plan to open");
+            let mut steps = plan.panes.steps.iter().map(|pane| &pane.step.id);
+            assert!(
+                steps.all(|id| plan.plan.steps.iter().any(|step| step.id == *id)),
+                "{} opens the steps of its own plan",
+                shown.state
+            );
+        }
     }
 }

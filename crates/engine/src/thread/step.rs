@@ -304,7 +304,7 @@ fn document(kind: DocumentKind, digest: &Digest, from: &Sources<'_>) -> Option<S
             let spec: yunta_domain::document::SpecDocument = from.document(digest)?;
             Some(format!(
                 "Proofs for {}",
-                words::count(spec.tasks.len(), "task")
+                words::count(spec.tasks.len(), "step")
             ))
         }
         DocumentKind::Questions => {

@@ -140,9 +140,7 @@ impl Project {
 fn sessions(thread: &RunThread) -> Vec<&SessionId> {
     let named = thread.entries.iter().map(|entry| match &entry.body {
         ThreadEntryBody::Step { sessions, .. } => sessions.iter().collect(),
-        ThreadEntryBody::Plan { tasks, .. } => {
-            tasks.iter().flat_map(|task| &task.sessions).collect()
-        }
+        ThreadEntryBody::Plan { sessions, .. } => sessions.values().flatten().collect(),
         _ => Vec::new(),
     });
     named.flatten().collect()

@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { OperationInputs } from "../../components/OperationInputs";
 import { evidenceAt } from "./evidence/evidence";
 import { Lines } from "./Lines";
+import { addressOf, cardPartAt } from "./places";
 import { keepFocus, oncePerPress } from "./presses";
 import { useRunScreen } from "./runScreen";
 import {
@@ -151,7 +152,7 @@ function Going({ note: { place, words, goes, warning } }: { note: NoteGoing }) {
 
 /** The places nobody opened. Each opens from here, and the check goes on without them. */
 function Unopened({ unopened: { heading, places, words, accepted } }: { unopened: Acknowledge }) {
-  const { live, open } = useRunScreen();
+  const { live, open, goToPart } = useRunScreen();
   return (
     <div className="run-unopened">
       <Lines lines={[{ tone: "caution", text: heading }]} />
@@ -159,11 +160,20 @@ function Unopened({ unopened: { heading, places, words, accepted } }: { unopened
         {places
           .filter(({ opened }) => !opened)
           .map(({ id, label }) => {
-            const evidence = evidenceAt({ place: id });
+            const address = addressOf(live.model, live.model.decisionInTheBox(), id);
+            const evidence = evidenceAt(address);
+            const part = cardPartAt(live.model.thread, address);
             return (
               <li key={id}>
-                {evidence ? (
-                  <button type="button" className="run-link" onClick={() => open(evidence)}>
+                {evidence || part ? (
+                  <button
+                    type="button"
+                    className="run-link"
+                    onClick={() => {
+                      if (evidence) open(evidence);
+                      else if (part) goToPart(part.entry, part.block, null);
+                    }}
+                  >
                     {label}
                   </button>
                 ) : (

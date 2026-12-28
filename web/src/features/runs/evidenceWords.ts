@@ -1,4 +1,4 @@
-// What a piece of evidence says: the plan, a task, a finding, the round before, from the types of
+// What a piece of evidence says: the proof of a step, a finding, the round before, from the types of
 // the protocol to words and data. No painting and no reads.
 //
 // `crates/render/src/run_window/evidence.rs` is its twin, which the terminal and the desktop read.
@@ -19,12 +19,11 @@ import type {
   TaskCriterion,
   ThreadEntry,
   ThreadEntryBody,
-  ThreadTask,
 } from "../../protocol/generated";
 import { counted } from "../models/words";
+import { type PlanEntry, stepsOf } from "./plan/card";
 import { placeLabel, printedSays, type TonedLine } from "./runWindow";
 
-export type Plan = Extract<ThreadEntryBody, { kind: "plan" }>;
 export type Step = Extract<ThreadEntryBody, { kind: "step" }>;
 export type Decision = Extract<ThreadEntryBody, { kind: "decision" }>;
 type Entries = readonly ThreadEntry[];
@@ -35,72 +34,37 @@ type Judged = Pick<RunPlan, "base_criteria" | "proof_files">;
 export const SENTENCES = {
   nothing_before_this_round: "Nothing came before this round.",
   no_findings: "No reviewer found anything.",
-  no_task: "This plan does not have the task.",
+  no_step: "This plan does not have the step.",
   no_plan: "No plan of this run has it.",
   no_change: "This run does not change the file.",
   no_lines: "It has no lines to show: only its name, its mode or its bytes changed.",
 } as const;
 
-// ---- A plan.
+/** What stands over each thing a plan opens beside its card, and over each part of a step. */
+export const HEADINGS = {
+  proofs: "How each change is checked",
+  touches: "What it touches",
+  sources: "Where this plan comes from",
+  findings: "Findings",
+  round: "The round before",
+  changes: "What it changes",
+  leaves: "What it leaves",
+  risks: "What could go wrong here",
+  choices: "Decided for this step",
+  proof: "Its proof",
+  invariants: "What it keeps true",
+  scope: "Where it may write",
+  uses: "What it is built on",
+  shapes: "Shapes",
+  notes: "For its agent",
+  talk: "What its agent said",
+  outside: "Outside",
+  read: "Read",
+  missed: "Could not read",
+  planned_by: "Planned by",
+} as const;
 
-/** Who wrote the plan `document`: the last step of its node before it. */
-export function preparedBy(entries: Entries, document: string): string | null {
-  const at = entries.findLastIndex(
-    ({ body }) => body.kind === "plan" && body.document === document,
-  );
-  const plan = entries[at]?.body;
-  if (plan?.kind !== "plan") return null;
-  const wrote = entries
-    .slice(0, at)
-    .findLast(({ body }) => body.kind === "step" && body.node === plan.node);
-  return wrote?.body.kind === "step" ? (wrote.body.by ?? null) : null;
-}
-
-/** What a plan says besides its tasks, for the last row of its card. `null` when it says nothing. */
-export function restSays({ plan }: Pick<RunPlan, "plan">): string | null {
-  const { how, risks = [], limits } = plan;
-  const left = limits.left_out ?? [];
-  const says = [
-    ...(how?.text ? ["How it works"] : []),
-    ...(risks.length > 0 ? [counted(risks.length, "risk", "risks")] : []),
-    ...(left.length > 0 ? [`${left.length} left out`] : []),
-  ];
-  return says.length > 0 ? says.join(" · ") : null;
-}
-
-export function proofsSay({ plan: { steps }, base_criteria: judged }: RunPlan): string {
-  const proven = steps.filter(
-    ({ criteria = [], unproven }) => criteria.length > 0 && !unproven,
-  ).length;
-  const says = `${proven} of ${counted(steps.length, "task has", "tasks have")} a proof.`;
-  const known = [
-    ["red", "fail before the work"],
-    ["green", "pass before it"],
-    ["pending", "wait for somebody to judge them"],
-  ] as const;
-  const told = known.flatMap(([status, words]) => {
-    const some = judged.filter(({ base_status }) => base_status === status).length;
-    return some > 0 ? [`${some} ${words}`] : [];
-  });
-  return told.length > 0 ? `${says} Of their checks, ${told.join(", ")}.` : says;
-}
-
-// ---- A task.
-
-export function proofSays({ proof, commit }: ThreadTask): string {
-  switch (proof) {
-    case "no proof":
-      return "It has no proof. Nothing but a reader can tell whether it is done.";
-    case "with a proof":
-      return "Nobody has judged its proof yet. The task closes when it passes.";
-    case "proof fails today":
-      return "Its proof fails today. The task closes when it passes.";
-    case "proof passes":
-      return `Its proof passes${commit ? ` since commit ${shortCommit(commit)}` : ""}.`;
-    case "proof fails":
-      return `Its proof fails${commit ? `, at commit ${shortCommit(commit)}` : ""}.`;
-  }
-}
+// ---- The proof of a step.
 
 export interface Proves {
   readonly proves: string;
@@ -111,10 +75,10 @@ export interface Proves {
 }
 
 export function provesOf({ id, criteria = [] }: PlanStep, judged: Judged): readonly Proves[] {
-  const ofTask = judged.base_criteria.filter(({ task_id }) => task_id === id);
+  const ofStep = judged.base_criteria.filter(({ task_id }) => task_id === id);
   return criteria.map((criterion, at) => {
-    // The engine numbers the criteria of a task from one, after the id of the plan and the task.
-    const base = ofTask.find(({ criterion_id }) => criterion_id.endsWith(`:c${at + 1}`));
+    // The engine numbers the criteria of a step from one, after the id of the plan and the step.
+    const base = ofStep.find(({ criterion_id }) => criterion_id.endsWith(`:c${at + 1}`));
     return {
       proves: criterion.proves,
       how: howOf(criterion),
@@ -143,18 +107,32 @@ export function baseSays({ base_status: status, is_guard }: BaseCriterionView): 
   return is_guard ? `${says}, and it has to keep passing` : says;
 }
 
-/** The files that show the proof of `task`, once each, of the ones the run has. */
-export function proofFilesOf({ id, criteria = [] }: PlanStep, judged: Judged): readonly string[] {
-  const paths = [
+/**
+ * The files that show the proof of a step, once each, of the ones the run has. The ones no step
+ * names can prove any step an agent builds that names none.
+ */
+export function proofFilesOf(step: PlanStep, read: Judged & Pick<RunPlan, "plan">): string[] {
+  const own = proofsNamedBy(step, read);
+  const others = new Set(read.plan.steps.flatMap((one) => proofsNamedBy(one, read)));
+  const ofNobody = Object.keys(read.proof_files).filter((path) => !others.has(path));
+  const paths = own.length > 0 || step.who ? own : ofNobody;
+  return [...new Set(paths)].filter((path) => path in read.proof_files);
+}
+
+function proofsNamedBy({ id, criteria = [] }: PlanStep, judged: Judged): readonly string[] {
+  return [
     ...criteria.flatMap((one) => ("proof" in one && one.proof) || []),
     ...judged.base_criteria.flatMap((one) => (one.task_id === id && one.proof_files) || []),
   ];
-  return [...new Set(paths)].filter((path) => path in judged.proof_files);
 }
 
-/** What `task` waits for, by the title its plan gives each. */
-export function waitsFor({ depends_on: waits = [] }: PlanStep, { plan }: Pick<RunPlan, "plan">) {
-  return waits.map((one) => plan.steps.find(({ id }) => id === one)?.title ?? one);
+/** Who worked on a step of a plan, and whether somebody does now. */
+export function workOn(
+  { card, sessions }: PlanEntry,
+  step: string,
+): { readonly sessions: readonly string[]; readonly working: boolean } {
+  const line = stepsOf(card.blocks).find((one) => one.step.id === step);
+  return { sessions: sessions?.[step] ?? [], working: line?.state === "working" };
 }
 
 // ---- What the reviewers found.
@@ -166,7 +144,7 @@ export function findingsOf(entries: Entries): readonly FindingView[] {
   return [...all.filter(({ settled }) => !settled), ...all.filter(({ settled }) => settled)];
 }
 
-/** Whether what is at `location` is of `task`: it names the task, or a file the task touches. */
+/** Whether what is at `location` is of a step: it names the step, or a file the step touches. */
 export function isAbout(
   location: string | null | undefined,
   { id, changes = [], scope = [] }: PlanStep,
@@ -288,14 +266,9 @@ function noteBefore(note: NoteView): NoteBefore {
 /** `step:cap` by the title its card gives it, which the last plan that has it says. */
 function titleOf(part: string, entries: Entries): string {
   const plans = entries.toReversed().flatMap(({ body }) => (body.kind === "plan" ? [body] : []));
-  const named = plans.flatMap(({ tasks }) => tasks).find(({ id }) => part === `step:${id}`);
-  return (
-    named?.title ??
-    part
-      .replace(/^step:/, "task:")
-      .replace(":", " ")
-      .replaceAll("_", " ")
-  );
+  const steps = plans.flatMap(({ card }) => stepsOf(card.blocks));
+  const named = steps.find(({ step }) => part === `step:${step.id}`);
+  return named?.title.text ?? part.replace(":", " ").replaceAll("_", " ");
 }
 
 // ---- What a step and a file say.

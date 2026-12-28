@@ -59,6 +59,7 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
+import { counted } from "../models/words";
 import { checksFailed, focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
@@ -428,7 +429,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                 description={
                   queryText || workflowFilter || statusFilter !== "all"
                     ? "Try clearing your search or status filter."
-                    : "Start a run to watch tasks, judgments, and human gates here."
+                    : "Start a run to watch steps, judgments, and human gates here."
                 }
               />
             ) : (
@@ -980,7 +981,7 @@ function RunListRow({
                     ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
                     : null,
                   run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
-                  run.tasks.length ? `${run.tasks.length} tasks` : null,
+                  run.tasks.length ? counted(run.tasks.length, "step", "steps") : null,
                   run.usage.weighted_tokens
                     ? `${formatTokens(run.usage.weighted_tokens)} tokens`
                     : null,

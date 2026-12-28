@@ -84,7 +84,7 @@ pub fn usage_facts(run: &RunView, prices: Option<bool>) -> Vec<Fact> {
         fact("In progress", some(live)),
         fact("Reserved", some(reserved)),
         fact("Cost", Some(cost_says(prices, spent))),
-        fact("Tasks", (!run.tasks.is_empty()).then_some(tasks)),
+        fact("Steps", (!run.tasks.is_empty()).then_some(tasks)),
         fact(
             "Review reports",
             (reports > 0).then(|| format!("{done} of {reports} on this candidate")),
@@ -391,11 +391,11 @@ pub fn decision_came(decision: &DecisionSummaryView, entries: &[ThreadEntry]) ->
     }
 }
 
-/// Over the tasks of the run, when it has some: `Tasks 3`.
+/// Over the steps of the run's plans, when it has some: `Steps of the plan 3`.
 #[must_use]
 pub fn tasks_title(run: &RunView) -> Option<String> {
     let count = run.tasks.len();
-    (count > 0).then(|| format!("Tasks {count}"))
+    (count > 0).then(|| format!("Steps of the plan {count}"))
 }
 
 /// Over the attempts that failed, when some did: `Failed attempts 2`.

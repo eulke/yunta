@@ -13,6 +13,7 @@ use yunta_domain::event::{Actor, CriterionPhase, EventBody, Surface};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{OptionId, ProviderId, RunId};
 use yunta_domain::model::{models, ListedModel, ProviderModels};
+use yunta_domain::plan::card::{PlanBlockBody, PlanCard, StepRow, StepsView};
 use yunta_engine::engine::{Admission, Engine};
 use yunta_engine::thread::RunReader;
 use yunta_forge::port::{ForgePort, InMemoryForge};
@@ -483,31 +484,20 @@ pub fn line(entry: &ThreadEntry) -> String {
             let how = if *interrupts { "stopped" } else { "wrote to" };
             format!("{by} {how} {to}: {text}")
         }
-        ThreadEntryBody::Plan {
-            round,
-            standing,
-            headline,
-            tasks,
-            ..
-        } => {
-            let tasks = tasks.iter().map(|task| {
-                let by = task
-                    .by
-                    .as_ref()
-                    .map_or_else(String::new, |by| format!(" ({by})"));
-                let change = task
-                    .change
-                    .as_ref()
-                    .map_or_else(String::new, |how| format!(", {how}"));
-                format!(
-                    "; {}{by} {}, {}{change}",
-                    task.id,
-                    word(&task.state),
-                    task.proof.words()
-                )
+        ThreadEntryBody::Plan { card, .. } => {
+            let says = card.says.iter().map(|says| format!(", {says}"));
+            let steps = steps(card).rows.iter().filter_map(|row| match row {
+                StepRow::Step(line) => Some(format!("; {} {}", line.step.id, word(&line.state))),
+                _ => None,
             });
-            let tasks: String = tasks.collect();
-            format!("plan {round} {}: {headline}{tasks}", word(standing))
+            let outcomes = card.blocks.iter().filter_map(|block| match &block.body {
+                PlanBlockBody::Outcomes { rows, .. } => Some(rows),
+                _ => None,
+            });
+            let outcomes = outcomes.flatten();
+            let checked = outcomes.map(|row| format!("; {}: {}", row.what, row.checked));
+            let rest: String = says.chain(steps).chain(checked).collect();
+            format!("{}{rest}", card.title)
         }
         ThreadEntryBody::Checks {
             label,
@@ -582,6 +572,15 @@ pub fn line(entry: &ThreadEntry) -> String {
         }
         ThreadEntryBody::FollowedBy { run } => format!("followed by {}", run.short_id()),
     }
+}
+
+pub fn steps(card: &PlanCard) -> &StepsView {
+    let mut blocks = card.blocks.iter();
+    let steps = blocks.find_map(|block| match &block.body {
+        PlanBlockBody::Steps(steps) => Some(steps),
+        _ => None,
+    });
+    steps.expect("the steps")
 }
 
 fn word(state: &impl serde::Serialize) -> String {

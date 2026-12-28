@@ -4,7 +4,7 @@ import { writeInTheBox } from "./Box";
 import { CONFIRMATION } from "./Confirming";
 import type { Evidence } from "./evidence/evidence";
 import type { LiveRun } from "./liveRun";
-import { nextUnopened, placeBeside, placesOf } from "./places";
+import { nextUnopened, placeBeside, placesOf, unreadPart } from "./places";
 import type { RunScreen } from "./runScreen";
 import { QUESTION_FIELD } from "./SideChat";
 
@@ -92,9 +92,13 @@ function letter(key: string, { live, screen, evidence, closeEvidence }: Keyed): 
     case "k":
       open(placeBeside(placesOf(model), evidence, -1));
       return true;
-    case "n":
-      open(nextUnopened(placesOf(model), evidence));
+    case "n": {
+      const next = nextUnopened(placesOf(model), evidence);
+      const part = next ? null : unreadPart(model);
+      if (part) screen.goToPart(part.entry, part.block, null);
+      else open(next);
       return true;
+    }
     case "c":
       screen.goToTheBox();
       return true;

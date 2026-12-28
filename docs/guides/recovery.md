@@ -80,7 +80,7 @@ yunta resume <run-id>
 - **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 2 --cap visits --node sort` prints `Granted sort 2 more visits`. `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
-`yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the tasks that are done stay done.
+`yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the steps of a plan that are done stay done.
 
 - **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you name another one, through a retry, a plain `yunta resume` and a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
 - **Its versions:** The runner and its fallbacks go with the versions the run fixed when it started. A run that lacks one, because the provider had not listed its models by then, asks for the list, takes the version it says now and keeps it. The name of a provider, `--runner codex`, runs its default the same way.
@@ -92,9 +92,9 @@ A run at work goes on as it is: `yunta resume` records nothing in it, and is ref
 
 ### Multiple open decisions and binary Git conflicts
 
-- **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.
+- **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Steps of a plan built at the same time keep their own worktrees while they wait.
 - **A decision that a stop left open:** You can answer it before or after you resume the run. The answer does not resume it.
-- **Unresolved Git index conflicts:** When Git cannot write inline conflict markers (such as binary additions or edit/delete conflicts), inspect `git status` inside the task worktree under `<data_dir>/worktrees`, resolve and stage with `git add` or `git rm`, leave the commit to Yunta, and run `yunta resume <run-id>`.
+- **Unresolved Git index conflicts:** When Git cannot write inline conflict markers (such as binary additions or edit/delete conflicts), inspect `git status` inside the worktree of that step under `<data_dir>/worktrees`, resolve and stage with `git add` or `git rm`, leave the commit to Yunta, and run `yunta resume <run-id>`.
 
 ### Native session resume vs. Handover Digest
 

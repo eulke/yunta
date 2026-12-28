@@ -5,7 +5,7 @@ use super::super::card::{
     AmountBar, CapView, CostPane, MoneyView, PlanBlock, PlanBlockBody, PlanPanes, Share,
     SourcesPane, StepPane, StepRef, TouchRow, TouchesPane, UndoSays,
 };
-use super::super::figures::{counted, money};
+use super::super::figures::{counted, money, sentence};
 use super::super::forecast::{Forecast, WorkCost};
 use super::super::schedule::Slot;
 use super::super::{Amount, Budget, PlanPlace, PlanStep, Touch};
@@ -85,12 +85,10 @@ impl Teller<'_> {
                 .collect(),
             undo: UndoSays { undo, says },
             wording: step.wording.clone(),
+            changes: step.by_file(),
             leaves: step.leaves.clone(),
             risks: risks
-                .map(|risk| {
-                    let what = risk.what.trim_end_matches('.');
-                    format!("{what}. {} {}", risk.shows, risk.then)
-                })
+                .map(|risk| format!("{} {} {}", sentence(&risk.what), risk.shows, risk.then))
                 .collect(),
             choices: choices
                 .map(|choice| format!("{} {}.", choice.question, choice.picked.name))

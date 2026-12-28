@@ -2,9 +2,9 @@
 //! words, and under them what the person sent and the run does not have yet.
 //!
 //! An entry is painted as [`Piece`]s, which keep their names while the run goes on: the card of a
-//! plan is one piece for each task, and an open step one for each thing its agent said. A piece
-//! that says what it said in the last frame is not painted again, so a run of hundreds of entries
-//! costs what changed in it.
+//! plan is one piece for each of its rows, and an open step one for each thing its agent said. A
+//! piece that says what it said in the last frame is not painted again, so a run of hundreds of
+//! entries costs what changed in it.
 //!
 //! What is asked in the box is not told here twice: an open decision shows its questions, or the
 //! way to it while another one is in the box.
@@ -17,20 +17,18 @@ use surco_tokens::Tone;
 use yunta_domain::document::FindingSeverity;
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
-use yunta_domain::plan::PlanChoice;
 use yunta_protocol::thread::{
-    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, StepState,
-    ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, StepState, ThreadEntry,
+    ThreadEntryBody,
 };
 use yunta_protocol::views::FindingView;
 use yunta_render::relay::{Along, Relay, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::evidence::{
-    choice_adds, earlier_attempts, empty_says, recovery_says, rest_says, short_commit,
-    PRINTED_NOTHING,
+    earlier_attempts, empty_says, recovery_says, short_commit, PRINTED_NOTHING,
 };
 use yunta_render::run_window::{
     checks_say, decision_says, failure_says, files_say, followed_says, follows_say, lines_changed,
-    message_says, moved_says, opened_says, outcome_rows, plan_says, span, LineTone, MessageState,
+    message_says, moved_says, opened_says, outcome_rows, span, KeptNote, LineTone, MessageState,
     QuestionControl, QuestionRow, QuestionsCard, Said, TalkLine, Ticket, TonedLine, ToolGroup,
     ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK,
 };
@@ -39,8 +37,10 @@ use yunta_render::voice::CallStatus;
 use super::super::figure::{explained, Inks};
 use super::super::text_box::written_text;
 use super::pen::{after, behind, flow, indented, pressing, rows, Pen, RowInk, SIDES_GAP};
-use crate::geometry::{display_width, keep_end};
+use super::plan;
+use crate::geometry::keep_end;
 use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, Stop};
+use crate::state::run::plan::PlanEntry;
 use crate::state::run::{Fold, RunScreen};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
@@ -53,7 +53,7 @@ const FILES_SHOWN: usize = 12;
 /// The cells what is inside a step or under a card's title starts at.
 const INSIDE: usize = 2;
 
-/// The cells the words of a task and of a choice start at, after its number.
+/// The cells the words of a row start at, after its sign.
 const NUMBERED: usize = 3;
 
 /// The cells of the names of what an outcome says: the longest is `Pull request`.
@@ -108,7 +108,7 @@ pub(super) fn why_there_is_none(screen: &RunScreen) -> Vec<TonedLine> {
     lines.filter(|line| line.tone == LineTone::Bad).collect()
 }
 
-/// What one session said and did, for whoever reads about the task it worked on with the others
+/// What one session said and did, for whoever reads about the step it worked on with the others
 /// of `row`.
 pub(super) fn talk(
     screen: &RunScreen,
@@ -143,7 +143,7 @@ impl Telling<'_> {
             | ThreadEntryBody::Changes { .. }
             | ThreadEntryBody::Outcome { .. } => true,
             ThreadEntryBody::Step { .. } => self.screen.is_step_open(entry),
-            ThreadEntryBody::Plan { standing, .. } => *standing != PlanStanding::Replaced,
+            ThreadEntryBody::Plan { card, .. } => !self.screen.is_card_folded(&entry.id, card),
             ThreadEntryBody::Checks { state, .. } => *state == ChecksState::Failed,
             ThreadEntryBody::Decision { state, .. } => match state {
                 DecisionState::Open { .. } => true,
@@ -194,16 +194,20 @@ impl Telling<'_> {
                     memo.entry(entry, How::Still, paint).to_vec()
                 }
             }
-            ThreadEntryBody::Plan { choices, .. } => {
-                let is_open =
-                    |choice: &PlanChoice| open(Fold::Choice(id.clone(), choice.id.clone()));
-                let how = How::Plan {
-                    choices: choices.iter().map(is_open).collect(),
-                    quotes: choices.iter().map(|it| self.quotes(id, it)).collect(),
-                    rest: self.rest_of_the_plan(id),
-                    notes: self.screen.window.notes(),
-                };
-                memo.entry(entry, how, || self.plan(entry)).to_vec()
+            ThreadEntryBody::Plan {
+                document,
+                card,
+                sessions,
+                ..
+            } => {
+                let now = self.screen.card_now(PlanEntry {
+                    id,
+                    document,
+                    card,
+                    sessions,
+                });
+                let paint = || plan::paint(self.pen, id, card, &now);
+                memo.entry(entry, How::Card(now.clone()), paint).to_vec()
             }
             ThreadEntryBody::Checks { state, .. } => {
                 if *state == ChecksState::Working {
@@ -711,170 +715,6 @@ impl Telling<'_> {
 
     // The cards.
 
-    fn plan(&self, entry: &ThreadEntry) -> Vec<Piece> {
-        let ThreadEntryBody::Plan {
-            round,
-            standing,
-            decision,
-            headline,
-            summary,
-            tasks,
-            choices,
-            ..
-        } = &entry.body
-        else {
-            return Vec::new();
-        };
-        let id = &entry.id;
-        let theme = self.pen.theme;
-        let title = plan_says(*standing, *round);
-        if *standing == PlanStanding::Replaced {
-            return vec![self.fact(id, "", &title, FactTone::Neutral)];
-        }
-        let mut pieces = Vec::new();
-        let left = self.pen.row().say(title, theme.primary()).gap(1);
-        let headline = self.pen.clean(headline);
-        let left = match decision.as_ref().filter(|_| *round > 1) {
-            Some(decision) => {
-                let stop = Stop::RoundBefore(decision.clone());
-                left.stop(stop, headline, theme.tone(Tone::Accent))
-            }
-            None => left.say(headline, theme.muted()),
-        };
-        let mut head = vec![self.pen.end(left)];
-        head.extend(rows(self.pen.body(summary)));
-        pieces.push(Piece::new(PieceId::Entry(id.clone()), head).counted());
-        for (at, task) in tasks.iter().enumerate() {
-            let name = PieceId::part(id, format!("task {}", task.id));
-            pieces.push(Piece::new(name, self.task(id, at + 1, task)));
-        }
-        if !choices.is_empty() {
-            let title = vec![
-                Row::default(),
-                self.pen
-                    .end(self.pen.row().say("Choices made for you", theme.primary())),
-            ];
-            pieces.push(Piece::new(PieceId::part(id, "choices"), title));
-        }
-        for choice in choices {
-            let name = PieceId::part(id, format!("choice {}", choice.id));
-            pieces.push(Piece::new(name, self.choice(id, choice)));
-        }
-        if let Some(rest) = self.rest_of_the_plan(id) {
-            let row = self.pen.row().gap(NUMBERED).stop(
-                Stop::RestOfPlan(id.clone()),
-                self.pen.clean(&rest),
-                theme.muted(),
-            );
-            let rows = vec![Row::default(), self.pen.end(row)];
-            pieces.push(Piece::new(PieceId::part(id, "rest"), rows));
-        }
-        pieces
-    }
-
-    fn task(&self, entry: &str, number: usize, task: &ThreadTask) -> Vec<Row> {
-        let theme = self.pen.theme;
-        let mark = |sign: &str, tone| (theme.node_glyph(sign).to_string(), tone);
-        let (sign, tone) = match task.state {
-            ThreadTaskState::Proposed => (number.to_string(), Tone::Muted),
-            ThreadTaskState::Waiting => mark("waits", Tone::Muted),
-            ThreadTaskState::Working => mark("running", Tone::Accent),
-            ThreadTaskState::Done => mark("done", Tone::Success),
-            ThreadTaskState::Failed => mark("failed", Tone::Danger),
-        };
-        let stop = Stop::Task {
-            entry: entry.to_string(),
-            task: task.id.clone(),
-        };
-        let gap = NUMBERED.saturating_sub(sign.chars().count()).max(1);
-        let left = (self.pen.row()).say(sign, theme.tone(tone)).gap(gap).stop(
-            stop,
-            self.pen.clean(&task.title),
-            theme.body(),
-        );
-        let works = task.by.as_deref();
-        let works = works.filter(|_| task.state == ThreadTaskState::Working);
-        let works = works.map(|by| self.pen.clean(by));
-        // Who builds it goes under a title that it would cut.
-        let room = self.pen.cells.saturating_sub(left.used + SIDES_GAP);
-        let (beside, under) = match works {
-            Some(by) if display_width(&by) > room => (None, by),
-            by => (by, String::new()),
-        };
-        let at = task.commit.as_deref().map(short_commit).or(beside);
-        let right = match (at, &task.change) {
-            (Some(at), _) => self.pen.row().say(at, theme.muted()),
-            (None, Some(_)) => self.pen.row().say("changed", theme.changed()),
-            (None, None) => self.pen.row(),
-        };
-        let mut painted = vec![self.pen.between(left, right)];
-        // `changed` stands where the eye goes for what is new, and the rest of it reads after.
-        let covers = task.change.as_ref().filter(|change| *change != "changed");
-        let paths = task.paths.join(", ");
-        let facts = [under.as_str(), &paths, task.proof.words()];
-        let facts = facts.into_iter().chain(covers.map(String::as_str));
-        let facts: Vec<&str> = facts.filter(|fact| !fact.is_empty()).collect();
-        let pen = self.pen.narrower(NUMBERED);
-        painted.extend(indented(NUMBERED, pen.muted(&facts.join(" · "))));
-        painted
-    }
-
-    fn choice(&self, entry: &str, choice: &yunta_domain::plan::PlanChoice) -> Vec<Row> {
-        let theme = self.pen.theme;
-        let pen = self.pen.narrower(NUMBERED);
-        let fold = Fold::Choice(entry.to_string(), choice.id.clone());
-        let open = self.screen.is_open(&fold, false);
-        let mut painted = indented(NUMBERED, pen.muted(&choice.question));
-        let stop = Stop::Choice {
-            entry: entry.to_string(),
-            choice: choice.id.clone(),
-        };
-        let left = self.pen.row().gap(NUMBERED);
-        let left = left.stop(stop, pen.clean(&choice.picked.name), theme.body());
-        let right = self.pen.row().say(self.fold_sign(open), theme.muted());
-        painted.push(self.pen.between(left, right));
-        let part = yunta_domain::document::Part::Choice {
-            id: choice.id.clone(),
-        };
-        if open {
-            painted.extend(indented(NUMBERED, choice_words(pen, choice)));
-        }
-        painted.extend(shifted_by(
-            NUMBERED,
-            notes_on(self.screen, pen, &part, None),
-        ));
-        if open {
-            let link = theme.tone(Tone::Accent);
-            let mut acts = self.pen.row().gap(NUMBERED);
-            if let Some(words) = self.quotes(entry, choice) {
-                let quote = Stop::QuoteChoice {
-                    entry: entry.to_string(),
-                    choice: choice.id.clone(),
-                };
-                acts = acts.stop(quote, words, link).gap(INSIDE);
-            }
-            let ask = Stop::AskChoice {
-                entry: entry.to_string(),
-                choice: choice.id.clone(),
-            };
-            painted.push(self.pen.end(acts.stop(ask, "Ask about this", link)));
-        }
-        painted
-    }
-
-    /// The last row of a plan's card, once the plan is here.
-    fn rest_of_the_plan(&self, entry: &str) -> Option<String> {
-        let document = self.screen.document_of(entry)?;
-        let read = self.screen.reads.plan(&document)?;
-        // Every plan can be read whole, which is where a person says something about all of it.
-        Some(rest_says(&read.plan).unwrap_or_else(|| "The whole plan".to_string()))
-    }
-
-    fn quotes(&self, entry: &str, choice: &PlanChoice) -> Option<String> {
-        let quoted = self.screen.quoted_choice(entry, &choice.id)?;
-        Some(self.screen.window.quoting()?.words(&quoted))
-    }
-
     fn checks(&self, entry: &ThreadEntry) -> Vec<Piece> {
         let ThreadEntryBody::Checks {
             label,
@@ -1326,33 +1166,16 @@ pub(super) fn finding_rows(pen: Pen<'_>, entry: &str, finding: &FindingView) -> 
     painted
 }
 
-/// Why an agent chose what it chose for the person, and what it passed over.
-pub(super) fn choice_words(
-    pen: Pen<'_>,
-    choice: &yunta_domain::plan::PlanChoice,
-) -> Vec<ratatui::text::Line<'static>> {
-    let says = &choice.picked.says;
-    let mut lines = if says.is_empty() {
-        Vec::new()
-    } else {
-        pen.body(says)
-    };
-    for says in choice_adds(choice) {
-        lines.extend(pen.muted(&says));
-    }
-    lines
-}
-
-/// The notes of the person on a place, where the place is shown.
+/// Those of `notes` on a place, where the place is shown.
 pub(super) fn notes_on(
-    screen: &RunScreen,
+    notes: Vec<KeptNote>,
     pen: Pen<'_>,
     part: &yunta_domain::document::Part,
     line: Option<u32>,
 ) -> Vec<Row> {
     let theme = pen.theme;
     let mut painted = Vec::new();
-    for note in screen.window.notes() {
+    for note in notes {
         let ends = note.passage.map(|passage| passage.end);
         if note.part != *part || ends != line {
             continue;

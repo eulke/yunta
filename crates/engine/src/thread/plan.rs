@@ -22,15 +22,12 @@ use yunta_domain::plan::telling::{
     Ahead, Approval, Before, Pick, Progress, Stands, StepProgress, Telling,
 };
 use yunta_domain::plan::{Amount, PlanDocument, PlanStep};
-use yunta_protocol::thread::{
-    PlanStanding, TaskProof, ThreadEntryBody, ThreadTask, ThreadTaskState,
-};
+use yunta_protocol::thread::{TaskProof, ThreadEntryBody};
 
-use super::building::{Building, Stage, TaskWork};
+use super::building::{Building, TaskWork};
 use super::words::{self, Reads};
 use super::Place;
 use crate::model_views::Worker;
-use crate::notes::task_of_part;
 use crate::working_time::{Clock, Moment};
 
 /// What a note says when it asks for an option of a choice: the text the card offers for it.
@@ -83,8 +80,7 @@ pub(super) struct PlanEntry {
     pub(super) approved_by: Option<String>,
 }
 
-/// Where a plan stands, before anybody reads it. Not [`PlanStanding`], which has no word for a plan
-/// that nothing changes any more and nobody builds.
+/// Where a plan stands, before anybody reads it.
 pub(super) enum Standing {
     Proposed,
     Settled,
@@ -135,15 +131,6 @@ impl Written {
         })
     }
 
-    fn standing(&self, building: Option<&Building>) -> PlanStanding {
-        match building {
-            Some(building) if building.built.is_some() => PlanStanding::Built,
-            _ if self.replaced_by.is_some() => PlanStanding::Replaced,
-            Some(_) => PlanStanding::Building,
-            None => PlanStanding::Proposed,
-        }
-    }
-
     /// Where the plan shows, with the id of each place: before its gate, or at each step that
     /// builds it. Nowhere while neither happened.
     pub(super) fn places(&self) -> Vec<(String, Place, Timestamp, Option<usize>)> {
@@ -176,24 +163,18 @@ impl Written {
         seen: &Seen<'_>,
     ) -> ThreadEntryBody {
         let building = self.building(entry);
-        let standing = self.standing(building);
+        let worked = building.into_iter().flat_map(|building| &building.tasks);
+        let worked = worked.filter(|(_, work)| !work.sessions.is_empty());
         ThreadEntryBody::Plan {
             node: building
                 .map_or(&self.node, |building| &building.node)
                 .clone(),
             document: self.digest.clone(),
             round: self.round,
-            standing,
             decision: self.shown.as_ref().map(|(_, _, decision)| decision.clone()),
-            headline: self.headline(standing, building),
-            summary: self.document.claim.clone(),
-            tasks: self
-                .document
-                .steps
-                .iter()
-                .map(|task| self.task(task, building, seen.run, seen.reads))
+            sessions: worked
+                .map(|(step, work)| (step.clone(), work.sessions.clone()))
                 .collect(),
-            choices: self.document.choices.clone(),
             card: self.told(entry, before, seen, |telling| telling.card()),
         }
     }
@@ -334,107 +315,35 @@ impl Written {
         picks.collect()
     }
 
-    fn headline(&self, standing: PlanStanding, building: Option<&Building>) -> String {
-        let total = self.document.steps.len();
-        match (standing, building, &self.changed) {
-            (PlanStanding::Replaced, _, _) => {
-                let by = self.replaced_by.unwrap_or(self.round);
-                format!("replaced by round {by}")
-            }
-            (_, Some(building), _) => {
-                let of = |stage| {
-                    let at = self.document.steps.iter().filter(|task| {
-                        building
-                            .tasks
-                            .get(&task.id)
-                            .is_some_and(|w| w.stage == stage)
-                    });
-                    at.count()
-                };
-                let done = format!("{} of {total} done", of(Stage::Done));
-                match of(Stage::Failed) {
-                    0 => done,
-                    failed => format!("{done} · {failed} failed"),
-                }
-            }
-            (_, None, Some(changed)) => format!(
-                "round {} · {}",
-                self.round,
-                match changed.len() {
-                    0 => "no task changed".to_owned(),
-                    n => format!("{} changed", words::count(n, "task")),
-                }
-            ),
-            (_, None, None) => match self.document.choices.len() {
-                0 => words::count(total, "task"),
-                n => format!(
-                    "{} · {}",
-                    words::count(total, "task"),
-                    words::count(n, "choice")
-                ),
-            },
-        }
-    }
-
-    /// What the gate that shows it says of it: `3 tasks, and 2 choices it made for you.`,
-    /// `Round 2. One task changed with your note.`
+    /// What the gate that shows it says of it: `3 steps, and 2 choices it made for you.`,
+    /// `Round 2. One step changed with your note.`
     pub(super) fn at_the_gate(&self, reads: Reads<'_>) -> String {
         let Some(changed) = &self.changed else {
-            let tasks = words::count(self.document.steps.len(), "task");
+            let steps = words::count(self.document.steps.len(), "step");
             return match self.document.choices.len() {
-                0 => format!("{tasks}."),
+                0 => format!("{steps}."),
                 n => format!(
-                    "{tasks}, and {} it made for you.",
+                    "{steps}, and {} it made for you.",
                     words::count(n, "choice")
                 ),
             };
         };
         let what = match changed.len() {
-            0 => "No task changed".to_owned(),
-            1 => "One task changed".to_owned(),
-            n => format!("{n} tasks changed"),
+            0 => "No step changed".to_owned(),
+            1 => "One step changed".to_owned(),
+            n => format!("{n} steps changed"),
         };
         let notes = self.noted_by(reads).filter(|_| !changed.is_empty());
         let with = notes.map_or_else(String::new, |notes| format!(" with {notes}"));
         format!("Round {}. {what}{with}.", self.round)
     }
 
-    /// `1 task has no proof.`, when nothing proves some of its tasks.
+    /// `1 step has no proof.`, when nothing proves some of its steps.
     pub(super) fn unproven(&self) -> Option<String> {
         match bare(&self.document, self.proofs.as_ref()) {
             0 => None,
-            1 => Some("1 task has no proof.".to_owned()),
-            n => Some(format!("{n} tasks have no proof.")),
-        }
-    }
-
-    fn task(
-        &self,
-        task: &PlanStep,
-        building: Option<&Building>,
-        run: &RunState,
-        reads: Reads<'_>,
-    ) -> ThreadTask {
-        let work = building.and_then(|building| building.tasks.get(&task.id));
-        let changes = task.files();
-        ThreadTask {
-            id: task.id.clone(),
-            title: task.title.clone(),
-            paths: if changes.is_empty() {
-                task.scope.clone()
-            } else {
-                changes
-            },
-            state: match (building, work) {
-                (None, _) => ThreadTaskState::Proposed,
-                (Some(_), None) => ThreadTaskState::Waiting,
-                (Some(_), Some(work)) => work.state(run),
-            },
-            proof: proof(&self.proofs_of(task), work),
-            commit: work.and_then(|work| work.commit.clone()),
-            by: work.and_then(|work| work.by.as_ref().map(Worker::to_string)),
-            change: self.change(&task.id, reads),
-            sessions: work.map_or_else(Vec::new, |work| work.sessions.clone()),
+            1 => Some("1 step has no proof.".to_owned()),
+            n => Some(format!("{n} steps have no proof.")),
         }
     }
 
@@ -447,27 +356,6 @@ impl Written {
             crate::exec_loop::closing::proof_checks(&task.id, spec).map(|check| check.id)
         }));
         proofs
-    }
-
-    /// What this round did to a task: `changed`, or `covers your note` when the note was on it,
-    /// or on the whole plan.
-    fn change(&self, task: &TaskId, reads: Reads<'_>) -> Option<String> {
-        if !self.changed.as_ref()?.contains(task) {
-            return None;
-        }
-        let covered: BTreeSet<&str> = self
-            .notes
-            .iter()
-            .filter(|note| {
-                task_of_part(&note.part, Some(&self.document)).is_none_or(|on| on == *task)
-            })
-            .map(|note| note.author.as_str())
-            .collect();
-        Some(match covered.into_iter().collect::<Vec<_>>().as_slice() {
-            [] => "changed".to_owned(),
-            [one] => format!("covers {} note", reads.whose(one)),
-            _ => "covers the notes".to_owned(),
-        })
     }
 }
 
@@ -498,14 +386,14 @@ fn bare(plan: &PlanDocument, spec: Option<&SpecDocument>) -> usize {
     plan.steps.iter().filter(bare).count()
 }
 
-/// `3 tasks, each with a proof`, `3 tasks, 1 without a proof`.
+/// `3 steps, each with a proof`, `3 steps, 1 without a proof`.
 pub(super) fn proofs(plan: &PlanDocument, spec: Option<&SpecDocument>) -> String {
-    let tasks = words::count(plan.steps.len(), "task");
+    let steps = words::count(plan.steps.len(), "step");
     match (bare(plan, spec), plan.steps.len()) {
-        (0, 1) => format!("{tasks}, with a proof"),
-        (0, _) => format!("{tasks}, each with a proof"),
-        (1, 1) => format!("{tasks}, without a proof"),
-        (bare, _) => format!("{tasks}, {bare} without a proof"),
+        (0, 1) => format!("{steps}, with a proof"),
+        (0, _) => format!("{steps}, each with a proof"),
+        (1, 1) => format!("{steps}, without a proof"),
+        (bare, _) => format!("{steps}, {bare} without a proof"),
     }
 }
 

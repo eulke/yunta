@@ -10,8 +10,10 @@
     clippy::panic
 )]
 
+mod cards;
 mod daemon;
 mod desk;
+mod plan;
 mod relay;
 mod script;
 mod window;

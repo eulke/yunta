@@ -212,6 +212,10 @@ fn two_tasks(files: [&str; 2]) -> Value {
     };
     plans::filled(json!({
         "claim": "The limit is in the code and in the guide.",
+        "outcomes": [
+            { "what": "The code", "after": "says thirty", "checked": { "step": "code" } },
+            { "what": "The guide", "after": "says seconds", "checked": { "step": "text" } },
+        ],
         "steps": [
             task("code", "Say it in the code", files[0], "thirty"),
             task("text", "Say it in the text", files[1], "seconds"),
@@ -355,16 +359,16 @@ async fn a_plan_waits_for_its_gate_moves_to_its_step_and_every_round_keeps_its_p
     let asked =
         "you asked: Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow";
     let gate = "Approve the plan and its proofs before anyone writes code?";
-    let tasks = "; cap proposed, with a proof; overflow proposed, with a proof; docs proposed, with a proof";
+    let steps = "; cap proposed; overflow proposed; docs proposed";
     let first = at.thread(&run);
     assert_eq!(
         lines(&first),
         [
             asked.to_owned(),
-            "plan (builder · Opus 5.6 · High) done: 3 tasks, each with a proof".to_owned(),
-            "spec (builder · Opus 5.6 · High) done: Proofs for 3 tasks".to_owned(),
-            format!("plan 1 proposed: 3 tasks · 2 choices{tasks}"),
-            format!("{gate} | 3 tasks, and 2 choices it made for you. | open"),
+            "plan (builder · Opus 5.6 · High) done: 3 steps, each with a proof".to_owned(),
+            "spec (builder · Opus 5.6 · High) done: Proofs for 3 steps".to_owned(),
+            format!("Plan{steps}"),
+            format!("{gate} | 3 steps, and 2 choices it made for you. | open"),
         ]
     );
     assert_eq!(first.moment, "The plan is ready for you");
@@ -385,32 +389,29 @@ async fn a_plan_waits_for_its_gate_moves_to_its_step_and_every_round_keeps_its_p
     let adjusted = "Ask for changes, you chose it \"Add a proof that the short waits stay.\"";
     let again = [
         "plan (builder · Opus 5.6 · High) done: Answered your note".to_owned(),
-        "spec (builder · Opus 5.6 · High) done: Proofs for 3 tasks".to_owned(),
+        "spec (builder · Opus 5.6 · High) done: Proofs for 3 steps".to_owned(),
     ];
-    let replaced = |round: u32, last: &str| {
-        let tasks = "; overflow proposed, with a proof; docs proposed, with a proof";
-        format!(
-            "plan {round} replaced: replaced by round {}; cap proposed, with a proof{last}{tasks}",
-            round + 1
-        )
+    let replaced = |round: u32| {
+        let by = round + 1;
+        format!("Plan, round {round}, replaced by round {by}{steps}")
     };
     let expected = [
         vec![
             asked.to_owned(),
-            "plan (builder · Opus 5.6 · High) done: 3 tasks, each with a proof".to_owned(),
-            "spec (builder · Opus 5.6 · High) done: Proofs for 3 tasks".to_owned(),
-            replaced(1, ""),
-            format!("{gate} | 3 tasks, and 2 choices it made for you. | {adjusted}"),
+            "plan (builder · Opus 5.6 · High) done: 3 steps, each with a proof".to_owned(),
+            "spec (builder · Opus 5.6 · High) done: Proofs for 3 steps".to_owned(),
+            replaced(1),
+            format!("{gate} | 3 steps, and 2 choices it made for you. | {adjusted}"),
         ],
         again.to_vec(),
         vec![
-            replaced(2, ", covers your note"),
-            format!("{gate} | Round 2. One task changed with your note. | {adjusted}"),
+            replaced(2),
+            format!("{gate} | Round 2. One step changed with your note. | {adjusted}"),
         ],
         again.to_vec(),
         vec![
-            format!("plan 3 proposed: round 3 · no task changed{tasks}"),
-            format!("{gate} | Round 3. No task changed. | open"),
+            format!("Plan, round 3{steps}"),
+            format!("{gate} | Round 3. No step changed. | open"),
         ],
     ]
     .concat();
@@ -433,8 +434,8 @@ async fn a_plan_waits_for_its_gate_moves_to_its_step_and_every_round_keeps_its_p
     assert_eq!(
         told[expected.len() - 2..],
         [
-            &format!("{gate} | Round 3. No task changed. | Approve plan, you signed"),
-            "plan 3 building: 1 of 3 done; cap (builder · Opus 5.6 · High) done, proof passes; overflow (builder · Opus 5.6 · High) working, with a proof; docs (builder · Opus 5.6 · High) working, with a proof",
+            &format!("{gate} | Round 3. No step changed. | Approve plan, you signed"),
+            "Plan in progress, 1 of 3 steps done; cap done; overflow working; docs working",
             "overflow (builder · Opus 5.6 · High) working: ",
             "docs (builder · Opus 5.6 · High) working: ",
         ],
@@ -457,14 +458,14 @@ async fn the_agents_of_a_plan_have_a_row_while_they_work_and_when_they_fail() {
     assert_eq!(
         lines(&both)[1..],
         [
-            "plan (builder · Opus 5.6 · High) done: 2 tasks, each with a proof",
-            "plan 1 building: 0 of 2 done; code (builder · Opus 5.6 · High) working, with a proof; text (builder · Opus 5.6 · High) working, with a proof",
+            "plan (builder · Opus 5.6 · High) done: 2 steps, each with a proof",
+            "Plan in progress, 0 of 2 steps done; code working; text working; The code: Step 1 checks it; The guide: Step 2 checks it",
             "code (builder · Opus 5.6 · High) working: ",
             "text (builder · Opus 5.6 · High) working: ",
         ],
         "a plan no gate shows appears where its building starts"
     );
-    assert_eq!(both.moment, "Building the plan");
+    assert_eq!(both.moment, "Plan in progress");
     assert_eq!(
         takes(&both),
         [
@@ -485,11 +486,11 @@ async fn the_agents_of_a_plan_have_a_row_while_they_work_and_when_they_fail() {
     assert_eq!(
         lines(&failed)[2..],
         [
-            "plan 1 building: 0 of 2 done · 1 failed; code (builder · Opus 5.6 · High) failed, proof fails; text (builder · Opus 5.6 · High) waiting, with a proof",
+            "Plan in progress, 0 of 2 steps done · 1 failed; code failed; text waiting; The code: Its proof fails; The guide: Step 2 checks it",
             "code (builder · Opus 5.6 · High) failed: 1 check failed: src/retry.rs says thirty",
             "work failed. How should the run go on? | 1 check failed: src/retry.rs says thirty. Retry runs the same step again on the same commit. | open",
         ],
-        "one task failed, and the work of the other waits with it"
+        "one step failed, and the work of the other waits with it"
     );
     assert_eq!(plan(&failed), id);
     assert_eq!(failed.moment, "work failed");
@@ -554,7 +555,7 @@ async fn an_agent_that_repairs_its_work_stays_in_its_row() {
     let delivered = at.thread(&run);
     assert_eq!(
         lines(&delivered)[2],
-        "plan 1 built: 2 of 2 done; code (builder · Opus 5.6 · High) done, proof passes; text (builder · Opus 5.6 · High) done, proof passes"
+        "Plan done; code done; text done; The code: Its proof passes; The guide: Its proof passes"
     );
 }
 
@@ -570,7 +571,7 @@ async fn reviewers_of_the_same_change_have_a_row_each_and_a_finding_is_in_its_ow
     assert_eq!(
         told[4..],
         [
-            "plan 1 built: 3 of 3 done; cap (builder · Opus 5.6 · High) done, proof passes; overflow (builder · Opus 5.6 · High) done, proof passes; docs (builder · Opus 5.6 · High) done, proof passes",
+            "Plan done; cap done; overflow done; docs done",
             "review · reviewer (reviewer · Opus 5.6 · High) done: No major findings, 1 minor [The guide could say when the wait stops growing]",
             "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) done: No findings",
             "tests passed, try 1: 7 passed, 0 failed",
@@ -801,9 +802,9 @@ async fn an_answer_nobody_gave_says_where_it_came_from() {
         [
             sorted,
             "How deep does it go? | Builder recommends Quick: one file changes, and a test covers it. | Quick, builder recommended it",
-            "plan (builder · Opus 5.6 · High) done: 2 tasks, each with a proof",
+            "plan (builder · Opus 5.6 · High) done: 2 steps, each with a proof",
             "How deep does it go? | The answer it had is asked again. | Thorough, its condition holds",
-            "plan (builder · Opus 5.6 · High) done: 2 tasks, each with a proof",
+            "plan (builder · Opus 5.6 · High) done: 2 steps, each with a proof",
             "look done: exit 0",
             "Finished without changes, 0 answers of the reader",
         ]
@@ -1144,7 +1145,7 @@ async fn a_plan_follows_a_note_its_agent_answers_after_handing_it_in() {
     let told = lines(&at.thread(&run));
     let gate = told.last().unwrap();
     assert!(
-        gate.contains("Round 2. One task changed with your note."),
+        gate.contains("Round 2. One step changed with your note."),
         "{told:#?}"
     );
 }
@@ -1173,14 +1174,14 @@ async fn an_open_question_says_what_deserves_a_look_and_an_answered_one_what_the
     let last = |thread: &yunta_protocol::thread::RunThread| lines(thread).pop().unwrap();
     assert_eq!(
         last(&at.thread(&run)),
-        "Build it like this? | 2 tasks. Look first: 1 major finding is still open. 1 task has no proof. | open"
+        "Build it like this? | 2 steps. Look first: 1 major finding is still open. 1 step has no proof. | open"
     );
     at.answers(&run, "go").await;
     at.settles().await;
     let told = lines(&at.thread(&run));
     assert_eq!(
         told[told.len() - 2],
-        "Build it like this? | 2 tasks. 1 major finding is still open. | Build it, you signed"
+        "Build it like this? | 2 steps. 1 major finding is still open. | Build it, you signed"
     );
 }
 
@@ -1301,7 +1302,7 @@ async fn the_steps_of_a_called_workflow_go_by_their_path_in_each_round() {
     let mut at = project();
     let run = at.runs("outer", Some(SMALL_REQUEST)).await;
     let round = [
-        "build / plan (builder · Opus 5.6 · High) done: 2 tasks, each with a proof",
+        "build / plan (builder · Opus 5.6 · High) done: 2 steps, each with a proof",
         "build / read done: exit 0",
     ];
     let first = at.thread(&run);
@@ -1372,17 +1373,14 @@ async fn a_step_that_plans_for_itself_shows_its_agent_and_then_the_plan_it_build
         told[1..3],
         [
             "fix (builder · Opus 5.6 · High) working: ",
-            "plan 1 building: 0 of 1 done; docs (builder · Opus 5.6 · High) working, with a proof",
+            "Plan in progress, 0 of 1 step done; docs working",
         ],
         "{told:#?}"
     );
     at.cast.let_go("fix");
     at.settles().await;
     let told = lines(&at.thread(&run));
-    assert_eq!(
-        told[2], "plan 1 built: 1 of 1 done; docs (builder · Opus 5.6 · High) done, proof passes",
-        "{told:#?}"
-    );
+    assert_eq!(told[2], "Plan done; docs done", "{told:#?}");
 }
 
 #[tokio::test]
@@ -1564,8 +1562,8 @@ async fn a_plan_handed_to_a_called_workflow_is_the_one_its_caller_wrote() {
     assert_eq!(
         lines(&building)[1..],
         [
-            "plan (builder · Opus 5.6 · High) done: 2 tasks, each with a proof",
-            "plan 1 building: 0 of 2 done; code (builder · Opus 5.6 · High) working, with a proof; text waiting, with a proof",
+            "plan (builder · Opus 5.6 · High) done: 2 steps, each with a proof",
+            "Plan in progress, 0 of 2 steps done; code working; text waiting; The code: Step 1 checks it; The guide: Step 2 checks it",
             "code (builder · Opus 5.6 · High) working: ",
         ]
     );

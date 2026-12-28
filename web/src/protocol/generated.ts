@@ -156,6 +156,8 @@ export type AmountRow = {
   what: string;
 };
 
+export type Anchor = "start" | "middle" | "end";
+
 export type AnyValue = unknown;
 
 export type AppliedMigrationView = {
@@ -621,6 +623,8 @@ export type DaemonTrustView = {
   bundle_without_system_roots?: boolean | undefined;
   missing?: LaunchIssueView | null | undefined;
 };
+
+export type DayShade = "light" | "whole" | "dark";
 
 export type DeadlineKind = "decision_expiry" | "come_back" | "retry_wait" | "park_affinity" | "preempt_grace";
 
@@ -2248,8 +2252,9 @@ export type LimitsConfig = {
 export type LoadsPolicy = "run" | "person";
 
 export type MapScale = {
+  at: Spot;
   says: string;
-  width: Share;
+  wide: number;
 };
 
 export type McpServerConfig = {
@@ -2887,11 +2892,16 @@ export type Place = {
   name: string;
 };
 
+export type PlaceLabel = {
+  anchor: Anchor;
+  at: Spot;
+};
+
 export type PlaceView = {
+  at: Spot;
+  label?: PlaceLabel | null | undefined;
   name: string;
-  pins: Array<number>;
-  x: Share;
-  y: Share;
+  pin?: RoutePin | null | undefined;
 };
 
 export type PlanBlock = {
@@ -3064,8 +3074,6 @@ export type PlanSources = {
   read: Array<string>;
 };
 
-export type PlanStanding = "proposed" | "building" | "built" | "replaced";
-
 export type PlanStep = {
   ask_first?: AskFirst | null | undefined;
   changes?: Array<PlannedChange> | undefined;
@@ -3107,6 +3115,22 @@ export type PlannedChange = {
   at: string;
   code?: string | null | undefined;
   what: string;
+};
+
+export type PlannedFile = {
+  path: string;
+  pieces: Array<PlannedPiece>;
+};
+
+export type PlannedPiece = {
+  code: string;
+  from: number;
+  kind: "code";
+  what?: string | null | undefined;
+} | {
+  from: number;
+  kind: "words";
+  words: string;
 };
 
 export type PolicySaveParams = {
@@ -3683,6 +3707,7 @@ export type RouteDay = {
 };
 
 export type RouteDayView = {
+  goes?: string | null | undefined;
   name: string;
   path: Array<number>;
   rows: Array<RouteLine>;
@@ -3690,15 +3715,22 @@ export type RouteDayView = {
 
 export type RouteLine = {
   at: string;
-  pin?: number | null | undefined;
+  place?: number | null | undefined;
   what: string;
 };
 
 export type RouteMap = {
   days: Array<RouteDayView>;
+  high: number;
   places: Array<PlaceView>;
-  scale: MapScale;
-  shape: number;
+  scale?: MapScale | null | undefined;
+  ways: Array<WayView>;
+  wide: number;
+};
+
+export type RoutePin = {
+  number: number;
+  shade: DayShade;
 };
 
 export type RouteRow = {
@@ -4377,6 +4409,11 @@ export type SourcesPane = {
   read: Array<string>;
 };
 
+export type Spot = {
+  x: number;
+  y: number;
+};
+
 export type Stage = {
   flows: Array<Flow>;
   name: string;
@@ -4464,6 +4501,7 @@ export type StepLine = {
 
 export type StepPane = {
   also: Array<UnplannedView>;
+  changes: Array<PlannedFile>;
   choices: Array<string>;
   does: string;
   leaves?: string | null | undefined;
@@ -4604,8 +4642,6 @@ export type TaskCriterion = {
 
 export type TaskId = string;
 
-export type TaskProof = "no proof" | "proof passes" | "with a proof" | "proof fails today" | "proof fails";
-
 export type TaskRepair = {
   previous_base: string;
   task_commit: string;
@@ -4682,16 +4718,12 @@ export type ThreadEntryBody = {
   to: string;
 } | {
   card: PlanCard;
-  choices: Array<PlanChoice>;
   decision?: DecisionId | null | undefined;
   document: Digest;
-  headline: string;
   kind: "plan";
   node: NodePath;
   round: number;
-  standing: PlanStanding;
-  summary: string;
-  tasks: Array<ThreadTask>;
+  sessions?: Record<string, Array<SessionId>> | undefined;
 } | {
   attempt: number;
   commit: string;
@@ -4738,20 +4770,6 @@ export type ThreadNote = {
   place: string;
   text: string;
 };
-
-export type ThreadTask = {
-  by?: string | null | undefined;
-  change?: string | null | undefined;
-  commit?: string | null | undefined;
-  id: TaskId;
-  paths: Array<string>;
-  proof: TaskProof;
-  sessions: Array<SessionId>;
-  state: ThreadTaskState;
-  title: string;
-};
-
-export type ThreadTaskState = "proposed" | "waiting" | "working" | "done" | "failed";
 
 export type Tick = {
   at: Share;
@@ -4962,6 +4980,13 @@ export type Warning = {
   add?: string | null | undefined;
   what: string;
   why: string;
+};
+
+export type WayView = {
+  by: Spot;
+  from: Spot;
+  shade: DayShade;
+  to: Spot;
 };
 
 export type WebhookEntry = {

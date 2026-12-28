@@ -3,6 +3,8 @@ import { memo, type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { shortRunId } from "../../../lib/format";
 import type { ThreadEntry, ThreadEntryBody } from "../../../protocol/generated";
 import { PlainText } from "../PlainText";
+import { isReplaced } from "../plan/card";
+import { PlanCard } from "../plan/PlanCard";
 import { useRunScreen } from "../runScreen";
 import type { RunWindow } from "../runWindow";
 import { useWindow } from "../useLiveRun";
@@ -13,7 +15,6 @@ import { DecisionEntry } from "./DecisionEntry";
 import { Fact } from "./Fact";
 import { OutcomeCard } from "./OutcomeCard";
 import { MessageBubble, OutgoingBubble, RequestBubble } from "./PersonSays";
-import { PlanCard } from "./PlanCard";
 import { RunLink } from "./RunLink";
 import { opensByItself, StepRow } from "./StepRow";
 
@@ -133,7 +134,7 @@ function rowsOf({ id }: ThreadEntry, rows: ReadonlyMap<string, boolean>) {
 function isOpen(body: ThreadEntryBody): boolean {
   return body.kind === "step"
     ? opensByItself(body)
-    : body.kind === "plan" && body.standing !== "replaced";
+    : body.kind === "plan" && !isReplaced(body.card);
 }
 
 /** One entry. It paints again only when what it says changes, or what the person opened in it. */
@@ -197,7 +198,7 @@ function Body({
     case "message":
       return <MessageBubble message={body} />;
     case "plan":
-      return <PlanCard entry={entry} plan={body} rows={rows} stays={stays} />;
+      return <PlanCard entry={entry} plan={body} isOpen={open ?? stays} />;
     case "checks":
       return <Checks entry={entry} checks={body} />;
     case "decision":

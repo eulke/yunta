@@ -822,14 +822,14 @@ printf '%s' "$TEXT" >> "$1"
             pty.wait_for("the run opens at its decision", |scr| {
                 let txt = scr.contents();
                 txt.contains("Needs you")
-                    && txt.contains("Apply requested change")
+                    && txt.contains("Implement requested change cleanly.")
                     && txt.contains("Verify task scope touches only target file")
             });
 
-            // The task opens beside the thread, and a line of its change is quoted in the box.
+            // A step opens beside the thread, and a line of its change is quoted in the box.
             pty.goes_to("Apply requested change", b"\t");
             pty.send(b"\r");
-            pty.wait_for("the task beside the thread", |scr| {
+            pty.wait_for("the step beside the thread", |scr| {
                 let txt = scr.contents();
                 txt.contains("Update target file") && txt.contains("// updated")
             });
@@ -921,7 +921,7 @@ printf '%s' "$TEXT" >> "$1"
             pty.presses_enter();
             pty.wait_for("the thread has the answer", |scr| {
                 let txt = scr.contents();
-                !txt.contains("Confirm: ") && txt.contains("Round 2. No task changed.")
+                !txt.contains("Confirm: ") && txt.contains("Round 2. No step changed.")
             });
 
             pty.leaves_the_run();

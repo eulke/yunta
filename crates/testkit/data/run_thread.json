@@ -718,7 +718,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -737,7 +737,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -753,80 +753,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "proposed",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "3 tasks · 2 choices",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan",
               "blocks": [
@@ -1227,7 +1154,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "link": {
                               "label": "Add it",
@@ -1289,7 +1216,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "open"
             }
@@ -1891,7 +1818,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "link": {
                         "label": "Add it",
@@ -2553,7 +2480,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "link": {
                         "label": "Add it",
@@ -2622,6 +2549,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -2642,6 +2582,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -2662,6 +2614,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -3305,7 +3269,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -3324,7 +3288,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -3340,80 +3304,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "replaced",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "replaced by round 2",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan, round 1",
               "says": "replaced by round 2",
@@ -3742,7 +3633,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -3788,7 +3679,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "answered",
               "answer": "Ask for changes",
@@ -3833,7 +3724,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
@@ -3849,81 +3740,7 @@
             "node": "plan",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 2,
-            "standing": "proposed",
             "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-            "headline": "round 2 · 1 task changed",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "change": "covers your note",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan",
               "says": "round 2",
@@ -4349,7 +4166,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "link": {
                               "label": "Add it",
@@ -4411,7 +4228,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "Round 2. One task changed with your notes.",
+            "detail": "Round 2. One step changed with your notes.",
             "state": {
               "kind": "open"
             }
@@ -5045,7 +4862,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "link": {
                         "label": "Add it",
@@ -5790,7 +5607,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "link": {
                         "label": "Add it",
@@ -5859,6 +5676,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -5879,6 +5709,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -5899,6 +5741,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -6569,39 +6423,6 @@
           "accounting": {
             "uncertain": true,
             "reconciled_turns": 0,
-            "task": "overflow",
-            "tokens": {
-              "uncached_input": 0,
-              "cache_write": 0,
-              "cache_read": 0,
-              "output": 0,
-              "weighted_tokens": 0
-            },
-            "turns": 0,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 600000,
-            "prompt_bytes": 0,
-            "tool_calls": 0,
-            "tool_errors": 0,
-            "repair_turns": 0
-          },
-          "id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": true,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "uncertain": true,
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 0,
@@ -6619,6 +6440,39 @@
             "repair_turns": 0
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": true,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "uncertain": true,
+            "reconciled_turns": 0,
+            "task": "overflow",
+            "tokens": {
+              "uncached_input": 0,
+              "cache_write": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted_tokens": 0
+            },
+            "turns": 0,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 600000,
+            "prompt_bytes": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "repair_turns": 0
+          },
+          "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -6660,7 +6514,7 @@
       "outlook": {
         "text": "Nothing for you until ship"
       },
-      "moment": "Building the plan",
+      "moment": "Plan in progress",
       "entries": [
         {
           "id": "request",
@@ -6682,7 +6536,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -6701,7 +6555,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -6717,80 +6571,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "replaced",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "replaced by round 2",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan, round 1",
               "says": "replaced by round 2",
@@ -7119,7 +6900,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -7165,7 +6946,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "answered",
               "answer": "Ask for changes",
@@ -7210,7 +6991,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
@@ -7227,7 +7008,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "Round 2. One task changed with your notes.",
+            "detail": "Round 2. One step changed with your notes.",
             "state": {
               "kind": "answered",
               "answer": "Approve plan",
@@ -7244,91 +7025,18 @@
             "node": "implement",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 2,
-            "standing": "building",
             "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-            "headline": "1 of 3 done",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · Opus 5.6 · High",
-                "change": "covers your note",
-                "sessions": [
-                  "01KZDTMM80138JWTVPS16HTQQC"
-                ]
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "working",
-                "proof": "with a proof",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM802WAP17VWEHP6VGGC"
-                ]
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "working",
-                "proof": "with a proof",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM80PN6DMP7VQVM87DD8"
-                ]
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
+            "sessions": {
+              "cap": [
+                "01KZDTMM80138JWTVPS16HTQQC"
+              ],
+              "docs": [
+                "01KZDTMM80PN6DMP7VQVM87DD8"
+              ],
+              "overflow": [
+                "01KZDTMM802WAP17VWEHP6VGGC"
+              ]
+            },
             "card": {
               "title": "Plan in progress",
               "says": "1 of 3 steps done",
@@ -7686,7 +7394,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -8298,7 +8006,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "place": {
                         "part": {
@@ -8351,6 +8059,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -8371,6 +8092,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -8391,6 +8124,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -9175,43 +8920,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "overflow",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 370,
-              "plan": 1882
-            },
-            "prompt_bytes": 2585,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
@@ -9234,6 +8942,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "overflow",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 370,
+              "plan": 1882
+            },
+            "prompt_bytes": 2585,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -9382,7 +9127,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -9401,7 +9146,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -9417,80 +9162,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "replaced",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "replaced by round 2",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan, round 1",
               "says": "replaced by round 2",
@@ -9819,7 +9491,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -9865,7 +9537,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "answered",
               "answer": "Ask for changes",
@@ -9910,7 +9582,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
@@ -9927,7 +9599,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "Round 2. One task changed with your notes.",
+            "detail": "Round 2. One step changed with your notes.",
             "state": {
               "kind": "answered",
               "answer": "Approve plan",
@@ -9944,93 +9616,18 @@
             "node": "implement",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 2,
-            "standing": "built",
             "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-            "headline": "3 of 3 done",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · Opus 5.6 · High",
-                "change": "covers your note",
-                "sessions": [
-                  "01KZDTMM80138JWTVPS16HTQQC"
-                ]
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM802WAP17VWEHP6VGGC"
-                ]
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM80PN6DMP7VQVM87DD8"
-                ]
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
+            "sessions": {
+              "cap": [
+                "01KZDTMM80138JWTVPS16HTQQC"
+              ],
+              "docs": [
+                "01KZDTMM80PN6DMP7VQVM87DD8"
+              ],
+              "overflow": [
+                "01KZDTMM802WAP17VWEHP6VGGC"
+              ]
+            },
             "card": {
               "title": "Plan done",
               "blocks": [
@@ -10387,7 +9984,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -11078,7 +10675,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "place": {
                         "part": {
@@ -11131,6 +10728,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -11151,6 +10761,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -11171,6 +10793,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -12069,43 +11703,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "overflow",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 370,
-              "plan": 1882
-            },
-            "prompt_bytes": 2585,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
@@ -12128,6 +11725,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "overflow",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 370,
+              "plan": 1882
+            },
+            "prompt_bytes": 2585,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -12284,7 +11918,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -12303,7 +11937,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -12319,80 +11953,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "replaced",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "replaced by round 2",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan, round 1",
               "says": "replaced by round 2",
@@ -12721,7 +12282,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -12767,7 +12328,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "answered",
               "answer": "Ask for changes",
@@ -12812,7 +12373,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
@@ -12829,7 +12390,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "Round 2. One task changed with your notes.",
+            "detail": "Round 2. One step changed with your notes.",
             "state": {
               "kind": "answered",
               "answer": "Approve plan",
@@ -12846,93 +12407,18 @@
             "node": "implement",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 2,
-            "standing": "built",
             "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-            "headline": "3 of 3 done",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · Opus 5.6 · High",
-                "change": "covers your note",
-                "sessions": [
-                  "01KZDTMM80138JWTVPS16HTQQC"
-                ]
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM802WAP17VWEHP6VGGC"
-                ]
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM80PN6DMP7VQVM87DD8"
-                ]
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
+            "sessions": {
+              "cap": [
+                "01KZDTMM80138JWTVPS16HTQQC"
+              ],
+              "docs": [
+                "01KZDTMM80PN6DMP7VQVM87DD8"
+              ],
+              "overflow": [
+                "01KZDTMM802WAP17VWEHP6VGGC"
+              ]
+            },
             "card": {
               "title": "Plan done",
               "blocks": [
@@ -13289,7 +12775,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -14042,7 +13528,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "place": {
                         "part": {
@@ -14751,7 +14237,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "place": {
                         "part": {
@@ -14804,6 +14290,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -14824,6 +14323,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -14844,6 +14355,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -15962,43 +15485,6 @@
         {
           "accounting": {
             "reconciled_turns": 0,
-            "task": "overflow",
-            "tokens": {
-              "uncached_input": 3200,
-              "cache_write": 0,
-              "cache_read": 21000,
-              "output": 700,
-              "weighted_tokens": 8800
-            },
-            "turns": 1,
-            "in_flight_weighted": 0,
-            "reserved_weighted": 0,
-            "prompt_parts": {
-              "assignment": 370,
-              "plan": 1882
-            },
-            "prompt_bytes": 2585,
-            "tool_calls": 1,
-            "tool_errors": 0,
-            "repair_turns": 0,
-            "requested_effort": "high"
-          },
-          "id": "01KZDTMM802WAP17VWEHP6VGGC",
-          "node": "implement",
-          "visit": 1,
-          "runner": "builder",
-          "provider": "claude",
-          "cli": "claude",
-          "model": "claude-opus-5-6",
-          "model_name": "Opus 5.6",
-          "effort": "high",
-          "active": false,
-          "parked": false,
-          "backend": "external"
-        },
-        {
-          "accounting": {
-            "reconciled_turns": 0,
             "task": "docs",
             "tokens": {
               "uncached_input": 3200,
@@ -16021,6 +15507,43 @@
             "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
+          "node": "implement",
+          "visit": 1,
+          "runner": "builder",
+          "provider": "claude",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "active": false,
+          "parked": false,
+          "backend": "external"
+        },
+        {
+          "accounting": {
+            "reconciled_turns": 0,
+            "task": "overflow",
+            "tokens": {
+              "uncached_input": 3200,
+              "cache_write": 0,
+              "cache_read": 21000,
+              "output": 700,
+              "weighted_tokens": 8800
+            },
+            "turns": 1,
+            "in_flight_weighted": 0,
+            "reserved_weighted": 0,
+            "prompt_parts": {
+              "assignment": 370,
+              "plan": 1882
+            },
+            "prompt_bytes": 2585,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "repair_turns": 0,
+            "requested_effort": "high"
+          },
+          "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
@@ -16187,7 +15710,7 @@
             "label": "plan",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "3 tasks, each with a proof",
+            "summary": "3 steps, each with a proof",
             "sessions": [
               "01KZDTMM80KRVQKEBZ99Y1BWWW"
             ],
@@ -16206,7 +15729,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM807HQF6WQYJKW2QSSR"
             ],
@@ -16222,80 +15745,7 @@
             "node": "plan",
             "document": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
             "round": 1,
-            "standing": "replaced",
             "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "headline": "replaced by round 2",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "proposed",
-                "proof": "with a proof",
-                "sessions": []
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
             "card": {
               "title": "Plan, round 1",
               "says": "replaced by round 2",
@@ -16624,7 +16074,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -16670,7 +16120,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "3 tasks, and 2 choices it made for you.",
+            "detail": "3 steps, and 2 choices it made for you.",
             "state": {
               "kind": "answered",
               "answer": "Ask for changes",
@@ -16715,7 +16165,7 @@
             "label": "spec",
             "by": "builder · Opus 5.6 · High",
             "state": "done",
-            "summary": "Proofs for 3 tasks",
+            "summary": "Proofs for 3 steps",
             "sessions": [
               "01KZDTMM80F3EYDSFX57R5FKKG"
             ],
@@ -16732,7 +16182,7 @@
             "decision_kind": "gate",
             "node": "approve-plan",
             "question": "Approve the plan and its proofs before anyone writes code?",
-            "detail": "Round 2. One task changed with your notes.",
+            "detail": "Round 2. One step changed with your notes.",
             "state": {
               "kind": "answered",
               "answer": "Approve plan",
@@ -16749,93 +16199,18 @@
             "node": "implement",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 2,
-            "standing": "built",
             "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-            "headline": "3 of 3 done",
-            "summary": "Every wait goes through one capped function, and attempt 64 stops overflowing.",
-            "tasks": [
-              {
-                "id": "cap",
-                "title": "Cap the delay at 30 seconds",
-                "paths": [
-                  "src/retry.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · Opus 5.6 · High",
-                "change": "covers your note",
-                "sessions": [
-                  "01KZDTMM80138JWTVPS16HTQQC"
-                ]
-              },
-              {
-                "id": "overflow",
-                "title": "Stop attempt 64 from overflowing",
-                "paths": [
-                  "src/attempt.rs"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM802WAP17VWEHP6VGGC"
-                ]
-              },
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "done",
-                "proof": "proof passes",
-                "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM80PN6DMP7VQVM87DD8"
-                ]
-              }
-            ],
-            "choices": [
-              {
-                "id": "where",
-                "question": "Where does the cap live?",
-                "picked": {
-                  "name": "One constant in src/retry.rs",
-                  "says": "Every caller goes through retry_delay_ms, so one place covers them all."
-                },
-                "others": [
-                  {
-                    "name": "A setting per customer",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "An environment variable",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              },
-              {
-                "id": "past-64",
-                "question": "What happens from attempt 64 on?",
-                "picked": {
-                  "name": "It keeps waiting 30 seconds",
-                  "says": "The delivery queue already decides when to give up."
-                },
-                "others": [
-                  {
-                    "name": "Stop retrying",
-                    "says": "Nobody asked for it"
-                  },
-                  {
-                    "name": "Return an error",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
+            "sessions": {
+              "cap": [
+                "01KZDTMM80138JWTVPS16HTQQC"
+              ],
+              "docs": [
+                "01KZDTMM80PN6DMP7VQVM87DD8"
+              ],
+              "overflow": [
+                "01KZDTMM802WAP17VWEHP6VGGC"
+              ]
+            },
             "card": {
               "title": "Plan done",
               "blocks": [
@@ -17193,7 +16568,7 @@
                         "name": "Left out",
                         "rows": [
                           {
-                            "what": "Jitter between customers",
+                            "what": "Jitter between customers.",
                             "says": "Nobody asked for it",
                             "place": {
                               "part": {
@@ -17975,7 +17350,7 @@
                   "name": "Left out",
                   "rows": [
                     {
-                      "what": "Jitter between customers",
+                      "what": "Jitter between customers.",
                       "says": "Nobody asked for it",
                       "place": {
                         "part": {
@@ -18028,6 +17403,19 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/retry.rs",
+                "pieces": [
+                  {
+                    "kind": "code",
+                    "from": 1,
+                    "code": "const MAX_RETRY_DELAY_MS: u64 = 30_000;",
+                    "what": "Take the smaller of the doubled wait and one constant"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -18048,6 +17436,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "src/attempt.rs",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Shift with a check"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -18068,6 +17468,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -20836,7 +20248,7 @@
       "outlook": {
         "text": "Nothing for you unless something fails"
       },
-      "moment": "Building the plan",
+      "moment": "Plan in progress",
       "entries": [
         {
           "id": "request",
@@ -20873,40 +20285,11 @@
             "node": "fix",
             "document": "sha256:95affcab850ab9654b3f755b1e7466ef1d8a33ca75b4f3f620619df7d85dc99e",
             "round": 1,
-            "standing": "building",
-            "headline": "0 of 1 done",
-            "summary": "The guide names the longest wait.",
-            "tasks": [
-              {
-                "id": "docs",
-                "title": "State the cap in the webhook guide",
-                "paths": [
-                  "docs/webhooks.md"
-                ],
-                "state": "working",
-                "proof": "with a proof",
-                "by": "builder · Opus 5.6 · High",
-                "sessions": [
-                  "01KZDTMM80AE2584KV15J9KAA4"
-                ]
-              }
-            ],
-            "choices": [
-              {
-                "id": "place",
-                "question": "Where does it say it?",
-                "picked": {
-                  "name": "In the sentence that explains the retries",
-                  "says": "Whoever reads about retries reads that sentence."
-                },
-                "others": [
-                  {
-                    "name": "A section of its own",
-                    "says": "Nobody asked for it"
-                  }
-                ]
-              }
-            ],
+            "sessions": {
+              "docs": [
+                "01KZDTMM80AE2584KV15J9KAA4"
+              ]
+            },
             "card": {
               "title": "Plan in progress",
               "says": "0 of 1 step done",
@@ -21341,6 +20724,18 @@
               "undo": "free",
               "says": "Can be undone"
             },
+            "changes": [
+              {
+                "path": "docs/webhooks.md",
+                "pieces": [
+                  {
+                    "kind": "words",
+                    "from": 1,
+                    "words": "Name the longest wait"
+                  }
+                ]
+              }
+            ],
             "risks": [],
             "choices": [],
             "also": []
@@ -21403,7 +20798,7 @@
           "at": 1786097123000,
           "turn": 1,
           "kind": "voice",
-          "text": "One task is enough: a sentence of the guide, with a check that looks for it."
+          "text": "One step is enough: a sentence of the guide, with a check that looks for it."
         },
         {
           "run_id": "01KZDTMM80RVQKEBZ99Y1BWWW0",

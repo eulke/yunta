@@ -9,7 +9,7 @@ use yunta_domain::document::{parse_bool_answer, Passage, QuestionItem, QuestionT
 use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams};
 use yunta_protocol::thread::DecisionState;
 use yunta_protocol::views::{
-    ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState,
+    ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState, NoteView,
 };
 
 use super::confirming::Went;
@@ -172,7 +172,7 @@ impl Desk {
         if let Some(plan) = &view.plan {
             for (id, label, held) in [
                 ("choices", "Choices made for you", !plan.choices.is_empty()),
-                ("left_out", "Out of scope", !plan.limits.left_out.is_empty()),
+                ("left_out", "Left out", !plan.limits.left_out.is_empty()),
                 ("risks", "Risks", !plan.risks.is_empty()),
             ] {
                 if held {
@@ -321,14 +321,14 @@ pub struct KeptNote {
 
 impl KeptNote {
     fn is_on(&self, quoted: &Quoted) -> bool {
-        self.part == quoted.part && self.passage == quoted.passage
+        quoted.is_at(&self.part, self.passage)
     }
 
-    /// What the row adds to its place and words. Empty for the reader's own kept note.
+    /// What the row adds to its place and words. Empty for the reader's own note that goes.
     #[must_use]
     pub fn says(&self) -> String {
         match &self.standing {
-            NoteStanding::Kept { by: None } => String::new(),
+            NoteStanding::Kept { by: None } | NoteStanding::Marked => String::new(),
             NoteStanding::Kept { by: Some(name) } => written_by(name),
             NoteStanding::Keeping => "Keeping it…".to_string(),
             NoteStanding::NotKept { reason } => format!("Not kept. {reason}"),
@@ -361,6 +361,8 @@ pub enum NoteStanding {
     NotKept {
         reason: String,
     },
+    /// Left with a link of a plan's card. It is in this window, and goes with any answer.
+    Marked,
     /// In this window alone.
     Private,
 }
@@ -466,8 +468,8 @@ impl RunWindow {
         });
         self.chosen.take_if(|chosen| *chosen == to);
         if let Some(mut draft) = self.drafts.remove(&to) {
-            if answer.is_some_and(|answer| draft.went_with(answer)) {
-                draft.clear();
+            if let Some(answer) = answer {
+                draft.let_go_of(answer);
             }
             self.stays_unsent(to, draft, reason);
         }
@@ -773,9 +775,11 @@ impl RunWindow {
     }
 
     /// A place of the evidence is open: every decision that shows it takes note.
-    pub(super) fn opened(&mut self, part: &Part) -> Reaction {
+    pub(super) fn opened(&mut self, part: &Part, of: Option<&Digest>) -> Reaction {
         let place = place_of(part);
-        let decisions: Vec<DecisionId> = self.answerable().into_iter().cloned().collect();
+        let shows_it = |decision: &&DecisionId| self.is_about(decision, of);
+        let decisions = self.answerable().into_iter().filter(shows_it);
+        let decisions: Vec<DecisionId> = decisions.cloned().collect();
         let mut reaction = Reaction::default();
         for decision in decisions {
             reaction = reaction.and(self.mark_opened(&decision, &place));
@@ -811,15 +815,17 @@ impl RunWindow {
     // Notes.
 
     /// The notes on what the decision in the box shows, for the evidence to put each on its place.
+    /// Evidence `of` a plan that decision is not about has none.
     #[must_use]
-    pub fn notes(&self) -> Vec<KeptNote> {
+    pub fn notes(&self, of: Option<&Digest>) -> Vec<KeptNote> {
         self.decision_in_the_box()
+            .filter(|decision| self.is_about(decision, of))
             .map(|decision| self.kept_notes(decision))
             .unwrap_or_default()
     }
 
-    /// The notes above the text: the kept ones, then those on their way or refused, then the
-    /// private ones.
+    /// The notes above the text: the kept ones, then those on their way or refused, then what the
+    /// links of a plan's card left, then the private ones.
     pub(super) fn kept_notes(&self, decision: &DecisionId) -> Vec<KeptNote> {
         let Some(desk) = self.desks.get(decision) else {
             return Vec::new();
@@ -831,20 +837,15 @@ impl RunWindow {
             words: words.to_string(),
             standing,
         };
-        let held = desk.view.iter().flat_map(|view| &view.notes);
-        let kept = held
-            .filter(|note| {
-                note.state == NoteState::Pending || note.state == NoteState::WaitingForTask
-            })
-            .map(|note| {
-                let by = (!note.mine).then(|| note.author.clone());
-                row(
-                    &note.part,
-                    note.passage,
-                    &note.text,
-                    NoteStanding::Kept { by },
-                )
-            });
+        let kept = self.notes_held(decision).map(|note| {
+            let by = (!note.mine).then(|| note.author.clone());
+            row(
+                &note.part,
+                note.passage,
+                &note.text,
+                NoteStanding::Kept { by },
+            )
+        });
         let keeping = desk.keeping.iter().map(|note| {
             let standing = match &note.refused {
                 Some(reason) => NoteStanding::NotKept {
@@ -854,11 +855,31 @@ impl RunWindow {
             };
             row(&note.quoted.part, note.quoted.passage, &note.text, standing)
         });
-        let aside = self
-            .aside(decision)
-            .iter()
-            .map(|(quoted, text)| row(&quoted.part, quoted.passage, text, NoteStanding::Private));
-        kept.chain(keeping).chain(aside).collect()
+        let here = |standing: NoteStanding| {
+            move |(quoted, text): &(Quoted, String)| {
+                row(&quoted.part, quoted.passage, text, standing.clone())
+            }
+        };
+        let marked = self.marked(decision).iter();
+        let marked = marked.map(here(NoteStanding::Marked));
+        let aside = self.aside(decision).iter();
+        let aside = aside.map(here(NoteStanding::Private));
+        kept.chain(keeping).chain(marked).chain(aside).collect()
+    }
+
+    /// The notes the daemon keeps for the next answer to `decision`.
+    pub(super) fn notes_held(&self, decision: &DecisionId) -> impl Iterator<Item = &NoteView> {
+        let view = self.desks.get(decision).and_then(|desk| desk.view.as_ref());
+        let notes = view.into_iter().flat_map(|view| &view.notes);
+        notes.filter(|note| matches!(note.state, NoteState::Pending | NoteState::WaitingForTask))
+    }
+
+    /// What the links of a plan's card left for the answer to `decision`.
+    fn marked(&self, decision: &DecisionId) -> &[(Quoted, String)] {
+        let at = AddresseeKind::Decision {
+            decision: decision.clone(),
+        };
+        self.draft(&at).map_or(&[], |draft| draft.marked.as_slice())
     }
 
     /// The notes of `decision` only this window has.
@@ -978,6 +999,14 @@ impl RunWindow {
                 let held = held.find(|(quoted, _)| note.is_on(quoted)).cloned();
                 return held.map_or_else(Reaction::default, |(quoted, _)| self.quote(quoted));
             }
+            NoteStanding::Marked => {
+                let mut held = self.marked(&decision).iter();
+                let Some(held) = held.find(|(quoted, _)| note.is_on(quoted)).cloned() else {
+                    return Reaction::default();
+                };
+                self.unmark(decision, note);
+                held
+            }
             NoteStanding::NotKept { .. } => {
                 let desk = self.desk(&decision);
                 let Some(at) = desk.keeping.iter().position(|held| held.is(note)) else {
@@ -1032,6 +1061,7 @@ impl RunWindow {
             NoteStanding::NotKept { .. } => {
                 self.desk(&decision).keeping.retain(|held| !held.is(note));
             }
+            NoteStanding::Marked => self.unmark(decision, note),
             NoteStanding::Private => {
                 let at = AddresseeKind::Decision { decision };
                 if let Some(draft) = self.drafts.get_mut(&writing::key(&at)) {
@@ -1041,6 +1071,13 @@ impl RunWindow {
             NoteStanding::Kept { .. } | NoteStanding::Keeping => {}
         }
         Reaction::default()
+    }
+
+    fn unmark(&mut self, decision: DecisionId, note: &KeptNote) {
+        let at = AddresseeKind::Decision { decision };
+        if let Some(draft) = self.drafts.get_mut(&key(&at)) {
+            draft.unmark(&note.part, note.passage);
+        }
     }
 }
 
@@ -1117,7 +1154,7 @@ fn budget_risk(view: &DecisionView, run: &RunView) -> Vec<TonedLine> {
     }
     let grouped = yunta_domain::grant::grouped;
     vec![TonedLine::caution(format!(
-        "{} weighted tokens left. At the current average, the tasks that did not start may use {}.",
+        "{} weighted tokens left. At the current average, the steps that did not start may use {}.",
         grouped(left),
         grouped(estimate)
     ))]

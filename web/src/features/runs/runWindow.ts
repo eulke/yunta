@@ -47,7 +47,6 @@ import {
   type Part,
   type PartNote,
   type Passage,
-  type PlanStanding,
   type ProtocolError,
   type ProviderModelsView,
   type ProviderStatusView,
@@ -198,7 +197,7 @@ export interface Quoted {
   readonly document: string | null;
   /** The line is one the run took out, numbered as the base has it. */
   readonly removed: boolean;
-  /** What it says: the line, the title of the task, the choice. */
+  /** What it says: the line, the title of the step, the choice. */
   readonly words: string;
 }
 
@@ -216,6 +215,11 @@ export type Action =
   | { readonly kind: "write"; readonly text: string }
   /** `Quote in note`, or in what the box takes. */
   | { readonly kind: "quote"; readonly place: Quoted }
+  /**
+   * A link of a plan's card leaves `text` on `place`, for the next answer. The same press again
+   * takes it out.
+   */
+  | { readonly kind: "note"; readonly place: Quoted; readonly text: string }
   | { readonly kind: "drop_quote" }
   | { readonly kind: "keep_note" }
   /** Brings a private note back to the box. */
@@ -245,8 +249,11 @@ export type Action =
   | { readonly kind: "send_again"; readonly ticket: Ticket }
   /** Puts a message that did not arrive back in the box. */
   | { readonly kind: "take_back"; readonly ticket: Ticket }
-  /** A place of what a decision shows is open in the evidence. */
-  | { readonly kind: "opened"; readonly part: Part }
+  /**
+   * A place of what a decision shows is open in the evidence. `document` is the plan it is of, when
+   * the screen knows it: the same part of another round is another place.
+   */
+  | { readonly kind: "opened"; readonly part: Part; readonly document: string | null }
   /** The row of this session is open: what it says shows. */
   | { readonly kind: "listen_to"; readonly session: string }
   | { readonly kind: "stop_listening"; readonly session: string }
@@ -453,6 +460,8 @@ export type NoteStanding =
   | { readonly kind: "kept"; readonly by: string | null }
   | { readonly kind: "keeping" }
   | { readonly kind: "not_kept"; readonly reason: string }
+  /** Left with a link of the plan's card. It is in this window, and goes with any answer. */
+  | { readonly kind: "marked" }
   /** In this window alone. */
   | { readonly kind: "private" };
 
@@ -463,7 +472,7 @@ export interface KeptNote {
   readonly place: string;
   readonly words: string;
   readonly standing: NoteStanding;
-  /** What the row adds to its place and words. Empty for the reader's own kept note. */
+  /** What the row adds to its place and words. Empty for the reader's own note that goes. */
   readonly says: string;
   /** The reader can open it or take it away: a note of somebody else is theirs. */
   readonly editable: boolean;
@@ -745,8 +754,15 @@ export interface Draft {
   readonly addressed: string;
   text: string;
   quote: Quoted | null;
+  /** Notes left with the links of the plan's card, one for each place. They go with an answer. */
+  marked: readonly PlaceNote[];
   /** Notes on other places, put aside when the person quoted another one. Nobody else has them. */
-  aside: { readonly place: Quoted; readonly text: string }[];
+  aside: PlaceNote[];
+}
+
+interface PlaceNote {
+  readonly place: Quoted;
+  readonly text: string;
 }
 
 /** What the page keeps of one decision the person did not finish with. */
@@ -849,6 +865,9 @@ interface At {
   readonly passage?: Passage | null | undefined;
 }
 
+/** A place of a plan has the same name in every round, so it counts with the plan it is of. */
+type OfAPlan = At & Pick<Quoted, "document">;
+
 function samePlace(a: At, b: At): boolean {
   return partKey(a.part) === partKey(b.part) && samePassage(a.passage, b.passage);
 }
@@ -910,7 +929,7 @@ function unreadSays(what: string, { fix }: Pick<ProtocolError, "fix">): string {
 }
 
 /** When something that is to come comes: `in 3 h`, or `any moment` once its time is past. */
-function due(at: number, now: number): string {
+export function due(at: number, now: number): string {
   return at > now ? `in ${about(at - now)}` : "any moment";
 }
 
@@ -956,20 +975,6 @@ export function changesSay(files: readonly ChangedFile[]): string {
   const added = files.reduce((sum, file) => sum + file.added, 0);
   const removed = files.reduce((sum, file) => sum + file.removed, 0);
   return `${counted(files.length, "file", "files")} · +${added} −${removed}`;
-}
-
-/** The title of a plan's card and, for a plan another round took the place of, its one line. */
-export function planSays(standing: PlanStanding, round: number): string {
-  switch (standing) {
-    case "proposed":
-      return "Plan";
-    case "building":
-      return "Building the plan";
-    case "built":
-      return "Plan built";
-    case "replaced":
-      return `Plan, round ${round} · replaced by round ${round + 1}`;
-  }
 }
 
 /** The line of a run of the checks, or the title of its card when some failed. */
@@ -1068,7 +1073,7 @@ function inner(part: Part): Part {
   return part.kind === "qualified_shown" ? inner(part.inner) : part;
 }
 
-/** A place as a person reads it: `src/retry.rs:8`, `task cap`, `the plan`, `risks 2`. */
+/** A place as a person reads it: `src/retry.rs:8`, `step cap`, `the plan`, `risks 2`. */
 export function placeLabel(place: At): string {
   const { passage } = place;
   const part = inner(place.part);
@@ -1101,7 +1106,7 @@ export function placeLabel(place: At): string {
     case "money":
       return `the money${lines(" ")}`;
     case "step":
-      return `task ${part.step}${lines(" ")}`;
+      return `step ${part.step}${lines(" ")}`;
     case "proof":
       return `proof of ${part.step}${lines(" ")}`;
     case "shape":
@@ -1115,7 +1120,7 @@ export function placeLabel(place: At): string {
     case "same":
       return `what stays the same${lines(" ")}`;
     case "left_out":
-      return `out of scope${lines(" ")}`;
+      return `left out${lines(" ")}`;
     case "unchecked":
       return `not checked${lines(" ")}`;
     case "findings":
@@ -1129,15 +1134,13 @@ export function placeLabel(place: At): string {
   }
 }
 
-/** What a quoted place reads as inside a text: `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`. */
-function asLine(place: Quoted): string {
+/**
+ * `words` under a line that says what they are about, where `name` says which place it is:
+ * `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`.
+ */
+function under(place: Quoted, words: string, name = placeLabel(place)): string {
   const first = place.words.trim().split("\n")[0]?.trim() ?? "";
-  return `> ${placeLabel(place)}  ${first}`.trimEnd();
-}
-
-/** Words about `place`, under the line that says what they are about. */
-function under(place: Quoted, words: string): string {
-  return `${asLine(place)}\n${words}`;
+  return `${`> ${name}  ${first}`.trimEnd()}\n${words}`;
 }
 
 /** The same place, as a question of the side chat names it. */
@@ -1207,7 +1210,15 @@ function addressed({ to, label }: Addressee): string {
 
 function draftFor(to: Addressee): Draft {
   const { to: kind, label } = to;
-  return { to: kind, label, addressed: addressed(to), text: "", quote: null, aside: [] };
+  return {
+    to: kind,
+    label,
+    addressed: addressed(to),
+    text: "",
+    quote: null,
+    marked: [],
+    aside: [],
+  };
 }
 
 function append(draft: Draft, words: string) {
@@ -1219,22 +1230,35 @@ function append(draft: Draft, words: string) {
  * Everything a draft holds in one text, each note under the place it is about. Empty when the person
  * wrote nothing: a quote alone is not their words.
  */
-function allOf({ text, quote, aside }: Draft): string {
+function allOf({ text, quote, marked, aside }: Draft): string {
   const words = text.trim();
   const inTheBox = quote && words ? under(quote, words) : words;
-  const notes = [inTheBox, ...aside.map((note) => under(note.place, note.text))];
+  const notes = [inTheBox, ...[...marked, ...aside].map(({ place, text }) => under(place, text))];
   return notes.filter(Boolean).join("\n");
 }
 
 function isEmpty(draft: Draft | undefined): boolean {
-  return !draft || (!draft.text.trim() && draft.quote === null);
+  return !draft || (!draft.text.trim() && draft.quote === null && draft.marked.length === 0);
 }
 
-/** Whether `answer` carries what is in the box: the text, or the note on the place it quotes. */
-function wentWith({ text, quote }: Draft, answer: DecisionResolveParams): boolean {
-  const words = text.trim();
-  if (!quote) return answer.text === words;
-  return !!answer.notes?.some((note) => samePlace(note, quote) && note.text === words);
+/** What of `draft` did not go with `answer`. What `answer` says of a place can be several notes. */
+function whatStays(draft: Draft, { text, notes = [] }: DecisionResolveParams): Draft {
+  const { quote, marked } = draft;
+  const words = draft.text.trim();
+  const went = (place: At, said: string) =>
+    notes.some((note) => samePlace(note, place) && note.text.includes(said));
+  const inTheBox = quote ? went(quote, words) : text === words;
+  return {
+    ...draft,
+    ...(inTheBox ? { text: "", quote: null } : {}),
+    marked: marked.filter((note) => !went(note.place, note.text)),
+  };
+}
+
+/** Everything the reader says of one place, in the one note an answer has room for. */
+function noteOf({ part, passage }: At, said: readonly (string | null | undefined)[]): PartNote {
+  const text = [...new Set(said.filter(Boolean))].join("\n");
+  return { part, ...(passage ? { passage } : {}), text };
 }
 
 function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Button {
@@ -1691,7 +1715,7 @@ class Desk {
       places.push([`file:${path}`, path]);
     }
     if (plan?.choices?.length) places.push(["choices", "Choices made for you"]);
-    if (plan?.limits.left_out?.length) places.push(["left_out", "Out of scope"]);
+    if (plan?.limits.left_out?.length) places.push(["left_out", "Left out"]);
     if (plan?.risks?.length) places.push(["risks", "Risks"]);
     if (view.findings?.length) places.push(["findings", "Findings"]);
     if (this.questions.length > 0) places.push(["questions", "Questions"]);
@@ -1777,7 +1801,7 @@ function driftLines(drift: ConfigDriftView | null | undefined): TonedLine[] {
 }
 
 /**
- * Whether the tasks that did not start may not fit in what the run has left, by what each one that
+ * Whether the steps that did not start may not fit in what the run has left, by what each one that
  * did start spent so far.
  */
 function budgetRisk(view: DecisionView, run: RunView): TonedLine[] {
@@ -1800,7 +1824,7 @@ function budgetRisk(view: DecisionView, run: RunView): TonedLine[] {
   if (estimate <= left) return [];
   return [
     caution(
-      `${grouped(left)} weighted tokens left. At the current average, the tasks that did not start may use ${grouped(estimate)}.`,
+      `${grouped(left)} weighted tokens left. At the current average, the steps that did not start may use ${grouped(estimate)}.`,
     ),
   ];
 }
@@ -1820,6 +1844,8 @@ function noteSays(standing: NoteStanding): string {
   switch (standing.kind) {
     case "kept":
       return standing.by === null ? "" : writtenBy(standing.by);
+    case "marked":
+      return "";
     case "keeping":
       return "Keeping it…";
     case "not_kept":
@@ -2054,7 +2080,7 @@ function whatFollows(
     lines.push(...driftLines(view.config_drift));
   } else if (view.kind === "scope" || view.kind === "contest") {
     lines.push(plain(view.question));
-    lines.push(plain("The agent receives your answer when the task resumes."));
+    lines.push(plain("The agent receives your answer when the step resumes."));
   }
   if (entry.grant && adds !== null) {
     const { cap, node } = entry.grant;
@@ -2064,8 +2090,8 @@ function whatFollows(
     lines.push(plain(`Goes back to ${entry.to_node}.${whatIsLeft(entry)}`));
   } else if (entry.next_nodes?.length && !(failure && repeatsItsStep(view, entry))) {
     const count = entry.next_task_count;
-    const tasks = count == null ? "" : ` (${counted(count, "task", "tasks")})`;
-    lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${tasks}.`));
+    const steps = count == null ? "" : ` (${counted(count, "step", "steps")})`;
+    lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${steps}.`));
   }
   const settled = Object.entries(entry.settles_findings ?? {}).sort(([a], [b]) => (a < b ? -1 : 1));
   if (settled.length > 0) {
@@ -2115,7 +2141,7 @@ function notesGoing(
 function noteGoing(to: NoteDestination, by: string | null, words: string): NoteGoing {
   const nobody =
     to.target_name == null || to.target_kind === "no_session" || to.target_kind === "none";
-  const step = `${to.target_kind === "task" ? "task " : ""}${to.target_name}`;
+  const step = `${to.target_kind === "task" ? "step " : ""}${to.target_name}`;
   const whose = by === null ? "" : `${writtenBy(by)}. `;
   return {
     place: placeLabel(to),
@@ -2301,6 +2327,8 @@ export class RunWindow {
       }
       case "quote":
         return this.quote(action.place);
+      case "note":
+        return this.leaveNote(action.place, action.text);
       case "drop_quote": {
         const draft = this.confirming ? null : this.draftInTheBox();
         if (draft) draft.quote = null;
@@ -2348,7 +2376,8 @@ export class RunWindow {
         return this.takeBack(action.ticket);
       case "opened": {
         const place = placeOf(action.part);
-        return all(...this.answerable().map((decision) => this.markOpened(decision, place)));
+        const shows = this.answerable().filter((one) => this.isAbout(one, action.document));
+        return all(...shows.map((decision) => this.markOpened(decision, place)));
       }
       case "listen_to": {
         const listening = this.listening.get(action.session) ?? new Listening();
@@ -2685,6 +2714,11 @@ export class RunWindow {
     return this.thread_?.entries ?? [];
   }
 
+  /** Each round of the plan the thread has, in its order. */
+  private get plans() {
+    return this.entries.flatMap(({ body }) => (body.kind === "plan" ? [body] : []));
+  }
+
   private get addressees(): readonly Addressee[] {
     return this.thread_?.addressees ?? [];
   }
@@ -2895,31 +2929,33 @@ export class RunWindow {
   }
 
   /**
-   * Quotes a place. A confirmation that was open goes back to the box, since what it was about to
-   * sign changes.
-   */
-  /**
    * What the button that takes `place` to the box reads: `Quote in note`, and `Quoted in note` once
    * the box holds it. `null` where nothing can be quoted. A box that confirms takes a quote too, and
    * goes back to its words.
    */
-  quoteWords(place: At): string | null {
+  quoteWords(place: OfAPlan): string | null {
     const to = this.addressee();
     if (!to || to.external) return null;
     const held = this.drafts.get(keyOf(to.to))?.quote;
-    const does = held && placeLabel(held) === placeLabel(place) ? "Quoted" : "Quote";
+    const decision = this.decisionInTheBox();
+    const isIt = held && placeLabel(held) === placeLabel(place);
+    const does = isIt && decision && this.isAbout(decision, place.document) ? "Quoted" : "Quote";
     return `${does} in ${QUOTES_IN[to.to.kind]}`;
   }
 
+  /**
+   * Quotes a place. A confirmation that was open goes back to the box, since what it was about to
+   * sign changes.
+   */
   private quote(place: Quoted): Reaction {
     if (this.addressee()?.external || !this.backToTheBox()) return NOTHING;
-    const decision = this.decisionInTheBox();
-    const gate = decision !== null && this.kindOf(decision) === "gate";
+    const asNote = this.boxTakesANoteOn(place);
     const draft = this.draftInTheBox();
     if (!draft) return NOTHING;
-    // A line that is no longer in the file has no number a note could name.
-    if (!gate || place.removed) {
-      draft.text = under(place, draft.text);
+    if (!asNote) {
+      const round = this.roundReplaced(place);
+      const name = placeLabel(place);
+      draft.text = under(place, draft.text, round === null ? name : `round ${round}, ${name}`);
       return focus("text");
     }
     if (draft.quote && !samePlace(draft.quote, place)) {
@@ -2935,6 +2971,92 @@ export class RunWindow {
     return focus("text");
   }
 
+  /**
+   * Whether what is in the box is a gate, the one kind of decision whose notes have a place, and
+   * `place` is one of what it shows. A line that is no longer in the file has no number there.
+   */
+  private boxTakesANoteOn({ document, removed }: Quoted): boolean {
+    const decision = this.decisionInTheBox();
+    if (decision === null || removed) return false;
+    return this.kindOf(decision) === "gate" && this.isAbout(decision, document);
+  }
+
+  /**
+   * Whether a place of the plan `document` is one `decision` shows. A place of no plan, as a changed
+   * file or a finding, is of every decision that has its name.
+   */
+  private isAbout(decision: string, document: string | null): boolean {
+    return document === null || this.planOf(decision) === document;
+  }
+
+  /**
+   * The plan `decision` is about: the one whose gate it is or, for any other decision, the last one
+   * the run has.
+   */
+  planOf(decision: string): string | null {
+    const its = this.plans.findLast((plan) => plan.decision === decision) ?? this.plans.at(-1);
+    return its?.document ?? null;
+  }
+
+  /** The round of the plan `place` is of, when another one replaced it. */
+  private roundReplaced({ document }: Quoted): number | null {
+    const its = this.plans.findLast((plan) => plan.document === document);
+    return its?.card.replaced_by != null ? its.round : null;
+  }
+
+  /**
+   * Whether the box holds the note `text` on `place`, for the link of a plan's card that leaves it
+   * there. `null` where nobody takes a note on that plan.
+   */
+  noteOn(place: OfAPlan, text: string): "offered" | "held" | null {
+    const decision = this.decisionOn(place.document);
+    if (!decision) return null;
+    const holds = this.isWrittenOn(decision, place, text) || this.rowOf(decision, place, text);
+    return holds ? "held" : "offered";
+  }
+
+  private leaveNote(place: Quoted, text: string): Reaction {
+    const decision = this.decisionOn(place.document);
+    if (!decision || !this.backToTheBox()) return NOTHING;
+    this.chosen = keyOf({ kind: "decision", decision });
+    const draft = this.draftInTheBox();
+    if (!draft) return NOTHING;
+    const shows = this.theBoxShows();
+    const row = this.rowOf(decision, place, text);
+    if (this.isWrittenOn(decision, place, text)) {
+      draft.text = draft.text
+        .split("\n")
+        .filter((line) => line !== text)
+        .join("\n");
+      if (!draft.text.trim()) draft.quote = null;
+      return shows;
+    }
+    if (row) return all(shows, this.removeNote(row));
+    const others = draft.marked.filter((note) => !samePlace(note.place, place));
+    draft.marked = [...others, { place, text }];
+    return shows;
+  }
+
+  /** The decision that takes notes on the plan `document`, while the reader can answer it. */
+  private decisionOn(document: string | null): string | null {
+    const at = this.plans.findLast((plan) => plan.document === document)?.decision ?? null;
+    const to = this.addressees.find(({ to }) => to.kind === "decision" && to.decision === at);
+    return at && to && !to.external && this.kindOf(at) === "gate" ? at : null;
+  }
+
+  /** The note the person writes in the box is on `place`, and has `text` on a line of its own. */
+  private isWrittenOn(decision: string, place: At, text: string): boolean {
+    const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
+    return !!draft?.quote && samePlace(draft.quote, place) && draft.text.split("\n").includes(text);
+  }
+
+  /** The row above the text with the reader's own note `text` on `place`. */
+  private rowOf(decision: string, place: At, text: string): KeptNote | undefined {
+    return this.keptNotes(decision).find(
+      (note) => note.editable && samePlace(note, place) && note.words === text,
+    );
+  }
+
   private asksOf(decision: string): Asks {
     const kind = this.decisionEntry(decision)?.decision_kind;
     return kind === "questions" || kind === "failure" ? kind : "decision";
@@ -2944,18 +3066,30 @@ export class RunWindow {
     return this.held?.decisions.find((held) => held.id === decision)?.kind ?? null;
   }
 
-  /** The words an answer to `decision` takes with it: a text, or a note on the quoted place. */
+  /**
+   * The words an answer to `decision` takes with it: a text or a note on the quoted place, and what
+   * the links of the plan's card left. A note takes the place of the one the daemon has there, so
+   * one the person did not write anew carries that one's words too.
+   */
   private wordsFor(
     decision: string,
     entry: DecisionMenuEntry,
   ): { text: string | null; notes: PartNote[] } {
     const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
     const text = draft?.text.trim() || null;
-    if (!draft?.quote) return { text, notes: [] };
+    if (!draft) return { text, notes: [] };
+    const { quote, marked } = draft;
+    const isQuoted = (place: At) => quote !== null && samePlace(quote, place);
+    const kept = this.notesOn(decision).filter(({ mine }) => mine);
+    const notes = marked.map(({ place, text: left }) => {
+      const before = kept.find((note) => samePlace(note, place))?.text;
+      return noteOf(place, isQuoted(place) ? [left, text] : [before, left]);
+    });
+    if (!quote) return { text, notes };
     const words = text ?? (entry.to_node == null ? null : SEE_THE_PLACE);
-    const { part, passage } = draft.quote;
-    const note = words && { part, ...(passage ? { passage } : {}), text: words };
-    return { text: null, notes: note ? [note] : [] };
+    const isMarked = marked.some(({ place }) => isQuoted(place));
+    if (words && !isMarked) notes.push(noteOf(quote, [words]));
+    return { text: null, notes };
   }
 
   private buttons(run: RunView, { to, note }: Addressee): Button[] {
@@ -3350,8 +3484,7 @@ export class RunWindow {
     const draft = this.drafts.get(at);
     this.drafts.delete(at);
     if (draft) {
-      const left = answer && wentWith(draft, answer) ? { ...draft, text: "", quote: null } : draft;
-      this.staysUnsent(at, left, reason);
+      this.staysUnsent(at, answer ? whatStays(draft, answer) : draft, reason);
     }
     this.theDeskCloses(decision, answer, reason);
   }
@@ -3580,24 +3713,24 @@ export class RunWindow {
 
   // Notes.
 
-  /** The notes on what the decision in the box shows, for the evidence to put each on its place. */
-  notes(): readonly KeptNote[] {
+  /**
+   * The notes on what the decision in the box shows, for the evidence to put each on its place.
+   * Evidence of a plan that decision is not about has none.
+   */
+  notes(document: string | null): readonly KeptNote[] {
     const decision = this.decisionInTheBox();
-    return decision ? this.keptNotes(decision) : [];
+    return decision && this.isAbout(decision, document) ? this.keptNotes(decision) : [];
   }
 
   /**
-   * The notes above the text: the kept ones, then those on their way or refused, then the private
-   * ones.
+   * The notes above the text: the kept ones, then those on their way or refused, then what the links
+   * of the plan's card left, then the private ones.
    */
   private keptNotes(decision: string): KeptNote[] {
     const desk = this.desks.get(decision);
     if (!desk) return [];
-    const kept = (desk.view?.notes ?? []).filter(
-      ({ state }) => state === "pending" || state === "waiting_for_task",
-    );
     return [
-      ...kept.map((note) => {
+      ...this.notesOn(decision).map((note) => {
         const by = note.mine ? null : note.author;
         return noteRow(note, note.text, { kind: "kept", by });
       }),
@@ -3608,8 +3741,21 @@ export class RunWindow {
           refused === null ? { kind: "keeping" } : { kind: "not_kept", reason: refused },
         ),
       ),
+      ...this.marked(decision).map(({ place, text }) => noteRow(place, text, { kind: "marked" })),
       ...this.aside(decision).map(({ place, text }) => noteRow(place, text, { kind: "private" })),
     ];
+  }
+
+  /** The notes the daemon keeps for the next answer to `decision`. */
+  private notesOn(decision: string): readonly NoteView[] {
+    return (this.desks.get(decision)?.view?.notes ?? []).filter(
+      ({ state }) => state === "pending" || state === "waiting_for_task",
+    );
+  }
+
+  /** What the links of the plan's card left for the answer to `decision`. */
+  private marked(decision: string): Draft["marked"] {
+    return this.drafts.get(keyOf({ kind: "decision", decision }))?.marked ?? [];
   }
 
   /** The notes of `decision` only this window has. */
@@ -3700,6 +3846,12 @@ export class RunWindow {
         // Quoting its place brings its words back.
         return held ? this.quote(held.place) : NOTHING;
       }
+      case "marked": {
+        const held = this.marked(decision).find(({ place }) => samePlace(place, note));
+        if (!held) return NOTHING;
+        this.unmark(decision, held.place);
+        return this.writeOn(held.place, held.text);
+      }
       case "not_kept": {
         const refused = desk.keeping.find((held) => isRowOf(note, held));
         if (!refused) return NOTHING;
@@ -3741,6 +3893,9 @@ export class RunWindow {
         desk.keeping = desk.keeping.filter((held) => !isRowOf(note, held));
         return NOTHING;
       }
+      case "marked":
+        this.unmark(decision, note);
+        return NOTHING;
       case "private": {
         const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
         if (draft) draft.aside = draft.aside.filter((held) => !samePlace(held.place, note));
@@ -3749,6 +3904,11 @@ export class RunWindow {
       default:
         return NOTHING;
     }
+  }
+
+  private unmark(decision: string, place: At) {
+    const draft = this.drafts.get(keyOf({ kind: "decision", decision }));
+    if (draft) draft.marked = draft.marked.filter((note) => !samePlace(note.place, place));
   }
 
   // A person goes on from a stopped run, or from the question about a step that failed. Both have
@@ -5140,7 +5300,10 @@ export class RunWindow {
       const state = { kind: "not_sent" as const, reason };
       this.outgoing_.push({ ...message, ticket: this.ticket(), state });
     }
-    for (const [at, draft] of Object.entries(drafts)) this.drafts.set(at, draft);
+    for (const [at, draft] of Object.entries(drafts)) {
+      // A tab that was open over an update can hold a draft from before the card had links.
+      this.drafts.set(at, { ...draft, marked: draft.marked ?? [] });
+    }
     for (const [decision, written] of Object.entries(answers)) {
       const desk = this.desk(decision);
       for (const [asked, words] of Object.entries(written.answers)) desk.answers.set(asked, words);

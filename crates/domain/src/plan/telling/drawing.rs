@@ -1,20 +1,16 @@
 //! The drawing of a plan with every place in it worked out, so no screen measures anything.
 
 use super::super::card::{
-    AmountChange, BranchView, LaneGapView, LaneView, MapScale, Painted, PieceLook, PieceView,
-    PlaceView, RouteDayView, RouteLine, RouteMap, ScreenCaseView, ScreenItemView, ScreenView,
-    Share, StageEnd, StageFlow, StagePlace, StagePlaceIs, StageView, StageWay, Tick, TreeAction,
-    TreeResultView, UndoLook,
+    AmountChange, BranchView, LaneGapView, LaneView, Painted, PieceLook, PieceView, ScreenCaseView,
+    ScreenItemView, ScreenView, Share, StageEnd, StageFlow, StagePlace, StagePlaceIs, StageView,
+    StageWay, Tick, TreeAction, TreeResultView, UndoLook,
 };
 use super::super::figures::money;
 use super::super::picture::{
-    Amounts, Drawing, Fork, Lanes, Piece, PieceState, Route, Screen, Stage, StageBack, Stages, Tree,
+    Amounts, Drawing, Fork, Lanes, Piece, PieceState, Screen, Stage, StageBack, Stages, Tree,
 };
 use super::super::Amount;
-use super::{texts, Teller};
-
-/// The length of a degree of latitude on the ground, in kilometres.
-const KM_PER_DEGREE: f64 = 111.32;
+use super::{route, texts, Teller};
 
 impl Teller<'_> {
     pub(super) fn paint(&self, drawing: &Drawing) -> Painted {
@@ -40,7 +36,7 @@ impl Teller<'_> {
             Drawing::Stages(stages) => self.stages(stages),
             Drawing::Lanes(lanes) => self.lanes(lanes),
             Drawing::Calendar => Painted::Calendar(self.steps()),
-            Drawing::Route(route) => Painted::Route(draw_route(route)),
+            Drawing::Route(it) => Painted::Route(route::draw(it)),
             Drawing::Amounts(amounts) => self.amounts(amounts),
             Drawing::Tree(tree) => self.tree(tree),
             Drawing::Fork(fork) => self.fork(fork),
@@ -264,164 +260,4 @@ fn way_back(stages: &[Stage], at: usize) -> Option<StageWay> {
 
 fn size(amount: Amount) -> u64 {
     amount.hundredths().unsigned_abs()
-}
-
-/// A stretch of ground: how far each side of it is, in kilometres from the equator and from the
-/// first meridian, with north up.
-struct Ground {
-    left: f64,
-    top: f64,
-    wide: f64,
-    high: f64,
-}
-
-impl Ground {
-    /// Around every place, with room for their names, and never so thin that the names of two
-    /// places run into each other.
-    fn around(places: &[(f64, f64)]) -> Self {
-        /// The room on each side, as a part of the longest one.
-        const MARGIN: f64 = 0.18;
-        /// A single place, or two that are the same, still need some ground around them.
-        const LEAST_KM: f64 = 1.0;
-        /// The thinnest map: a side is at least this part of the other.
-        const THINNEST: f64 = 0.55;
-        let ends = |of: fn(&(f64, f64)) -> f64| {
-            let all = places.iter().map(of);
-            let low = all.clone().fold(f64::INFINITY, f64::min);
-            (low, all.fold(f64::NEG_INFINITY, f64::max))
-        };
-        let ((left, right), (top, bottom)) = (ends(|it| it.0), ends(|it| it.1));
-        let longest = (right - left).max(bottom - top).max(LEAST_KM);
-        let room = longest * MARGIN;
-        let wide = (right - left + 2.0 * room).max(longest * THINNEST);
-        let high = (bottom - top + 2.0 * room).max(longest * THINNEST);
-        Self {
-            left: f64::midpoint(left, right) - wide / 2.0,
-            top: f64::midpoint(top, bottom) - high / 2.0,
-            wide,
-            high,
-        }
-    }
-}
-
-/// Longitudes that go on from one another. Two places at the sides of the line where the day
-/// changes are near, though one is at 179° and the other at -179°. The map begins after the widest
-/// stretch with no place in it.
-fn side_by_side(longitudes: &[f64]) -> Vec<f64> {
-    /// All the way around.
-    const AROUND: f64 = 360.0;
-    let mut sorted = longitudes.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
-        return sorted;
-    };
-    let (mut begins, mut widest) = (*first, first + AROUND - last);
-    for pair in sorted.windows(2) {
-        if let [west, east] = pair {
-            if east - west > widest {
-                (begins, widest) = (*east, east - west);
-            }
-        }
-    }
-    let after = |longitude: &f64| match *longitude < begins {
-        true => longitude + AROUND,
-        false => *longitude,
-    };
-    longitudes.iter().map(after).collect()
-}
-
-/// A part of one as a share. Anything outside goes to the nearest end.
-fn share(part: f64) -> Share {
-    let whole = f64::from(Share::WHOLE.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Between 0 and 10,000.
-    let share = (part * whole).round().clamp(0.0, whole) as u16;
-    Share(share)
-}
-
-fn draw_route(route: &Route) -> RouteMap {
-    let latitudes = route.places.iter().map(|place| place.lat.degrees());
-    let count = f64::from(u32::try_from(route.places.len()).unwrap_or(1).max(1));
-    // A degree of longitude is shorter the further it is from the equator.
-    let narrower = (latitudes.sum::<f64>() / count).to_radians().cos();
-    let longitudes: Vec<f64> = (route.places.iter())
-        .map(|place| place.lon.degrees())
-        .collect();
-    let places = route.places.iter().zip(side_by_side(&longitudes));
-    let on_ground = places.map(|(place, longitude)| {
-        let east = longitude * narrower * KM_PER_DEGREE;
-        (east, -place.lat.degrees() * KM_PER_DEGREE)
-    });
-    let on_ground: Vec<(f64, f64)> = on_ground.collect();
-    let ground = Ground::around(&on_ground);
-    let place_of = |name: &str| route.places.iter().position(|place| place.name == name);
-
-    let mut pins: Vec<Vec<u32>> = vec![Vec::new(); route.places.len()];
-    let mut last = 0;
-    let days = route.days.iter().map(|day| {
-        let rows = day.rows.iter().map(|row| {
-            let at = row.place.as_deref().and_then(place_of);
-            let pin = at.and_then(|at| pins.get_mut(at)).map(|pins| {
-                last += 1;
-                pins.push(last);
-                last
-            });
-            RouteLine {
-                at: row.at.clone(),
-                what: row.what.clone(),
-                pin,
-            }
-        });
-        let rows = rows.collect();
-        let path = day.path.iter().filter_map(|name| place_of(name));
-        RouteDayView {
-            name: day.name.clone(),
-            path: path.filter_map(|at| u32::try_from(at).ok()).collect(),
-            rows,
-        }
-    });
-    let days = days.collect();
-    let places = route.places.iter().zip(&on_ground).zip(pins);
-    let places = places.map(|((place, (x, y)), pins)| PlaceView {
-        name: place.name.clone(),
-        x: share((x - ground.left) / ground.wide),
-        y: share((y - ground.top) / ground.high),
-        pins,
-    });
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Under 2 × 10,000.
-    let shape = (ground.wide / ground.high * f64::from(Share::WHOLE.0)).round() as u32;
-    RouteMap {
-        shape,
-        places: places.collect(),
-        days,
-        scale: scale(ground.wide),
-    }
-}
-
-/// The longest round distance that fits in a quarter of a map this many kilometres wide.
-fn scale(wide: f64) -> MapScale {
-    /// The round distances a person reads at a glance, in kilometres.
-    const ROUND: [(f64, &str); 16] = [
-        (5_000.0, "5,000 km"),
-        (2_000.0, "2,000 km"),
-        (1_000.0, "1,000 km"),
-        (500.0, "500 km"),
-        (200.0, "200 km"),
-        (100.0, "100 km"),
-        (50.0, "50 km"),
-        (20.0, "20 km"),
-        (10.0, "10 km"),
-        (5.0, "5 km"),
-        (2.0, "2 km"),
-        (1.0, "1 km"),
-        (0.5, "500 m"),
-        (0.2, "200 m"),
-        (0.1, "100 m"),
-        (0.05, "50 m"),
-    ];
-    let fits = ROUND.into_iter().find(|(km, _)| *km <= wide / 4.0);
-    let (km, says) = fits.unwrap_or((0.05, "50 m"));
-    MapScale {
-        width: share(km / wide),
-        says: says.to_owned(),
-    }
 }

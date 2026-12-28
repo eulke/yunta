@@ -3206,7 +3206,7 @@ impl DesktopStore {
             if let Some(d) = loaded {
                 if let Some(ref plan) = d.plan {
                     preview_lines.push(plan.claim.clone());
-                    preview_lines.push(format!("Tasks: {}", plan.steps.len()));
+                    preview_lines.push(format!("Steps: {}", plan.steps.len()));
                 }
                 preview_lines.push(format!("Notes: {}", d.notes.len()));
             }

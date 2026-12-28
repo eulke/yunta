@@ -71,25 +71,24 @@ fn cards() -> BTreeMap<String, Told> {
     told.collect()
 }
 
-/// Every drawing there is, by its kind: the pictures of the cards and the ones no card has.
+/// How the name of a drawing ends that has the most a plan may hold of its kind.
+const FULL: &str = "-full";
+
+/// Every drawing there is: the pictures of the cards by their kind, and the ones no card has by
+/// their name.
 fn drawings() -> BTreeMap<String, Painted> {
     let file = file();
-    let alone = file["drawings"].as_object().unwrap().values();
-    let mut drawings: Vec<Painted> = alone
-        .map(|it| serde_json::from_value(it.clone()).unwrap())
-        .collect();
-    for told in cards().into_values() {
-        for block in told.card.blocks {
-            if let PlanBlockBody::Picture { painted, .. } = block.body {
-                drawings.push(painted);
-            }
+    let alone = file["drawings"].as_object().unwrap().iter();
+    let alone = alone.map(|(name, it)| (name.clone(), serde_json::from_value(it.clone()).unwrap()));
+    let blocks = cards().into_values().flat_map(|told| told.card.blocks);
+    let pictures = blocks.filter_map(|block| match block.body {
+        PlanBlockBody::Picture { painted, .. } => {
+            let written = serde_json::to_value(&painted).unwrap();
+            Some((written["kind"].as_str().unwrap().to_owned(), painted))
         }
-    }
-    let kind = |it: &Painted| {
-        let written = serde_json::to_value(it).unwrap();
-        written["kind"].as_str().unwrap().to_owned()
-    };
-    drawings.into_iter().map(|it| (kind(&it), it)).collect()
+        _ => None,
+    });
+    alone.chain(pictures).collect()
 }
 
 fn text(line: &Runs) -> String {
@@ -142,15 +141,22 @@ fn recorded(name: &str, says: &str) {
 #[test]
 fn every_drawing_reads_as_it_is_on_file() {
     let drawings = drawings();
-    assert_eq!(drawings.len(), 10 + 1, "the ten drawings and the calendar");
-    for (kind, drawing) in drawings {
+    let kinds = drawings.keys().filter(|name| !name.ends_with(FULL));
+    assert_eq!(kinds.count(), 10 + 1, "the ten drawings and the calendar");
+    for (name, drawing) in drawings {
         let mut says = String::new();
-        for width in WIDTHS {
+        // The fullest ones are long, so the narrowest and the plain terminal speak for them.
+        let widths = if name.ends_with(FULL) {
+            vec![WIDTHS[0], TERMINAL]
+        } else {
+            WIDTHS.to_vec()
+        };
+        for width in widths {
             says.push_str(&format!("{width} columns\n\n"));
             says.push_str(&texts(&drawing::painted(&drawing, width)));
             says.push('\n');
         }
-        recorded(&format!("drawings/{kind}.txt"), &says);
+        recorded(&format!("drawings/{name}.txt"), &says);
     }
 }
 
@@ -169,7 +175,9 @@ fn no_line_of_a_drawing_passes_its_columns() {
 /// Reached by: `crates/testkit/data/plan_cards.json`, `crates/domain/src/plan/telling.rs`
 #[test]
 fn every_card_reads_as_it_is_on_file() {
-    let alone = drawings().into_iter().map(|(kind, painted)| {
+    let alone = drawings().into_iter();
+    let alone = alone.filter(|(name, _)| !name.ends_with(FULL));
+    let alone = alone.map(|(kind, painted)| {
         let block = json!({
             "id": "picture", "body": {
                 "kind": "picture", "place": { "part": { "kind": "picture" } }, "painted": painted, "links": [],
@@ -238,6 +246,8 @@ fn places(value: &Value, into: &mut Vec<String>) {
             for (name, value) in fields {
                 match (name.as_str(), value) {
                     ("link" | "links" | "to", _) => {}
+                    // A place of a map goes by its number in the list of them.
+                    ("place", Value::Number(_)) => {}
                     ("place", place) => {
                         let place: PlanPlace = serde_json::from_value(place.clone()).unwrap();
                         into.push(place.to_string());

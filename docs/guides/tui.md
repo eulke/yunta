@@ -28,7 +28,7 @@ The same key can do different things on another screen. The last row shows the k
 
 A run has the same thread, box and side chat as [in the browser](web.md#follow-a-run). It opens ready to read, at the question or the failure when there is one. Press `m` to write in the box and `Esc` to go back to reading.
 
-1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a task or a file. `G` goes to the end.
+1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a part of the [plan](web.md#read-a-plan) or a file. `G` goes to the end.
 2. To comment on a passage, open it, choose its lines with `Shift+↑` and `Shift+↓`, and press `n`. Write the note and keep it.
 3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
 4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
@@ -68,6 +68,7 @@ An act that changes the run asks first. `a` and `r` work while it asks, and the 
 | Where you are | What to do |
 | --- | --- |
 | The box | `Enter` sends. `Ctrl+N` adds a line, `Tab` goes to the buttons and `Ctrl+E` opens the text in `$VISUAL` or `$EDITOR`. |
+| The plan | `[` and `]` go to the previous or the next part. `Enter` opens a step or follows a link. `n` quotes what you are on, and `a` asks about it. [What a plan says](web.md#read-a-plan) |
 | Evidence | `↑` and `↓` move by line. `[` and `]` open the previous or the next thing. `n` quotes the lines, `a` asks about them, and `e` opens the file in your editor. `Tab` goes to the run. |
 | The side chat | `Enter` asks and `Ctrl+N` adds a line. `↑` goes to the suggestions, and `Tab` goes to the run. [What the chat can do](web.md#ask-about-a-run) |
 | The record | `[` and `]` open the previous or the next section. `Enter` opens an event, and `v` verifies the receipt. |

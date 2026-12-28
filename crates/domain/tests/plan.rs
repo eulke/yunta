@@ -428,6 +428,13 @@ fn a_drawing_can_be_drawn() {
         picture("/picture/draw/lanes/0/at")
     );
     assert_eq!(
+        wrong("fix", |p| {
+            let marks = (0..8).map(|at| json!({ "at": at * 100, "label": format!("{at}00 s") }));
+            p["picture"]["draw"]["ticks"] = marks.collect();
+        }),
+        picture("/picture/draw/ticks")
+    );
+    assert_eq!(
         wrong("fix", |p| p["picture"]["draw"]["end"] = json!(900)),
         [
             (PlanRule::Picture, "/picture/draw/lanes/0/at".to_owned()),
@@ -444,6 +451,14 @@ fn a_drawing_can_be_drawn() {
         wrong("trip", |p| p["picture"]["draw"]["places"][0]["lat"] =
             json!(-90.5)),
         picture("/picture/draw/places/0/lat")
+    );
+    // A screen that draws no map would never say it.
+    assert_eq!(
+        wrong("trip", |p| {
+            let places = p["picture"]["draw"]["places"].as_array_mut().unwrap();
+            places.push(json!({ "name": "Maipú", "lat": -32.98, "lon": -68.78 }));
+        }),
+        picture("/picture/draw/places/4")
     );
 }
 

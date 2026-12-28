@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::plan::card::{PlanCard, PlanPanes};
-use yunta_domain::plan::{PlanChoice, PlanDocument};
+use yunta_domain::plan::PlanDocument;
 
 pub use yunta_domain::outline::{Outlook, TaskProof};
 
@@ -103,22 +103,20 @@ pub enum ThreadEntryBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
-    /// A plan and the state of its tasks.
+    /// A plan an agent wrote, and how building it goes.
     Plan {
         /// The step that wrote it, or the one that builds it once it does.
         node: NodePath,
         /// What `run.plan` opens.
         document: Digest,
         round: u32,
-        standing: PlanStanding,
         /// The gate that shows it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<DecisionId>,
-        /// `3 tasks · 2 choices`, `1 of 3 done`, `round 2 · 1 task changed`.
-        headline: String,
-        summary: String,
-        tasks: Vec<ThreadTask>,
-        choices: Vec<PlanChoice>,
+        /// The agents that worked on each step, the first one first. The row of a step goes from
+        /// the thread once it is done, and what its agent said is still there to read.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sessions: BTreeMap<TaskId, Vec<SessionId>>,
         /// The plan as a person reads it, worded for who reads this thread.
         card: PlanCard,
     },
@@ -198,17 +196,6 @@ pub enum StepState {
     Stopped,
 }
 
-/// Where a plan stands in the life of its run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStanding {
-    Proposed,
-    Building,
-    Built,
-    /// A later round took its place before it was built.
-    Replaced,
-}
-
 /// How the run's own checks over a commit go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -274,38 +261,9 @@ pub enum FactTone {
 /// [`NoteView`](crate::views::NoteView), which follows the note to the agent that owes it a reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadNote {
-    /// What the note is about: `src/retry.rs:8`, `task cap`, `the plan`.
+    /// What the note is about: `src/retry.rs:8`, `step cap`, `the plan`.
     pub place: String,
     pub text: String,
-}
-
-/// One task of a plan, with how it goes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ThreadTask {
-    pub id: TaskId,
-    pub title: String,
-    pub paths: Vec<String>,
-    pub state: ThreadTaskState,
-    pub proof: TaskProof,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    /// What this round did to it: `changed`, `covers your note`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<String>,
-    pub sessions: Vec<SessionId>,
-}
-
-/// How one task of a plan goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadTaskState {
-    Proposed,
-    Waiting,
-    Working,
-    Done,
-    Failed,
 }
 
 /// Who can take the reader's words.

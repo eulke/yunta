@@ -7,10 +7,17 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanup, screen } from "@testing-library/react";
+import { act, cleanup, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { shortRunId } from "../../lib/format";
-import type { DecisionView, RunThread, RunView, ThreadEntryBody } from "../../protocol/generated";
+import type {
+  DecisionView,
+  RunThread,
+  RunView,
+  ThreadEntry,
+  ThreadEntryBody,
+} from "../../protocol/generated";
+import { isReplaced, stepsOf } from "./plan/card";
 import {
   Layout,
   offScreen,
@@ -72,14 +79,12 @@ function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
     case "step":
       return [body.label, body.state === "working" ? body.by : body.summary || body.by];
     case "plan":
-      return body.standing === "replaced"
-        ? [body.headline]
-        : [
-            body.headline,
-            body.summary,
-            ...body.tasks.flatMap(({ title, paths, proof }) => [title, ...paths, proof]),
-            ...body.choices.flatMap(({ question, picked }) => [question, picked.name]),
-          ];
+      return [
+        body.card.title,
+        body.card.says,
+        ...(isReplaced(body.card) ? [] : body.card.blocks.map(({ heading }) => heading)),
+        ...(isReplaced(body.card) ? [] : stepsOf(body.card.blocks).map(({ title }) => title.text)),
+      ];
     case "checks":
       return [body.label, ...body.failures.map(({ output }) => output)];
     case "changes":
@@ -151,5 +156,30 @@ describe("a state the daemon records", () => {
     expect(onAll).toMatch(/^the whole decision ?Add a proof/);
     expect(onAll).toContain("Followed: The first task now proves");
     expect(onAChoice).toContain("stands as it was");
+  });
+
+  it("opens a step that is over with what its agent said, though the thread has no row of it", async () => {
+    const recorded = STATES.find(({ state }) => state === "ship");
+    if (!recorded) throw new Error("No run that ships is recorded");
+    const { entries } = recorded.thread;
+    const isItsRow = ({ body }: ThreadEntry) => body.kind === "step" && body.label === "cap";
+    expect(entries.some(isItsRow)).toBe(false);
+    onScreen();
+    new Layout();
+    const daemon = new RecordedDaemon(recorded);
+    renderRunApp(daemon, `/runs/${recorded.run.id}`);
+    await settle();
+    daemon.chatIsRead();
+    await settle();
+
+    const plan = entries.findLast(({ body }) => body.kind === "plan");
+    const card = document.getElementById(entryId(plan?.id ?? "")) as HTMLElement;
+    const [step] = within(card).getAllByRole("button", { name: /Cap the delay at 30 seconds/ });
+    await act(async () => step?.click());
+    await settle();
+    const beside = words(document.querySelector(".run-side-body"));
+    expect(beside).toContain("What its agent said");
+    expect(beside).toContain("The delay grows without a limit.");
+    expect(beside).toContain("Attempt 9 now waits 30 seconds");
   });
 });

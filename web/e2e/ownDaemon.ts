@@ -22,7 +22,10 @@ import { type Clis, HAS_DOUBLES, plantClis } from "./doubles";
 /** The project of a walk: its configuration, and the nodes of each of its workflows. */
 interface Project {
   config: string;
+  /** The nodes of each workflow. One that uses `inputs.request` asks for it. */
   workflows: Record<string, string>;
+  /** What each of its files says, by path. A plan is refused when it says it read one it lacks. */
+  files?: Record<string, string>;
 }
 
 export interface Yunta {
@@ -37,7 +40,7 @@ export interface Yunta {
 }
 
 /** `test` for the walks over `project`. It skips them where the daemon or the doubles are not built. */
-export function testOver({ config, workflows }: Project) {
+export function testOver({ config, workflows, files = {} }: Project) {
   const test = base.extend<{ yunta: Yunta }>({
     yunta: async ({ page }, use, testInfo) => {
       const root = makeShortTmpDir("yunta-own-");
@@ -54,10 +57,19 @@ export function testOver({ config, workflows }: Project) {
         for (const [name, nodes] of Object.entries(workflows)) {
           fs.writeFileSync(
             path.join(yunta, `workflows/${name}.yaml`),
-            `version: 1\ndefaults:\n  runner: builder\n  on_failure: { "*": ask }\nnodes:\n${nodes}`,
+            `version: 1
+${nodes.includes("inputs.request") ? "inputs: { request: { type: text } }\n" : ""}defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+${nodes}`,
           );
         }
-        execFileSync("git", ["add", ".yunta"], { cwd: repoDir });
+        for (const [name, says] of Object.entries(files)) {
+          fs.mkdirSync(path.dirname(path.join(repoDir, name)), { recursive: true });
+          fs.writeFileSync(path.join(repoDir, name), says);
+        }
+        execFileSync("git", ["add", ".yunta", ...Object.keys(files)], { cwd: repoDir });
         execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
         await use({
           async start(clis) {

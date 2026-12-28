@@ -106,11 +106,11 @@ Stays the same
 
 Left out
 
-- **Partners and children**. The rooms are for one person.
-- **Travel insurance**. (leaves a risk) It costs $9 each. Without it, if somebody gets sick there, the team pays.
+- **Partners and children.** The rooms are for one person.
+- **Travel insurance.** (leaves a risk) It costs $9 each. Without it, if somebody gets sick there, the team pays.
 
 Not checked
 
-- **That the nine can travel those days**. Seven said yes. Tomás and Irene have not answered. · step 2
+- **That the nine can travel those days.** Seven said yes. Tomás and Irene have not answered. · step 2
 
 Could not read the calendars of Tomás and Irene.

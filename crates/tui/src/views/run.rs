@@ -15,6 +15,7 @@
 
 mod evidence;
 mod pen;
+mod plan;
 mod record;
 mod side_chat;
 mod thread;
@@ -27,7 +28,7 @@ mod tests;
 use std::ops::Range;
 
 use ratatui::layout::{Position as Cell, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
@@ -36,6 +37,7 @@ use yunta_render::run_window::{Header, Standing, RESUME_FROM_CHECKPOINT};
 
 use self::evidence::Around;
 use self::pen::{Pen, RowInk};
+use self::plan::words::APART;
 use self::writing_box::{line_tone, Desk};
 use super::model_picker::{self, Extras};
 use super::popup::paint_with_keys;
@@ -45,15 +47,16 @@ use crate::geometry::display_width;
 use crate::state::model_picker::as_open;
 use crate::state::run::evidence::Sheet;
 use crate::state::run::keys::Key;
-use crate::state::run::laid::{Laid, Pane, Position, Roll, Row, Stop};
-use crate::state::run::{Keyboard, RunScreen};
+use crate::state::run::laid::{Laid, Pane, PieceId, Position, Roll, Row, Spot, Stop};
+use crate::state::run::plan::indexed;
+use crate::state::run::{Keyboard, Landing, RunScreen};
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
 
 /// The widest a column of words is: a longer line loses the eye on its way back.
 const COLUMN: u16 = 100;
 
-/// The fewest rows of the thread: a card's title with a task and a choice under it.
+/// The fewest rows of the thread: a card's title with a row or two of what it says.
 const THREAD_ROWS: u16 = 6;
 
 /// From this width on, what opens stands beside the thread.
@@ -248,18 +251,10 @@ impl Window<'_, '_> {
         self.pill = (pill.map(|pill| cell_at(words, pill.column, 0))).or(self.pill);
         let on = self.cursor();
         let spot = on.and_then(|on| row.spots.iter().find(|spot| spot.stop == on));
-        let is_on = spot.is_some();
+        let starts = spot.is_some_and(|spot| !spot.goes_on);
         let mut signed_at = area.x;
         if let Some(spot) = spot {
-            let column = u16::try_from(spot.column).unwrap_or(u16::MAX);
-            let cells = u16::try_from(spot.cells).unwrap_or(u16::MAX);
-            let left = words.width.saturating_sub(column);
-            let place = Rect {
-                x: words.x.saturating_add(column).min(words.right()),
-                width: cells.min(left),
-                height: 1,
-                ..words
-            };
+            let place = words_of(area, spot);
             // The words keep their own color, which can say something.
             let selected = self.theme.selected();
             let style = Style {
@@ -275,7 +270,8 @@ impl Window<'_, '_> {
             }
         }
         let cursor = Span::styled(self.theme.cursor_glyph(), self.theme.border(true));
-        if let Some(sign) = is_on.then_some(cursor).or(sign) {
+        // Words of several rows have the sign where they start.
+        if let Some(sign) = starts.then_some(cursor).or(sign) {
             let place = Rect {
                 x: signed_at,
                 width: SIDE.min(area.width),
@@ -625,10 +621,11 @@ impl Window<'_, '_> {
             let stop = Stop::Route(node);
             top.stops.push(stop.clone());
             if let Some(row) = rail.get_mut(place.row) {
-                row.spots.push(crate::state::run::laid::Spot {
+                row.spots.push(Spot {
                     stop,
                     column: place.column,
                     cells: place.cells,
+                    goes_on: false,
                 });
             }
         }
@@ -670,7 +667,8 @@ impl Window<'_, '_> {
 
     // What scrolls.
 
-    /// The thread in `area`, under `line`, which says how much there is above it.
+    /// The thread in `area`, under `line`, which says how much there is above it and holds the
+    /// index of a card while the card's own one is out of sight.
     fn thread(&mut self, line: Rect, area: Rect, column: Rect, pen: Pen<'_>, laid: &mut Laid) {
         let mut memo = std::mem::take(&mut self.screen.memo);
         memo.begin(pen.look());
@@ -691,6 +689,11 @@ impl Window<'_, '_> {
             roll,
         };
         pane.top = (self.screen.position).top(&pane.roll, pane.height, starts_at.as_deref());
+        let held = on.as_ref().and_then(|on| self.top_that_holds(&pane, on));
+        if let Some(top) = held {
+            self.screen.position = Position::at(&pane, top, &self.screen.position);
+            pane.top = top;
+        }
         if self.screen.keeps_in_view {
             let written = pane.roll.cursor().map(|(row, _)| row..row + 1);
             let rows = on.and_then(|on| pane.roll.rows_with(&on)).or(written);
@@ -703,14 +706,45 @@ impl Window<'_, '_> {
             0 => String::new(),
             rows => format!("{rows} more above"),
         };
-        self.rule(line, &above);
+        let part = self.screen.part_read(&pane);
+        let part = part.map(|(entry, block)| (entry.to_string(), block.to_string()));
+        let index = part.as_ref().and_then(|(entry, block)| {
+            let own = pane.roll.row_of(&PieceId::part(entry, "index"))?;
+            (own < pane.top).then(|| self.index(pen, entry, block))
+        });
+        let from = usize::from(column.x - line.x);
+        let taken = index.as_ref().map_or(0, |index| index.width() + from);
+        let room = usize::from(line.width).saturating_sub(taken);
+        self.rule(
+            line,
+            if display_width(&above) + 4 > room {
+                ""
+            } else {
+                &above
+            },
+        );
+        if let Some(index) = index {
+            // It takes the place of the line, for nothing to move when it comes.
+            let place = Rect {
+                x: column.x,
+                width: u16::try_from(index.width())
+                    .unwrap_or(u16::MAX)
+                    .min(column.width),
+                ..line
+            };
+            self.frame.render_widget(Clear, place);
+            let canvas = Block::default().style(self.theme.canvas());
+            self.frame.render_widget(canvas, place);
+            self.frame.render_widget(Paragraph::new(index), place);
+        }
         let place = Rect {
             x: column.x,
             width: column.width,
             ..rows_from(area, 0, height)
         };
-        let marked = self.screen.mark.as_ref().map(|(entry, _)| entry.clone());
-        self.pane(place, &pane, marked.as_deref());
+        let marked = self.screen.mark.clone();
+        let part = part.map(|(entry, block)| Stop::PlanPart { entry, block });
+        self.pane(place, &pane, marked.as_ref(), part.as_ref());
 
         let below = pane.below();
         if below > 0 {
@@ -736,21 +770,87 @@ impl Window<'_, '_> {
         laid.thread = pane;
     }
 
-    /// The rows `pane` shows, in `area`, with the text cursor when it is in one.
-    fn pane(&mut self, area: Rect, pane: &Pane, marked: Option<&str>) {
+    /// The top of `pane` that leaves `on` where the person had it, when a card that puts its parts
+    /// in another order, or says more over them, moved it from there. Nothing where they scrolled
+    /// since, or where it was out of their sight.
+    fn top_that_holds(&self, pane: &Pane, on: &Stop) -> Option<usize> {
+        let before = &self.screen.laid.thread;
+        let position = &self.screen.position;
+        let scrolled = || position.top(&before.roll, before.height, None) != before.top;
+        if position.follows() || scrolled() {
+            return None;
+        }
+        let was = before.roll.row_with(on)?;
+        let is = pane.roll.row_with(on)?;
+        if !before.shown().contains(&was) || is.checked_sub(pane.top) == Some(was - before.top) {
+            return None;
+        }
+        Some(is.saturating_sub(was - before.top).min(pane.last_top()))
+    }
+
+    /// The names of the parts of the card of `entry` in one line, with the one that is read
+    /// marked. Where not all of them fit, the ones around it stay.
+    fn index(&self, pen: Pen<'_>, entry: &str, read: &str) -> Line<'static> {
+        let theme = self.theme;
+        let mut plans = self.screen.plans();
+        let Some(plan) = plans.find(|plan| plan.id == entry) else {
+            return Line::default();
+        };
+        let names: Vec<(bool, String)> = indexed(plan.card)
+            .map(|(block, name)| (block == read, pen.clean(name)))
+            .collect();
+        let at = names.iter().position(|(is_read, _)| *is_read);
+        let shown = around(
+            &names,
+            at.unwrap_or(0),
+            pen.cells.saturating_sub(2 * APART.len()),
+        );
+        let more = |more: bool| more.then(|| Span::styled(theme.ellipsis(), theme.muted()));
+        let mut parts: Vec<Span<'static>> = more(shown.start > 0).into_iter().collect();
+        let last = more(shown.end < names.len());
+        for (is_read, name) in names.into_iter().skip(shown.start).take(shown.len()) {
+            let style = if is_read {
+                self.part_in_sight()
+            } else {
+                theme.muted()
+            };
+            parts.push(Span::styled(name, style));
+        }
+        parts.extend(last);
+        let gap = || Span::raw(APART);
+        let parts = parts.into_iter().flat_map(|part| [gap(), part]);
+        let side = || std::iter::once(Span::raw(" "));
+        Line::from_iter(side().chain(parts.skip(1)).chain(side()))
+    }
+
+    /// How the name of the part that is read stands out in an index, also without color.
+    fn part_in_sight(&self) -> Style {
+        self.theme.primary().add_modifier(Modifier::UNDERLINED)
+    }
+
+    /// The rows `pane` shows, in `area`, with the text cursor when it is in one. `marked` is where
+    /// the person was just taken to, and `part` the name of the part of a card they read.
+    fn pane(&mut self, area: Rect, pane: &Pane, marked: Option<&Landing>, part: Option<&Stop>) {
         let bar = Span::styled(self.theme.passage_bar(), self.theme.tone(Tone::Accent));
         let rows: Vec<(Row, bool)> = (pane.roll.shown(pane.top, pane.height))
             .map(|(piece, row)| {
-                let is_marked = marked.is_some() && piece.id.entry() == marked && !row.is_blank();
+                let is_marked = marked.is_some_and(|mark| mark.holds(&piece.id)) && !row.is_blank();
                 (row.clone(), is_marked)
             })
             .collect();
         for (at, (row, is_marked)) in rows.iter().enumerate() {
             let at = u16::try_from(at).unwrap_or(u16::MAX);
             let sign = is_marked.then(|| bar.clone());
-            self.row(rows_from(area, at, 1), row, sign);
+            let place = rows_from(area, at, 1);
+            self.row(place, row, sign);
+            let read = row.spots.iter().find(|spot| Some(&spot.stop) == part);
+            if let Some(name) = read {
+                let style = self.part_in_sight();
+                let name = words_of(place, name);
+                self.frame.buffer_mut().set_style(name, style);
+            }
         }
-        let shown = pane.top..pane.top + pane.height;
+        let shown = pane.shown();
         if let Some((row, cell)) = pane.roll.cursor().filter(|(row, _)| shown.contains(row)) {
             self.text_cursor(area, row - pane.top, cell);
         }
@@ -805,7 +905,7 @@ impl Window<'_, '_> {
         for (at, row) in top.iter().take(usize::from(over)).enumerate() {
             self.row(rows_from(inside, count(at), 1), row, None);
         }
-        self.pane(rows_from(inside, over, count(room)), &pane, None);
+        self.pane(rows_from(inside, over, count(room)), &pane, None, None);
         let bottom = rows_from(inside, inside.height - under, under);
         for (at, row) in stays.iter().enumerate() {
             self.row(rows_from(bottom, count(at), 1), row, None);
@@ -937,7 +1037,7 @@ impl Window<'_, '_> {
     /// The name of a pane, and at its right the key that closes it or that goes to it.
     fn name_of(&self, pen: Pen<'_>, name: &str, more: &str, key: &str, does: &str) -> Row {
         let theme = self.theme;
-        let left = pen.row().say(pen.clean(name), theme.primary());
+        let left = pen.row().all(pen.line(name, theme.primary()));
         let left = if more.is_empty() {
             left
         } else {
@@ -1115,7 +1215,12 @@ impl Window<'_, '_> {
                 pane.top = top;
             }
         }
-        self.pane(rows_from(rows, 0, height.saturating_sub(1)), &pane, None);
+        self.pane(
+            rows_from(rows, 0, height.saturating_sub(1)),
+            &pane,
+            None,
+            None,
+        );
         let words = match (pane.above(), pane.below()) {
             (0, 0) => None,
             (0, below) => Some(format!("{below} more below")),
@@ -1158,6 +1263,43 @@ impl Window<'_, '_> {
         laid.chat_desk = spots.map(|spot| spot.stop.clone()).collect();
         laid.chat_cells = text.cells;
         laid.chat = pane;
+    }
+}
+
+/// Where the words of `spot` are, in a row painted in `area`.
+fn words_of(area: Rect, spot: &Spot) -> Rect {
+    let cells = |cells: usize| u16::try_from(cells).unwrap_or(u16::MAX);
+    let from = SIDE.saturating_add(cells(spot.column)).min(area.width);
+    Rect {
+        x: area.x + from,
+        width: cells(spot.cells).min(area.width - from),
+        height: area.height.min(1),
+        ..area
+    }
+}
+
+/// The names around the one at `at` that fit in `cells`, in one row: the ones after it first.
+fn around(names: &[(bool, String)], at: usize, cells: usize) -> Range<usize> {
+    let wide = |at: usize| {
+        names
+            .get(at)
+            .map(|(_, name)| display_width(name) + APART.len())
+    };
+    let mut shown = at..(at + 1).min(names.len());
+    let mut used = wide(at).unwrap_or(0);
+    loop {
+        let after = wide(shown.end);
+        let before = shown.start.checked_sub(1).and_then(wide);
+        let fits = |more: &usize| used + more <= cells;
+        if let Some(more) = after.filter(fits) {
+            shown.end += 1;
+            used += more;
+        } else if let Some(more) = before.filter(fits) {
+            shown.start -= 1;
+            used += more;
+        } else {
+            return shown;
+        }
     }
 }
 

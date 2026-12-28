@@ -394,7 +394,7 @@ pub(super) fn answered_by(
     }
 }
 
-/// Where a note is, as a person says it: `src/retry.rs:8`, `task cap`, `the plan`.
+/// Where a note is, as a person says it: `src/retry.rs:8`, `step cap`, `the plan`.
 pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&PlanDocument>) -> String {
     let lines = passage.map_or_else(String::new, |passage| {
         if passage.start == passage.end {
@@ -417,7 +417,7 @@ pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&PlanDoc
         Part::Outcomes => nth("outcome"),
         Part::How => "how it works".to_owned(),
         Part::Money => "the money".to_owned(),
-        Part::Step { step } => format!("task {step}"),
+        Part::Step { step } => format!("step {step}"),
         Part::Change { path, .. } | Part::ProofFile { path, .. } | Part::ChangedFile { path } => {
             format!("{path}{lines}")
         }

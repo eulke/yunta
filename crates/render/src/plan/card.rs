@@ -29,6 +29,7 @@ use yunta_domain::plan::card::{
     PlanStepState, PlanTarget, RiskRow, SinceRow, StepLine, StepRef, StepRow, StepsView,
     TitledParts, UndoLook, Worded,
 };
+use yunta_domain::plan::figures::is_a_sentence;
 use yunta_domain::plan::PlanPlace;
 
 use super::drawing::{self, Ink, Runs};
@@ -36,6 +37,16 @@ use super::literal::{said, said_flat, said_like};
 use crate::blocks::table_block;
 use crate::run_window::due;
 use crate::words::listed;
+
+/// The words every screen puts beside the ones of the daemon.
+pub mod sign {
+    /// Beside what this round changed.
+    pub const CHANGED: &str = "changed";
+    /// Beside a result that gets worse than today, which the plan accepts.
+    pub const WORSE: &str = "worse";
+    /// Beside what the plan leaves out and nothing protects.
+    pub const UNPROTECTED: &str = "leaves a risk";
+}
 
 /// How wide a drawing is: the least that sets side by side what a person compares, and what an
 /// 80-column terminal and the code of a comment show whole.
@@ -191,9 +202,8 @@ impl Words {
 
     /// A stop after `text` when it has none, and a space.
     pub(super) fn stop(self, text: &str) -> Self {
-        let bare = text.trim_end_matches(['”', '"', '’', ')', '`', ' ']);
-        let ended = bare.ends_with(['.', '!', '?', '…', ':']);
-        self.sign(Tone::Default, if ended { " " } else { ". " })
+        let stop = if is_a_sentence(text) { " " } else { ". " };
+        self.sign(Tone::Default, stop)
     }
 
     /// `· step 1`, `· steps 2, 3 and 4`.
@@ -208,7 +218,7 @@ impl Words {
 
     fn changed(self, changed: bool) -> Self {
         if changed {
-            self.dot().sign(Tone::Accent, "changed")
+            self.dot().sign(Tone::Accent, sign::CHANGED)
         } else {
             self
         }
@@ -492,7 +502,12 @@ impl Page<'_> {
             if let Some(leads) = row.links.iter().find_map(|it| self.leads(it)) {
                 line = line.stop(&row.why).plain(&leads);
             }
-            self.at(line.changed(row.changed), &row.place).item()
+            let line = line.changed(row.changed);
+            match row.place.part {
+                // Its own row shows the address of a step.
+                Part::Step { .. } => line.item(),
+                _ => self.at(line, &row.place).item(),
+            }
         });
         let callout = Block::Callout {
             tone: Tone::Warning,
@@ -519,8 +534,8 @@ impl Page<'_> {
                 .sign(Tone::Warning, " (did not happen)"),
             _ => worded(Words::new(), &row.after),
         };
-        let after = match row.worse && row.stands != OutcomeStands::Dropped {
-            true => after.sign(Tone::Danger, " (worse)"),
+        let after = match row.worse {
+            true => after.sign(Tone::Warning, &format!(" ({})", sign::WORSE)),
             false => after,
         };
         TableRow::new(vec![
@@ -592,7 +607,7 @@ impl Page<'_> {
             line = line.strong(what).stop(what);
         }
         if row.unprotected {
-            line = line.sign(Tone::Warning, "(leaves a risk) ");
+            line = line.sign(Tone::Warning, &format!("({}) ", sign::UNPROTECTED));
         }
         let line = line.plain(&row.says).steps(row.step.as_slice());
         self.at(line.changed(row.changed), &row.place)

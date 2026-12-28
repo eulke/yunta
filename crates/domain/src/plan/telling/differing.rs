@@ -502,7 +502,7 @@ impl Teller<'_> {
             step: step.id.clone(),
         });
         Some(FirstRow {
-            what: format!("Step {} changes {what}", self.number(&step.id)),
+            what: format!("Step {} changes {what}.", self.number(&step.id)),
             why,
             links: vec![self.link_to(&place)],
             place,

@@ -212,7 +212,8 @@ fn widest<'a>(texts: impl IntoIterator<Item = &'a str>) -> usize {
 }
 
 /// `step 1`, `steps 2, 3 and 4`. Empty when it is about none.
-fn naming(steps: &[StepRef]) -> Runs {
+#[must_use]
+pub fn naming(steps: &[StepRef]) -> Runs {
     let mut says = Runs::new();
     let last = steps.len().saturating_sub(1);
     for (at, step) in steps.iter().enumerate() {
@@ -300,22 +301,35 @@ impl Strip {
     }
 }
 
-/// The labels of `ticks` over or under a line of `cells`, each from the cell it marks. One that
-/// would pass the end goes back as far as it needs, and one with no room is left out. `first`
-/// takes its room before the others.
-fn axis(first: Option<(Share, &str, Ink)>, ticks: &[Tick], cells: usize) -> Runs {
-    let ticks = ticks
-        .iter()
-        .map(|tick| (tick.at, tick.label.as_str(), Ink::Quiet));
+/// What is said of a place along a line.
+type Label<'a> = (Share, &'a str, Ink);
+
+fn labels(ticks: &[Tick]) -> impl Iterator<Item = Label<'_>> {
+    let ticks = ticks.iter();
+    ticks.map(|tick| (tick.at, tick.label.as_str(), Ink::Quiet))
+}
+
+/// `labels` over or under a line of `cells`, each from the cell it marks, and the ones that have
+/// no room there. One that would pass the end or run into another goes back while it is still over
+/// its cell. The first ones take their room before the others.
+fn axis<'a>(labels: impl IntoIterator<Item = Label<'a>>, cells: usize) -> (Runs, Vec<Label<'a>>) {
     let mut placed: Vec<(Range<usize>, &str, Ink)> = Vec::new();
-    for (at, label, ink) in first.into_iter().chain(ticks) {
+    let mut left = Vec::new();
+    for (at, label, ink) in labels {
         let long = display_width(label);
-        let start = cells_of(at, at, cells).start;
-        let start = start.min(cells.saturating_sub(long));
-        let room = start..start + long;
-        let clear = |it: &(Range<usize>, &str, Ink)| room.end < it.0.start || it.0.end < room.start;
-        if room.end <= cells && placed.iter().all(clear) {
-            placed.push((room, label, ink));
+        let marks = cells_of(at, at, cells).start;
+        let last = marks.min(cells.saturating_sub(long));
+        let mut rooms = (marks.saturating_sub(long)..=last)
+            .rev()
+            .map(|start| start..start + long);
+        let room = rooms.find(|room| {
+            let clear =
+                |it: &(Range<usize>, &str, Ink)| room.end < it.0.start || it.0.end < room.start;
+            room.end <= cells && placed.iter().all(clear)
+        });
+        match room {
+            Some(room) => placed.push((room, label, ink)),
+            None => left.push((at, label, ink)),
         }
     }
     placed.sort_by_key(|(room, ..)| room.start);
@@ -324,7 +338,7 @@ fn axis(first: Option<(Share, &str, Ink)>, ticks: &[Tick], cells: usize) -> Runs
         line.push(blank(room.start.saturating_sub(columns(&line))));
         line.push(run(ink, label));
     }
-    line
+    (line, left)
 }
 
 // The steps over their time.
@@ -351,7 +365,7 @@ const fn look(mark: LaneMark) -> (char, Ink) {
         LaneMark::Failed => ('▚', Ink::Worse),
         LaneMark::Held => ('▞', Ink::You),
         LaneMark::Stopped => ('▄', Ink::Quiet),
-        LaneMark::Left => ('░', Ink::Faint),
+        LaneMark::Left => ('░', Ink::Quiet),
         LaneMark::After => ('═', Ink::Quiet),
         LaneMark::Wait => ('─', Ink::Quiet),
         LaneMark::Spare => ('·', Ink::Quiet),
@@ -362,7 +376,7 @@ const fn look(mark: LaneMark) -> (char, Ink) {
 /// Where a person is needed, in a lane and in front of a line.
 pub const YOU: char = '◆';
 /// The mark of now in a lane where nothing else happens.
-const NOW: char = '│';
+pub const NOW: char = '│';
 
 /// The lanes of `steps` in `cells` cells. None when they have no place in time.
 #[must_use]
@@ -387,13 +401,20 @@ pub fn lanes(steps: &StepsView, cells: usize) -> Option<Lanes> {
         }
         for (bar, at) in bars.iter().zip(bars_in(bars, cells)) {
             let (sign, ink) = look(bar.mark);
+            // Whoever had to answer already did.
+            let answered = matches!(row, StepRow::Person { past: true, .. });
+            let ink = if ink == Ink::You && answered {
+                Ink::Free
+            } else {
+                ink
+            };
             lane.put(at, sign, ink);
         }
         Some(lane.line())
     });
     let at_work = steps.now.map(|now| (now, "now", Ink::Working));
     Some(Lanes {
-        ticks: axis(at_work, &steps.ticks, cells),
+        ticks: axis(at_work.into_iter().chain(labels(&steps.ticks)), cells).0,
         rows: rows.collect(),
         now,
     })
@@ -807,14 +828,25 @@ fn strips(ticks: &[Tick], lanes: &[LaneView], width: usize) -> Vec<Runs> {
         says.push(run(Ink::Quiet, &lane.says));
         says
     };
-    let label = lanes.iter().map(|lane| columns(&named(lane))).max();
+    // The steps it is about go under what it says of itself, for the strip to keep its cells.
+    let about = |lane: &LaneView| {
+        let mut says = vec![blank(display_width(&lane.name) + GAP)];
+        says.extend(naming(&lane.steps));
+        says
+    };
+    let label = lanes
+        .iter()
+        .flat_map(|lane| [columns(&named(lane)), columns(&about(lane))])
+        .max();
     let label = label.unwrap_or_default() + GAP;
     // The names go over the strips when they would leave them under two thirds of the line.
     let over = label * 3 > width;
     let label = if over { 0 } else { label };
     let cells = width.saturating_sub(label);
     let mut lines = Vec::new();
+    let mut names: Option<Runs> = None;
     for lane in lanes {
+        lines.extend(names.take());
         let ink = if lane.after { Ink::Plan } else { Ink::Quiet };
         let mut strip = Strip::new(cells);
         let start = Share::default();
@@ -849,27 +881,47 @@ fn strips(ticks: &[Tick], lanes: &[LaneView], width: usize) -> Vec<Runs> {
             }
         }
         if over {
-            lines.extend(wrapped(&named(lane), width));
+            let mut says = named(lane);
+            if !lane.steps.is_empty() {
+                says.push(blank(GAP));
+                says.extend(naming(&lane.steps));
+            }
+            lines.extend(wrapped(&says, width));
             lines.push(strip.line());
         } else {
             let mut line = padded(named(lane), label);
             line.extend(strip.line());
             lines.push(line);
+            names = (!lane.steps.is_empty()).then(|| about(lane));
         }
         lines.extend(under.into_iter().flatten());
     }
-    let mut under = vec![blank(label)];
-    under.extend(axis(None, ticks, cells));
+    // The marks go beside the steps of the last strip. They are names and not a scale, so the ones
+    // with no room there go under it, still at their place.
+    let mut under = padded(names.unwrap_or_default(), label);
+    let (line, mut left) = axis(labels(ticks), cells);
+    under.extend(line);
     lines.push(under);
+    while !left.is_empty() {
+        let (line, still) = axis(left, cells);
+        if line.is_empty() {
+            // Each of these is wider than the whole line.
+            for (_, says, ink) in still {
+                lines.extend(indented(label, &[run(ink, says)], width));
+            }
+            break;
+        }
+        let mut under = vec![blank(label)];
+        under.extend(line);
+        lines.push(under);
+        left = still;
+    }
     lines
 }
 
 /// The days of a route, each with the places it goes through and what happens in them.
 fn days(route: &RouteMap, width: usize) -> Vec<Runs> {
-    let place = |at: &u32| {
-        let place = route.places.get(*at as usize);
-        place.map(|place| place.name.clone()).unwrap_or_default()
-    };
+    let name_of = |place: &u32| route.places.get(*place as usize).map(|it| it.name.clone());
     let rows = route.days.iter().flat_map(|day| &day.rows);
     let when = widest(rows.map(|row| row.at.as_str())) + GAP;
     let mut lines = Vec::new();
@@ -877,7 +929,7 @@ fn days(route: &RouteMap, width: usize) -> Vec<Runs> {
         if at > 0 {
             lines.push(Runs::new());
         }
-        let path: Vec<String> = day.path.iter().map(place).collect();
+        let path: Vec<String> = day.path.iter().filter_map(name_of).collect();
         let name = [
             run(Ink::Strong, &day.name),
             blank(GAP + 1),
@@ -886,11 +938,9 @@ fn days(route: &RouteMap, width: usize) -> Vec<Runs> {
         lines.extend(wrapped(&name, width));
         for row in &day.rows {
             let mut says = vec![run(Ink::Plain, &row.what)];
-            // The number of a pin leads to the map. Without one, the place says it by its name.
-            let there = |pin: u32| route.places.iter().find(|place| place.pins.contains(&pin));
-            if let Some(place) = row.pin.and_then(there) {
-                says.push(run(Ink::Quiet, format!(" · {}", place.name)));
-            }
+            // On a map a number leads to the place. Without one, its name says it.
+            let place = row.place.as_ref().and_then(name_of);
+            says.extend(place.map(|name| run(Ink::Quiet, format!(" · {name}"))));
             let first = padded(vec![run(Ink::Quiet, &row.at)], when);
             lines.extend(led(first, &vec![blank(when)], &says, width));
         }
@@ -1051,6 +1101,12 @@ pub fn money(view: &MoneyView, width: usize) -> Vec<Runs> {
 /// Amounts of one thing beside the others, each with its bar.
 #[must_use]
 pub fn amount_bars(rows: &[AmountBar], width: usize) -> Vec<Runs> {
+    each_amount(rows, width).concat()
+}
+
+/// The lines of each of `rows`, for whoever has something to say about one of them.
+#[must_use]
+pub fn each_amount(rows: &[AmountBar], width: usize) -> Vec<Vec<Runs>> {
     let what = |row: &AmountBar| with_steps(run(Ink::Plain, &row.what), &row.steps);
     let amount = widest(rows.iter().map(|row| row.amount.as_str()));
     let label = rows.iter().map(|row| columns(&what(row))).max();
@@ -1063,17 +1119,17 @@ pub fn amount_bars(rows: &[AmountBar], width: usize) -> Vec<Runs> {
         line.extend([blank(before), run(Ink::Strong, &row.amount)]);
         line
     };
-    let rows = rows.iter().flat_map(|row| {
+    let rows = rows.iter().map(|row| {
         if cells >= SHORTEST_BAR {
             let rest = width.saturating_sub(label + 2 * GAP);
             let says = wrapped(&what(row), label);
-            return beside(vec![(says, label), (vec![bar(row, cells)], rest)]);
+            return finished(beside(vec![(says, label), (vec![bar(row, cells)], rest)]));
         }
         let mut lines = wrapped(&what(row), width);
         lines.push(bar(row, width.saturating_sub(amount + GAP)));
-        lines
+        finished(lines)
     });
-    finished(rows.collect())
+    rows.collect()
 }
 
 #[cfg(test)]
@@ -1082,6 +1138,17 @@ mod tests {
 
     fn at(of: u64, whole: u64) -> Share {
         Share::of(of, whole)
+    }
+
+    fn tick(of: u64, label: &str) -> Tick {
+        Tick {
+            at: at(of, 100),
+            label: label.to_owned(),
+        }
+    }
+
+    fn says(line: &Runs) -> String {
+        line.iter().map(|run| run.text.as_str()).collect()
     }
 
     fn bars(edges: &[(u64, u64)]) -> Vec<LaneBar> {
@@ -1131,14 +1198,36 @@ mod tests {
     }
 
     #[test]
-    fn a_label_at_the_end_goes_back_and_one_without_room_is_left_out() {
-        let tick = |of: u64, label: &str| Tick {
-            at: at(of, 100),
-            label: label.to_owned(),
-        };
+    fn a_label_at_the_end_goes_back_and_one_without_room_stays_out() {
         let ticks = [tick(0, "0 min"), tick(10, "2 min"), tick(100, "20 min")];
-        let line = axis(None, &ticks, 20);
-        let says: String = line.iter().map(|run| run.text.as_str()).collect();
-        assert_eq!(says, "0 min         20 min");
+        let (line, left) = axis(labels(&ticks), 20);
+        assert_eq!(says(&line), "0 min         20 min");
+        assert_eq!(left, [(at(10, 100), "2 min", Ink::Quiet)]);
+    }
+
+    #[test]
+    fn a_mark_with_no_room_under_the_lanes_goes_on_a_line_more() {
+        let lane = LaneView {
+            name: "Today".to_owned(),
+            says: "3 tries".to_owned(),
+            after: false,
+            steps: Vec::new(),
+            end: Share::WHOLE,
+            at: vec![Share::default(), at(1, 2), Share::WHOLE],
+            gap: None,
+        };
+        let under = |ticks: &[Tick]| -> Vec<String> {
+            let lines = strips(ticks, std::slice::from_ref(&lane), 20);
+            lines.iter().skip(2).map(says).collect()
+        };
+        assert_eq!(
+            under(&[tick(0, "Monday"), tick(30, "Tuesday"), tick(100, "Friday")]),
+            ["Monday        Friday", "      Tuesday"]
+        );
+        // One wider than all the lanes has lines of its own.
+        assert_eq!(
+            under(&[tick(0, "Monday"), tick(100, "The day after the holidays")]),
+            ["Monday", "The day after the", "holidays"]
+        );
     }
 }

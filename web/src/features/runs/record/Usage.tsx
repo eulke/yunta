@@ -60,7 +60,7 @@ function BySession({ measured }: { measured: readonly SessionCounts[] }) {
         <table>
           <thead>
             <tr>
-              <th>Task or step</th>
+              <th>Step</th>
               <th>Model</th>
               {COLUMNS.map((name) => (
                 <th key={name}>{name}</th>

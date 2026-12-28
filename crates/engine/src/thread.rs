@@ -826,7 +826,6 @@ impl<'a> Teller<'a> {
                 node,
                 task,
                 passed,
-                commit,
                 spec_digest,
                 ..
             } => {
@@ -836,7 +835,7 @@ impl<'a> Teller<'a> {
                         plan.proofs = Some(proofs);
                     }
                 }
-                self.task_closes(node, task, *passed, commit.clone(), at);
+                self.task_closes(node, task, *passed, at);
             }
             EventBody::NoteAnswered {
                 note,
@@ -1233,17 +1232,10 @@ impl<'a> Teller<'a> {
         }
     }
 
-    fn task_closes(
-        &mut self,
-        node: &NodePath,
-        task: &TaskId,
-        passed: bool,
-        commit: Option<String>,
-        at: Timestamp,
-    ) {
+    fn task_closes(&mut self, node: &NodePath, task: &TaskId, passed: bool, at: Timestamp) {
         let now = self.now;
         if let Some(work) = self.task_work(node, task) {
-            work.closes(passed, commit, now);
+            work.closes(passed, now);
         }
         let row = self.row_of(node, &Share::Task(task.clone()));
         if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {

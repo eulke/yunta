@@ -23,7 +23,15 @@ import { comeBackTo, entryOf, placeAt } from "./leftPlace";
 import type { GivenFocus, LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
 import { relayId } from "./ModelRelay";
-import { OpenRows, type RunScreen, RunScreenContext } from "./runScreen";
+import { cardPartAt } from "./places";
+import { partOnScreen } from "./plan/card";
+import {
+  OpenRows,
+  type RunScreen,
+  RunScreenContext,
+  ShownEvidence,
+  useRunScreen,
+} from "./runScreen";
 import type { ChatAct, MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
 import { entryId, Thread } from "./thread/Thread";
@@ -60,7 +68,8 @@ export function RunWindowScreen({
   useKeyboardInset();
   useDecisionOfTheAddress(live, decision);
   const chatIsOpen = useSideChatAsLeft(live, runs);
-  const evidence = useEvidence(live, decision, search);
+  const address = useAddress(live, decision, search);
+  const evidence = useEvidence(live, decision, address);
   useMarkOpened(live, evidence.open);
 
   const pane = useRef<HTMLDivElement>(null);
@@ -136,6 +145,22 @@ export function RunWindowScreen({
         scroll.show(at);
         focusOn(at);
       },
+      goToPart: (entry, block, place) => {
+        uncover();
+        flushSync(() => {
+          if (!isShown(pane.current)) hide();
+          // A plan that another round replaced is a line until somebody goes into it.
+          if (!partOnScreen(entry, block, place)) setRows((held) => new Map(held).set(entry, true));
+        });
+        const at = partOnScreen(entry, block, place);
+        if (!at) return;
+        const covers = at.closest(".plan-card")?.querySelector("[data-covers]");
+        scroll.show(at, covers?.getBoundingClientRect().height);
+        // A row takes the focus only when somebody is led to it.
+        at.tabIndex = -1;
+        focusOn(at);
+        mark(at);
+      },
       fold: (id, row, open) => {
         const change = () => flushSync(() => setRows((held) => new Map(held).set(id, open)));
         // What the evidence shows is in a pane of its own, which stays where it is.
@@ -162,29 +187,36 @@ export function RunWindowScreen({
   return (
     <RunScreenContext value={screen}>
       <OpenRows value={rows}>
-        <main
-          className="run-window"
-          data-evidence={evidence.open !== null}
-          data-chat={chatIsOpen}
-          onPointerDownCapture={press}
-        >
-          <Header leads={leads} onPick={pick} />
-          <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
-          <footer ref={foot} className="run-foot" tabIndex={-1}>
-            <div className="run-col">
-              <Box />
-            </div>
-          </footer>
-          {evidence.open ? (
-            <EvidencePane
-              evidence={evidence.open}
-              chosen={evidence.chosen}
-              onClose={closeEvidence}
+        <ShownEvidence value={evidence.open}>
+          <main
+            className="run-window"
+            data-evidence={evidence.open !== null}
+            data-chat={chatIsOpen}
+            onPointerDownCapture={press}
+          >
+            <Header leads={leads} onPick={pick} />
+            <Thread pane={pane} scroll={scroll} rows={rows} marked={marked} decision={decision} />
+            <footer ref={foot} className="run-foot" tabIndex={-1}>
+              <div className="run-col">
+                <Box />
+              </div>
+            </footer>
+            {evidence.open ? (
+              <EvidencePane
+                evidence={evidence.open}
+                chosen={evidence.chosen}
+                onClose={closeEvidence}
+              />
+            ) : null}
+            {chatIsOpen ? <SideChat /> : null}
+            <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
+            <GoesToTheCard
+              address={address}
+              named={JSON.stringify([decision, search])}
+              isBack={left !== null}
             />
-          ) : null}
-          {chatIsOpen ? <SideChat /> : null}
-          <GoesWhereItAsks live={live} scroll={scroll} foot={foot} />
-        </main>
+          </main>
+        </ShownEvidence>
       </OpenRows>
     </RunScreenContext>
   );
@@ -196,11 +228,53 @@ function focusOn(element: Element | null): void {
   }
 }
 
+/** Shows for a moment where the reader was taken. */
+function mark(at: HTMLElement): void {
+  at.classList.remove("run-marked");
+  // Taken there twice, it is shown twice: the browser has to see it without the mark in between.
+  void at.offsetWidth;
+  at.classList.add("run-marked");
+  at.addEventListener("animationend", () => at.classList.remove("run-marked"), { once: true });
+}
+
 /** The address of a decision brings it to the box, once for each address. */
 function useDecisionOfTheAddress(live: LiveRun, decision: string | null): void {
   useLayoutEffect(() => {
     if (decision) live.act({ kind: "go_to", decision });
   }, [live, decision]);
+}
+
+/** What an address names is of the plan its decision is about, unless it says another one. */
+function useAddress(live: LiveRun, decision: string | null, search: EvidenceSearch) {
+  const plan = useOfWindow(live, (model) => decision && model.planOf(decision));
+  return useMemo(() => ({ ...(plan ? { of: plan } : {}), ...search }), [plan, search]);
+}
+
+/**
+ * An address can name what a plan's card says, which stands in the thread: it takes the reader
+ * there once, as soon as the thread has it. Who comes back to where they were stays there.
+ */
+function GoesToTheCard({
+  address,
+  named,
+  isBack,
+}: {
+  address: EvidenceSearch;
+  /** What the address says by itself, which the run cannot change. */
+  named: string;
+  isBack: boolean;
+}) {
+  const { live, goToPart } = useRunScreen();
+  const { thread } = useWindow(live);
+  const gone = useRef(isBack ? named : null);
+  useLayoutEffect(() => {
+    const part = cardPartAt(thread, address);
+    if (gone.current === named || !thread) return;
+    gone.current = named;
+    // It paints what it goes to, which waits until this paint is done.
+    if (part) queueMicrotask(() => goToPart(part.entry, part.block, null));
+  }, [thread, address, named, goToPart]);
+  return null;
 }
 
 /**

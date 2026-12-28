@@ -78,7 +78,7 @@ pub(crate) fn workflows() -> Vec<WorkflowSummaryView> {
         ),
         listed(
             "fragua",
-            "Plan, gate review, task implementation, and independent verification.",
+            "Plan, gate review, implementation, and independent verification.",
             vec![request("What do you want to build")],
         ),
     ]

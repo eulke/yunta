@@ -5,7 +5,10 @@
 
 mod card;
 mod code;
+mod plan;
 pub(super) mod relay;
+
+pub(super) use plan::{line_of_the_wording, Images, Names};
 
 use gpui::{
     div, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, AnyElement,
@@ -19,7 +22,7 @@ use yunta_render::voice::CallStatus;
 
 use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, Voice};
 use super::roll::{Frame, Row};
-use super::text::{End, Spot, Words};
+use super::text::{with_code, End, Spot, Words};
 use super::{RunWindowView, Side};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
@@ -80,6 +83,7 @@ impl Does {
         match self {
             Self::Show(..)
             | Self::GoTo(_)
+            | Self::GoToPart(_)
             | Self::OpenRun(_)
             | Self::Browse(_)
             | Self::ChooseWhoTakesOver { .. } => Role::Link,
@@ -97,7 +101,7 @@ impl RunWindowView {
         let gutter = self.gutter(side);
         let full_width = matches!(
             &*row.piece,
-            Piece::Code(_) | Piece::Split(_) | Piece::Folded(_)
+            Piece::Code(_) | Piece::Split(_) | Piece::Folded(_) | Piece::Told(_)
         ) || row.frame == Frame::Chosen;
         let piece = self.piece(side, &row, &t, cx);
         let line = t.border_subtle();
@@ -111,6 +115,10 @@ impl RunWindowView {
                 .pr(t.scaled(12.))
                 .child(piece),
             Frame::Card { first, last } => framed
+                .debug_selector({
+                    let selector = row.key.clone();
+                    move || format!("card:{selector}")
+                })
                 .border_l_1()
                 .border_r_1()
                 .border_color(line)
@@ -123,7 +131,7 @@ impl RunWindowView {
                 .pb(t.scaled(row.below))
                 .child(piece),
         };
-        let marked = self.marked_now(side, &row.of, cx);
+        let marked = self.marked_now(side, &row, cx);
         let (seen, rise) = self.arrival_of(side, &row.of, cx);
         let beside = self.line_beside(&row, &t, cx);
         let selector = row.key.clone();
@@ -149,7 +157,9 @@ impl RunWindowView {
                     .top(t.scaled(rise))
                     .opacity(seen)
                     .when_some(marked, |inner, strength| {
+                        let selector = row.key.clone();
                         inner
+                            .debug_selector(move || format!("marked:{selector}"))
                             .rounded(t.scaled(8.))
                             .bg(t.tone_accent_bg().opacity(strength))
                     })
@@ -260,13 +270,7 @@ impl RunWindowView {
             Piece::Call { call, open } => self.call(row, call, *open, t, cx),
             Piece::Relay { relay, open } => self.relay(row, relay, *open, t, cx),
             Piece::Title(title) => self.card_title(row, title, t, cx),
-            Piece::Task {
-                document,
-                task,
-                number,
-            } => self.task(row, document, task, *number, t, cx),
-            Piece::Choice { choice, open } => self.choice(row, choice, *open, t, cx),
-            Piece::Rest { document, says } => self.rest(row, document, says, t, cx),
+            Piece::Plan(plan) => self.plan_row(side, row, plan, t, cx),
             Piece::File(file) => self.file(row, file, t, cx),
             Piece::Finding(finding) => self.finding(row, finding, in_card, t, cx),
             Piece::Waits(waits) => self.waits(row, waits, t, cx),
@@ -276,16 +280,12 @@ impl RunWindowView {
             } => self.question(row, decision, question, t, cx),
             Piece::Code(line) => self.code_line(&row.key, line, t, cx),
             Piece::Split(sides) => self.split_line(&row.key, sides, t, cx),
+            Piece::Told(lines) => self.told(row, lines, t, cx),
             Piece::Counts {
                 added,
                 removed,
                 beside,
             } => code::counts(*added, *removed, beside, t).into_any_element(),
-            Piece::Pointable {
-                words,
-                chosen,
-                does,
-            } => self.pointable(&row.key, words, *chosen, does, t, cx),
             Piece::Event { line, open } => self.event(&row.key, line, *open, t, cx),
             Piece::Verdict { mark, words } => {
                 let sign = mark.map(|mark| self.mark(mark, 16., t));
@@ -1002,26 +1002,32 @@ pub(super) fn chevron(open: bool, t: &DesktopTheme) -> AnyElement {
 }
 
 fn heading(key: &SharedString, words: &SharedString, t: &DesktopTheme) -> Div {
+    let (plain, painted) = with_code(words, t);
     div().child(
         div()
             .id(key.clone())
             .role(Role::Heading)
             .aria_level(3)
-            .aria_label(words.clone())
+            .aria_label(plain)
             .text_size(t.scaled(13.))
             .line_height(t.scaled(20.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.ink_primary())
-            .child(words.clone()),
+            .child(painted),
     )
 }
 
 fn item(key: &SharedString, words: &SharedString, mono: bool, t: &DesktopTheme) -> Div {
+    let (plain, painted) = if mono {
+        (words.clone(), StyledText::new(words.clone()))
+    } else {
+        with_code(words, t)
+    };
     div().child(
         div()
             .id(key.clone())
             .role(Role::ListItem)
-            .aria_label(words.clone())
+            .aria_label(plain)
             .flex()
             .gap(t.scaled(8.))
             .text_size(t.scaled(13.))
@@ -1037,7 +1043,7 @@ fn item(key: &SharedString, words: &SharedString, mono: bool, t: &DesktopTheme) 
                             .font_family(mono_font_family())
                             .text_size(t.scaled(12.))
                     })
-                    .child(words.clone()),
+                    .child(painted),
             ),
     )
 }

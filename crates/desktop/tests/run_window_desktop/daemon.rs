@@ -17,13 +17,13 @@ use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{ConfigEditParams, Method, Role, RunPreflightParams};
 use yunta_protocol::side_chat::SideChat;
-use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
 };
 use yunta_testkit::new_run::{NewRunScript, Verdict};
-use yunta_testkit::plans;
 use yunta_testkit::run_window::{Moment, RunWindowScript, SentWords};
+
+use crate::cards::{plan_of_the_script, with_cards};
 
 /// The daemon of the desk. It is a remote one, so a run has an address a person can copy.
 pub const HOME: &str = "remote:https://yunta.example";
@@ -59,8 +59,8 @@ pub struct Served {
     pub voices: BTreeMap<SessionId, String>,
     /// What one session said, when no page of the script does.
     pub said: Option<(SessionId, Page<VoiceMessage>)>,
-    /// The session at work on the first task of the plan. Nobody is at the tasks without it.
-    pub at_the_task: Option<SessionId>,
+    /// What `run.plan` answers.
+    pub plan: Value,
     pub receipt: Value,
     /// Every read waits for [`ScriptDaemon::answer_reads`].
     pub holds: bool,
@@ -166,7 +166,7 @@ impl ScriptDaemon {
             chat: script.chat("empty")?,
             voices: BTreeMap::new(),
             said: None,
-            at_the_task: None,
+            plan: plan_of_the_script(),
             receipt: Value::Null,
             holds: false,
             held: Vec::new(),
@@ -425,7 +425,7 @@ impl ScriptDaemon {
             }
             Method::RunThread => {
                 let thread = served.words.thread(&served.at);
-                let mut thread = thread_with_parts(thread, served.at_the_task.as_ref());
+                let mut thread = json!(with_cards(thread));
                 thread["run"] = params["run_id"].clone();
                 Ok(thread)
             }
@@ -524,7 +524,7 @@ impl ScriptDaemon {
                 let says = Verdict::default();
                 Ok(json!(self.new_run.report(&asked.run, asked.mode, says)))
             }
-            Method::RunPlan => Ok(plan()),
+            Method::RunPlan => Ok(self.served().plan.clone()),
             Method::RunReceipt => Ok(self.served().receipt.clone()),
             Method::RunChanges => Ok(changes()),
             Method::RunEvents | Method::DecisionList | Method::InitiativeList => listed(json!([])),
@@ -635,17 +635,6 @@ impl DesktopTransport for ScriptDaemon {
     }
 }
 
-/// The parts of the plan the script points at. Its thread leaves them out, and a window shows
-/// them.
-const TASKS: [(&str, &str, &str); 2] = [
-    ("cap", "Cap the delay at one minute", "src/retry.rs"),
-    (
-        "overflow",
-        "Stop the overflow at attempt 64",
-        "src/attempt.rs",
-    ),
-];
-
 /// The runners of the project, as its Settings read them.
 fn runners() -> Result<ConfigForm, ProtocolError> {
     let runners = ["builder", "reviewer"].map(|name| ConfigEdit::Set {
@@ -654,75 +643,6 @@ fn runners() -> Result<ConfigForm, ProtocolError> {
     });
     form("", ConfigScope::Project, &runners, None)
         .map_err(|error| refusal(ErrorCode::Internal, &error.to_string()))
-}
-
-fn choices() -> Value {
-    json!([{
-        "id": "where",
-        "question": "Where does the cap live?",
-        "picked": { "name": "In a constant", "says": "Every caller goes through one function." },
-        "others": [],
-    }])
-}
-
-fn thread_with_parts(thread: RunThread, at_the_task: Option<&SessionId>) -> Value {
-    let mut thread = json!(thread);
-    let entries = thread["entries"].as_array_mut().into_iter().flatten();
-    for body in entries.map(|entry| &mut entry["body"]) {
-        if body["kind"] != "plan" || body["standing"] == "replaced" {
-            continue;
-        }
-        let state = if body["standing"] == "proposed" {
-            "proposed"
-        } else {
-            "waiting"
-        };
-        let tasks = TASKS.map(|(id, title, path)| {
-            json!({
-                "id": id,
-                "title": title,
-                "paths": [path],
-                "proof": "with a proof",
-                "state": state,
-                "sessions": [],
-            })
-        });
-        body["tasks"] = json!(tasks);
-        if let Some(session) = at_the_task {
-            body["tasks"][0]["state"] = json!("working");
-            body["tasks"][0]["sessions"] = json!([session]);
-        }
-        body["choices"] = choices();
-    }
-    thread
-}
-
-fn plan() -> Value {
-    let steps = TASKS.map(|(id, title, path)| {
-        json!({
-            "id": id,
-            "title": title,
-            "does": title,
-            "takes": "9m",
-            "scope": [path],
-            "criteria": [{ "proves": title, "cmd": "cargo test cap", "proof": ["tests/retry.rs"] }],
-            "changes": [{ "at": path, "what": title, "code": "const CAP: u64 = 60;" }],
-        })
-    });
-    json!({
-        "plan": {
-            "claim": "Caps the delay and stops the overflow.",
-            "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
-            "how": { "text": "The wait is the smaller of the two." },
-            "risks": [plans::risk("A customer who relies on longer waits.")],
-            "limits": plans::leaving_out(&["How many times it retries."]),
-            "sources": { "read": ["src/retry.rs"] },
-            "choices": choices(),
-            "steps": steps,
-        },
-        "base_criteria": [],
-        "proof_files": { "tests/retry.rs": "#[test]\nfn caps() {\n    assert!(true);\n}" },
-    })
 }
 
 /// A change with the line the script quotes at both of its sides.

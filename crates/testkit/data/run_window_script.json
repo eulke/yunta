@@ -133,13 +133,8 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 1,
-        "standing": "proposed",
         "decision": "01J0000000000000000000P1AN",
-        "headline": "2 tasks",
-        "summary": "Caps the delay and stops the overflow.",
-        "card": { "title": "Plan", "blocks": [] },
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan", "blocks": [] }
       }
     },
     "plan_gate": {
@@ -151,8 +146,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-        "caution": "1 task has no proof.",
+        "detail": "2 steps. review recommends Approve plan: It covers the request.",
+        "caution": "1 step has no proof.",
         "state": { "kind": "open" }
       }
     },
@@ -165,8 +160,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-        "caution": "1 task has no proof.",
+        "detail": "2 steps. review recommends Approve plan: It covers the request.",
+        "caution": "1 step has no proof.",
         "state": { "kind": "answered", "answer": "Approve plan", "by": "you signed", "notes": [] }
       }
     },
@@ -624,12 +619,7 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 1,
-        "standing": "replaced",
-        "headline": "2 tasks",
-        "summary": "",
-        "card": { "title": "Plan, round 1", "says": "replaced by round 2", "blocks": [] },
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan, round 1", "says": "replaced by round 2", "blocks": [] }
       }
     },
     "plan_building": {
@@ -640,12 +630,7 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 2,
-        "standing": "building",
-        "headline": "2 tasks",
-        "summary": "",
-        "card": { "title": "Building the plan", "blocks": [] },
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan in progress", "blocks": [] }
       }
     },
     "plan_built": {
@@ -656,12 +641,7 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 3,
-        "standing": "built",
-        "headline": "2 tasks",
-        "summary": "",
-        "card": { "title": "Plan built", "blocks": [] },
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan done", "blocks": [] }
       }
     },
     "one_file_changed": {
@@ -1822,7 +1802,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved"],
       "addressees": ["nobody_yet"]
     },
@@ -1872,7 +1852,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -1943,7 +1923,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing", "message"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -1993,7 +1973,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": [
         "request",
         "planned",
@@ -2064,7 +2044,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_again", "overflowing"],
       "addressees": ["cap_agent_again", "overflow_agent"]
     },
@@ -2115,7 +2095,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_on_opus_4_8", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2168,7 +2148,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_back_on_opus_5_6", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2234,7 +2214,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_on_sol", "overflowing"],
       "addressees": ["cap_agent_again", "overflow_agent"]
     },
@@ -2301,7 +2281,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": [
         "request",
         "planned",
@@ -2358,7 +2338,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2384,7 +2364,7 @@
         }
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved"],
       "addressees": ["nobody_yet"]
     },
@@ -3551,7 +3531,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering" },
           "answer": "",
@@ -3569,7 +3549,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering", "reading": "the plan" },
           "answer": "",
@@ -3587,7 +3567,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering", "reading": "the plan" },
           "answer": "Yes. Both",
@@ -3605,7 +3585,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -3623,7 +3603,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -3642,7 +3622,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -3652,7 +3632,7 @@
         {
           "id": 2,
           "asked_at": 1766570460000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Why two agents at once?",
           "state": { "kind": "answered" },
           "answer": "Neither task needs the other.",
@@ -3671,7 +3651,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -3693,7 +3673,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Ask for a private constant.",
@@ -3712,7 +3692,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "stopped" },
           "answer": "Yes. Both",
@@ -3730,7 +3710,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "stopped" },
           "answer": "Yes. Both",
@@ -3739,7 +3719,7 @@
         {
           "id": 2,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "failed", "reason": "It ran out of time.", "fix": "Ask again." },
           "answer": "",
@@ -3766,7 +3746,7 @@
         {
           "id": 2,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Why two agents at once?",
           "state": { "kind": "answered" },
           "answer": "The tasks do not touch.",
@@ -3783,7 +3763,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -4234,8 +4214,8 @@
           "decisions": [
             {
               "question": "Approve the plan?",
-              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-              "caution": "1 task has no proof.",
+              "detail": "2 steps. review recommends Approve plan: It covers the request.",
+              "caution": "1 step has no proof.",
               "answerable": false
             }
           ]
@@ -4423,8 +4403,8 @@
           "asks": "decision",
           "heading": "Approve the plan?",
           "details": [
-            "2 tasks. review recommends Approve plan: It covers the request.",
-            "1 task has no proof."
+            "2 steps. review recommends Approve plan: It covers the request.",
+            "1 step has no proof."
           ],
           "which": "",
           "placeholder": "What should change in the plan?",
@@ -4482,7 +4462,7 @@
         },
         {
           "step": "box_shows",
-          "quote": "task overflow",
+          "quote": "step overflow",
           "text": "",
           "buttons": [
             { "label": "Adjust plan with this note", "to": "plan", "main": true },
@@ -4589,7 +4569,7 @@
           "lines": ["Goes back to plan."],
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "goes": "leo wrote it. Goes to plan."
             }
@@ -4608,7 +4588,7 @@
         {
           "step": "confirmation_shows",
           "title": "Confirm: Approve plan",
-          "lines": ["Goes on to build (2 tasks)."],
+          "lines": ["Goes on to build (2 steps)."],
           "unopened": [
             "Cap the delay at one minute",
             "Stop the overflow at attempt 64",
@@ -4711,7 +4691,7 @@
         {
           "step": "confirmation_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "Arming confirmation…",
@@ -4808,7 +4788,7 @@
         {
           "step": "confirmation_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "Arming confirmation…",
@@ -4834,7 +4814,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
         { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "press", "button": "Adjust plan" },
         {
@@ -5075,9 +5055,9 @@
           "step": "confirmation_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
-              "goes": "leo wrote it. Goes to task cap."
+              "goes": "leo wrote it. Goes to step cap."
             }
           ],
           "signs": "fragua · RETRY1 · revision 11",
@@ -5848,7 +5828,7 @@
           "step": "confirmation_shows",
           "lines": [
             "Let overflow write src/clock.rs?",
-            "The agent receives your answer when the task resumes.",
+            "The agent receives your answer when the step resumes.",
             "The run still needs 1 more decision."
           ]
         },
@@ -5920,7 +5900,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.\n> choice where  In a constant\nMake it a setting.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.\n> choice where  In a constant\nMake it a setting.",
               "says": "Answer plan-gate · Not sent. It was answered before you sent this."
             }
           ]
@@ -6001,7 +5981,7 @@
           "text": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Keeping it…",
               "editable": false
@@ -6009,12 +5989,12 @@
           ]
         },
         { "step": "note_kept", "to": "plan_gate_noted" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] },
-        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "box_shows", "quote": "task cap", "text": "Name the constant." },
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] },
+        { "step": "open_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "box_shows", "quote": "step cap", "text": "Name the constant." },
         { "step": "drop_quote" },
         { "step": "box_shows", "quote": "", "text": "Name the constant." },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
         { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "note_kept", "to": "plan_gate_without_the_note" },
         { "step": "box_shows", "notes": [] }
@@ -6045,7 +6025,7 @@
         },
         { "step": "note_kept", "to": "plan_gate_noted" },
         { "step": "answer_reads", "as_at": "plan_gate" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] }
       ]
     },
     {
@@ -6071,11 +6051,11 @@
         {
           "step": "box_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "box_shows", "quote": "task cap", "text": "Name the constant.", "notes": [] }
+        { "step": "open_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "box_shows", "quote": "step cap", "text": "Name the constant.", "notes": [] }
       ]
     },
     {
@@ -6102,7 +6082,7 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Not kept. The connection dropped before Yunta answered."
             }
@@ -6110,7 +6090,7 @@
         },
         { "step": "link", "state": "online" },
         { "step": "run_moves", "to": "plan_gate_noted" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] }
       ]
     },
     {
@@ -6137,7 +6117,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Sending"
             }
           ]
@@ -6147,7 +6127,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Not sent. This decision is already answered."
             }
           ]
@@ -6164,7 +6144,7 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
@@ -6213,11 +6193,11 @@
           "blocked": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "goes": "leo wrote it. Goes to plan."
             },
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ]
         },
         { "step": "confirm" },
@@ -6272,7 +6252,7 @@
           "blocked": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant MAX_ATTEMPTS.",
               "goes": "Goes to plan."
             }
@@ -6328,37 +6308,37 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
             },
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." },
-            { "place": "task cap", "words": "Prove attempt 64.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." },
+            { "place": "step cap", "words": "Prove attempt 64.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "open_note", "place": "task cap", "words": "Prove attempt 64." },
+        { "step": "open_note", "place": "step cap", "words": "Prove attempt 64." },
         {
           "step": "box_shows",
-          "quote": "task cap",
+          "quote": "step cap",
           "text": "Prove attempt 64.",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
             },
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
         {
           "step": "box_shows",
           "text": "Prove attempt 64.",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
@@ -6440,7 +6420,7 @@
           "text": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Only here. It does not go with your answer."
             }
@@ -6503,7 +6483,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Not sent. You signed without it."
             }
           ]
@@ -6531,7 +6511,7 @@
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
-        { "step": "box_shows", "quote": "task cap", "text": "" },
+        { "step": "box_shows", "quote": "step cap", "text": "" },
         { "step": "nothing_sent" }
       ]
     },
@@ -9017,8 +8997,8 @@
           "decisions": [
             {
               "question": "Approve the plan?",
-              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-              "caution": "1 task has no proof."
+              "detail": "2 steps. review recommends Approve plan: It covers the request.",
+              "caution": "1 step has no proof."
             }
           ]
         },
@@ -9031,7 +9011,7 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes on to build (2 tasks).",
+            "Goes on to build (2 steps).",
             "The run stays stopped until somebody resumes it."
           ]
         },
@@ -9076,7 +9056,7 @@
           "step": "box_shows",
           "details": [
             "It needs the clock of the tests.",
-            "100,000 weighted tokens left. At the current average, the tasks that did not start may use 300,000."
+            "100,000 weighted tokens left. At the current average, the steps that did not start may use 300,000."
           ]
         }
       ]
@@ -9104,8 +9084,8 @@
           "entry": "plan:1",
           "lines": ["Plan, round 1 · replaced by round 2"]
         },
-        { "step": "entry_says", "entry": "plan:2", "lines": ["Building the plan"] },
-        { "step": "entry_says", "entry": "plan:3", "lines": ["Plan built"] },
+        { "step": "entry_says", "entry": "plan:2", "lines": ["Plan in progress"] },
+        { "step": "entry_says", "entry": "plan:3", "lines": ["Plan done"] },
         { "step": "entry_says", "entry": "changes:1", "lines": ["1 file · +36 −4"] },
         { "step": "entry_says", "entry": "changes:2", "lines": ["2 files · +41 −4"] },
         { "step": "entry_says", "entry": "checks:2", "lines": ["Checks · running"] },
@@ -9513,7 +9493,7 @@
               "answer": "Yes.",
               "offers": ["Copy"]
             },
-            { "kind": "moment", "words": "Building the plan" },
+            { "kind": "moment", "words": "Plan in progress" },
             {
               "kind": "exchange",
               "question": "Why two agents at once?",
@@ -9532,7 +9512,7 @@
               "answer": "Yes.",
               "offers": ["Copy"]
             },
-            { "kind": "moment", "words": "Building the plan" },
+            { "kind": "moment", "words": "Plan in progress" },
             {
               "kind": "exchange",
               "question": "Why two agents at once?",

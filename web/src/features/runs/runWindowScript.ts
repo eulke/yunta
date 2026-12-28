@@ -32,6 +32,7 @@ import type {
 } from "../../protocol/generated";
 import type { Along } from "../models/relay";
 import type { Asks, Focus, Link } from "./runWindow";
+import { withCards } from "./runWindowPlan";
 
 export interface ScriptPlace {
   part: Part;
@@ -457,7 +458,7 @@ export function momentCalled(name: string): Moment {
       revision: run.revision,
       outlook: moment.outlook,
       moment: moment.says,
-      entries: moment.entries.map((entry) => named(SCRIPT.entries, entry)),
+      entries: withCards(moment.entries.map((entry) => named(SCRIPT.entries, entry))),
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },
     decisions: (moment.decisions ?? []).map((decision) => ({

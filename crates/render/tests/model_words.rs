@@ -264,7 +264,7 @@ fn a_run_says_who_answers_in_each_conversation_and_why() {
         "| **sort** | Haiku 5.5 → GPT 6.1 Terra (flagged request) | 12 | closed |",
         "| **sort** | Opus 5.6 · High | 6 | closed |",
     ];
-    assert_eq!(table(&status, "| Task or role "), rows, "{status}");
+    assert_eq!(table(&status, "| Step or role "), rows, "{status}");
     assert_eq!(status.matches("GPT 6.1 Terra").count(), 1, "{status}");
 
     let node: NodeRouteView = serde_json::from_value(json!({

@@ -94,15 +94,35 @@ In **Runs**, choose **Running** for work in progress or **History** for complete
 
 A run reads as one thread. Your request comes first, and each step is a row under it. The step at work is open and shows what its agent says and the commands it runs. A step that failed is open too. Press any other row to open it.
 
-![A run waiting at its plan: the steps under the title, the plan card with its tasks, and the box with the two answers and where each one leads.](../assets/decision.png)
+![A run waiting at its plan: the steps under the title, the plan with what it brings, its picture and its four facts, and the box with the two answers and where each one leads.](../assets/decision.png)
 
 - The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
-- Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
+- Press a step of the plan, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
 
 The words of the agents stay with the run, so an earlier attempt still opens after you restart Yunta.
+
+### Read a plan
+
+A plan is one card in the thread, in the order a person asks about it. The card is the same on the web, in Desktop and in the terminal, and `yunta read <run-id> --plan` and your assistant say it in the same words.
+
+1. What is true when it is done, and why, with what the agent read to say so.
+2. A picture of the change, such as the words before and after, the screens, the days or a route.
+3. Four facts: how long it takes, what it costs, what it touches and how far it can be undone.
+4. **Look at this first**, with what only you can weigh.
+5. What changes, how it works, the steps, what was chosen for you, what could go wrong and the limits. A part with nothing to say is not there.
+
+- Press a step to read what it does, the lines it changes and how it is checked. A link in the card opens the step, the choice or the evidence it names.
+- The bars beside the steps say when each one happens. Bars that start together are built at the same time. A dark bar decides when the plan ends, a light one has time to spare, and a diamond is a moment that needs you.
+- **Time and cost** come from the last 20 runs of the same workflow that built their plan, from the third one on. Until then the agent estimates them, and they say **estimated**. A plan with dates always keeps the ones its author gave. They inform you, and nothing stops when they pass.
+- **Undo** says how far there is a way back. A line across the steps marks where going back starts to cost something or stops being possible.
+- **Limits** says what stays the same, what was left out and what nobody checked.
+
+When you send a plan back, the next one opens with **What your note changed**. The old words stay beside the new ones, struck through.
+
+While its steps are built, the card is **Plan in progress** and shows where each one is. When they are done it stays as the receipt. It opens with **What differs from the plan you approved**, when something does, and compares the time and the cost with the ones it had planned. If the run ends before, the card is **Plan stopped** and says which steps were not finished or not started.
 
 ### When another model answers
 
@@ -127,7 +147,7 @@ The box at the bottom names the agent it writes to, such as **To cap · builder*
 
 When a run needs an answer, the box holds the question, what to know before you answer it, and one button for each option. The arrow in a button names the step that the answer leads to.
 
-1. Read what the question is about. The plan and the changes are cards in the thread, and each task or file opens beside it.
+1. Read what the question is about. The [plan](#read-a-plan) and the changes are cards in the thread, and each step or file opens beside it.
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
 3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
 4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where each note goes, and what you have not opened. Notes from other people go with your answer too, and each one says who wrote it.

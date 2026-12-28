@@ -1,8 +1,9 @@
 //! How long a frame takes with a lot on it: composed whole and compared with the one before.
 //!
-//! Two loads, each at `120x35`, `80x24` and `60x24`: a list of [`LISTED_RUNS`] runs, and the
-//! window of one run that went on for days, while its agent talks and somebody scrolls it. Each
-//! stays under [`P95_BUDGET_US`] in a release build.
+//! Three loads, each at `120x35`, `80x24` and `60x24`: a list of [`LISTED_RUNS`] runs, the window
+//! of one run that went on for days, while its agent talks and somebody scrolls it, and two rounds
+//! of a long plan open whole, while somebody reads them row by row. Each stays under
+//! [`P95_BUDGET_US`] in a release build.
 //!
 //! The budget is for what the program does. Whatever else the machine does only adds time, and
 //! seldom to the same frame twice, so every round paints the same frames and each one counts for
@@ -44,7 +45,7 @@ fn main() -> Outcome {
         app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false);
     })?;
     #[cfg(unix)]
-    long_run::measured()?;
+    one_run::measured()?;
     Ok(())
 }
 
@@ -122,14 +123,16 @@ fn listed_runs() -> Result<TuiApp, Box<dyn std::error::Error>> {
 }
 
 #[cfg(unix)]
-mod long_run {
-    use serde_json::json;
+mod one_run {
+    use serde_json::{json, Value};
     use surco_tty::{KeyCode, KeyEvent};
     use yunta_domain::id::SessionId;
+    use yunta_domain::plan::telling::Telling;
     use yunta_protocol::methods::Role;
     use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
     use yunta_protocol::views::{Page, VoiceMessage};
     use yunta_render::run_window::Call;
+    use yunta_testkit::plans;
     use yunta_testkit::run_thread::RecordedRun;
     use yunta_tui::{Effect, InitialView, News, RunCall, TuiApp};
 
@@ -163,7 +166,55 @@ mod long_run {
                 let next = SAID + 1 + frame as u64;
                 app.apply_news(News::VoiceReceived(long.message(next)));
             },
-        )
+        )?;
+        let two_rounds = two_rounds_of_a_plan()?;
+        measure("a plan of 8 steps, read", &two_rounds, |app, frame| {
+            let up = frame % 100 < 50;
+            let key = if up { KeyCode::Up } else { KeyCode::Down };
+            app.handle_key(KeyEvent::plain(key), false);
+        })
+    }
+
+    /// A run that waits for an answer to the second round of a plan, with both rounds whole.
+    fn two_rounds_of_a_plan() -> Result<TuiApp, String> {
+        let mut run = RecordedRun::in_state("plan_gate_round_2")?;
+        let plan = plans::named("move");
+        for entry in &mut run.thread.entries {
+            if let ThreadEntryBody::Plan { card, .. } = &mut entry.body {
+                *card = Telling::alone(&plan).card();
+            }
+        }
+        Ok(open(&run, |_| None))
+    }
+
+    /// The window of `run`, once it read all that it asks for. `said` answers what an agent said.
+    fn open(run: &RecordedRun, said: impl Fn(&SessionId) -> Option<Value>) -> TuiApp {
+        let mut app = TuiApp::with_initial_view(InitialView::Run(run.run.id.clone()));
+        app.connected_role = Some(Role::Approver);
+        app.connection.connected = true;
+        let mut asked = app.bootstrap();
+        while let Some(effect) = asked.pop() {
+            let Effect::Run { run_id, call } = effect else {
+                continue;
+            };
+            let RunCall::Window(read) = &call else {
+                continue;
+            };
+            let answer = match &**read {
+                Call::ReadRun(_) => Some(json!(run.run)),
+                Call::ReadThread(_) => Some(json!(run.thread)),
+                Call::ReadVoice(asked) => said(&asked.session_id),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                asked.extend(app.apply_news(News::RunAnswered {
+                    run_id,
+                    call,
+                    answer: Ok(answer),
+                }));
+            }
+        }
+        app
     }
 
     struct Long {
@@ -233,38 +284,15 @@ mod long_run {
         }
 
         fn open(&self) -> TuiApp {
-            let mut app = TuiApp::with_initial_view(InitialView::Run(self.run.run.id.clone()));
-            app.connected_role = Some(Role::Approver);
-            app.connection.connected = true;
-            let mut asked = app.bootstrap();
-            while let Some(effect) = asked.pop() {
-                let Effect::Run { run_id, call } = effect else {
-                    continue;
-                };
-                if let Some(answer) = self.answer(&call) {
-                    asked.extend(app.apply_news(News::RunAnswered {
-                        run_id,
-                        call,
-                        answer: Ok(answer),
-                    }));
-                }
-            }
-            app
-        }
-
-        fn answer(&self, call: &RunCall) -> Option<serde_json::Value> {
-            let RunCall::Window(call) = call else {
-                return None;
-            };
-            match &**call {
-                Call::ReadRun(_) => Some(json!(self.run.run)),
-                Call::ReadThread(_) => Some(json!(self.run.thread)),
-                Call::ReadVoice(asked) if asked.session_id == self.works => Some(json!(Page {
-                    items: (1..=SAID).map(|seq| self.message(seq)).collect::<Vec<_>>(),
-                    next_cursor: None,
-                })),
-                _ => None,
-            }
+            open(&self.run, |session| {
+                let said = (1..=SAID).map(|seq| self.message(seq));
+                (*session == self.works).then(|| {
+                    json!(Page {
+                        items: said.collect::<Vec<_>>(),
+                        next_cursor: None,
+                    })
+                })
+            })
         }
     }
 }

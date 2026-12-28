@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::picture::ScreenItemKind;
-use super::{PlanPlace, Touch, Wording};
+use super::{PlanPlace, PlannedFile, Touch, Wording};
 use crate::id::{TaskId, Timestamp};
 
 /// A plan, ready to paint. Not [`PlanDocument`](super::PlanDocument), which is what its author
@@ -257,6 +257,7 @@ pub enum UndoLook {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FirstRow {
+    /// A sentence of its own, with its stop.
     pub what: String,
     pub why: String,
     pub links: Vec<PlanLink>,
@@ -272,6 +273,7 @@ pub struct OutcomeRow {
     /// `nothing like it` when there is none.
     pub today: String,
     pub after: Worded,
+    /// It comes true and is worse than today.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worse: bool,
     /// How it is checked: `Step 1 checks it`, `Its proof passes`.
@@ -290,7 +292,8 @@ pub enum OutcomeStands {
     Open,
     Holds,
     Fails,
-    /// Nobody built what brings it, so it did not come true. Shown struck through.
+    /// Nobody built what brings it, so it is as it was. What it would be after is struck through,
+    /// and nothing else of the row: the rest is still true.
     Dropped,
 }
 
@@ -440,7 +443,8 @@ pub struct StepLine {
     pub state: PlanStepState,
     /// The files it changes. Empty for a step that is not about files.
     pub files: Vec<String>,
-    /// What stands under the title, one thing each: `after 1`, `4 min to spare`, `working now`.
+    /// What stands under the title, one thing each: who does it when no agent does, before the rest,
+    /// then `after 1`, `4 min to spare`, `working now`.
     pub says: Vec<String>,
     /// When it happens or how long it takes, for a screen with no room for the lanes. Absent when
     /// it is over and the run does not know when it happened.
@@ -546,7 +550,8 @@ pub struct LimitGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LimitRow {
-    /// Absent for what stays the same, which is one sentence.
+    /// A sentence of its own, with its stop. Absent for what stays the same, which is one
+    /// sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub what: Option<String>,
     pub says: String,
@@ -761,29 +766,104 @@ pub struct LaneGapView {
     pub says: String,
 }
 
-/// A map with its days. Places are shares of its width and of its height, from the top left.
+/// A map with its days, laid out so that nothing on it covers another thing. Its measures are
+/// points: a pixel each when it is `wide` pixels wide. A screen makes all of it larger or smaller
+/// at once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RouteMap {
-    /// How much wider than high the map is, in ten-thousandths.
-    pub shape: u32,
+    pub wide: u16,
+    pub high: u16,
     pub places: Vec<PlaceView>,
+    pub ways: Vec<WayView>,
     pub days: Vec<RouteDayView>,
-    /// A stretch of the map and how far it is: `10 km`.
-    pub scale: MapScale,
+    /// None where every corner of the map is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<MapScale>,
 }
 
+/// A point of a map, from its top left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Spot {
+    pub x: u16,
+    pub y: u16,
+}
+
+/// A place of a map. One with neither a number nor a name is only where a way turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlaceView {
     pub name: String,
-    pub x: Share,
-    pub y: Share,
-    /// The numbers of what happens there.
-    pub pins: Vec<u32>,
+    pub at: Spot,
+    /// None when nothing of the days happens there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<RoutePin>,
+    /// None where its name would cover something of the map, and then the rows of the days say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<PlaceLabel>,
 }
 
+/// What marks a place on the map and in every row that names it. Its circle is 20 points wide on
+/// the map, with its rim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoutePin {
+    pub number: u32,
+    /// The one of the first day that goes there.
+    pub shade: DayShade,
+}
+
+/// How dark what belongs to a day is: from the first day, the lightest, to the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DayShade {
+    Light,
+    Whole,
+    Dark,
+}
+
+impl DayShade {
+    /// The one of the day `nth` of so many, counted from zero.
+    #[must_use]
+    pub fn of(nth: usize, days: usize) -> Self {
+        if days < 2 {
+            return Self::Whole;
+        }
+        // Half way rounds up.
+        match (nth * 4 + days - 1) / (2 * (days - 1)) {
+            0 => Self::Light,
+            1 => Self::Whole,
+            _ => Self::Dark,
+        }
+    }
+}
+
+/// Where a name stands: `at` is the end of its line that `anchor` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlaceLabel {
+    pub at: Spot,
+    pub anchor: Anchor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+/// The way of a day from a place to the next one: a curve drawn towards the point it goes `by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WayView {
+    pub shade: DayShade,
+    pub from: Spot,
+    pub by: Spot,
+    pub to: Spot,
+}
+
+/// A line that goes `wide` points from `at`, and how far that is: `10 km`, over its middle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MapScale {
-    pub width: Share,
+    pub at: Spot,
+    pub wide: u16,
     pub says: String,
 }
 
@@ -792,6 +872,9 @@ pub struct RouteDayView {
     pub name: String,
     /// The places it goes through, by their place in the list.
     pub path: Vec<u32>,
+    /// The names of all of them, when the map has no room for the name of one that no row says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes: Option<String>,
     pub rows: Vec<RouteLine>,
 }
 
@@ -799,9 +882,9 @@ pub struct RouteDayView {
 pub struct RouteLine {
     pub at: String,
     pub what: String,
-    /// The number the map marks it with.
+    /// Where it happens, by its place in the list. None when the plan does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<u32>,
+    pub place: Option<u32>,
 }
 
 /// An amount as it is today and as the plan leaves it, each with its bar.
@@ -838,8 +921,8 @@ pub struct BranchView {
     pub odd: bool,
 }
 
-/// What the evidence beside a plan says of it, worded once like its card. The code and the proofs
-/// of each step are in the plan itself.
+/// What the evidence beside a plan says of it, worded once like its card. The proofs of each step
+/// are in the plan itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanPanes {
     pub steps: Vec<StepPane>,
@@ -862,6 +945,7 @@ pub struct StepPane {
     /// What it sends or signs, word for word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<Wording>,
+    pub changes: Vec<PlannedFile>,
     /// What it leaves in somebody's hands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaves: Option<String>,

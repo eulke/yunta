@@ -449,7 +449,7 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
         ]
     } else if scene.is_told("Plan and fix this") {
         vec![
-            says("One task is enough: a sentence of the guide, with a check that looks for it."),
+            says("One step is enough: a sentence of the guide, with a check that looks for it."),
             submits(
                 "tasks",
                 plans::filled(json!({

@@ -27316,6 +27316,14 @@
             ],
             "type": "object"
           },
+          "Anchor": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
           "BranchView": {
             "properties": {
               "answer": {
@@ -27455,6 +27463,15 @@
               "place"
             ],
             "type": "object"
+          },
+          "DayShade": {
+            "description": "How dark what belongs to a day is: from the first day, the lightest, to the last one.",
+            "enum": [
+              "light",
+              "whole",
+              "dark"
+            ],
+            "type": "string"
           },
           "DecisionDeadline": {
             "description": "When an open decision is due.",
@@ -27734,6 +27751,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "what": {
+                "description": "A sentence of its own, with its stop.",
                 "type": "string"
               },
               "why": {
@@ -28009,7 +28027,7 @@
                 "type": "boolean"
               },
               "what": {
-                "description": "Absent for what stays the same, which is one sentence.",
+                "description": "A sentence of its own, with its stop. Absent for what stays the same, which is one\nsentence.",
                 "type": [
                   "string",
                   "null"
@@ -28023,16 +28041,24 @@
             "type": "object"
           },
           "MapScale": {
+            "description": "A line that goes `wide` points from `at`, and how far that is: `10 km`, over its middle.",
             "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
               "says": {
                 "type": "string"
               },
-              "width": {
-                "$ref": "#/$defs/Share"
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
-              "width",
+              "at",
+              "wide",
               "says"
             ],
             "type": "object"
@@ -28151,6 +28177,7 @@
                 "type": "string"
               },
               "worse": {
+                "description": "It comes true and is worse than today.",
                 "type": "boolean"
               }
             },
@@ -28181,7 +28208,7 @@
               },
               {
                 "const": "dropped",
-                "description": "Nobody built what brings it, so it did not come true. Shown struck through.",
+                "description": "Nobody built what brings it, so it is as it was. What it would be after is struck through,\nand nothing else of the row: the rest is still true.",
                 "type": "string"
               }
             ]
@@ -28921,32 +28948,57 @@
             ],
             "type": "object"
           },
-          "PlaceView": {
+          "PlaceLabel": {
+            "description": "Where a name stands: `at` is the end of its line that `anchor` says.",
             "properties": {
+              "anchor": {
+                "$ref": "#/$defs/Anchor"
+              },
+              "at": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "at",
+              "anchor"
+            ],
+            "type": "object"
+          },
+          "PlaceView": {
+            "description": "A place of a map. One with neither a number nor a name is only where a way turns.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
+              "label": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PlaceLabel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where its name would cover something of the map, and then the rows of the days say it."
+              },
               "name": {
                 "type": "string"
               },
-              "pins": {
-                "description": "The numbers of what happens there.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "x": {
-                "$ref": "#/$defs/Share"
-              },
-              "y": {
-                "$ref": "#/$defs/Share"
+              "pin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoutePin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None when nothing of the days happens there."
               }
             },
             "required": [
               "name",
-              "x",
-              "y",
-              "pins"
+              "at"
             ],
             "type": "object"
           },
@@ -29408,54 +29460,6 @@
             ],
             "type": "object"
           },
-          "PlanChoice": {
-            "additionalProperties": false,
-            "description": "What an agent decided for the person, with what it passed over. Not an engine `Decision`, which\nsomebody answers.",
-            "properties": {
-              "answers": {
-                "description": "The questions somebody asked that it answers.",
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "compared_on": {
-                "description": "What the options are compared on: `Rent a month`, `Way back`. Each option then gives one\nvalue for each, in this order.",
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "id": {
-                "$ref": "#/$defs/TaskId"
-              },
-              "others": {
-                "items": {
-                  "$ref": "#/$defs/PlanOption"
-                },
-                "type": "array"
-              },
-              "picked": {
-                "$ref": "#/$defs/PlanOption"
-              },
-              "question": {
-                "type": "string"
-              },
-              "steps": {
-                "items": {
-                  "$ref": "#/$defs/TaskId"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "id",
-              "question",
-              "picked",
-              "others"
-            ],
-            "type": "object"
-          },
           "PlanEvidence": {
             "description": "What the evidence beside a plan can show.",
             "oneOf": [
@@ -29609,29 +29613,6 @@
             ],
             "type": "object"
           },
-          "PlanOption": {
-            "additionalProperties": false,
-            "description": "One way to settle a choice.",
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "says": {
-                "description": "Why it was taken, or what it would cost to take it.",
-                "type": "string"
-              },
-              "values": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "name"
-            ],
-            "type": "object"
-          },
           "PlanPlace": {
             "description": "Something of a plan somebody can point at: a part of it, or some of the items of a part that is\na list.",
             "properties": {
@@ -29653,24 +29634,6 @@
               "part"
             ],
             "type": "object"
-          },
-          "PlanStanding": {
-            "description": "Where a plan stands in the life of its run.",
-            "oneOf": [
-              {
-                "enum": [
-                  "proposed",
-                  "building",
-                  "built"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "replaced",
-                "description": "A later round took its place before it was built.",
-                "type": "string"
-              }
-            ]
           },
           "PlanStepState": {
             "description": "How a step of a plan goes.",
@@ -29855,6 +29818,13 @@
           },
           "RouteDayView": {
             "properties": {
+              "goes": {
+                "description": "The names of all of them, when the map has no room for the name of one that no row says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "name": {
                 "type": "string"
               },
@@ -29886,8 +29856,8 @@
               "at": {
                 "type": "string"
               },
-              "pin": {
-                "description": "The number the map marks it with.",
+              "place": {
+                "description": "Where it happens, by its place in the list. None when the plan does not say.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -29906,13 +29876,19 @@
             "type": "object"
           },
           "RouteMap": {
-            "description": "A map with its days. Places are shares of its width and of its height, from the top left.",
+            "description": "A map with its days, laid out so that nothing on it covers another thing. Its measures are\npoints: a pixel each when it is `wide` pixels wide. A screen makes all of it larger or smaller\nat once.",
             "properties": {
               "days": {
                 "items": {
                   "$ref": "#/$defs/RouteDayView"
                 },
                 "type": "array"
+              },
+              "high": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               },
               "places": {
                 "items": {
@@ -29921,21 +29897,54 @@
                 "type": "array"
               },
               "scale": {
-                "$ref": "#/$defs/MapScale",
-                "description": "A stretch of the map and how far it is: `10 km`."
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MapScale"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where every corner of the map is taken."
               },
-              "shape": {
-                "description": "How much wider than high the map is, in ten-thousandths.",
-                "format": "uint32",
+              "ways": {
+                "items": {
+                  "$ref": "#/$defs/WayView"
+                },
+                "type": "array"
+              },
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "shape",
+              "wide",
+              "high",
               "places",
-              "days",
-              "scale"
+              "ways",
+              "days"
+            ],
+            "type": "object"
+          },
+          "RoutePin": {
+            "description": "What marks a place on the map and in every row that names it. Its circle is 20 points wide on\nthe map, with its rim.",
+            "properties": {
+              "number": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade",
+                "description": "The one of the first day that goes there."
+              }
+            },
+            "required": [
+              "number",
+              "shade"
             ],
             "type": "object"
           },
@@ -30083,6 +30092,28 @@
             "required": [
               "what",
               "says"
+            ],
+            "type": "object"
+          },
+          "Spot": {
+            "description": "A point of a map, from its top left.",
+            "properties": {
+              "x": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
             ],
             "type": "object"
           },
@@ -30285,7 +30316,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "says": {
-                "description": "What stands under the title, one thing each: `after 1`, `4 min to spare`, `working now`.",
+                "description": "What stands under the title, one thing each: who does it when no agent does, before the rest,\nthen `after 1`, `4 min to spare`, `working now`.",
                 "items": {
                   "type": "string"
                 },
@@ -30535,33 +30566,6 @@
             "description": "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
             "type": "string"
           },
-          "TaskProof": {
-            "description": "What is known of the proof of a task. Its words are what the row of the task says, and they\nare its value on the wire too, so whoever paints one never words it.",
-            "oneOf": [
-              {
-                "enum": [
-                  "no proof",
-                  "proof passes"
-                ],
-                "type": "string"
-              },
-              {
-                "const": "with a proof",
-                "description": "It has one, and nobody has judged it.",
-                "type": "string"
-              },
-              {
-                "const": "proof fails today",
-                "description": "The work goes on, and the proof says that it is not there yet.",
-                "type": "string"
-              },
-              {
-                "const": "proof fails",
-                "description": "The work ended and the proof does not hold.",
-                "type": "string"
-              }
-            ]
-          },
           "ThreadEntry": {
             "description": "One row of the thread.",
             "properties": {
@@ -30761,17 +30765,11 @@
                 "type": "object"
               },
               {
-                "description": "A plan and the state of its tasks.",
+                "description": "A plan an agent wrote, and how building it goes.",
                 "properties": {
                   "card": {
                     "$ref": "#/$defs/PlanCard",
                     "description": "The plan as a person reads it, worded for who reads this thread."
-                  },
-                  "choices": {
-                    "items": {
-                      "$ref": "#/$defs/PlanChoice"
-                    },
-                    "type": "array"
                   },
                   "decision": {
                     "anyOf": [
@@ -30788,10 +30786,6 @@
                     "$ref": "#/$defs/Digest",
                     "description": "What `run.plan` opens."
                   },
-                  "headline": {
-                    "description": "`3 tasks · 2 choices`, `1 of 3 done`, `round 2 · 1 task changed`.",
-                    "type": "string"
-                  },
                   "kind": {
                     "const": "plan",
                     "type": "string"
@@ -30805,17 +30799,15 @@
                     "minimum": 0,
                     "type": "integer"
                   },
-                  "standing": {
-                    "$ref": "#/$defs/PlanStanding"
-                  },
-                  "summary": {
-                    "type": "string"
-                  },
-                  "tasks": {
-                    "items": {
-                      "$ref": "#/$defs/ThreadTask"
+                  "sessions": {
+                    "additionalProperties": {
+                      "items": {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      "type": "array"
                     },
-                    "type": "array"
+                    "description": "The agents that worked on each step, the first one first. The row of a step goes from\nthe thread once it is done, and what its agent said is still there to read.",
+                    "type": "object"
                   }
                 },
                 "required": [
@@ -30823,11 +30815,6 @@
                   "node",
                   "document",
                   "round",
-                  "standing",
-                  "headline",
-                  "summary",
-                  "tasks",
-                  "choices",
                   "card"
                 ],
                 "type": "object"
@@ -31077,7 +31064,7 @@
             "description": "A note that went with an answer, shown where the answer is. Not\n[`NoteView`](crate::views::NoteView), which follows the note to the agent that owes it a reply.",
             "properties": {
               "place": {
-                "description": "What the note is about: `src/retry.rs:8`, `task cap`, `the plan`.",
+                "description": "What the note is about: `src/retry.rs:8`, `step cap`, `the plan`.",
                 "type": "string"
               },
               "text": {
@@ -31089,74 +31076,6 @@
               "text"
             ],
             "type": "object"
-          },
-          "ThreadTask": {
-            "description": "One task of a plan, with how it goes.",
-            "properties": {
-              "by": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "change": {
-                "description": "What this round did to it: `changed`, `covers your note`.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "id": {
-                "$ref": "#/$defs/TaskId"
-              },
-              "paths": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "proof": {
-                "$ref": "#/$defs/TaskProof"
-              },
-              "sessions": {
-                "items": {
-                  "$ref": "#/$defs/SessionId"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/ThreadTaskState"
-              },
-              "title": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "title",
-              "paths",
-              "state",
-              "proof",
-              "sessions"
-            ],
-            "type": "object"
-          },
-          "ThreadTaskState": {
-            "description": "How one task of a plan goes.",
-            "enum": [
-              "proposed",
-              "waiting",
-              "working",
-              "done",
-              "failed"
-            ],
-            "type": "string"
           },
           "Tick": {
             "description": "A label at a place of a line.",
@@ -31258,6 +31177,30 @@
                 "type": "string"
               }
             ]
+          },
+          "WayView": {
+            "description": "The way of a day from a place to the next one: a curve drawn towards the point it goes `by`.",
+            "properties": {
+              "by": {
+                "$ref": "#/$defs/Spot"
+              },
+              "from": {
+                "$ref": "#/$defs/Spot"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade"
+              },
+              "to": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "shade",
+              "from",
+              "by",
+              "to"
+            ],
+            "type": "object"
           },
           "Worded": {
             "description": "A text that may have been another one the round before.",
@@ -31770,6 +31713,14 @@
             ],
             "type": "object"
           },
+          "Anchor": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
           "AskFirst": {
             "additionalProperties": false,
             "description": "What a person decides before a step starts.",
@@ -32091,6 +32042,15 @@
             ],
             "type": "object"
           },
+          "DayShade": {
+            "description": "How dark what belongs to a day is: from the first day, the lightest, to the last one.",
+            "enum": [
+              "light",
+              "whole",
+              "dark"
+            ],
+            "type": "string"
+          },
           "Degrees": {
             "maximum": 180,
             "minimum": -180,
@@ -32304,6 +32264,7 @@
                     "type": "string"
                   },
                   "places": {
+                    "description": "The places the days go to. One that none of them names is refused.",
                     "items": {
                       "$ref": "#/$defs/Place"
                     },
@@ -32465,6 +32426,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "what": {
+                "description": "A sentence of its own, with its stop.",
                 "type": "string"
               },
               "why": {
@@ -33001,7 +32963,7 @@
                 "type": "boolean"
               },
               "what": {
-                "description": "Absent for what stays the same, which is one sentence.",
+                "description": "A sentence of its own, with its stop. Absent for what stays the same, which is one\nsentence.",
                 "type": [
                   "string",
                   "null"
@@ -33044,16 +33006,24 @@
             "type": "object"
           },
           "MapScale": {
+            "description": "A line that goes `wide` points from `at`, and how far that is: `10 km`, over its middle.",
             "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
               "says": {
                 "type": "string"
               },
-              "width": {
-                "$ref": "#/$defs/Share"
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
-              "width",
+              "at",
+              "wide",
               "says"
             ],
             "type": "object"
@@ -33200,6 +33170,7 @@
                 "type": "string"
               },
               "worse": {
+                "description": "It comes true and is worse than today.",
                 "type": "boolean"
               }
             },
@@ -33230,7 +33201,7 @@
               },
               {
                 "const": "dropped",
-                "description": "Nobody built what brings it, so it did not come true. Shown struck through.",
+                "description": "Nobody built what brings it, so it is as it was. What it would be after is struck through,\nand nothing else of the row: the rest is still true.",
                 "type": "string"
               }
             ]
@@ -34072,32 +34043,57 @@
             ],
             "type": "object"
           },
-          "PlaceView": {
+          "PlaceLabel": {
+            "description": "Where a name stands: `at` is the end of its line that `anchor` says.",
             "properties": {
+              "anchor": {
+                "$ref": "#/$defs/Anchor"
+              },
+              "at": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "at",
+              "anchor"
+            ],
+            "type": "object"
+          },
+          "PlaceView": {
+            "description": "A place of a map. One with neither a number nor a name is only where a way turns.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
+              "label": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PlaceLabel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where its name would cover something of the map, and then the rows of the days say it."
+              },
               "name": {
                 "type": "string"
               },
-              "pins": {
-                "description": "The numbers of what happens there.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "x": {
-                "$ref": "#/$defs/Share"
-              },
-              "y": {
-                "$ref": "#/$defs/Share"
+              "pin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoutePin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None when nothing of the days happens there."
               }
             },
             "required": [
               "name",
-              "x",
-              "y",
-              "pins"
+              "at"
             ],
             "type": "object"
           },
@@ -34930,7 +34926,7 @@
             "type": "object"
           },
           "PlanPanes": {
-            "description": "What the evidence beside a plan says of it, worded once like its card. The code and the proofs\nof each step are in the plan itself.",
+            "description": "What the evidence beside a plan says of it, worded once like its card. The proofs of each step\nare in the plan itself.",
             "properties": {
               "cost": {
                 "$ref": "#/$defs/CostPane"
@@ -35287,6 +35283,84 @@
             ],
             "type": "object"
           },
+          "PlannedFile": {
+            "description": "What a step changes in one file. Not a file of the run, whose lines are the ones it has on\ndisk.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "pieces": {
+                "description": "In the order of the plan, one at least.",
+                "items": {
+                  "$ref": "#/$defs/PlannedPiece"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "path",
+              "pieces"
+            ],
+            "type": "object"
+          },
+          "PlannedPiece": {
+            "description": "One stretch of a file as a plan shows it.",
+            "oneOf": [
+              {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "description": "The number of its first line.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "code",
+                    "type": "string"
+                  },
+                  "what": {
+                    "description": "What it changes, when nothing over it says so already.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "code"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "What it changes, for a piece with no code. Its words are what a person points at.",
+                "properties": {
+                  "from": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "words",
+                    "type": "string"
+                  },
+                  "words": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "words"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Risk": {
             "additionalProperties": false,
             "description": "Something that can go wrong. All three are written: a risk nobody would notice, or that nobody\nknows how to answer, is not yet thought through.",
@@ -35381,6 +35455,13 @@
           },
           "RouteDayView": {
             "properties": {
+              "goes": {
+                "description": "The names of all of them, when the map has no room for the name of one that no row says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "name": {
                 "type": "string"
               },
@@ -35412,8 +35493,8 @@
               "at": {
                 "type": "string"
               },
-              "pin": {
-                "description": "The number the map marks it with.",
+              "place": {
+                "description": "Where it happens, by its place in the list. None when the plan does not say.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -35432,13 +35513,19 @@
             "type": "object"
           },
           "RouteMap": {
-            "description": "A map with its days. Places are shares of its width and of its height, from the top left.",
+            "description": "A map with its days, laid out so that nothing on it covers another thing. Its measures are\npoints: a pixel each when it is `wide` pixels wide. A screen makes all of it larger or smaller\nat once.",
             "properties": {
               "days": {
                 "items": {
                   "$ref": "#/$defs/RouteDayView"
                 },
                 "type": "array"
+              },
+              "high": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               },
               "places": {
                 "items": {
@@ -35447,21 +35534,54 @@
                 "type": "array"
               },
               "scale": {
-                "$ref": "#/$defs/MapScale",
-                "description": "A stretch of the map and how far it is: `10 km`."
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MapScale"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where every corner of the map is taken."
               },
-              "shape": {
-                "description": "How much wider than high the map is, in ten-thousandths.",
-                "format": "uint32",
+              "ways": {
+                "items": {
+                  "$ref": "#/$defs/WayView"
+                },
+                "type": "array"
+              },
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "shape",
+              "wide",
+              "high",
               "places",
-              "days",
-              "scale"
+              "ways",
+              "days"
+            ],
+            "type": "object"
+          },
+          "RoutePin": {
+            "description": "What marks a place on the map and in every row that names it. Its circle is 20 points wide on\nthe map, with its rim.",
+            "properties": {
+              "number": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade",
+                "description": "The one of the first day that goes there."
+              }
+            },
+            "required": [
+              "number",
+              "shade"
             ],
             "type": "object"
           },
@@ -35700,6 +35820,28 @@
             "required": [
               "read",
               "missed"
+            ],
+            "type": "object"
+          },
+          "Spot": {
+            "description": "A point of a map, from its top left.",
+            "properties": {
+              "x": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
             ],
             "type": "object"
           },
@@ -35966,7 +36108,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "says": {
-                "description": "What stands under the title, one thing each: `after 1`, `4 min to spare`, `working now`.",
+                "description": "What stands under the title, one thing each: who does it when no agent does, before the rest,\nthen `after 1`, `4 min to spare`, `working now`.",
                 "items": {
                   "type": "string"
                 },
@@ -36008,6 +36150,12 @@
                 "description": "What it did with files the plan does not name.",
                 "items": {
                   "$ref": "#/$defs/UnplannedView"
+                },
+                "type": "array"
+              },
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/PlannedFile"
                 },
                 "type": "array"
               },
@@ -36078,6 +36226,7 @@
               "does",
               "says",
               "undo",
+              "changes",
               "risks",
               "choices",
               "also"
@@ -36719,6 +36868,30 @@
             "required": [
               "what",
               "why"
+            ],
+            "type": "object"
+          },
+          "WayView": {
+            "description": "The way of a day from a place to the next one: a curve drawn towards the point it goes `by`.",
+            "properties": {
+              "by": {
+                "$ref": "#/$defs/Spot"
+              },
+              "from": {
+                "$ref": "#/$defs/Spot"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade"
+              },
+              "to": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "shade",
+              "from",
+              "by",
+              "to"
             ],
             "type": "object"
           },
@@ -37733,6 +37906,14 @@
             ],
             "type": "object"
           },
+          "Anchor": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
           "AskFirst": {
             "additionalProperties": false,
             "description": "What a person decides before a step starts.",
@@ -38094,6 +38275,15 @@
               "heading"
             ],
             "type": "object"
+          },
+          "DayShade": {
+            "description": "How dark what belongs to a day is: from the first day, the lightest, to the last one.",
+            "enum": [
+              "light",
+              "whole",
+              "dark"
+            ],
+            "type": "string"
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -38496,6 +38686,7 @@
                     "type": "string"
                   },
                   "places": {
+                    "description": "The places the days go to. One that none of them names is refused.",
                     "items": {
                       "$ref": "#/$defs/Place"
                     },
@@ -38755,6 +38946,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "what": {
+                "description": "A sentence of its own, with its stop.",
                 "type": "string"
               },
               "why": {
@@ -39359,7 +39551,7 @@
                 "type": "boolean"
               },
               "what": {
-                "description": "Absent for what stays the same, which is one sentence.",
+                "description": "A sentence of its own, with its stop. Absent for what stays the same, which is one\nsentence.",
                 "type": [
                   "string",
                   "null"
@@ -39402,16 +39594,24 @@
             "type": "object"
           },
           "MapScale": {
+            "description": "A line that goes `wide` points from `at`, and how far that is: `10 km`, over its middle.",
             "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
               "says": {
                 "type": "string"
               },
-              "width": {
-                "$ref": "#/$defs/Share"
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
-              "width",
+              "at",
+              "wide",
               "says"
             ],
             "type": "object"
@@ -39729,6 +39929,7 @@
                 "type": "string"
               },
               "worse": {
+                "description": "It comes true and is worse than today.",
                 "type": "boolean"
               }
             },
@@ -39759,7 +39960,7 @@
               },
               {
                 "const": "dropped",
-                "description": "Nobody built what brings it, so it did not come true. Shown struck through.",
+                "description": "Nobody built what brings it, so it is as it was. What it would be after is struck through,\nand nothing else of the row: the rest is still true.",
                 "type": "string"
               }
             ]
@@ -40611,32 +40812,57 @@
             ],
             "type": "object"
           },
-          "PlaceView": {
+          "PlaceLabel": {
+            "description": "Where a name stands: `at` is the end of its line that `anchor` says.",
             "properties": {
+              "anchor": {
+                "$ref": "#/$defs/Anchor"
+              },
+              "at": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "at",
+              "anchor"
+            ],
+            "type": "object"
+          },
+          "PlaceView": {
+            "description": "A place of a map. One with neither a number nor a name is only where a way turns.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
+              "label": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PlaceLabel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where its name would cover something of the map, and then the rows of the days say it."
+              },
               "name": {
                 "type": "string"
               },
-              "pins": {
-                "description": "The numbers of what happens there.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "x": {
-                "$ref": "#/$defs/Share"
-              },
-              "y": {
-                "$ref": "#/$defs/Share"
+              "pin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoutePin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None when nothing of the days happens there."
               }
             },
             "required": [
               "name",
-              "x",
-              "y",
-              "pins"
+              "at"
             ],
             "type": "object"
           },
@@ -42014,6 +42240,13 @@
           },
           "RouteDayView": {
             "properties": {
+              "goes": {
+                "description": "The names of all of them, when the map has no room for the name of one that no row says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "name": {
                 "type": "string"
               },
@@ -42045,8 +42278,8 @@
               "at": {
                 "type": "string"
               },
-              "pin": {
-                "description": "The number the map marks it with.",
+              "place": {
+                "description": "Where it happens, by its place in the list. None when the plan does not say.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -42065,13 +42298,19 @@
             "type": "object"
           },
           "RouteMap": {
-            "description": "A map with its days. Places are shares of its width and of its height, from the top left.",
+            "description": "A map with its days, laid out so that nothing on it covers another thing. Its measures are\npoints: a pixel each when it is `wide` pixels wide. A screen makes all of it larger or smaller\nat once.",
             "properties": {
               "days": {
                 "items": {
                   "$ref": "#/$defs/RouteDayView"
                 },
                 "type": "array"
+              },
+              "high": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               },
               "places": {
                 "items": {
@@ -42080,21 +42319,54 @@
                 "type": "array"
               },
               "scale": {
-                "$ref": "#/$defs/MapScale",
-                "description": "A stretch of the map and how far it is: `10 km`."
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MapScale"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where every corner of the map is taken."
               },
-              "shape": {
-                "description": "How much wider than high the map is, in ten-thousandths.",
-                "format": "uint32",
+              "ways": {
+                "items": {
+                  "$ref": "#/$defs/WayView"
+                },
+                "type": "array"
+              },
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "shape",
+              "wide",
+              "high",
               "places",
-              "days",
-              "scale"
+              "ways",
+              "days"
+            ],
+            "type": "object"
+          },
+          "RoutePin": {
+            "description": "What marks a place on the map and in every row that names it. Its circle is 20 points wide on\nthe map, with its rim.",
+            "properties": {
+              "number": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade",
+                "description": "The one of the first day that goes there."
+              }
+            },
+            "required": [
+              "number",
+              "shade"
             ],
             "type": "object"
           },
@@ -42340,6 +42612,28 @@
             "required": [
               "what",
               "says"
+            ],
+            "type": "object"
+          },
+          "Spot": {
+            "description": "A point of a map, from its top left.",
+            "properties": {
+              "x": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
             ],
             "type": "object"
           },
@@ -42606,7 +42900,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "says": {
-                "description": "What stands under the title, one thing each: `after 1`, `4 min to spare`, `working now`.",
+                "description": "What stands under the title, one thing each: who does it when no agent does, before the rest,\nthen `after 1`, `4 min to spare`, `working now`.",
                 "items": {
                   "type": "string"
                 },
@@ -43225,6 +43519,30 @@
             "required": [
               "what",
               "why"
+            ],
+            "type": "object"
+          },
+          "WayView": {
+            "description": "The way of a day from a place to the next one: a curve drawn towards the point it goes `by`.",
+            "properties": {
+              "by": {
+                "$ref": "#/$defs/Spot"
+              },
+              "from": {
+                "$ref": "#/$defs/Spot"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade"
+              },
+              "to": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "shade",
+              "from",
+              "by",
+              "to"
             ],
             "type": "object"
           },
@@ -44145,6 +44463,14 @@
             ],
             "type": "object"
           },
+          "Anchor": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
           "AskFirst": {
             "additionalProperties": false,
             "description": "What a person decides before a step starts.",
@@ -44506,6 +44832,15 @@
               "heading"
             ],
             "type": "object"
+          },
+          "DayShade": {
+            "description": "How dark what belongs to a day is: from the first day, the lightest, to the last one.",
+            "enum": [
+              "light",
+              "whole",
+              "dark"
+            ],
+            "type": "string"
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -44908,6 +45243,7 @@
                     "type": "string"
                   },
                   "places": {
+                    "description": "The places the days go to. One that none of them names is refused.",
                     "items": {
                       "$ref": "#/$defs/Place"
                     },
@@ -45167,6 +45503,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "what": {
+                "description": "A sentence of its own, with its stop.",
                 "type": "string"
               },
               "why": {
@@ -45771,7 +46108,7 @@
                 "type": "boolean"
               },
               "what": {
-                "description": "Absent for what stays the same, which is one sentence.",
+                "description": "A sentence of its own, with its stop. Absent for what stays the same, which is one\nsentence.",
                 "type": [
                   "string",
                   "null"
@@ -45814,16 +46151,24 @@
             "type": "object"
           },
           "MapScale": {
+            "description": "A line that goes `wide` points from `at`, and how far that is: `10 km`, over its middle.",
             "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
               "says": {
                 "type": "string"
               },
-              "width": {
-                "$ref": "#/$defs/Share"
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
-              "width",
+              "at",
+              "wide",
               "says"
             ],
             "type": "object"
@@ -46141,6 +46486,7 @@
                 "type": "string"
               },
               "worse": {
+                "description": "It comes true and is worse than today.",
                 "type": "boolean"
               }
             },
@@ -46171,7 +46517,7 @@
               },
               {
                 "const": "dropped",
-                "description": "Nobody built what brings it, so it did not come true. Shown struck through.",
+                "description": "Nobody built what brings it, so it is as it was. What it would be after is struck through,\nand nothing else of the row: the rest is still true.",
                 "type": "string"
               }
             ]
@@ -47023,32 +47369,57 @@
             ],
             "type": "object"
           },
-          "PlaceView": {
+          "PlaceLabel": {
+            "description": "Where a name stands: `at` is the end of its line that `anchor` says.",
             "properties": {
+              "anchor": {
+                "$ref": "#/$defs/Anchor"
+              },
+              "at": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "at",
+              "anchor"
+            ],
+            "type": "object"
+          },
+          "PlaceView": {
+            "description": "A place of a map. One with neither a number nor a name is only where a way turns.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/Spot"
+              },
+              "label": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PlaceLabel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where its name would cover something of the map, and then the rows of the days say it."
+              },
               "name": {
                 "type": "string"
               },
-              "pins": {
-                "description": "The numbers of what happens there.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "x": {
-                "$ref": "#/$defs/Share"
-              },
-              "y": {
-                "$ref": "#/$defs/Share"
+              "pin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoutePin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None when nothing of the days happens there."
               }
             },
             "required": [
               "name",
-              "x",
-              "y",
-              "pins"
+              "at"
             ],
             "type": "object"
           },
@@ -48426,6 +48797,13 @@
           },
           "RouteDayView": {
             "properties": {
+              "goes": {
+                "description": "The names of all of them, when the map has no room for the name of one that no row says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "name": {
                 "type": "string"
               },
@@ -48457,8 +48835,8 @@
               "at": {
                 "type": "string"
               },
-              "pin": {
-                "description": "The number the map marks it with.",
+              "place": {
+                "description": "Where it happens, by its place in the list. None when the plan does not say.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": [
@@ -48477,13 +48855,19 @@
             "type": "object"
           },
           "RouteMap": {
-            "description": "A map with its days. Places are shares of its width and of its height, from the top left.",
+            "description": "A map with its days, laid out so that nothing on it covers another thing. Its measures are\npoints: a pixel each when it is `wide` pixels wide. A screen makes all of it larger or smaller\nat once.",
             "properties": {
               "days": {
                 "items": {
                   "$ref": "#/$defs/RouteDayView"
                 },
                 "type": "array"
+              },
+              "high": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
               },
               "places": {
                 "items": {
@@ -48492,21 +48876,54 @@
                 "type": "array"
               },
               "scale": {
-                "$ref": "#/$defs/MapScale",
-                "description": "A stretch of the map and how far it is: `10 km`."
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/MapScale"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "None where every corner of the map is taken."
               },
-              "shape": {
-                "description": "How much wider than high the map is, in ten-thousandths.",
-                "format": "uint32",
+              "ways": {
+                "items": {
+                  "$ref": "#/$defs/WayView"
+                },
+                "type": "array"
+              },
+              "wide": {
+                "format": "uint16",
+                "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
               }
             },
             "required": [
-              "shape",
+              "wide",
+              "high",
               "places",
-              "days",
-              "scale"
+              "ways",
+              "days"
+            ],
+            "type": "object"
+          },
+          "RoutePin": {
+            "description": "What marks a place on the map and in every row that names it. Its circle is 20 points wide on\nthe map, with its rim.",
+            "properties": {
+              "number": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade",
+                "description": "The one of the first day that goes there."
+              }
+            },
+            "required": [
+              "number",
+              "shade"
             ],
             "type": "object"
           },
@@ -48752,6 +49169,28 @@
             "required": [
               "what",
               "says"
+            ],
+            "type": "object"
+          },
+          "Spot": {
+            "description": "A point of a map, from its top left.",
+            "properties": {
+              "x": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "y": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
             ],
             "type": "object"
           },
@@ -49018,7 +49457,7 @@
                 "$ref": "#/$defs/PlanPlace"
               },
               "says": {
-                "description": "What stands under the title, one thing each: `after 1`, `4 min to spare`, `working now`.",
+                "description": "What stands under the title, one thing each: who does it when no agent does, before the rest,\nthen `after 1`, `4 min to spare`, `working now`.",
                 "items": {
                   "type": "string"
                 },
@@ -49637,6 +50076,30 @@
             "required": [
               "what",
               "why"
+            ],
+            "type": "object"
+          },
+          "WayView": {
+            "description": "The way of a day from a place to the next one: a curve drawn towards the point it goes `by`.",
+            "properties": {
+              "by": {
+                "$ref": "#/$defs/Spot"
+              },
+              "from": {
+                "$ref": "#/$defs/Spot"
+              },
+              "shade": {
+                "$ref": "#/$defs/DayShade"
+              },
+              "to": {
+                "$ref": "#/$defs/Spot"
+              }
+            },
+            "required": [
+              "shade",
+              "from",
+              "by",
+              "to"
             ],
             "type": "object"
           },

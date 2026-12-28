@@ -17,17 +17,19 @@ interface Quotable {
   chosen: Chosen | null;
 }
 
-/** Lines of code a person quotes and asks about, with the notes on them. */
+/** Lines of code a person quotes and asks about, with the notes on them. Not the notes on all of
+ * `part`, which can be shown in more than one of these. */
 export function QuotableCode({ code, ...quotable }: Quotable & { code: Code }) {
   const reader = useCodeReader();
   const { path } = quotable;
   // The same lines until they are others: everything painted under them follows.
   const { kind } = code;
   const held = code.kind === "change" ? code.lines : code.text;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `kind` and `held` are what `code` is
+  const from = code.kind === "planned" ? code.from : 1;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these three are what `code` is
   const read = useMemo(
     () => (reader ? readCode(path, code, reader) : null),
-    [reader, path, kind, held],
+    [reader, path, kind, held, from],
   );
   if (!read) {
     return (
@@ -66,7 +68,7 @@ function QuotableLines({
     const { base: removed, passage } = lines;
     return <PlaceActs place={{ part, passage, document, removed, words: wordsOf(lines, rows) }} />;
   }, [at, document, lines, rows]);
-  const notes = useNotesOn(part);
+  const notes = useNotesOn(part, document);
   const noteOn = useCallback(
     ({ base, number }: CodeRow) => {
       const here = base ? [] : notes.filter(({ passage }) => passage?.end === number);
@@ -75,22 +77,15 @@ function QuotableLines({
     [notes],
   );
   return (
-    <>
-      <CodeDiffViewer
-        path={path}
-        rows={rows}
-        folds={folds}
-        isChange={isChange}
-        chosen={lines}
-        onChoose={onChoose}
-        under={under}
-        noteOn={noteOn}
-      />
-      {notes
-        .filter(({ passage }) => passage === null)
-        .map((note) => (
-          <Note key={note.words} note={note} />
-        ))}
-    </>
+    <CodeDiffViewer
+      path={path}
+      rows={rows}
+      folds={folds}
+      isChange={isChange}
+      chosen={lines}
+      onChoose={onChoose}
+      under={under}
+      noteOn={noteOn}
+    />
   );
 }

@@ -12,15 +12,19 @@ use gpui::{
     div, prelude::*, px, Context, Div, Focusable, KeyDownEvent, Keystroke, MouseButton, Pixels,
     Role, SharedString, Stateful, Window,
 };
+use yunta_domain::document::Passage;
 use yunta_protocol::thread::ThreadEntryBody;
+use yunta_render::run_window::evidence::steps_of;
 use yunta_render::run_window::{Action, ChatAct, Press, WritingBox};
 
 use super::confirming::CONFIRMATION;
 use super::evidence::code::reaching;
 use super::fields::Field;
+use super::plan::{control, AtPlace};
 use super::{record, Lies, RunWindowView, Side};
 use crate::actions::{DismissOverlay, EditCopy, SendMessage};
-use crate::run_window::{Evidence, Pointed, RecordSection, RunScreen};
+use crate::run_window::plan::{card_part_of, plans};
+use crate::run_window::{CardPart, Evidence, Pointed, RecordSection, RunScreen};
 
 /// How far an arrow scrolls a column: two lines.
 const LINE_STEP: f32 = 42.;
@@ -51,14 +55,11 @@ struct OpenPlace {
     opened: bool,
 }
 
-/// Whether both are one place: the same task is one whatever version of its plan it is of.
+/// Whether both are one place: the same step is one whatever version of its plan it is of.
 fn is_at(place: &Evidence, at: Option<&Evidence>) -> bool {
     match (place, at) {
-        (Evidence::Task { task, .. }, Some(Evidence::Task { task: at, .. })) => task == at,
-        (Evidence::Choice { choice, .. }, Some(Evidence::Choice { choice: at, .. })) => {
-            choice == at
-        }
-        (Evidence::Plan { .. }, Some(Evidence::Plan { .. })) => true,
+        (Evidence::Step { step, .. }, Some(Evidence::Step { step: at, .. })) => step == at,
+        (Evidence::Plan { page, .. }, Some(Evidence::Plan { page: at, .. })) => page == at,
         (place, Some(at)) => place == at,
         (_, None) => false,
     }
@@ -139,7 +140,9 @@ impl RunWindowView {
             }))
             // Nothing moves under a hand that presses.
             .capture_any_mouse_down(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                if !event.modifiers.shift && view.selection.take().is_some() {
+                // What a person does with the words they selected needs them.
+                let keeps = event.modifiers.shift || view.pointing.is_on_acts();
+                if !keeps && view.selection.take().is_some() {
                     cx.notify();
                 }
                 view.presses(true, cx);
@@ -186,7 +189,10 @@ impl RunWindowView {
             }
             Key::NextUnopened => {
                 let next = next_unopened(&self.places(cx), evidence);
-                self.goes_to_evidence(next, window, cx);
+                match self.unread_part(cx).filter(|_| next.is_none()) {
+                    Some(part) => self.go_to_part(part, cx),
+                    None => self.goes_to_evidence(next, window, cx),
+                }
             }
             Key::TheBox => {
                 self.uncover_the_box(cx);
@@ -243,9 +249,10 @@ impl RunWindowView {
         };
         let entries = self.entries(cx);
         let asked = window.decision_in_the_box().map(|decision| {
+            let of = window.plan_of(decision);
             let places = window.places(decision).into_iter();
             let places = places.filter_map(|place| {
-                let evidence = Evidence::of_place(decision, &place.id, entries)?;
+                let evidence = Evidence::of_place(decision, of, &place.id)?;
                 Some(OpenPlace {
                     evidence,
                     opened: place.opened,
@@ -256,17 +263,13 @@ impl RunWindowView {
         if let Some(asked) = asked.filter(|asked| !asked.is_empty()) {
             return asked;
         }
-        let bodies = || entries.iter().rev().map(|entry| &entry.body);
-        let tasks = bodies().find_map(|body| match body {
-            ThreadEntryBody::Plan {
-                document, tasks, ..
-            } => Some(tasks.iter().map(|task| Evidence::Task {
-                document: document.clone(),
-                task: task.id.clone(),
-            })),
-            _ => None,
+        let steps = plans(entries).next_back().map(|plan| {
+            steps_of(plan.card).map(|line| Evidence::Step {
+                document: plan.document.clone(),
+                step: line.step.id.clone(),
+            })
         });
-        let files = bodies().find_map(|body| match body {
+        let files = entries.iter().rev().find_map(|entry| match &entry.body {
             ThreadEntryBody::Changes { files, .. } => {
                 Some(files.iter().map(|file| Evidence::File {
                     path: file.path.clone(),
@@ -274,13 +277,23 @@ impl RunWindowView {
             }
             _ => None,
         });
-        let tasks = tasks.into_iter().flatten();
-        let all = tasks.chain(files.into_iter().flatten());
+        let steps = steps.into_iter().flatten();
+        let all = steps.chain(files.into_iter().flatten());
         all.map(|evidence| OpenPlace {
             evidence,
             opened: true,
         })
         .collect()
+    }
+
+    /// The first part of the plan's card that the decision in the box waits for a person to read.
+    fn unread_part(&self, cx: &Context<Self>) -> Option<CardPart> {
+        let window = &self.screen(cx)?.window;
+        let decision = window.decision_in_the_box()?;
+        let places = window.places(decision).into_iter();
+        let mut unread = places.filter(|place| !place.opened);
+        let (entries, of) = (self.entries(cx), window.plan_of(decision));
+        unread.find_map(|place| card_part_of(entries, of, &place.id))
     }
 
     /// Sends what the person is at: a question from the side chat, else what the box holds. Nobody
@@ -399,6 +412,9 @@ impl RunWindowView {
             return false;
         }
         if matches!(stroke.key.as_str(), "left" | "right") {
+            if self.walks_the_acts(stroke.key == "right", window, cx) {
+                return true;
+            }
             let section = self.tab_in_hand(window);
             let beside = section.and_then(|it| it.beside(stroke.key == "right"));
             if let Some(section) = beside {
@@ -407,6 +423,34 @@ impl RunWindowView {
             return section.is_some();
         }
         self.scrolls(stroke, window, cx)
+    }
+
+    /// Goes from one of what a person does with a part of a card to the other. Tab stops at the
+    /// first one alone.
+    fn walks_the_acts(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self.focused_control(window);
+        let at = focused.as_ref().and_then(|at| at.rsplit_once('#'));
+        let Some((row, act)) = at.filter(|(_, act)| [AtPlace::QUOTE, AtPlace::ASK].contains(act))
+        else {
+            return false;
+        };
+        let beside = match (act, forward) {
+            (AtPlace::QUOTE, true) => Some(control(row, AtPlace::ASK)),
+            (AtPlace::ASK, false) => Some(control(row, AtPlace::QUOTE)),
+            _ => None,
+        };
+        // Where nobody writes there is one alone.
+        let has_both = self.side_of(&control(row, AtPlace::QUOTE)).is_some();
+        if let Some(beside) = beside.filter(|_| has_both) {
+            self.handle(&beside, cx).focus(window, cx);
+            cx.notify();
+        }
+        true
     }
 
     fn tab_in_hand(&self, window: &Window) -> Option<RecordSection> {
@@ -418,7 +462,7 @@ impl RunWindowView {
     // Tab.
 
     fn walk(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.focused_control(window);
+        let at = self.focused_control(window).map(|at| self.stop_of(at));
         let of = at.as_ref().and_then(|at| self.side_of(at));
         if let Some((at, side)) = at.as_ref().zip(of) {
             if let Some((row, next)) = self.roll(side).beside(at, forward) {
@@ -453,12 +497,20 @@ impl RunWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.roll(side).reveal(row);
-        if side == Side::Chat {
-            self.holds_the_question.set(false);
+        if self.roll(side).reveal(row) || side == Side::Chat {
+            self.moves_by_hand(side);
         }
         self.handle(control, cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// Where Tab stops for the control `id`: what a person does with a part of a card is one stop.
+    fn stop_of(&self, id: SharedString) -> SharedString {
+        let ask = id.rsplit_once('#').filter(|(_, act)| *act == AtPlace::ASK);
+        let quote = ask.map(|(row, _)| control(row, AtPlace::QUOTE));
+        quote
+            .filter(|stop| self.side_of(stop).is_some())
+            .unwrap_or(id)
     }
 
     fn side_of(&self, id: &str) -> Option<Side> {
@@ -514,44 +566,42 @@ impl RunWindowView {
             "end" => list.scroll_to_end(),
             _ => return false,
         }
-        if side == Side::Chat {
-            self.holds_the_question.set(false);
-        }
+        self.moves_by_hand(side);
         cx.notify();
         true
+    }
+
+    /// The person took the column elsewhere with the keyboard, so it holds no place for them.
+    fn moves_by_hand(&self, side: Side) {
+        match side {
+            Side::Thread => self.cards.lets_go()(),
+            Side::Chat => self.holds_the_question.set(false),
+            Side::Evidence => {}
+        }
     }
 
     /// Points at the line after the one pointed at, or before it, and with Shift at both.
     fn point_beside(&self, forward: bool, extends: bool, cx: &mut Context<Self>) {
         let pointed = self.screen(cx).and_then(RunScreen::pointed).cloned();
-        // The first line of each row, and the one of the other side where it has two.
-        let mut lines: Vec<(usize, Pointed)> = Vec::new();
-        for (at, row) in self.evidence.rows().iter().enumerate() {
-            let mut places: Vec<Pointed> = Vec::new();
-            for place in row
-                .piece
-                .lines()
-                .into_iter()
-                .filter_map(|line| line.place())
-            {
-                if !places.contains(&place) {
-                    places.push(place);
-                }
-            }
-            lines.extend(places.into_iter().map(|place| (at, place)));
-        }
-        let ends = |(_, place): &(usize, Pointed)| {
-            pointed.as_ref().is_some_and(|pointed| {
-                let edge = |of: &Pointed| of.passage.map(|passage| passage.end);
+        let rows = self.evidence.rows().iter().enumerate();
+        let places = rows.flat_map(|(at, row)| {
+            let places = row.piece.places().into_iter();
+            places.map(move |place| (at, place))
+        });
+        let lines: Vec<(usize, Pointed)> = places.collect();
+        let ends = pointed.as_ref().and_then(|pointed| {
+            let last = pointed.passage?.end;
+            lines.iter().position(|(_, place)| {
+                let holds = |at: Passage| (at.start..=at.end).contains(&last);
                 let same = place.part == pointed.part && place.removed == pointed.removed;
-                same && edge(place) == edge(pointed)
+                same && place.passage.is_some_and(holds)
             })
-        };
-        let next = match lines.iter().position(ends) {
+        });
+        let next = match ends {
             Some(at) if forward => Some(at + 1),
             Some(at) => at.checked_sub(1),
             None => {
-                let first = self.evidence.first_in_sight();
+                let first = self.evidence.shown().start;
                 lines.iter().position(|(row, _)| *row >= first)
             }
         };

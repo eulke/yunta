@@ -6,7 +6,6 @@ use yunta_protocol::views::FindingView;
 use yunta_render::run_window::evidence::{beside_a_finding, finding_adds, place_in_a_change};
 use yunta_render::run_window::Quoted;
 
-use super::entries;
 use crate::run_window::{Evidence, Pointed};
 use crate::views::run_window::paint::severity;
 use crate::views::run_window::piece::{Does, NamedValue, Piece, Telling, Voice};
@@ -48,7 +47,7 @@ pub(super) fn finding(tell: &mut Telling, finding: &FindingView) {
 
 /// Opens the file `finding` is in at its first line, when the run changed it.
 fn where_it_is(tell: &Telling, finding: &FindingView) -> Option<Does> {
-    let (path, lines) = place_in_a_change(entries(tell.screen), finding)?;
+    let (path, lines) = place_in_a_change(tell.screen.entries(), finding)?;
     let path = path.to_string();
     let pointed = lines.map(|lines| Pointed {
         part: Part::ChangedFile { path: path.clone() },

@@ -16,7 +16,7 @@ Today each wait doubles with no limit. The tenth try comes 8 and a half minutes 
 ```
 Today  10 tries  ├┼─┼───┼──────┼──────────────┼──────── 8 min 32 s ────────┤
 After  38 tries  ├┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼┼─┼─┼─┼┤
-                 0                5 min            10 min           15 min
+       step 1    0                5 min            10 min           15 min
 ```
 
 The first five tries land at the same moment as today.
@@ -89,12 +89,12 @@ Stays the same
 
 Left out
 
-- **Spreading the tries of different customers**. It matters when many addresses fail at once. That has not happened this year. · `1@left_out`
-- **An alert when an address never answers**. (leaves a risk) It adds about 10 minutes and one more file. Nobody is told today, and nobody will be after this. · `2@left_out`
+- **Spreading the tries of different customers.** It matters when many addresses fail at once. That has not happened this year. · `1@left_out`
+- **An alert when an address never answers.** (leaves a risk) It adds about 10 minutes and one more file. Nobody is told today, and nobody will be after this. · `2@left_out`
 
 Not checked
 
-- **That no customer counts on the longer waits**. The code does not say. Support may know. · `1@unchecked`
+- **That no customer counts on the longer waits.** The code does not say. Support may know. · `1@unchecked`
 
 Could not read the webhooks dashboard.
 

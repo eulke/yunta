@@ -52,7 +52,9 @@ function Round({ round }: { round: RoundBefore | null }) {
           <h3>What changed since</h3>
           <ul className="run-items">
             {moved.map((line) => (
-              <li key={line}>{line}</li>
+              <li key={line}>
+                <PlainText text={line} />
+              </li>
             ))}
           </ul>
         </section>

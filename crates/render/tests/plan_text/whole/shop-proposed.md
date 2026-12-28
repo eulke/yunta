@@ -111,12 +111,12 @@ Stays the same
 
 Left out
 
-- **Selling online from the new shop**. After the first three months, if it covers its costs. · `1@left_out`
-- **Insurance against opening late**. (leaves a risk) It costs $420. Without it, each late week costs about $1,500 and nobody pays it back. · `2@left_out`
+- **Selling online from the new shop.** After the first three months, if it covers its costs. · `1@left_out`
+- **Insurance against opening late.** (leaves a risk) It costs $420. Without it, each late week costs about $1,500 and nobody pays it back. · `2@left_out`
 
 Not checked
 
-- **That the building has power for the oven**. The oven needs 380 volts. Without it, a new line costs about $4,000 and three weeks: ask the owner to pay it, or choose Bolívar. · step 1 · `1@unchecked`
+- **That the building has power for the oven.** The oven needs 380 volts. Without it, a new line costs about $4,000 and three weeks: ask the owner to pay it, or choose Bolívar. · step 1 · `1@unchecked`
 
 Could not read the plan of the building’s wiring.
 

@@ -10,8 +10,10 @@
 //! - A control is reached with `Tab` until the grid paints the cursor on its words, and pressed
 //!   with `Enter`. An act of the header is pressed by the key `?` lists it under.
 //! - A place is opened from its card, or from the confirmation that names it, and closed again
-//!   with `Esc`. A quote is taken with `n` on the line of the evidence, and `Ask about this` with
-//!   `a`.
+//!   with `Esc`. A choice is read on the card, so to have it in front of them is all a person
+//!   does. A window that opens on them leaves no choices to open, so no confirmation names them
+//!   and the daemon hears of them. A quote is taken with `n` on the line of the evidence or on the
+//!   choice, and `Ask about this` with `a`.
 //! - A `shows` step holds twice: what the painter was given is exactly what the step states, and
 //!   the grid says it where it belongs. The question of the box, its text, its buttons and what
 //!   keeps them off are read at the size of the terminal, for they never scroll. The rest is
@@ -26,8 +28,8 @@
 //! - Live frames that were lost reach a terminal as a connection that reads everything again. The
 //!   reads of the whole window that causes are left out of `reads_sent` too.
 //! - The daemon answers the reads of what a terminal opens beside the thread at once, in every
-//!   case. The thread has the plan's tasks and choices from its decision, and the changed file a
-//!   case quotes, as the daemon would list them.
+//!   case. The thread has the card of the plan its decision holds, and the changed file a case
+//!   quotes, as the daemon would tell them.
 //! - The picker of models is opened from the pill, on its cursor, and read from the grid. The
 //!   arrows pick each model they pass, so a pick is made on the way to its row, and it is left
 //!   open: what the box shows under it is read once `Esc` closes it.
@@ -37,7 +39,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use yunta_domain::document::Part;
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
-use yunta_domain::outline::TaskProof;
 use yunta_domain::plan::telling::{Around, Telling};
 use yunta_domain::plan::PlanDocument;
 use yunta_protocol::methods::{
@@ -47,15 +48,15 @@ use yunta_protocol::methods::{
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
     ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, ThreadEntry,
-    ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ThreadEntryBody,
 };
 use yunta_protocol::views::RunView;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::relay::{Along, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Asks, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl,
-    Said, TalkLine, Ticket, TonedLine, Writing, WritingBox,
+    Asks, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl, Said,
+    TalkLine, Ticket, TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
@@ -77,6 +78,12 @@ const ACTS: [&str; 9] = ["y", "g", "x", "c", "D", "e", "l", "I", "H"];
 
 /// More calls than one act of the script needs: a window that sends as many never stops.
 const MOST_SENT: usize = 200;
+
+/// How the choices of a plan are named on its card and among the places nobody opened.
+const CHOICES: &str = "Choices made for you";
+
+/// What the daemon calls them.
+const CHOICES_PLACE: &str = "choices";
 
 /// The line of a changed file the script quotes.
 const QUOTED_LINE: usize = 8;
@@ -157,6 +164,7 @@ fn run(script: &RunWindowScript, case: &ScriptCase, size: (u16, u16), theme: &Tu
     let mut driver = Driver::new(script, case, size, theme)?;
     for (at, step) in case.steps.iter().enumerate() {
         let held = driver.take(step).and_then(|()| driver.stands());
+        driver.reads_the_card();
         held.map_err(|why| {
             let grid = driver.at.look().grid();
             format!("step {}, {step:?}: {why}\n{grid}", at + 1)
@@ -206,6 +214,8 @@ struct Driver<'a> {
     unanswered: VecDeque<Call>,
     waits_for_the_chat: Option<SideChatGetParams>,
     opened: Vec<String>,
+    /// The choices of the plan were on the screen.
+    reads_choices: bool,
     start_key: Option<String>,
     /// The warnings of the start that opens the window, in a case that starts the run.
     began_with: Option<Vec<String>>,
@@ -281,6 +291,7 @@ impl<'a> Driver<'a> {
             unanswered: VecDeque::new(),
             waits_for_the_chat: None,
             opened: Vec::new(),
+            reads_choices: false,
             start_key: None,
             began_with: None,
             gave: Ok(()),
@@ -565,10 +576,11 @@ impl<'a> Driver<'a> {
         let mut other = other.taller();
         other.press(KeyCode::Char('?'));
         let seen = other.look();
-        let sides = [seen.theme.border_set().vertical_left, " "].concat();
-        let rows = seen.rows.iter().filter_map(|row| {
-            let row = row.trim_matches(|letter| sides.contains(letter));
-            let (key, words) = row.split_once("  ")?;
+        // The thread shows on both sides of the list.
+        let side = seen.theme.border_set().vertical_left;
+        let parts = seen.rows.iter().flat_map(|row| row.split(side));
+        let rows = parts.filter_map(|part| {
+            let (key, words) = part.trim().split_once("  ")?;
             Some((key.to_string(), words.trim().to_string()))
         });
         Ok(rows
@@ -610,7 +622,7 @@ impl<'a> Driver<'a> {
             }
             Step::Quote(place) => self.point_at(place, 'n')?,
             Step::QuoteOffers(offer) => {
-                self.stand_on(&offer.place(), 'n')?;
+                self.stand_on(&offer.place())?;
                 let seen = self.at.look();
                 if offer.says.is_empty() {
                     same(&seen.keys().contains("Quote"), &false)?;
@@ -942,7 +954,7 @@ impl<'a> Driver<'a> {
         match part {
             Part::Choice { id } => {
                 self.walk_to_the_choice(id)?;
-                self.press(KeyCode::Enter)
+                self.wait(1)
             }
             part => {
                 self.walk_to_the_card(part)?;
@@ -965,32 +977,38 @@ impl<'a> Driver<'a> {
         )
     }
 
+    /// Whoever has the choices of a plan in front of them on its card has read them.
+    fn reads_the_card(&mut self) {
+        let seen = self.at.look();
+        self.reads_choices |= seen.says(&seen.thread(), CHOICES).is_ok();
+    }
+
     fn walk_to_the_choice(&mut self, id: &TaskId) -> Outcome {
-        let is = |stop: &Stop| matches!(stop, Stop::Choice { choice, .. } if choice == id);
-        self.walk("In a constant", &is)
+        let is = |stop: &Stop| match stop {
+            Stop::PlanPlace { place, .. } => place.part == Part::Choice { id: id.clone() },
+            _ => false,
+        };
+        self.walk("", &is)
     }
 
     fn walk_to_the_card(&mut self, part: &Part) -> Outcome {
         let is = |stop: &Stop| match (stop, part) {
-            (Stop::Task { task, .. }, Part::Step { step: sought }) => task == sought,
+            (Stop::PlanPlace { place, .. }, part) => place.part == *part,
             (Stop::File { path, .. }, Part::ChangedFile { path: sought }) => path == sought,
             _ => false,
         };
         self.walk("", &is)
     }
 
-    /// Goes to `place` and presses `key` on it, or the button that does the same on a choice.
+    /// Goes to `place` and presses `key` on it.
     fn point_at(&mut self, place: &ScriptPlace, key: char) -> Outcome {
-        self.stand_on(place, key)?;
-        self.press(match place.part {
-            Part::Choice { .. } => KeyCode::Enter,
-            _ => KeyCode::Char(key),
-        })
+        self.stand_on(place)?;
+        self.press(KeyCode::Char(key))
     }
 
-    /// Goes to `place` in the evidence, or to the button of a choice that does what `key` does. A
-    /// confirmation leads to the places nobody opened and to no other, so there it stays.
-    fn stand_on(&mut self, place: &ScriptPlace, key: char) -> Outcome {
+    /// Goes to `place` in the evidence, or to a choice on its card. A confirmation leads to the
+    /// places nobody opened and to no other, so there it stays.
+    fn stand_on(&mut self, place: &ScriptPlace) -> Outcome {
         if let Some(open) = self.at.screen()?.confirmation() {
             if open.acknowledge.is_none() {
                 return Ok(());
@@ -1001,25 +1019,7 @@ impl<'a> Driver<'a> {
         self.go_to_the_thread()?;
         if let Part::Choice { id } = &place.part {
             self.walk_to_the_choice(id)?;
-            let screen = self.at.screen()?;
-            let on = screen.on.clone();
-            let open = match &on {
-                Some(Stop::Choice { entry, choice }) => {
-                    let fold = crate::state::run::Fold::Choice(entry.clone(), choice.clone());
-                    screen.is_open(&fold, false)
-                }
-                _ => false,
-            };
-            if !open {
-                self.press(KeyCode::Enter)?;
-            }
-            let quotes = key == 'n';
-            let is = |stop: &Stop| match stop {
-                Stop::QuoteChoice { choice, .. } => quotes && choice == id,
-                Stop::AskChoice { choice, .. } => !quotes && choice == id,
-                _ => false,
-            };
-            return self.walk("", &is);
+            return self.stands_on(&place.words);
         }
         self.walk_to_the_card(&place.part)?;
         self.open_at(place)
@@ -1476,6 +1476,9 @@ impl<'a> Driver<'a> {
             Step::MarkedOpened { places } => {
                 let mut opened = self.opened.clone();
                 let mut stated = places.clone();
+                if self.reads_choices && !stated.iter().any(|place| place == CHOICES_PLACE) {
+                    opened.retain(|place| place != CHOICES_PLACE);
+                }
                 opened.sort();
                 stated.sort();
                 same(&opened, &stated)
@@ -1578,7 +1581,7 @@ impl<'a> Driver<'a> {
         let covered = screen.laid.covers == Some(screen.keyboard);
         let frame = seen.frame().filter(|_| !covered);
         if let Some(frame) = frame {
-            let thread = frame.start - seen.line() - 1;
+            let thread = frame.start - seen.line - 1;
             if thread < usize::from(super::super::THREAD_ROWS) {
                 return Err(format!("the thread has {thread} rows"));
             }
@@ -1690,7 +1693,12 @@ impl<'a> Driver<'a> {
                 same(&entry_lines(&entry.body), lines)?;
                 let (_, whole) = self.at.the_run();
                 let thread = whole.thread();
-                lines.iter().try_for_each(|line| whole.says(&thread, line))
+                let says = |line: &String| match &entry.body {
+                    // What a plan says of itself stands apart from its title.
+                    ThreadEntryBody::Plan { .. } => whole.says_in_order(&thread, line.split(" · ")),
+                    _ => whole.says(&thread, line),
+                };
+                lines.iter().try_for_each(says)
             }
             Step::SessionSays {
                 session,
@@ -1957,7 +1965,11 @@ impl<'a> Driver<'a> {
             words.push(asks.words);
             scrolls(words)?;
         }
-        stated("unopened", places, unopened.as_ref())?;
+        let left = unopened.clone().map(|mut left| {
+            left.retain(|place| !self.reads_choices || place != CHOICES);
+            left
+        });
+        stated("unopened", places, left.as_ref())?;
         stated("accepted", taken, accepted.as_ref())?;
         let form = held.limit.map(|form| {
             let caps = form.caps.iter().find(|(cap, _)| *cap == form.cap);
@@ -2217,10 +2229,8 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
     let mut here = script.moment(name)?;
     let plan = plan(script, &here);
     for entry in &mut here.thread.entries {
-        if let (ThreadEntryBody::Plan { tasks, choices, .. }, Some(plan)) = (&mut entry.body, &plan)
-        {
-            *choices = plan.choices.clone();
-            *tasks = plan.steps.iter().map(proposed).collect();
+        if let (ThreadEntryBody::Plan { card, .. }, Some(plan)) = (&mut entry.body, &plan) {
+            card.blocks = Telling::alone(plan).card().blocks;
         }
     }
     if changed {
@@ -2242,25 +2252,6 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
         here.thread.entries.insert(1, changes);
     }
     Ok(here)
-}
-
-fn proposed(task: &yunta_domain::plan::PlanStep) -> ThreadTask {
-    let proof = if task.criteria.is_empty() {
-        TaskProof::Missing
-    } else {
-        TaskProof::FailsToday
-    };
-    ThreadTask {
-        id: task.id.clone(),
-        title: task.title.clone(),
-        paths: task.scope.clone(),
-        state: ThreadTaskState::Proposed,
-        proof,
-        commit: None,
-        by: None,
-        change: None,
-        sessions: Vec::new(),
-    }
 }
 
 /// What the run did to the file the script quotes: one line out and the same one in.
@@ -2303,9 +2294,10 @@ pub(super) fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
         ThreadEntryBody::Request { follows, .. } => {
             follows.as_ref().map(follows_say).unwrap_or_default()
         }
-        ThreadEntryBody::Plan {
-            standing, round, ..
-        } => vec![plan_says(*standing, *round)],
+        ThreadEntryBody::Plan { card, .. } => {
+            let says = card.says.as_ref().map(|says| format!(" · {says}"));
+            vec![format!("{}{}", card.title, says.unwrap_or_default())]
+        }
         ThreadEntryBody::Changes { files, .. } => vec![changes_say(files)],
         ThreadEntryBody::Checks {
             label,

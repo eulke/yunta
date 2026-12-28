@@ -357,6 +357,21 @@ pub fn nth(count: usize) -> String {
     )
 }
 
+/// Whether `text` ends as a sentence does, whatever closes after its stop: `“It stops.”`.
+#[must_use]
+pub fn is_a_sentence(text: &str) -> bool {
+    let bare = text.trim_end_matches(['”', '"', '’', ')', '`', ' ']);
+    bare.ends_with(['.', '!', '?', '…', ':'])
+}
+
+/// `text` as a sentence of its own, for other words to follow it: with a stop when it has none.
+#[must_use]
+pub fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    let stop = if is_a_sentence(text) { "" } else { "." };
+    format!("{text}{stop}")
+}
+
 /// A small number in letters, as it reads inside a sentence: `the other two ways`.
 #[must_use]
 pub fn spelled(count: usize) -> String {

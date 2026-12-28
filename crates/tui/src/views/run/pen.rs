@@ -64,22 +64,7 @@ impl Pen<'_> {
 
     /// The words of one line, its code apart.
     pub(super) fn line(self, text: &str, style: Style) -> Vec<Span<'static>> {
-        let clean = self.clean(text);
-        let code = Style {
-            fg: self.theme.primary().fg,
-            ..style
-        };
-        let ticks = clean.matches('`').count();
-        // One backtick alone is a backtick.
-        let pairs = ticks - ticks % 2;
-        let mut spans = Vec::new();
-        for (at, piece) in clean.splitn(pairs + 1, '`').enumerate() {
-            if !piece.is_empty() {
-                let style = if at % 2 == 1 { code } else { style };
-                spans.push(Span::styled(piece.to_string(), style));
-            }
-        }
-        spans
+        code_apart(self.theme, &self.clean(text), style)
     }
 
     /// `text` in rows that break between words. The rows of a list's item line up under its words.
@@ -133,6 +118,25 @@ impl Pen<'_> {
     pub(super) fn end(self, row: RowInk) -> Row {
         self.between(row, RowInk::default())
     }
+}
+
+/// `clean` in `style`, with what stands between two backticks in the ink of code.
+pub(super) fn code_apart(theme: &TuiTheme, clean: &str, style: Style) -> Vec<Span<'static>> {
+    let code = Style {
+        fg: theme.primary().fg,
+        ..style
+    };
+    let ticks = clean.matches('`').count();
+    // One backtick alone is a backtick.
+    let pairs = ticks - ticks % 2;
+    let mut spans = Vec::new();
+    for (at, piece) in clean.splitn(pairs + 1, '`').enumerate() {
+        if !piece.is_empty() {
+            let style = if at % 2 == 1 { code } else { style };
+            spans.push(Span::styled(piece.to_string(), style));
+        }
+    }
+    spans
 }
 
 /// The cells the rows after the first of `line` start at.
@@ -275,6 +279,7 @@ pub(super) fn pressing(stop: Stop, row: Row) -> Row {
             stop,
             column,
             cells: display_width(words.trim()),
+            goes_on: false,
         }],
         ..row
     }
@@ -332,13 +337,30 @@ impl RowInk {
 
     /// Words that are something to press.
     pub(super) fn stop(self, stop: Stop, words: impl Into<String>, style: Style) -> Self {
+        self.some_of(stop, false, words, style)
+    }
+
+    /// Some of the words of `stop`, which can have several looks in a row and go on from a row
+    /// above.
+    pub(super) fn some_of(
+        self,
+        stop: Stop,
+        goes_on: bool,
+        words: impl Into<String>,
+        style: Style,
+    ) -> Self {
         let column = self.used;
         let mut row = self.say(words, style);
-        row.spots.push(Spot {
-            stop,
-            column,
-            cells: row.used - column,
-        });
+        let used = row.used;
+        match row.spots.last_mut().filter(|spot| spot.stop == stop) {
+            Some(spot) => spot.cells = used - spot.column,
+            None => row.spots.push(Spot {
+                stop,
+                column,
+                cells: used - column,
+                goes_on,
+            }),
+        }
         row
     }
 
@@ -368,7 +390,7 @@ impl RowInk {
         cut
     }
 
-    fn end(self) -> Row {
+    pub(super) fn end(self) -> Row {
         Row {
             line: Line::from(self.spans),
             spots: self.spots,

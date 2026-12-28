@@ -2,10 +2,10 @@
  Cap webhook retry backoff at 30 seconds and cover the att…
  Running  Nothing for you until ship  r Record  a Side chat
  ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ──
-─────────────────────────────────────────── 32 more above ──
-    It keeps waiting 30 seconds                           ▾
+ Steps  How  Choices  Risks  Limits ─────── 69 more above ──
+   Jitter between customers. Nobody asked for it
 
-    How it works · 1 risk · 1 left out
+ Read 1 source  Where this comes from
 
  ● overflow builder · Opus 5.6 · High                 5 s ▴
    A shift by 64 has no result in 64 bits. checked_shl says
@@ -21,4 +21,4 @@
 │ Message builder…                                         │
 │ To overflow · builder ▾        [Interrupt turn…]  [Send] │
 └──────────────────────────────────────────────────────────┘
-  m Message  Tab Next  a Side chat  Esc Back  ? Keys
+  m Message  Tab Next  [ ] Parts  Esc Back  ? Keys

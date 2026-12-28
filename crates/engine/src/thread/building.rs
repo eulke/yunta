@@ -15,7 +15,7 @@ use yunta_domain::id::{NodePath, SessionId, TaskId, Timestamp};
 use yunta_domain::plan::card::PlanStepState;
 use yunta_domain::plan::schedule::{Began, Stretch};
 use yunta_domain::plan::telling::Worked;
-use yunta_protocol::thread::{TaskProof, ThreadTaskState};
+use yunta_protocol::thread::TaskProof;
 
 use super::Place;
 use crate::model_views::Worker;
@@ -90,7 +90,6 @@ impl Building {
 #[derive(Default)]
 pub(super) struct TaskWork {
     pub(super) stage: Stage,
-    pub(super) commit: Option<String>,
     pub(super) by: Option<Worker>,
     pub(super) sessions: Vec<SessionId>,
     tries: Tries,
@@ -219,8 +218,7 @@ impl TaskWork {
         }
     }
 
-    pub(super) fn closes(&mut self, passed: bool, commit: Option<String>, at: Moment) {
-        self.commit = commit;
+    pub(super) fn closes(&mut self, passed: bool, at: Moment) {
         if passed {
             self.stage = Stage::Done;
             self.tries.ends(at);
@@ -271,18 +269,7 @@ impl TaskWork {
         }
     }
 
-    pub(super) fn state(&self, run: &RunState) -> ThreadTaskState {
-        match self.stage {
-            Stage::Done => ThreadTaskState::Done,
-            Stage::Failed => ThreadTaskState::Failed,
-            Stage::Waiting => ThreadTaskState::Waiting,
-            Stage::Working if self.is_at_work(run) => ThreadTaskState::Working,
-            Stage::Working => ThreadTaskState::Waiting,
-        }
-    }
-
-    /// How the card has it. Unlike [`Self::state`] it says whom the step waits for, that nobody
-    /// tried again since it failed, and that a run which ended left it halfway.
+    /// How the card has it.
     pub(super) fn stands(&self, run: &RunState) -> PlanStepState {
         let asks = |session: &SessionId| run.parked_sessions.contains_key(session);
         match self.stage {

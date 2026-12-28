@@ -11,6 +11,7 @@
 //! - `keys`: the one table of keys, which the row at the bottom and `?` show and which dispatches
 //!   them, so what a person reads about a key is what the key does.
 //! - `evidence`: what is open beside the thread and what was read for it.
+//! - `plan`: the card of a plan: what its places say, where its words lead and which part is read.
 //! - `opened`: the windows a person opened, among the other screens of the app.
 //!
 //! The app keeps a screen for every run a person opened, so what they wrote, folded and scrolled
@@ -25,6 +26,7 @@ pub(crate) mod evidence;
 pub(crate) mod keys;
 pub(crate) mod laid;
 pub(crate) mod opened;
+pub(crate) mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,9 +38,7 @@ use yunta_domain::id::{DecisionId, FindingId, NodePath, RunId, SessionId, TaskId
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, DecisionMarkOpenedParams, Role, SideChatGetParams};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
-use yunta_protocol::thread::{
-    AddresseeKind, PlanStanding, StepState, ThreadEntry, ThreadEntryBody, ThreadTask,
-};
+use yunta_protocol::thread::{AddresseeKind, StepState, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
@@ -67,11 +67,43 @@ pub(crate) enum Fold {
     Step(String),
     Words(String),
     Files(String),
-    Choice(String, TaskId),
+    /// A round of a plan that another one replaced.
+    Round(String),
     Tools(SessionId, u64),
     Call(SessionId, u64),
     /// Why another model came in.
     Relay(RelayAt),
+}
+
+/// Where a person was just taken to, which stands out for a moment.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Landing {
+    entry: String,
+    /// A block of a card, and one place of it.
+    block: Option<(String, Option<String>)>,
+    until: Timestamp,
+}
+
+impl Landing {
+    fn on(entry: &str, block: Option<(String, Option<String>)>, now: Timestamp) -> Self {
+        Self {
+            entry: entry.to_string(),
+            block,
+            until: now.saturating_add_millis(MARK_MS),
+        }
+    }
+
+    pub(crate) fn holds(&self, piece: &PieceId) -> bool {
+        let here = match (&self.block, piece) {
+            (None, _) => true,
+            (Some((held, None)), _) => piece.block() == Some(held),
+            (Some((held, Some(place))), PieceId::Block { block, row, .. }) => {
+                held == block && place == row
+            }
+            (Some(_), _) => false,
+        };
+        here && piece.entry() == Some(&self.entry)
+    }
 }
 
 /// Which part of the window takes the keys.
@@ -239,10 +271,11 @@ pub(crate) struct RunScreen {
     /// The painter brings the cursor into view, and clears it.
     pub(crate) keeps_in_view: bool,
     folds: BTreeMap<Fold, bool>,
-    /// The steps that were open by themselves while the person read above the end.
+    /// The steps and the rounds that were open by themselves while the person read above the end.
     held_open: BTreeSet<String>,
-    /// The entry the person was just taken to, and until when it stands out.
-    pub(crate) mark: Option<(String, Timestamp)>,
+    pub(crate) mark: Option<Landing>,
+    /// The blocks of cards that were on screen, by their entry.
+    read_on_cards: BTreeSet<(String, String)>,
     pub(crate) evidence: Option<Evidence>,
     pub(crate) sheet: Sheet,
     pub(crate) reads: Reads,
@@ -288,6 +321,7 @@ impl RunScreen {
             folds: BTreeMap::new(),
             held_open: BTreeSet::new(),
             mark: None,
+            read_on_cards: BTreeSet::new(),
             evidence: None,
             sheet: Sheet::default(),
             reads: Reads::default(),
@@ -382,7 +416,7 @@ impl RunScreen {
 
     pub(crate) fn tick(&mut self, now: Timestamp) -> Turn {
         self.now = now;
-        if self.mark.as_ref().is_some_and(|(_, until)| *until <= now) {
+        if self.mark.as_ref().is_some_and(|mark| mark.until <= now) {
             self.mark = None;
         }
         let reaction = self.window.tick(now);
@@ -396,7 +430,7 @@ impl RunScreen {
             WritingBox::Confirming(open) => Some(open.armed_at),
             _ => None,
         };
-        let marked = self.mark.as_ref().map(|(_, until)| *until);
+        let marked = self.mark.as_ref().map(|mark| mark.until);
         let due = arms.into_iter().chain(marked);
         let left = due.map(|at| at.as_millis() - self.now.as_millis());
         left.filter(|left| *left > 0)
@@ -438,11 +472,6 @@ impl RunScreen {
             RunCall::Changes(params) => {
                 let path = params.path.unwrap_or_default();
                 let held = self.reads.files.entry(path).or_default();
-                held.take(decoded(answer));
-                return self.settle();
-            }
-            RunCall::Round(params) => {
-                let held = self.reads.rounds.entry(params.decision_id).or_default();
                 held.take(decoded(answer));
                 return self.settle();
             }
@@ -666,6 +695,7 @@ impl RunScreen {
             return Turn::default();
         }
         self.listen_to_the_open_steps()
+            .and(self.tell_what_was_read())
             .and(self.read_the_evidence())
     }
 
@@ -800,7 +830,7 @@ impl RunScreen {
                 }
             }
         }
-        // The evidence of a task ends with what its agent said.
+        // The evidence of a step ends with what its agent said.
         open.extend(self.sessions_of_the_evidence());
         let closed: Vec<SessionId> = self.listening.difference(&open).cloned().collect();
         let opened: Vec<SessionId> = open.difference(&self.listening).cloned().collect();
@@ -820,55 +850,29 @@ impl RunScreen {
     }
 
     fn sessions_of_the_evidence(&self) -> Vec<SessionId> {
-        let Some(About::Task { document, task }) = self.evidence.as_ref().map(|open| &open.about)
-        else {
-            return Vec::new();
-        };
-        let tasks = self.entries().iter().filter_map(|entry| match &entry.body {
-            ThreadEntryBody::Plan {
-                document: of,
-                tasks,
-                ..
-            } if of == document => Some(tasks),
-            _ => None,
-        });
-        let shown = tasks.flatten().find(|held| held.id == *task);
-        shown.map(|held| held.sessions.clone()).unwrap_or_default()
+        match self.evidence.as_ref().map(|open| &open.about) {
+            Some(About::Step { document, step }) => self.work_on(document, step).sessions,
+            _ => Vec::new(),
+        }
     }
 
-    /// Asks for what the open evidence and the cards of the plans lack.
+    /// Asks for what the open evidence lacks.
     fn read_the_evidence(&mut self) -> Turn {
         let mut calls = Vec::new();
-        // The last row of a plan's card says what is in the plan alone.
-        let mut plans = BTreeMap::new();
-        for entry in self.entries() {
-            if let ThreadEntryBody::Plan {
-                document,
-                standing,
-                tasks,
-                ..
-            } = &entry.body
-            {
-                if *standing != PlanStanding::Replaced {
-                    plans.insert(document.clone(), proofs_of(tasks));
-                }
-            }
-        }
         let open = self.evidence.as_ref().map(|open| open.about.clone());
-        if let Some(About::Task { document, .. } | About::RestOfPlan { document }) = &open {
-            plans.entry(document.clone()).or_default();
-        }
-        for (document, proofs) in plans {
-            calls.extend(self.reads.ask_plan(&self.id, &document, &proofs));
+        if let Some(document) = open.as_ref().and_then(About::plan) {
+            calls.extend(self.ask_for_the_plan(document));
         }
         if let (Some(open), Some(run)) = (open, self.window.run()) {
             match open {
-                About::Task { .. } | About::RestOfPlan { .. } | About::Findings => {}
+                About::Step { .. }
+                | About::Proofs { .. }
+                | About::Touches { .. }
+                | About::Cost { .. }
+                | About::Sources { .. }
+                | About::Findings => {}
                 About::File { path } => {
                     calls.extend(self.reads.ask_file(&self.id, &path, &run.head_commit));
-                }
-                About::RoundBefore { decision } => {
-                    calls.extend(self.reads.ask_round(&self.id, &decision));
                 }
                 // The steps say when each one ran, which the events do.
                 About::Record(Section::Events | Section::Steps) => {
@@ -923,6 +927,15 @@ impl RunScreen {
         });
         let working: Vec<String> = working.map(|entry| entry.id.clone()).collect();
         self.held_open.extend(working);
+        // The round of a plan somebody reads stays open under their eyes when another one comes.
+        let pane = &self.laid.thread;
+        let shown = pane.roll.shown(pane.top, pane.height);
+        let shown: BTreeSet<&str> = shown.filter_map(|(piece, _)| piece.id.entry()).collect();
+        let read = self
+            .plans()
+            .filter(|plan| shown.contains(plan.id) && !self.is_card_folded(plan.id, plan.card));
+        let read: Vec<String> = read.map(|plan| plan.id.to_string()).collect();
+        self.held_open.extend(read);
     }
 
     // Going places.
@@ -935,14 +948,9 @@ impl RunScreen {
         let pane = &self.laid.thread;
         self.position = match pane.roll.row_of(&piece) {
             Some(row) => Position::at(pane, row, &self.position),
-            None => Position::At {
-                piece,
-                line: 0,
-                row: 0,
-                seen: std::sync::Arc::default(),
-            },
+            None => Position::at_the_next(pane, piece, &self.position),
         };
-        self.mark = Some((entry.to_string(), self.now.saturating_add_millis(MARK_MS)));
+        self.mark = Some(Landing::on(entry, None, self.now));
         self.keyboard = Keyboard::Run;
         if self.laid.covers == Some(Keyboard::Evidence) {
             self.evidence = None;
@@ -964,7 +972,8 @@ impl RunScreen {
     pub(crate) fn open_evidence(&mut self, evidence: Evidence) -> Turn {
         let mut turn = Turn::default();
         for part in evidence.opens() {
-            turn = turn.and(self.act(Action::Opened(part)));
+            let document = evidence.about.plan().cloned();
+            turn = turn.and(self.act(Action::Opened { part, document }));
         }
         self.sheet = Sheet::default();
         self.reads.try_again();
@@ -1038,21 +1047,17 @@ impl RunScreen {
                 Turn::default()
             }
             ReferenceTarget::Task { document, task } => {
-                self.open_evidence(Evidence::new(About::Task {
+                self.open_evidence(Evidence::new(About::Step {
                     document: document.clone(),
-                    task: task.clone(),
+                    step: task.clone(),
                 }))
             }
             ReferenceTarget::Choice { document, choice } => {
-                let aim = Aim {
-                    part: Part::Choice { id: choice.clone() },
-                    line: None,
-                    removed: false,
-                };
-                let about = About::RestOfPlan {
-                    document: document.clone(),
-                };
-                self.open_evidence(Evidence::at(about, aim))
+                self.go_to_the_choice(document, choice);
+                if covers {
+                    return self.act(Action::Chat(ChatAct::Close));
+                }
+                Turn::default()
             }
             ReferenceTarget::Line {
                 path,
@@ -1083,24 +1088,13 @@ impl RunScreen {
         };
         let entries = self.entries().iter().rev();
         match &open.about {
-            About::Task { document, .. } | About::RestOfPlan { document } => {
-                let mut plans = entries.filter_map(|entry| match &entry.body {
-                    ThreadEntryBody::Plan {
-                        document: of,
-                        tasks,
-                        ..
-                    } if of == document => Some(tasks),
-                    _ => None,
-                });
-                let tasks = plans.next().into_iter().flatten();
-                let tasks = tasks.map(|task| About::Task {
+            About::Step { document, .. } => {
+                let steps = self.steps_beside(document).into_iter();
+                let steps = steps.map(|step| About::Step {
                     document: document.clone(),
-                    task: task.id.clone(),
+                    step,
                 });
-                let rest = About::RestOfPlan {
-                    document: document.clone(),
-                };
-                tasks.chain([rest]).collect()
+                steps.collect()
             }
             About::File { path } => {
                 let mut changes = entries.filter_map(|entry| match &entry.body {
@@ -1119,7 +1113,11 @@ impl RunScreen {
                     .collect()
             }
             About::Record(_) => Section::ALL.into_iter().map(About::Record).collect(),
-            About::Findings | About::RoundBefore { .. } => Vec::new(),
+            About::Proofs { .. }
+            | About::Touches { .. }
+            | About::Cost { .. }
+            | About::Sources { .. }
+            | About::Findings => Vec::new(),
         }
     }
 
@@ -1166,18 +1164,20 @@ impl RunScreen {
 
     /// The stops of the run's own column that are on screen or a scroll away.
     fn stops(&self) -> Vec<Stop> {
+        self.each_stop().cloned().collect()
+    }
+
+    fn each_stop(&self) -> impl Iterator<Item = &Stop> {
         let laid = &self.laid;
         let confirming = self.confirmation().is_some();
         let thread = laid.thread.roll.stops().map(|(_, stop)| stop);
         let above = laid.above_text.roll.stops().map(|(_, stop)| stop);
         let reads = !confirming;
-        (laid.header.iter().filter(|_| reads))
-            .chain(thread.filter(|_| reads && laid.covers.is_none()))
+        (laid.header.iter().filter(move |_| reads))
+            .chain(thread.filter(move |_| reads && laid.covers.is_none()))
             .chain(&laid.question)
             .chain(above)
             .chain(&laid.desk)
-            .cloned()
-            .collect()
     }
 
     /// The stop Tab goes to first: the one at the top of what the person reads, and with the
@@ -1240,7 +1240,8 @@ impl RunScreen {
 
     /// Whether Tab has somewhere to go from the run's column.
     fn has_something_to_stand_on(&self) -> bool {
-        self.evidence.is_some() || self.window.side_chat_is_open() || !self.stops().is_empty()
+        let beside = self.evidence.is_some() || self.window.side_chat_is_open();
+        beside || self.each_stop().next().is_some()
     }
 
     /// Tab went past an end of the column: on to what is open beside it, else around. Whoever
@@ -1359,26 +1360,13 @@ impl RunScreen {
         self.sheet.items.get(self.evidence.as_ref()?.on)
     }
 
-    fn quoted(&self) -> Option<Quoted> {
-        self.sheet.quoted(self.evidence.as_ref()?.range())
-    }
-
-    pub(crate) fn quoted_choice(&self, entry: &str, choice: &TaskId) -> Option<Quoted> {
-        let entry = self.entries().iter().find(|held| held.id == entry)?;
-        let ThreadEntryBody::Plan {
-            document, choices, ..
-        } = &entry.body
-        else {
-            return None;
-        };
-        let held = choices.iter().find(|held| held.id == *choice)?;
-        Some(Quoted {
-            part: Part::Choice { id: choice.clone() },
-            passage: None,
-            document: Some(document.clone()),
-            removed: false,
-            words: held.picked.name.clone(),
-        })
+    /// What the cursor is on, as a note or a question about it quotes it.
+    pub(crate) fn quoted(&self) -> Option<Quoted> {
+        match self.keyboard {
+            Keyboard::Evidence => self.sheet.quoted(self.evidence.as_ref()?.range()),
+            Keyboard::Run => self.place_under_the_cursor(),
+            Keyboard::Chat => None,
+        }
     }
 
     fn press(&mut self, stop: Stop) -> Turn {
@@ -1421,29 +1409,21 @@ impl RunScreen {
             Stop::Finding { finding: id, .. } => self.open_evidence(finding(&id)),
             Stop::SendAgain(ticket) => self.act(Action::SendAgain(ticket)),
             Stop::TakeBack(ticket) => self.act(Action::TakeBack(ticket)),
-            Stop::RoundBefore(decision) => {
-                self.open_evidence(Evidence::new(About::RoundBefore { decision }))
+            Stop::PlanRound(entry) => {
+                let held = self.held_open.remove(&entry);
+                self.turn_over(Fold::Round(entry), held)
             }
-            Stop::Task { entry, task } => match self.document_of(&entry) {
-                Some(document) => self.open_evidence(Evidence::new(About::Task { document, task })),
-                None => Turn::default(),
-            },
-            Stop::Choice { entry, choice } => {
-                let turn = self.act(Action::Opened(Part::Choice { id: choice.clone() }));
-                turn.and(self.turn_over(Fold::Choice(entry, choice), false))
+            Stop::PlanPart { entry, block } => {
+                self.go_to_block(&entry, &block, None);
+                Turn::default()
             }
-            Stop::QuoteChoice { entry, choice } => match self.quoted_choice(&entry, &choice) {
-                Some(quoted) => self.act(Action::Quote(quoted)),
-                None => Turn::default(),
-            },
-            Stop::AskChoice { entry, choice } => match self.quoted_choice(&entry, &choice) {
-                Some(quoted) => self.act(Action::Chat(ChatAct::About(quoted))),
-                None => Turn::default(),
-            },
-            Stop::RestOfPlan(entry) => match self.document_of(&entry) {
-                Some(document) => self.open_evidence(Evidence::new(About::RestOfPlan { document })),
-                None => Turn::default(),
-            },
+            Stop::PlanPlace {
+                entry,
+                block,
+                place,
+                nth,
+            } => self.press_the_place(&entry, &block, (&place, nth)),
+            Stop::PlanLink { entry, to, .. } => self.follow_the_link(&entry, to),
             Stop::File { path, .. } => self.open_evidence(Evidence::new(About::File { path })),
             Stop::Receipt => self.open_evidence(Evidence::new(About::Record(Section::Receipt))),
             Stop::Answer(decision) | Stop::OtherDecision(decision) => self.go_to_decision(decision),
@@ -1619,14 +1599,6 @@ impl RunScreen {
         groups.collect()
     }
 
-    pub(crate) fn document_of(&self, entry: &str) -> Option<yunta_domain::id::Digest> {
-        let entry = self.entries().iter().find(|held| held.id == entry)?;
-        match &entry.body {
-            ThreadEntryBody::Plan { document, .. } => Some(document.clone()),
-            _ => None,
-        }
-    }
-
     fn note(&self, at: usize) -> Option<KeptNote> {
         self.writing()?.notes.get(at).cloned()
     }
@@ -1651,23 +1623,23 @@ impl RunScreen {
 
     /// Opens a place nobody opened, from the confirmation that lists it.
     fn open_place(&mut self, place: &str) -> Turn {
-        let mut plans = self
-            .entries()
-            .iter()
-            .rev()
-            .filter_map(|entry| match &entry.body {
-                ThreadEntryBody::Plan { document, .. } => Some(document.clone()),
-                _ => None,
-            });
+        let decision = self.window.decision_in_the_box();
+        let document = decision.and_then(|decision| self.window.plan_of(decision));
+        let document = document.cloned();
+        let read = document.as_ref();
+        let read = read.and_then(|document| self.block_of_the_place(document, place));
+        if let Some((part, entry, block)) = read {
+            self.go_to_block(&entry, &block, None);
+            return self.act(Action::Opened { part, document });
+        }
         let (kind, name) = place.split_once(':').unwrap_or((place, ""));
-        let about = match (kind, plans.next(), TaskId::parse(name)) {
+        let about = match (kind, document, TaskId::parse(name)) {
             ("file", ..) => About::File {
                 path: name.to_string(),
             },
             ("findings", ..) => About::Findings,
-            ("step", Some(document), Ok(task)) => About::Task { document, task },
-            (_, Some(document), _) => About::RestOfPlan { document },
-            (_, None, _) => return Turn::default(),
+            ("step", Some(document), Ok(step)) => About::Step { document, step },
+            _ => return Turn::default(),
         };
         self.open_evidence(Evidence::new(about))
     }
@@ -1677,11 +1649,9 @@ impl RunScreen {
             return Turn::default();
         };
         match does {
-            ItemAct::Fold(name) => {
-                if let Some(open) = &mut self.evidence {
-                    if !open.unfolded.remove(&name) {
-                        open.unfolded.insert(name);
-                    }
+            ItemAct::Fold { name, open } => {
+                if let Some(evidence) = &mut self.evidence {
+                    evidence.folds.insert(name, open);
                 }
                 Turn::default()
             }
@@ -1971,14 +1941,6 @@ fn finding(id: &str) -> Evidence {
         ),
         Err(_) => Evidence::new(About::Findings),
     }
-}
-
-/// How the proofs of a plan stand, in one string: another one says that something was judged.
-fn proofs_of(tasks: &[ThreadTask]) -> String {
-    let proofs = tasks
-        .iter()
-        .map(|task| format!("{}:{}", task.id, task.proof.words()));
-    proofs.collect::<Vec<_>>().join(",")
 }
 
 /// The words of a step in a list where none stands for the whole run.

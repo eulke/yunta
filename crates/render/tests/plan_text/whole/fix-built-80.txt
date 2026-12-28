@@ -20,7 +20,7 @@ In the first 17 minutes: 10 tries today, 38 after · picture
 
 Today  10 tries  ├┼─┼───┼──────┼──────────────┼──────── 8 min 32 s ────────┤
 After  38 tries  ├┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼┼─┼─┼─┼┼─┼─┼─┼┼─┼─┼┼─┼─┼─┼┤
-                 0                5 min            10 min           15 min
+       step 1    0                5 min            10 min           15 min
 
 The first five tries land at the same moment as today.
 
@@ -183,9 +183,9 @@ tests/retry.rs (rust)
 3   }
 
 tests/retry.rs (rust)
-1   fn a_silent_address_gets_549_tries_in_three_days() {
-2       assert_eq!(tries_within(THREE_DAYS), 549);
-3   }
+4   fn a_silent_address_gets_549_tries_in_three_days() {
+5       assert_eq!(tries_within(THREE_DAYS), 549);
+6   }
 
 Its proof · proof:cap
 

@@ -15,6 +15,7 @@ import {
   Layout,
   offScreen,
   onScreen,
+  paneIsRead,
   passes,
   ROW,
   RUN_ADDRESS,
@@ -320,13 +321,17 @@ describe("what an address opens", () => {
   });
 
   it.each([
-    ["place=step:cap", "Cap the delay at one minute"],
+    ["place=step:cap", "1. Cap the delay at one minute"],
     ["place=file:src/retry.rs&lines=8", "src/retry.rs"],
-    ["place=choice:where", "Where does the cap live?"],
+    ["place=proofs", "How each change is checked"],
+    ["place=touches", "What it touches"],
+    ["place=cost", "Cost"],
+    ["place=sources", "Where this plan comes from"],
     ["record=usage", "Record"],
     ["record=receipt", "Record"],
   ])("is the evidence %s names", async (search, title) => {
     await open("plan_gate", { at: `${RUN_ADDRESS}?${search}` });
+    await paneIsRead();
     expect(within(evidence() as HTMLElement).getByRole("heading", { level: 2 }).textContent).toBe(
       title,
     );
@@ -454,6 +459,7 @@ describe("one thing at a time where the page is narrow", () => {
     );
     await app.user.click(button(/Cap the delay at one minute/));
     expect([evidence() !== null, sideChat()]).toEqual([true, null]);
+    await paneIsRead();
     const [quote] = within(evidence() as HTMLElement).getAllByRole("button", { name: /^Quote in/ });
     await app.user.click(quote as HTMLElement);
     expect(evidence()).toBeNull();
@@ -483,14 +489,15 @@ describe("the keys", () => {
     const shown = () => evidence()?.querySelector("h2")?.textContent;
     document.body.focus();
     await keyboard("j");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await keyboard("j");
-    expect(shown()).toBe("Stop the overflow at attempt 64");
+    expect(shown()).toBe("2. Stop the overflow at attempt 64");
     await keyboard("k");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await settle();
     await keyboard("n");
-    expect(shown()).toBe("The rest of the plan");
+    // Both steps were opened, so what is left to read is on the card itself.
+    expect(document.activeElement?.id).toBe("plan:plan:1/block:choices");
     await keyboard("[[");
     expect(shown()).toBe("Record");
     await keyboard("[[");

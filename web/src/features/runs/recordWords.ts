@@ -69,7 +69,7 @@ export function usageFacts(run: RunView, shows: boolean | null): readonly Record
     ...fact("In progress", live > 0 ? grouped(live) : null),
     ...fact("Reserved", reserved > 0 ? grouped(reserved) : null),
     ...fact("Cost", costSays(shows, spent)),
-    ...fact("Tasks", run.tasks.length > 0 ? `${passed} of ${run.tasks.length} passed` : null),
+    ...fact("Steps", run.tasks.length > 0 ? `${passed} of ${run.tasks.length} passed` : null),
     ...fact(
       "Review reports",
       reports.length > 0 ? `${done} of ${reports.length} on this candidate` : null,
@@ -90,7 +90,7 @@ export function costSays(shows: boolean | null, tokens: number): string {
 export interface SessionCounts {
   readonly session: SessionView;
   readonly accounting: SessionAccounting;
-  /** The task it was at, the reviewer it was, or its step. */
+  /** The step of the plan it was at, the reviewer it was, or its step of the workflow. */
   readonly about: string;
   readonly marks: readonly string[];
   /** In the order of `COUNT_NAMES`. `null` is what the provider did not say. */

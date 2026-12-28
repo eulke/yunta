@@ -14,12 +14,14 @@ import {
   Layout,
   offScreen,
   onScreen,
+  paneIsRead,
   ROW,
   RUN_ADDRESS,
   RunDaemon,
   renderRunApp,
   settle,
 } from "./runWindowApp";
+import { withCards } from "./runWindowPlan";
 import { named, SCRIPT } from "./runWindowScript";
 
 /** The session that caps the delay, the one that goes on with its work, and the entry of the step. */
@@ -56,19 +58,10 @@ class CapDaemon extends RunDaemon {
     for (const { id, body } of told.entries) {
       if (body.kind === "step") Object.assign(body, this.steps[id]);
     }
-    const plan = structuredClone(named(SCRIPT.entries, "plan_building"));
-    if (plan.body.kind !== "plan") throw new Error("the plan of the script is no plan");
-    plan.body.tasks = [
-      {
-        id: "cap",
-        title: "Cap the delay at one minute",
-        paths: ["src/retry.rs"],
-        proof: "with a proof",
-        state: "working",
-        sessions: [CAP],
-      },
-    ];
-    return { ...told, entries: [plan, ...told.entries] };
+    return {
+      ...told,
+      entries: withCards([named(SCRIPT.entries, "plan_building"), ...told.entries]),
+    };
   }
 
   /** The agent that caps the delay says `text`, by the model `standIn` when there is one. */
@@ -197,12 +190,13 @@ it("says why with the keyboard, and says it nowhere before", async () => {
   expect(isOpen(button)).toBe(false);
 });
 
-it("opens in the evidence of a task and in the thread apart", async () => {
+it("opens in the evidence of a step and in the thread apart", async () => {
   const { daemon, user } = await opened(
     "capping_on_opus_4_8",
     "approver",
     `${RUN_ADDRESS}?place=step:cap`,
   );
+  await paneIsRead();
   await daemon.tells(1, "The limit lives in one place.", FLAGGED);
   const pane = screen.getByRole("complementary");
   await user.click(relay(pane));

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use yunta_domain::event::{Actor, DecisionKind, Surface};
 use yunta_domain::id::{Digest, RunId};
 use yunta_domain::plan::card::{
-    LaneBar, LaneMark, PlanBlockBody, PlanCard, PlanPanes, PlanTarget, StepRow, StepsView, TouchRow,
+    LaneBar, LaneMark, PlanBlockBody, PlanCard, PlanPanes, PlanTarget, StepRow, TouchRow,
 };
 use yunta_domain::plan::PlanDocument;
 use yunta_domain::policy::OrgPolicy;
@@ -18,7 +18,7 @@ use yunta_testkit::plans;
 
 use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
 use crate::models::sonnet;
-use crate::project::{ana, reader, within, Project};
+use crate::project::{ana, reader, steps, within, Project};
 
 const HOUR: i64 = 60 * 60;
 
@@ -225,15 +225,6 @@ fn panes(at: &Project, run: &RunId) -> PlanPanes {
     let read = read.unwrap();
     assert_eq!(read.card, *card, "one plan, one card");
     read.panes
-}
-
-fn steps(card: &PlanCard) -> &StepsView {
-    let mut blocks = card.blocks.iter();
-    let steps = blocks.find_map(|block| match &block.body {
-        PlanBlockBody::Steps(steps) => Some(steps),
-        _ => None,
-    });
-    steps.expect("the steps")
 }
 
 /// Every row of the steps as a person would read it out.

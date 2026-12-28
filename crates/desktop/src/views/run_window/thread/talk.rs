@@ -14,6 +14,7 @@ use yunta_render::relay::{Along, Relay};
 use yunta_render::run_window::{Action, Said, TalkLine, ToolGroup, ToolRow};
 use yunta_render::voice::CallStatus;
 
+use super::super::paint::line_of_the_wording;
 use super::super::piece::{Does, Piece, Telling, Voice};
 use super::super::roll::{Goes, Line, Row};
 use super::super::text::{Spot, Words};
@@ -498,6 +499,9 @@ pub(in crate::views::run_window) fn part_of_a_text(
             if spot.part == part && *spot.text == *text =>
         {
             Some(words.plain.clone())
+        }
+        Piece::Plan(plan) => {
+            line_of_the_wording(plan, (&row.key, text), part).map(|line| line.to_string().into())
         }
         _ => None,
     })

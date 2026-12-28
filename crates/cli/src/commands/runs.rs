@@ -1803,11 +1803,11 @@ fn validate_note_anchor_on_view(
             None
         }
         Part::Change { step: task, path } => {
-            let ch = dec
+            let file = dec
                 .plan
                 .as_ref()
                 .and_then(|p| p.steps.iter().find(|t| &t.id == task))
-                .and_then(|t| t.changes.iter().find(|c| &c.at == path))
+                .and_then(|t| t.by_file().into_iter().find(|file| &file.path == path))
                 .ok_or_else(|| {
                     ProtocolError::invalid(
                         "unknown_part",
@@ -1817,8 +1817,7 @@ fn validate_note_anchor_on_view(
                         ),
                     )
                 })?;
-            let code = ch.code.as_deref().unwrap_or(&ch.what);
-            Some(split_lines(code).len())
+            Some(file.lines().count())
         }
         Part::Shape { name } => {
             let sh = dec

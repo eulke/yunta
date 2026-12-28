@@ -106,12 +106,12 @@ Stays the same
 
 Left out
 
-- **Partners and children**. The rooms are for one person. · `1@left_out`
-- **Travel insurance**. (leaves a risk) It costs $9 each. Without it, if somebody gets sick there, the team pays. · `2@left_out`
+- **Partners and children.** The rooms are for one person. · `1@left_out`
+- **Travel insurance.** (leaves a risk) It costs $9 each. Without it, if somebody gets sick there, the team pays. · `2@left_out`
 
 Not checked
 
-- **That the nine can travel those days**. Seven said yes. Tomás and Irene have not answered. · step 2 · `1@unchecked`
+- **That the nine can travel those days.** Seven said yes. Tomás and Irene have not answered. · step 2 · `1@unchecked`
 
 Could not read the calendars of Tomás and Irene.
 

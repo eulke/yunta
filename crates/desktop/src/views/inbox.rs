@@ -561,7 +561,7 @@ impl Desk<'_> {
             facts.push(plural(d.diff_files.len(), "file"));
         }
         if let Some(plan) = &d.plan {
-            facts.push(plural(plan.steps.len(), "task"));
+            facts.push(plural(plan.steps.len(), "step"));
         }
         if facts.is_empty() {
             facts.push(format!("{} · d/{}", d.node, short_decision_id(&d.id)));

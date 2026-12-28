@@ -11,7 +11,6 @@ use yunta_render::run_window::record::{
 use yunta_render::run_window::{Action, LineTone};
 
 use super::on_the_clock;
-use crate::views::run_window::evidence::entries;
 use crate::views::run_window::paint::relay::heard;
 use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, Who, SECTION};
 
@@ -86,7 +85,7 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
 }
 
 fn one_decision(tell: &mut Telling, step: &str, decision: &DecisionSummaryView, events: &[Event]) {
-    let label = decision_came(decision, entries(tell.screen));
+    let label = decision_came(decision, tell.screen.entries());
     let resolved = events.iter().find(|event| {
         matches!(&event.body, EventBody::DecisionResolved { decision: at, .. } if *at == decision.id)
     });

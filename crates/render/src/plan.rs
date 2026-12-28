@@ -25,7 +25,7 @@ use yunta_domain::model::ExactModel;
 use yunta_domain::outline::BaseStatus;
 use yunta_domain::plan::card::{PlanBlockBody, PlanCard};
 use yunta_domain::plan::telling::{Around, Telling};
-use yunta_domain::plan::PlanDocument;
+use yunta_domain::plan::{PlanDocument, PlannedPiece};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{Applied, DecisionResolveResult};
 use yunta_protocol::thread::RunPlan;
@@ -43,7 +43,7 @@ use crate::model_picker::ModelChoice;
 use crate::views::{decision_kind_label, error_title};
 use crate::words::counted;
 
-/// The lines of a change its step shows, less the ones a note needs past them.
+/// The lines of a piece of a change its step shows, and more only for a note past them.
 const LINES_OF_A_CHANGE: usize = 20;
 
 /// The tag a Markdown fence names the language of `path` with.
@@ -104,17 +104,15 @@ impl<'a> NotedLines<'a> {
     }
 }
 
-/// The first `shown` lines of `source` with their numbers, and one row for each of `folds`.
-fn code_block(
+/// `lines` with their numbers, and one row for each of `folds`.
+fn code_block<'a>(
     path: &str,
     caption: Option<String>,
-    source: &str,
-    shown: usize,
+    lines: impl Iterator<Item = (u32, &'a str)>,
     folds: &[Fold],
     notes: &NotedLines<'_>,
 ) -> Block {
-    let shown = split_lines(source).into_iter().take(shown);
-    let lines = (1_u32..).zip(shown).filter_map(|(number, text)| {
+    let lines = lines.filter_map(|(number, text)| {
         let fold = folds
             .iter()
             .find(|fold| fold.lines().contains(&(number as usize)));
@@ -137,22 +135,29 @@ fn code_block(
 fn proof_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
     let folds = code_folds::of_proof(path, source, &notes.lines());
-    code_block(path, None, source, usize::MAX, &folds, &notes)
+    let lines = (1..).zip(split_lines(source));
+    code_block(path, None, lines, &folds, &notes)
 }
 
-/// The code of a change, long ones cut. A note names a line of it by its number.
-fn change_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
+/// The code of a piece of a change, a long one cut. A note names a line of it by its number.
+fn change_block(path: &str, piece: &PlannedPiece, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
-    let total = split_lines(source).len();
-    let noted = notes.lines().into_iter().max().unwrap_or(0);
-    let shown = LINES_OF_A_CHANGE.max(noted).min(total);
-    let caption = match total - shown {
+    let lines: Vec<(u32, &str)> = piece.lines().collect();
+    let noted = notes.lines();
+    let is_noted = |(number, _): &(u32, &str)| noted.contains(&(*number as usize));
+    let noted = lines.iter().rposition(is_noted).map_or(0, |at| at + 1);
+    let shown = LINES_OF_A_CHANGE.max(noted).min(lines.len());
+    let number = |at: usize| lines.get(at).map_or(0, |(number, _)| *number);
+    let caption = match lines.len() - shown {
         0 => None,
         more => Some(format!(
-            "showing lines 1..{shown} of {total} ({more} more lines)"
+            "showing lines {}..{} of {} ({more} more lines)",
+            number(0),
+            number(shown - 1),
+            number(lines.len() - 1),
         )),
     };
-    code_block(path, caption, source, shown, &[], &notes)
+    code_block(path, caption, lines.into_iter().take(shown), &[], &notes)
 }
 
 /// Who wrote a note, as a page that has only their name can say it.
@@ -304,10 +309,10 @@ fn plan_lines(view: &DecisionView) -> Vec<String> {
                 let small: String = small.collect();
                 brief_line(&format!("{}: {}{small}", fact.name, fact.value))
             })),
-            PlanBlockBody::First { rows } => lines.extend(rows.iter().map(|row| {
-                let what = row.what.trim_end_matches('.');
-                brief_line(&format!("Look first: {what}. {}", row.why))
-            })),
+            PlanBlockBody::First { rows } => lines.extend(
+                rows.iter()
+                    .map(|row| brief_line(&format!("Look first: {} {}", row.what, row.why))),
+            ),
             _ => {}
         }
     }

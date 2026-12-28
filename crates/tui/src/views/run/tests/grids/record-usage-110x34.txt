@@ -12,7 +12,7 @@
       Weighted tokens  79,200
       Limit            2,000,000, 1,920,800 left
       Cost             Reading…
-      Tasks            3 of 3 passed
+      Steps            3 of 3 passed
       Review reports   2 of 2 on this candidate
 
       Compare in Health

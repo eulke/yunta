@@ -12,7 +12,7 @@ mod plan;
 mod step;
 pub(super) mod talk;
 
-pub(super) use plan::why;
+pub(super) use plan::Cases;
 
 use gpui::SharedString;
 use yunta_protocol::thread::ThreadEntryBody;
@@ -36,6 +36,7 @@ pub(super) fn rows(
     screen: &RunScreen,
     quoting: Option<&Quoting>,
     talks: &mut Talks,
+    cases: &Cases,
 ) -> Vec<Row<Piece>> {
     let mut tell = Telling::new(screen, quoting);
     let entries = screen.window.thread().map(|thread| &thread.entries);
@@ -53,7 +54,7 @@ pub(super) fn rows(
                 interrupts,
                 ..
             } => person::message(&mut tell, to, by, text, *interrupts),
-            ThreadEntryBody::Plan { .. } => plan::plan(&mut tell, &entry.body),
+            ThreadEntryBody::Plan { .. } => plan::plan(&mut tell, entry, cases),
             ThreadEntryBody::Checks { .. } => checks::checks(&mut tell, entry),
             ThreadEntryBody::Decision { .. } => decision::decision(&mut tell, &entry.body),
             ThreadEntryBody::Changes { files, .. } => outcome::changes(&mut tell, files),

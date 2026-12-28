@@ -103,12 +103,12 @@ Stays the same
 
 Left out
 
-- **Customers who stayed**. A different question. · `1@left_out`
-- **Permission to record**. (leaves a risk) It is one more question in the email. Without it there is no audio to go back to, only notes. · `2@left_out`
+- **Customers who stayed.** A different question. · `1@left_out`
+- **Permission to record.** (leaves a risk) It is one more question in the email. Without it there is no audio to go back to, only notes. · `2@left_out`
 
 Not checked
 
-- **That an ended trial is a person who left**. Some may have paid later with another email. · `1@unchecked`
+- **That an ended trial is a person who left.** Some may have paid later with another email. · `1@unchecked`
 
 Could not read the survey of 2025.
 

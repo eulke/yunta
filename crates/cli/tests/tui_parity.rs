@@ -163,7 +163,7 @@ nodes:
                 "decide",
                 &cli_run_id,
                 "--note",
-                "plan",
+                "how",
                 "Looks sharp",
             ]),
             &cli_tx,

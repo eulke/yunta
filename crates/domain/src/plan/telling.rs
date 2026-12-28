@@ -24,7 +24,7 @@ use super::card::{
     OutcomeStands, Painted, PlanBlock, PlanBlockBody, PlanCard, PlanEvidence, PlanLink,
     PlanStepState, PlanTarget, RiskRow, StepRef, TitledParts, Worded,
 };
-use super::figures::{counted, spelled};
+use super::figures::{counted, sentence, spelled};
 use super::forecast::{Forecast, Pace, Said};
 use super::picture::Drawing;
 use super::rounds::{Moved, OutcomeMoved, StepMoved};
@@ -39,6 +39,7 @@ mod drawing;
 mod facts;
 mod line;
 mod panes;
+mod route;
 mod since;
 mod steps;
 
@@ -507,7 +508,7 @@ impl<'a> Teller<'a> {
                 let before = self.of.before.map(|before| before.plan.step(&step.id));
                 let said = |was: &PlanStep| was.undo == step.undo && was.title == step.title;
                 FirstRow {
-                    what: format!("Nothing takes back step {number}: {}", step.title),
+                    what: sentence(&format!("Nothing takes back step {number}: {}", step.title)),
                     why: format!("{}. You are asked right before it.", capital(why)),
                     links: vec![self.link_to(&place)],
                     place,
@@ -524,7 +525,7 @@ impl<'a> Teller<'a> {
         rows.extend(plan.look_first.iter().zip(1..).map(|(warning, nth)| {
             let place = PlanPlace::item(Part::LookFirst, nth);
             FirstRow {
-                what: warning.what.clone(),
+                what: sentence(&warning.what),
                 why: warning.why.clone(),
                 links: self.links_of(warning, &place),
                 changed: self.is_new(&place),
@@ -644,7 +645,7 @@ impl<'a> Teller<'a> {
                     },
                     changed: moved.is_some(),
                 },
-                worse: outcome.worse,
+                worse: outcome.worse && stands != OutcomeStands::Dropped,
                 checked,
                 stands,
                 evidence,
@@ -825,7 +826,7 @@ impl<'a> Teller<'a> {
         let left_out = limits.left_out.iter().enumerate().map(|(at, left)| {
             let place = PlanPlace::item(Part::LeftOut, at + 1);
             LimitRow {
-                what: Some(left.what.clone()),
+                what: Some(sentence(&left.what)),
                 says: left.why.clone(),
                 unprotected: left.unprotected,
                 step: None,
@@ -839,7 +840,7 @@ impl<'a> Teller<'a> {
             let step = (unchecked.step.as_ref()).and_then(|step| self.step_ref(step));
             let text = format!("Check first: {}", unchecked.what);
             LimitRow {
-                what: Some(unchecked.what.clone()),
+                what: Some(sentence(&unchecked.what)),
                 says: unchecked.why.clone(),
                 unprotected: false,
                 link: ask("Check it first", &place, text).filter(|_| step.is_none()),
@@ -977,11 +978,11 @@ impl<'a> Teller<'a> {
         })
     }
 
+    /// The steps as their numbers go, each of them once: a plan can name one twice.
     fn refs(&self, steps: &[TaskId]) -> Vec<StepRef> {
-        steps
-            .iter()
-            .filter_map(|step| self.step_ref(step))
-            .collect()
+        let mut named = BTreeSet::new();
+        let once = steps.iter().filter(|step| named.insert(*step));
+        once.filter_map(|step| self.step_ref(step)).collect()
     }
 
     /// `after 1`, `after 2 and 3`, `when an agent is free`. Empty for a step that waits for

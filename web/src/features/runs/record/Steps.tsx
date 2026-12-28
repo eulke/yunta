@@ -53,7 +53,7 @@ export const Steps = memo(function Steps({
       {run.tasks.length > 0 ? (
         <section>
           <h3>
-            Tasks <span>{run.tasks.length}</span>
+            Steps of the plan <span>{run.tasks.length}</span>
           </h3>
           <ul className="run-items">
             {run.tasks.map((task) => (

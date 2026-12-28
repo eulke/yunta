@@ -733,6 +733,13 @@ impl Found<'_> {
             "/picture/draw/lanes",
             "lanes",
         );
+        self.count(
+            lanes.ticks.len(),
+            0,
+            BOXES,
+            "/picture/draw/ticks",
+            "marks under its lanes",
+        );
         let past = |at: u64| at > lanes.end;
         if lanes.end == 0 || lanes.ticks.iter().any(|tick| past(tick.at)) {
             self.add(
@@ -784,6 +791,26 @@ impl Found<'_> {
                     PlanRule::Picture,
                     format!("/picture/draw/places/{at}/lat"),
                     "a latitude is between -90 and 90 degrees",
+                );
+            }
+        }
+        // A screen without a map says the days, and nothing would say a place no day goes to.
+        let goes_to = |name: &String| {
+            let mut days = route.days.iter();
+            days.any(|day| {
+                let mut rows = day.rows.iter().filter_map(|row| row.place.as_ref());
+                day.path.contains(name) || rows.any(|place| place == name)
+            })
+        };
+        for (at, place) in route.places.iter().enumerate() {
+            if !goes_to(&place.name) {
+                self.add(
+                    PlanRule::Picture,
+                    format!("/picture/draw/places/{at}"),
+                    format!(
+                        "no day goes to `{}`: put it in the path of one, or take it out",
+                        place.name
+                    ),
                 );
             }
         }

@@ -123,11 +123,11 @@ Stays the same
 
 Left out
 
-- **The phone app**. It has 3% of the visits. It can use the same file later.
-- **A limit on how many files one person asks for**. (leaves a risk) It adds about 5 minutes. Without it, nothing stops a thousand requests in a row.
+- **The phone app.** It has 3% of the visits. It can use the same file later.
+- **A limit on how many files one person asks for.** (leaves a risk) It adds about 5 minutes. Without it, nothing stops a thousand requests in a row.
 
 Not checked
 
-- **That invoices before 2021 have a PDF**. That store could not be read from here. The file lists on its first page the ones it could not find. · step 2
+- **That invoices before 2021 have a PDF.** That store could not be read from here. The file lists on its first page the ones it could not find. · step 2
 
 Could not read the invoices from before 2021.

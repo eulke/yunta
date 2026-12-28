@@ -97,7 +97,7 @@ yunta changes <run-id>
 yunta changes <run-id> src/retry.rs
 ```
 
-`--plan` prints the plan in the words every screen shows: what is true when it is done and why, what changes, the steps and when each one happens, what was decided for you, what can go wrong and what nobody checked. Then it opens every step. Each part ends with its name, such as `step:cap` or `2@risks`, and that name is what `--note` takes.
+`--plan` prints [the plan](web.md#read-a-plan) in the words every screen shows, and then opens every step. Each part ends with its name, such as `step:cap` or `2@risks`, and that name is what `--note` takes.
 
 1. Read the question with `yunta decide <run-id> --no-tui`. It shows what the question is about, then the options and the step that each one leads to.
 2. Answer with your notes in the same command. The notes are recorded with the answer or not at all.
