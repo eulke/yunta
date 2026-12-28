@@ -901,7 +901,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
+async fn ten_node_noop_workflow_costs_each_node_under_200ms() {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj-bench");
     std::fs::create_dir_all(proj.join(".yunta")).unwrap();
