@@ -21,9 +21,7 @@ pub use self::args::{
     DeploymentOutcomeArg, GlyphsArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg,
     ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
-#[cfg(unix)]
-pub use self::bridges::BridgeAction;
-pub use self::bridges::IdentityAction;
+pub use self::bridges::{BridgeAction, IdentityAction};
 #[cfg(unix)]
 pub use self::ops::DaemonStartArgs;
 pub use self::ops::{
@@ -613,10 +611,12 @@ pub enum Command {
     /// Clear saved credentials for a remote server.
     Logout,
 
-    /// Install and run the bridges to other tools.
-    #[cfg(unix)]
-    #[command(
-        after_help = "A bridge is a program named `yunta-bridge-<name>`. None comes with Yunta.\n\n  yunta bridge install <name>\n  yunta bridge <name> --help\n\nOne that somebody else wrote runs the same way when it is in PATH, or once\nyou install it by its path. Each needs a token of the role `bridge_relay`,\nwhose name is the name of the bridge."
+    /// Manage the bridges to other tools.
+    #[cfg_attr(
+        unix,
+        command(
+            after_help = "A bridge is a program named `yunta-bridge-<name>`. None comes with Yunta.\n\n  yunta bridge install <name>\n  yunta bridge <name> --help\n\nOne that somebody else wrote runs the same way when it is in PATH, or once\nyou install it by its path. Each needs a token of the role `bridge_relay`,\nwhose name is the name of the bridge."
+        )
     )]
     Bridge {
         #[command(subcommand)]

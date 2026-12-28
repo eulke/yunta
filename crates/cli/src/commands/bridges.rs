@@ -4,9 +4,7 @@
 use std::ffi::OsString;
 
 use serde_json::json;
-#[cfg(unix)]
 use yunta_domain::id::BridgeName;
-#[cfg(unix)]
 use yunta_protocol::bridges::BridgeListResult;
 #[cfg(unix)]
 use yunta_protocol::error::ProtocolError;
@@ -15,9 +13,9 @@ use yunta_protocol::methods::Method;
 use super::{CliOutput, CommandCtx};
 #[cfg(unix)]
 use crate::bridges::{self, Installed, Release};
-use crate::cli::IdentityAction;
 #[cfg(unix)]
-use crate::cli::{BridgeAction, GlobalFlags};
+use crate::cli::GlobalFlags;
+use crate::cli::{BridgeAction, IdentityAction};
 
 /// Installs `bridge` on this computer, which asks nothing of a server.
 #[cfg(unix)]
@@ -73,18 +71,20 @@ fn refused(why: &str, flags: &GlobalFlags) -> CliOutput {
     CliOutput::err(format!("yunta bridge: {why}\n"), 1)
 }
 
-#[cfg(unix)]
+/// Asks the server for what `action` wants of it. The bridges `installed` on this computer are told
+/// with the ones it knows.
 pub(super) async fn handle_bridge(
     ctx: &CommandCtx<'_>,
-    installed: &Installed,
+    installed: &[BridgeName],
     action: BridgeAction,
 ) -> CliOutput {
     match action {
-        BridgeAction::List => list(ctx, &installed.names()).await,
+        BridgeAction::List => list(ctx, installed).await,
         BridgeAction::Forget { name } => {
             ctx.exec(Method::BridgeForget, json!({ "name": name }))
                 .await
         }
+        #[cfg(unix)]
         BridgeAction::Install { .. } | BridgeAction::Remove { .. } | BridgeAction::Run(_) => {
             CliOutput::err(
                 "bridges are installed, removed and run by the `yunta` binary\n".into(),
@@ -96,7 +96,6 @@ pub(super) async fn handle_bridge(
 
 /// The bridges the server knows and the `installed` ones. Those are told also when the server does
 /// not answer who it knows, as it answers a bridge.
-#[cfg(unix)]
 async fn list(ctx: &CommandCtx<'_>, installed: &[BridgeName]) -> CliOutput {
     let (mut answer, refused) = match ctx.invoke(Method::BridgeList, json!({})).await {
         Ok(known) => (known, None),

@@ -952,9 +952,11 @@ pub async fn execute_parsed(
         Command::Daemon { action } => ops::handle_daemon(&ctx, action).await,
         Command::Token { action } => ops::handle_token(&ctx, action).await,
         Command::Identity { action } => bridges::handle_identity(&ctx, action).await,
-        #[cfg(unix)]
         Command::Bridge { action } => {
-            let installed = crate::bridges::Installed::in_data(&crate::default_data_dir());
+            #[cfg(unix)]
+            let installed = crate::bridges::Installed::in_data(&crate::default_data_dir()).names();
+            #[cfg(not(unix))]
+            let installed = [];
             bridges::handle_bridge(&ctx, &installed, action).await
         }
         Command::Schema { document } => {

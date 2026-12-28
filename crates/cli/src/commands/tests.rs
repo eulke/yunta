@@ -5315,7 +5315,7 @@ async fn bridge_command(
     let Some(Command::Bridge { action }) = cli.command else {
         panic!("{args:?} is a command of a bridge");
     };
-    let installed = crate::bridges::Installed::in_data(data);
+    let installed = crate::bridges::Installed::in_data(data).names();
     let out = super::bridges::handle_bridge(&ctx, &installed, action).await;
     (out, transport.recorded())
 }

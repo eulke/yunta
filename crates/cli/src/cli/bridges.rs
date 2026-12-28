@@ -9,18 +9,19 @@ use yunta_domain::id::BridgeName;
 /// Subcommands under `yunta bridge`.
 ///
 /// Yunta has no list of bridges, so whatever is not one of these is the name of one, and what
-/// follows it goes to its program as it is.
-#[cfg(unix)]
+/// follows it goes to its program as it is. No bridge runs on Windows, which only asks a server.
 #[derive(Debug, Clone, Subcommand)]
 pub enum BridgeAction {
     /// List the bridges installed here and the ones the server knows.
     List,
     /// Install a bridge of this release, or a program of your own.
+    #[cfg(unix)]
     Install {
         /// Name of a bridge of this release, or the path of a program named `yunta-bridge-<name>`.
         bridge: String,
     },
     /// Remove the program of a bridge from this computer.
+    #[cfg(unix)]
     Remove {
         /// Name of the bridge.
         name: BridgeName,
@@ -31,6 +32,7 @@ pub enum BridgeAction {
         name: BridgeName,
     },
     /// Run a bridge with options of its own.
+    #[cfg(unix)]
     #[command(external_subcommand)]
     Run(Vec<OsString>),
 }
