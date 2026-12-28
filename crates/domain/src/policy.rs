@@ -27,6 +27,7 @@ use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
 use crate::limit_keys::LimitKeys;
 use crate::metrics::{ActorAttributionCeiling, MetricsGroup};
 use crate::model::{is_of_family, is_written_as, says_default, Model};
+use crate::network::LOCALHOST;
 use crate::spend::{Prices, SpendLimit, Usd};
 
 /// The one entry of an allowlist that allows nothing. No provider, model, publisher or registry
@@ -494,6 +495,14 @@ impl OrgPolicy {
         self.network_hosts_deny
             .iter()
             .any(|pattern| host_matches_deny_pattern(host, pattern))
+    }
+
+    /// Whether `network_hosts_deny` names this machine, by any of its names.
+    #[must_use]
+    pub fn denies_this_machine(&self) -> bool {
+        [LOCALHOST, "127.0.0.1", "::1"]
+            .iter()
+            .any(|name| self.is_host_denied(name))
     }
 }
 

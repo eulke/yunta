@@ -16,6 +16,7 @@ use crate::id::{
     RunnerName, SecretName, SkillName, SourceId, WorkflowName,
 };
 use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
+use crate::network::NetworkSpec;
 use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -102,14 +103,6 @@ pub enum ScopeSpec {
     Tree,
     Run,
     TestPaths,
-}
-
-/// Network egress setting on a node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NetworkSpec {
-    None,
-    Hosts(Vec<String>),
-    Open,
 }
 
 /// Missing-command policy for a `command` node.
@@ -1091,7 +1084,7 @@ fn parse_agent_node(
         None => None,
     };
     let network = match map.get("network") {
-        Some((_, n)) => Some(parse_network(n)?),
+        Some((_, n)) => Some(NetworkSpec::parse(n)?),
         None => None,
     };
     let secrets = parse_secret_names_opt(map.get("secrets"))?;
@@ -1226,7 +1219,7 @@ fn parse_command_node(
         None => None,
     };
     let network = match map.get("network") {
-        Some((_, n)) => Some(parse_network(n)?),
+        Some((_, n)) => Some(NetworkSpec::parse(n)?),
         None => None,
     };
     let secrets = parse_secret_names_opt(map.get("secrets"))?;
@@ -1338,7 +1331,7 @@ fn parse_tasks_node(
         None => None,
     };
     let network = match map.get("network") {
-        Some((_, n)) => Some(parse_network(n)?),
+        Some((_, n)) => Some(NetworkSpec::parse(n)?),
         None => None,
     };
     let secrets = parse_secret_names_opt(map.get("secrets"))?;
@@ -1622,34 +1615,6 @@ fn parse_scope(node: &YamlNode) -> Result<ScopeSpec, YamlError> {
             "yaml-type",
             node.span,
             "scope must be a list of globs, `tree`, `run`, or `test_paths`",
-            None,
-        )),
-    }
-}
-
-fn parse_network(node: &YamlNode) -> Result<NetworkSpec, YamlError> {
-    match &node.value {
-        YamlValue::String(s) => match s.as_str() {
-            "none" => Ok(NetworkSpec::None),
-            "open" => Ok(NetworkSpec::Open),
-            other => Err(YamlError::at(
-                "invalid-network",
-                node.span,
-                format!("unknown `network` value `{other}`; expected `none`, `open`, or a list of hosts"),
-                None,
-            )),
-        },
-        YamlValue::Sequence(items) => {
-            let mut hosts = Vec::new();
-            for item in items {
-                hosts.push(item.as_str("network host")?.to_string());
-            }
-            Ok(NetworkSpec::Hosts(hosts))
-        }
-        _ => Err(YamlError::at(
-            "yaml-type",
-            node.span,
-            "network must be `none`, `open`, or a list of hosts",
             None,
         )),
     }

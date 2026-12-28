@@ -342,7 +342,7 @@ pub(crate) fn append_codex_gateway_args(
 
 /// Formats one Codex CLI `-c key=value` override using [`toml::Value`] so paths
 /// with quotes, spaces, or backslashes serialize as valid TOML literals.
-fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
+pub(crate) fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
     format!("{key}={value}")
 }
 
@@ -2244,6 +2244,7 @@ for line in sys.stdin:
                     readable: Vec::new(),
                     network: Network::None,
                     sockets: Vec::new(),
+                    system: Vec::new(),
                     env_endpoints: Vec::new(),
                     env,
                     limits: ResourceLimits::default(),
@@ -2256,6 +2257,7 @@ for line in sys.stdin:
                     helper_binary: None,
                     session_dir: Some(sess_dir.clone()),
                     cache_templates: None,
+                    tools_home: None,
                     marker_dir: None,
                 },
                 &tmp.path().join("conversation"),
@@ -2428,6 +2430,7 @@ for line in sys.stdin:
                     readable: Vec::new(),
                     network: Network::None,
                     sockets: Vec::new(),
+                    system: Vec::new(),
                     env_endpoints: Vec::new(),
                     env,
                     limits: ResourceLimits::default(),
@@ -2440,6 +2443,7 @@ for line in sys.stdin:
                     helper_binary: None,
                     session_dir: Some(session_dir.clone()),
                     cache_templates: None,
+                    tools_home: None,
                     marker_dir: None,
                 },
                 &self.test.root.join(format!("{name}-conversation")),

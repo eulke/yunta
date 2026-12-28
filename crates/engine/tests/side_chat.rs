@@ -810,7 +810,11 @@ async fn the_box_of_an_answer_holds_the_run_and_nothing_else() {
             .unwrap();
         let opens = ["home/other", "home/other/link"].map(|place| root.join(place));
         let config = json!({
-            "version": 1, "permissions": { "read": { "mode": mode, "allow": opens } },
+            "version": 1,
+            "permissions": {
+                "read": { "mode": mode, "allow": opens },
+                "system": { "allow": ["/run/one.sock", "com.apple.one"] },
+            },
         });
         std::fs::write(root.join("person/config.yaml"), config.to_string()).unwrap();
         the_box_holds_the_run(&mut world).await;
@@ -828,6 +832,7 @@ async fn the_box_holds_the_run(world: &mut World) {
     assert_eq!(cli.spec.tree, scratch.join("desk"));
     assert!(cli.spec.tree.join("record.txt").is_file());
     assert_eq!(cli.spec.mcp_socket, None);
+    assert_eq!(confinement.system, []);
     assert!(confinement
         .writable
         .iter()

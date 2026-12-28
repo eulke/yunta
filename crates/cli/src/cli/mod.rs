@@ -653,12 +653,10 @@ pub enum Command {
     #[cfg(unix)]
     #[command(name = "sandbox-helper", hide = true)]
     SandboxHelper {
-        /// Unix socket path connected to the host egress proxy.
-        #[arg(long, value_name = "PATH", requires = "proxy_token")]
+        /// Unix socket path connected to the host egress proxy, whose token is in the variable
+        /// `YUNTA_PROXY_TOKEN`.
+        #[arg(long, value_name = "PATH")]
         proxy_socket: Option<PathBuf>,
-        /// Per-session proxy authentication token.
-        #[arg(long, value_name = "TOKEN", requires = "proxy_socket")]
-        proxy_token: Option<String>,
         /// Ephemeral environment Unix-socket forwarders (`<SERVICE>=<SOCKET_PATH>`).
         #[arg(long = "env-endpoint", value_name = "SERVICE=PATH")]
         env_endpoints: Vec<String>,

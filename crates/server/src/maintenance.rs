@@ -278,12 +278,12 @@ pub fn configure_dispatcher(
         engine.set_receipt_renderer(Arc::clone(renderer));
     }
     if cfg.env_backend_pref.as_deref() != Some("inmemory") {
-        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint(
-            &engine.host_paths().home,
-        ) {
+        if let Some(endpoint) =
+            yunta_environments::ComposeBackend::detect_bollard_endpoint(&engine.host_paths().home)
+        {
             // best-effort: activate Docker/Podman socket backend when detected on host.
             let _ = engine
-                .set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard { endpoint });
+                .set_compose_backend(yunta_environments::ComposeBackend::Bollard { endpoint });
         }
     }
     for secret in &cfg.storage_secrets {

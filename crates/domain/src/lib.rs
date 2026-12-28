@@ -31,12 +31,14 @@
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
+//! - `network`: What a step may reach ([`network::NetworkSpec`]): its hosts, and this machine's own ports.
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
 //! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
+//! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
 //! - `quota`: What is left of the plan a person has with a provider, by the windows its CLI names (`QuotaWindow`).
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
@@ -82,12 +84,14 @@ pub mod meter;
 pub mod metrics;
 pub mod model;
 pub mod naming;
+pub mod network;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;
 pub mod policy;
 pub mod prices;
 pub mod project_limit;
+pub mod protected;
 pub mod quota;
 pub mod rag;
 pub mod relay;

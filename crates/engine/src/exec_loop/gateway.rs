@@ -124,11 +124,8 @@ pub fn evaluate_gateway_policy(
         ));
     }
     if let Some(p) = parsed {
-        let host_denied = policy.is_host_denied(&p.host)
-            || (p.is_loopback
-                && (policy.is_host_denied("localhost")
-                    || policy.is_host_denied("127.0.0.1")
-                    || policy.is_host_denied("::1")));
+        let host_denied =
+            policy.is_host_denied(&p.host) || (p.is_loopback && policy.denies_this_machine());
         if host_denied {
             let msg = if is_remote {
                 format!("the gateway of provider `{provider}` targets a host denied by organization policy")

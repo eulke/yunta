@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use yunta_domain::event::{CapKind, LimitStop};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::prices::Speed;
+use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::quota::QuotaReading;
 use yunta_domain::session_model::RelayCause;
 use yunta_domain::spend::{TokenTotals, Usd};
@@ -326,8 +327,7 @@ pub trait PolicyBroker: Send + Sync {
 /// models.
 pub struct DefaultPolicyBroker {
     tree: PathBuf,
-    writable_patterns: Mutex<Vec<String>>,
-    writable_globs: Mutex<GlobSet>,
+    writable: Mutex<Writable>,
     protected: Vec<PathBuf>,
     protected_globs: Option<GlobSet>,
     judge_globs: Option<GlobSet>,
@@ -339,6 +339,23 @@ pub struct DefaultPolicyBroker {
     written_files: Mutex<Vec<PathBuf>>,
 }
 
+/// What a session writes, which grows with each request for more scope that is granted to it.
+struct Writable {
+    patterns: Vec<String>,
+    globs: GlobSet,
+    settings: OpenedSettings,
+}
+
+impl Writable {
+    fn new(patterns: Vec<String>) -> Result<Self, ProviderError> {
+        Ok(Self {
+            globs: compile_writable_globs(&patterns)?,
+            settings: OpenedSettings::by(&patterns),
+            patterns,
+        })
+    }
+}
+
 impl DefaultPolicyBroker {
     /// Constructs a broker allowing writes matching `writable_patterns` inside `tree`
     /// while excluding `protected`.
@@ -348,11 +365,9 @@ impl DefaultPolicyBroker {
         protected: Vec<PathBuf>,
         allow_commands: bool,
     ) -> Result<Self, ProviderError> {
-        let writable_globs = compile_writable_globs(writable_patterns)?;
         Ok(Self {
             tree,
-            writable_patterns: Mutex::new(writable_patterns.to_vec()),
-            writable_globs: Mutex::new(writable_globs),
+            writable: Mutex::new(Writable::new(writable_patterns.to_vec())?),
             protected,
             protected_globs: None,
             judge_globs: None,
@@ -405,17 +420,12 @@ impl DefaultPolicyBroker {
 
     /// Dynamically expands allowed write patterns when `request_scope` is granted mid-session.
     pub fn add_writable_patterns(&self, extra: &[String]) -> Result<(), ProviderError> {
-        let mut pats = self
-            .writable_patterns
+        let mut writable = self
+            .writable
             .lock()
             .map_err(|_| ProviderError::Protocol("policy pattern lock poisoned".to_string()))?;
-        pats.extend(extra.iter().cloned());
-        let rebuilt = compile_writable_globs(&pats)?;
-        let mut globs = self
-            .writable_globs
-            .lock()
-            .map_err(|_| ProviderError::Protocol("policy glob lock poisoned".to_string()))?;
-        *globs = rebuilt;
+        let patterns = writable.patterns.iter().chain(extra).cloned().collect();
+        *writable = Writable::new(patterns)?;
         Ok(())
     }
 
@@ -460,22 +470,37 @@ impl PolicyBroker for DefaultPolicyBroker {
     }
 
     fn authorize_write(&self, path: &Path) -> PermissionDecision {
-        let Ok(globs) = self.writable_globs.lock() else {
+        let Ok(writable) = self.writable.lock() else {
             return PermissionDecision::Deny {
                 reason: "policy broker lock poisoned".to_string(),
             };
         };
-        match verify_write_target_full(
+        let target = verify_write_target_full(
             &self.tree,
             path,
-            &globs,
+            &writable.globs,
             &self.protected,
             self.protected_globs.as_ref(),
             self.judge_globs.as_ref(),
             self.approved_judge_globs.as_ref(),
-        ) {
-            Ok(_) => PermissionDecision::Allow,
-            Err(reason) => PermissionDecision::Deny { reason },
+        );
+        let target = match target {
+            Ok(target) => target,
+            Err(reason) => return PermissionDecision::Deny { reason },
+        };
+        let tree = canonicalize_best_effort(&self.tree);
+        let target = target.strip_prefix(&tree).unwrap_or(&target);
+        let target = target.to_string_lossy();
+        let refused = if is_rule_of_a_run(&target) {
+            "is a protected path"
+        } else if writable.settings.leave_closed(&target) {
+            "starts programs on the person's computer. When your work is about it, ask for it with \
+             `request_scope`"
+        } else {
+            return PermissionDecision::Allow;
+        };
+        PermissionDecision::Deny {
+            reason: format!("write target `{target}` {refused}"),
         }
     }
 
@@ -747,6 +772,35 @@ mod tests {
                 classify_provider_error(refusal),
                 SessionFailureCause::RefusedModel { .. }
             ));
+        }
+    }
+
+    /// A wide scope leaves the settings of a person's tools closed at any depth, and a request that
+    /// is granted opens the one that it names.
+    /// Reached by: `crates/domain/src/protected.rs`
+    #[test]
+    fn a_broker_opens_the_settings_of_tools_with_the_scope_that_names_them() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let wide = ["**".to_string()];
+        let broker = DefaultPolicyBroker::new(dir.path().to_path_buf(), &wide, Vec::new(), true)
+            .expect("broker");
+        let writes = |path: &str| {
+            let answer = broker.authorize_write(Path::new(path));
+            answer == PermissionDecision::Allow
+        };
+        assert!(writes("web/main.ts"));
+        for closed in [
+            ".vscode/tasks.json",
+            "web/.VSCode/tasks.json",
+            ".Yunta/config.yaml",
+        ] {
+            assert!(!writes(closed), "{closed}");
+        }
+        let granted = ["web/.vscode/launch.json".to_string()];
+        broker.add_writable_patterns(&granted).expect("a pattern");
+        assert!(writes("web/.vscode/launch.json"));
+        for closed in ["web/.vscode/tasks.json", ".vscode/launch.json"] {
+            assert!(!writes(closed), "{closed}");
         }
     }
 

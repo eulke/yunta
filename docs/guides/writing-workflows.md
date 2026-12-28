@@ -72,10 +72,10 @@ nodes:
 
 ## 3. Understand how each node executes
 
-![Yunta confines fix to src/**, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](../assets/flow.svg)
+![Yunta lets only the changes of fix to src/** pass, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](../assets/flow.svg)
 
 1. **`plan`** runs read-only with `network: none`. It inspects the code without modifying the worktree.
-2. **`fix`** waits for `plan` (`after: [plan]`) and can edit only `src/**`. Protected files under `tests/` and `.yunta/` are read-only at the OS sandbox boundary.
+2. **`fix`** waits for `plan` (`after: [plan]`), and only its changes to `src/**` pass. The OS sandbox keeps `.yunta/` read-only. To close `tests/` in the same way, [name it in `judges`](../explanation/security-and-sessions.md#who-holds-what-a-step-may-write).
 3. **`retry-tests`** invokes the project's configured `test` command (`sh tests/retry.sh`) outside the agent's session before any gate that shows changes.
 4. **`review`** opens only when `retry-tests` passes. Choosing `revise` routes back to `fix` (at most twice), and every revised commit faces `retry-tests` again.
 

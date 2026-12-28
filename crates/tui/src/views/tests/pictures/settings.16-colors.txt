@@ -53,7 +53,7 @@
 == 100 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · person · 64/69 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · person · 65/70 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;1;44m person ^[[0m ^[[0;90m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mDelivery^[[0m                                                                                          ^[[0;96m│^[[0m

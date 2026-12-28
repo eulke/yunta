@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::future::BoxFuture;
 use yunta_domain::config::{Config, KnownCli};
 use yunta_domain::launch::{CredentialSource, LaunchIssue, SandboxBackend};
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::OrgPolicy;
-use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::launch::{
     derive_launch, LaunchSite, ProviderLaunch, ProviderRequest, StateAccess,
 };
@@ -136,7 +136,7 @@ impl Engine {
         let mut network = bind_provider_network(
             dir,
             &opened,
-            Some(&NetworkSpec::None),
+            Some(&NetworkSpec::default()),
             config,
             &[],
             external_sandbox,
@@ -160,6 +160,7 @@ impl Engine {
                 process_mark: &process_mark,
                 step_id: Some(about),
                 writable_tree: false,
+                scope: &[],
                 approved_judge_paths: &BTreeSet::new(),
                 spec_protected_files: &[],
                 config,

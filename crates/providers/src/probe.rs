@@ -1125,6 +1125,7 @@ mod tests {
             readable: vec![td.path().to_path_buf()],
             network: yunta_sandbox::confinement::Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: std::collections::BTreeMap::from([(
                 "PATH".to_string(),
@@ -1140,6 +1141,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         };
 

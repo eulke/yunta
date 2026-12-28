@@ -740,10 +740,7 @@ fn gateway_policy_denial(
         return Some(GatewayDenial::CeilingNone);
     }
     let url = url?;
-    let loopback_denied = url.is_loopback
-        && ["localhost", "127.0.0.1", "::1"]
-            .iter()
-            .any(|name| policy.is_host_denied(name));
+    let loopback_denied = url.is_loopback && policy.denies_this_machine();
     (policy.is_host_denied(&url.host) || loopback_denied).then(|| GatewayDenial::HostDenied {
         host: url.host.clone(),
     })

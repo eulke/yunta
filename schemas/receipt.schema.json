@@ -694,6 +694,11 @@
           "$ref": "#/$defs/SandboxBackend",
           "description": "The sandbox that confined the session. A receipt labels its box from this, and the\n`runs.confined` projection counts a run confined while no session ran `external`."
         },
+        "system_allow": {
+          "default": false,
+          "description": "Whether `permissions.system.allow` opened something of the machine to the box, which a\nreceipt labels too. What it opened is a fact of the machine, so the record does not say.",
+          "type": "boolean"
+        },
         "upstream_proxy": {
           "type": "boolean"
         }

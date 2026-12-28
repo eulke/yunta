@@ -336,7 +336,7 @@ impl ProcessGroupKiller {
     }
 }
 
-/// Live process spawned inside an OS sandbox with its own process group.
+/// Live process spawned inside an OS sandbox, which leads a session and a process group.
 pub struct ConfinedChild {
     pub child: Child,
     pub pid: u32,
@@ -344,7 +344,7 @@ pub struct ConfinedChild {
     live_pid: Arc<AtomicU32>,
     process_mark: Arc<ProcessMark>,
     swept: Arc<AtomicBool>,
-    _cache: Option<tempfile::TempDir>,
+    _belongings: Vec<Box<dyn std::any::Any + Send + Sync>>,
     cleanup_markers: Vec<PathBuf>,
 }
 
@@ -355,26 +355,44 @@ pub struct WatchdogSample {
     pub rss_bytes: u64,
 }
 
+/// Starts `wrapped` in a session of its own. In the one of the daemon, `/dev/tty` is the terminal
+/// where the person started Yunta, and a box would open it to read and to write.
+/// A box of Linux starts in a thread of its own, with its options and its filter.
+fn start(wrapped: &WrappedCommand) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&wrapped.program);
+    cmd.current_dir(&wrapped.cwd)
+        .env_clear()
+        .envs(&wrapped.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    lead_a_session(&mut cmd)?;
+
+    #[cfg(target_os = "linux")]
+    if wrapped.backend == SandboxBackend::Bubblewrap {
+        return crate::bwrap::start(cmd, wrapped.options.clone(), wrapped.args.clone());
+    }
+    cmd.args(&wrapped.args).spawn()
+}
+
+/// Makes `command` the leader of a new session, and with it of a new process group, which is what
+/// the end of a launch signals.
+#[cfg(unix)]
+fn lead_a_session(command: &mut Command) -> std::io::Result<()> {
+    use process_wrap::tokio::{CommandWrap, CommandWrapper, ProcessSession};
+    // The standard library has it only in its nightly version. This takes the hook alone, because
+    // the child of `process_wrap` waits for all that the program left running.
+    ProcessSession.pre_spawn(command, &CommandWrap::from(Command::new("")))
+}
+
 impl ConfinedChild {
-    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own process
-    /// group; its end sweeps every process carrying `process_mark`.
+    /// Spawns `wrapped` with a completely cleared environment, piped stdio, and its own session;
+    /// its end sweeps every process carrying `process_mark`.
     pub fn spawn(wrapped: WrappedCommand, process_mark: ProcessMark) -> Result<Self, SandboxError> {
-        let mut cmd = Command::new(&wrapped.program);
-        cmd.args(&wrapped.args)
-            .current_dir(&wrapped.cwd)
-            .env_clear()
-            .envs(&wrapped.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let child = match cmd.spawn() {
+        let child = match start(&wrapped) {
             Ok(c) => c,
             Err(err) => {
                 for marker in &wrapped.cleanup_markers {
@@ -397,7 +415,7 @@ impl ConfinedChild {
             live_pid,
             process_mark: Arc::new(process_mark),
             swept,
-            _cache: wrapped.cache,
+            _belongings: wrapped.belongings,
             cleanup_markers: wrapped.cleanup_markers,
         })
     }
@@ -608,8 +626,9 @@ mod tests {
     async fn reaped_shell_is_not_a_signal_target_during_output_capture() {
         use tokio::io::AsyncReadExt;
         let wrapped = WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: "/bin/sh".into(),
+            options: Vec::new(),
             args: vec!["-c".into(), "printf retained; exit 17".into()],
             env: Default::default(),
             cwd: "/".into(),

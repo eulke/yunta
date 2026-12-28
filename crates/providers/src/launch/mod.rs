@@ -560,6 +560,7 @@ impl ResolvedProvider {
             credential: self.credential,
             gateway,
             read_mode: host.read.mode,
+            system_allow: !host.system.allow.is_empty(),
             upstream_proxy: host.upstream_proxy.is_some(),
             ca_bundle: self.ca_bundle.has_extra_roots(),
             sandbox: self.backend,

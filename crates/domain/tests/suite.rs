@@ -817,7 +817,7 @@ fn networked_command_without_repeatable_parses_as_non_repeatable() {
         yunta_domain::id::CommandName::parse("publish-archive").unwrap(),
         yunta_domain::config::CommandSpec {
             cmd: "curl https://archive.example".to_string(),
-            network: vec!["archive.example".to_string()],
+            network: Some(vec!["archive.example".to_string()].into()),
             secrets: Vec::new(),
             repeatable: false,
             flake_sensitive: false,
@@ -1546,7 +1546,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         CommandName::parse("test").unwrap(),
         CommandSpec {
             cmd: "cargo test".to_string(),
-            network: vec![],
+            network: None,
             secrets: vec![],
             repeatable: true,
             flake_sensitive: false,

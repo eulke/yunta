@@ -21,6 +21,7 @@ use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::launch::LaunchIssue;
+use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -155,7 +156,7 @@ async fn judge_specs_core(
             .as_deref()
             .and_then(|n| CommandName::parse(n).ok())
             .and_then(|cn| config.run.commands.get(&cn))
-            .is_some_and(|c| !c.network.is_empty() || !c.secrets.is_empty())
+            .is_some_and(|c| c.network.is_some() || !c.secrets.is_empty())
     });
     let redaction_patterns = active_policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
     let helper = crate::exec_loop::confinement::resolve_helper_binary();
@@ -169,9 +170,12 @@ async fn judge_specs_core(
             process_mark,
             step_id,
             writable_tree: true,
+            scope: &[],
             config,
             secrets: &BTreeMap::new(),
             proxy: None,
+            localhost: super::confinement::network_of_step(None, &config.run, active_policy)
+                .localhost,
             external_sandbox,
             helper_binary: helper,
             host_paths,
@@ -193,6 +197,7 @@ async fn judge_specs_core(
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &redactor,
+                proxy: None,
                 clone_ms,
             },
         )
@@ -231,9 +236,11 @@ async fn judge_specs_core(
             process_mark: &spec_mark,
             step_id,
             writable_tree: true,
+            scope: &[],
             config,
             secrets: &runtime.secrets,
             proxy: runtime.proxy.as_ref().map(|p| p.endpoint()),
+            localhost: runtime.localhost,
             external_sandbox,
             helper_binary: helper.clone(),
             host_paths,
@@ -256,6 +263,7 @@ async fn judge_specs_core(
                 timeout,
                 inline_limit: effective_inline_limit(&config.run),
                 redactor: &runtime.redactor,
+                proxy: runtime.proxy.as_ref(),
                 clone_ms,
             },
         )
@@ -326,6 +334,57 @@ pub(crate) fn effective_session_scope(
     effective_scope
 }
 
+/// What the tree of a session has changed so far, against what its step may change. `None` where
+/// Git cannot tell.
+async fn audit_of_session(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    tool_state: &Arc<Mutex<SessionToolState>>,
+) -> Option<AuditedTree> {
+    let (extra_scope, accepted_plan_self) = tool_state
+        .lock()
+        .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
+        .unwrap_or_default();
+    let level0_test_paths = (inv.state.effective_level == Some(0))
+        .then_some(inv.state.config.workspace.test_paths.as_slice());
+    let effective_scope = effective_session_scope(
+        inv.plan_self,
+        &inv.scope_patterns,
+        &inv.granted_scope,
+        accepted_plan_self.as_ref(),
+        &extra_scope,
+        level0_test_paths,
+    );
+    audit_tree_against_policy(
+        engine.workspace(),
+        &inv.tree,
+        &inv.base_commit,
+        &inv.state.config,
+        &effective_scope,
+        level0_test_paths,
+        inv.current_task.as_ref(),
+        inv.accepted_spec.as_ref(),
+        &inv.spec_protected_files,
+        &inv.closed_task_guards,
+        &inv.approved_judge_paths,
+    )
+    .await
+}
+
+fn checkout_not_inspected() -> ClosingVerdict {
+    ClosingVerdict::Terminal(Failure::Infra {
+        detail: "Cannot inspect the task checkout before judgment".into(),
+        retries: 0,
+    })
+}
+
+fn protected_failure(paths: Vec<String>) -> Failure {
+    let paths = paths.into_iter();
+    Failure::Protected {
+        paths: paths.map(|p| (p, "protected path".to_string())).collect(),
+    }
+}
+
 pub(crate) async fn evaluate_closing_judgment(
     engine: &Engine,
     inv: &SessionInvocation,
@@ -388,38 +447,10 @@ pub(crate) async fn evaluate_closing_judgment(
     // 3. For writer nodes: audit worktree changes against scope, protected paths, and silencers.
     let writes_tree =
         inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+    let is_audited = writes_tree && has_checkout(&inv.tree, &inv.base_commit);
     let mut tree_had_changes = false;
-    if writes_tree && has_checkout(&inv.tree, &inv.base_commit) {
-        let (extra_scope, accepted_plan_self) = tool_state
-            .lock()
-            .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
-            .unwrap_or_default();
-        let level0_test_paths = (inv.state.effective_level == Some(0))
-            .then_some(inv.state.config.workspace.test_paths.as_slice());
-        let effective_scope = effective_session_scope(
-            inv.plan_self,
-            &inv.scope_patterns,
-            &inv.granted_scope,
-            accepted_plan_self.as_ref(),
-            &extra_scope,
-            level0_test_paths,
-        );
-
-        if let Some(audited) = audit_tree_against_policy(
-            engine.workspace(),
-            &inv.tree,
-            &inv.base_commit,
-            &inv.state.config,
-            &effective_scope,
-            level0_test_paths,
-            inv.current_task.as_ref(),
-            inv.accepted_spec.as_ref(),
-            &inv.spec_protected_files,
-            &inv.closed_task_guards,
-            &inv.approved_judge_paths,
-        )
-        .await
-        {
+    if is_audited {
+        if let Some(audited) = audit_of_session(engine, inv, tool_state).await {
             let AuditedTree {
                 changed,
                 out_of_scope,
@@ -445,12 +476,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         "Closing judgment refused (`protected-paths`): revert modifications to protected paths: {}",
                         touched_protected.join(", ")
                     ),
-                    failure: Failure::Protected {
-                        paths: touched_protected
-                            .into_iter()
-                            .map(|p| (p, "protected path".to_string()))
-                            .collect(),
-                    },
+                    failure: protected_failure(touched_protected),
                 });
             }
             if !out_of_scope.is_empty() {
@@ -474,10 +500,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 });
             }
         } else {
-            return Ok(ClosingVerdict::Terminal(Failure::Infra {
-                detail: "Cannot inspect the task checkout before judgment".into(),
-                retries: 0,
-            }));
+            return Ok(checkout_not_inspected());
         }
     }
 
@@ -1084,6 +1107,26 @@ pub(crate) async fn evaluate_closing_judgment(
                 failure: Failure::Criteria { red: red_criteria },
             });
         }
+
+        // The commit takes what the checks wrote too.
+        if is_audited && had_specs {
+            let audited = audit_of_session(engine, inv, tool_state).await;
+            let Some(AuditedTree {
+                touched_protected, ..
+            }) = audited
+            else {
+                return Ok(checkout_not_inspected());
+            };
+            if !touched_protected.is_empty() {
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!(
+                        "Closing judgment refused (`protected-paths`): the checks changed protected paths: {}. Revert them, and make the checks leave them as they are.",
+                        touched_protected.join(", ")
+                    ),
+                    failure: protected_failure(touched_protected),
+                });
+            }
+        }
     }
 
     // 4b. Enforce the disk ceiling over the working tree before accepting close.
@@ -1286,9 +1329,11 @@ pub(crate) async fn eval_criterion_command(
         process_mark: &process_mark,
         step_id: Some("tool-eval"),
         writable_tree: true,
+        scope: &[],
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
+        localhost: spec_runtime.localhost,
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         host_paths: &engine.host_paths,
@@ -1328,6 +1373,7 @@ pub(crate) async fn eval_criterion_command(
         config.run.limits.judgment_timeout(),
         effective_inline_limit(&config.run),
         &spec_runtime.redactor,
+        spec_runtime.proxy.as_ref(),
     )
     .await;
     drop(spec_runtime.proxy);
@@ -1344,10 +1390,9 @@ pub(crate) async fn eval_criterion_command(
 
     match res {
         Ok(outcome) => {
-            let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
             let put_res = engine
                 .blobs
-                .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+                .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
             let output_digest = put_res.ok();
             let unavailable = yunta_exec::judge::unavailable_command(outcome.exit_code);
             Ok(CommandEvalOutcome {
@@ -1436,32 +1481,34 @@ async fn audit_tree_against_policy(
         .audit_tree_excluding(tree, base_commit, &audit_patterns, &ignored_markers, false)
         .ok()?;
 
-    let mut touched_protected: Vec<String> = audit
-        .touched_protected
-        .into_iter()
-        .filter(|p| {
-            if unchanged_spec_files.contains(p) {
-                return false;
-            }
-            let is_unconditional =
-                is_hard_protected_path(p) || path_matches_pattern_list(p, &uncond_patterns);
-            if is_unconditional {
-                return true;
-            }
-            !path_matches_pattern_list(p, &approved_list)
-        })
-        .collect();
-    for tampered in tampered_spec_files {
-        if !touched_protected.contains(&tampered) {
-            touched_protected.push(tampered);
-        }
-    }
     let changed: Vec<String> = audit
         .modified_files
         .iter()
         .chain(audit.untracked_files.iter())
         .cloned()
         .collect();
+    let settings = OpenedSettings::by(scope);
+    let mut touched_protected: Vec<String> = changed
+        .iter()
+        .filter(|p| {
+            if unchanged_spec_files.contains(p.as_str()) {
+                return false;
+            }
+            if is_rule_of_a_run(p) || settings.leave_closed(p) {
+                return true;
+            }
+            audit.touched_protected.contains(p)
+                && (is_hard_protected_path(p)
+                    || path_matches_pattern_list(p, &uncond_patterns)
+                    || !path_matches_pattern_list(p, &approved_list))
+        })
+        .cloned()
+        .collect();
+    for tampered in tampered_spec_files {
+        if !touched_protected.contains(&tampered) {
+            touched_protected.push(tampered);
+        }
+    }
     let out_of_scope: Vec<String> = changed
         .iter()
         .filter(|p| {
@@ -2150,54 +2197,79 @@ pub(crate) fn collect_findings_json(
 mod tests {
     use super::*;
 
+    /// A repository with one commit of these files, and what audits it.
+    struct Audited {
+        _tmp: tempfile::TempDir,
+        repo: PathBuf,
+        base_commit: String,
+        workspace: yunta_workspace::manager::WorktreeManager,
+    }
+
+    impl Audited {
+        fn new(files: &[&str]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let path_var = yunta_testkit::host::path_var();
+            let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("scratch"), &path_var)
+                .unwrap();
+            git.run(&repo, &["init", "-b", "main"]).unwrap();
+            let mut audited = Self {
+                repo: repo.clone(),
+                base_commit: String::new(),
+                workspace: yunta_workspace::manager::WorktreeManager::new(
+                    repo.clone(),
+                    tmp.path().join("trees"),
+                    &path_var,
+                )
+                .unwrap(),
+                _tmp: tmp,
+            };
+            audited.write(files, "// base\n");
+            git.commit_all(&repo, "init").unwrap();
+            let head = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
+            audited.base_commit = head.stdout.trim().to_string();
+            audited
+        }
+
+        fn write(&self, files: &[&str], text: &str) {
+            for file in files {
+                let path = self.repo.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+
+        async fn audit(&self, scope: &[&str], level0_test_paths: Option<&[String]>) -> AuditedTree {
+            audit_tree_against_policy(
+                &self.workspace,
+                &self.repo,
+                &self.base_commit,
+                &Config::default().run,
+                &scope.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                level0_test_paths,
+                None,
+                None,
+                &[],
+                &Default::default(),
+                &BTreeSet::new(),
+            )
+            .await
+            .expect("audit should succeed")
+        }
+    }
+
     #[tokio::test]
     async fn audit_tree_enforces_level0_nonrecursive_test_paths_ceiling() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let trees = tmp.path().join("trees");
-        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
-        std::fs::write(repo.join("tests/repro.rs"), "// base\n").unwrap();
-        std::fs::write(repo.join("tests/sub/deep.rs"), "// base\n").unwrap();
-        let git = yunta_workspace::git::HermeticGit::new(
-            tmp.path().join("scratch"),
-            &yunta_testkit::host::path_var(),
-        )
-        .unwrap();
-        git.run(&repo, &["init", "-b", "main"]).unwrap();
-        git.commit_all(&repo, "init").unwrap();
-        let base_commit = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
-        let base_commit = base_commit.stdout.trim().to_string();
-
+        let files = ["tests/repro.rs", "tests/sub/deep.rs"];
+        let tree = Audited::new(&files);
         // Agent edits both `tests/repro.rs` (allowed by `tests/*`) and `tests/sub/deep.rs`
         // (matched by literal directory prefix `tests/sub`, but OUTSIDE non-recursive `tests/*`).
-        std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
-        std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
+        tree.write(&files, "// updated\n");
 
-        let ws = yunta_workspace::manager::WorktreeManager::new(
-            repo.clone(),
-            trees,
-            &yunta_testkit::host::path_var(),
-        )
-        .unwrap();
-        let cfg = Config::default();
-        let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
         let level0_test_paths = vec!["tests/*".to_string()];
-
-        let audited = audit_tree_against_policy(
-            &ws,
-            &repo,
-            &base_commit,
-            &cfg.run,
-            &session_scope,
-            Some(&level0_test_paths),
-            None,
-            None,
-            &[],
-            &Default::default(),
-            &BTreeSet::new(),
-        )
-        .await
-        .expect("audit should succeed");
+        let scope = ["tests/repro.rs", "tests/sub"];
+        let audited = tree.audit(&scope, Some(&level0_test_paths)).await;
         assert!(
             audited.out_of_scope.iter().any(|p| p == "tests/sub/deep.rs"),
             "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`: {:?}",
@@ -2208,5 +2280,26 @@ mod tests {
             "`tests/repro.rs` must remain permitted under `tests/*`: {:?}",
             audited.out_of_scope
         );
+    }
+
+    /// The box closes the settings of tools at the root of the tree, and the audit finds the rest:
+    /// a person opens the folders inside it too, and a Mac finds them in any letter case. The scope
+    /// of a step about them opens them.
+    /// Reached by: `crates/domain/src/protected.rs`
+    #[tokio::test]
+    async fn an_audit_finds_the_settings_of_tools_that_no_scope_names() {
+        let tree = Audited::new(&["web/.vscode/tasks.json", "web/main.ts"]);
+        let changed = ["web/.vscode/tasks.json", "web/main.ts", "web/.Envrc"];
+        tree.write(&changed, "// updated\n");
+
+        let wide = tree.audit(&["**"], None).await;
+        assert_eq!(
+            wide.touched_protected,
+            ["web/.vscode/tasks.json", "web/.Envrc"]
+        );
+        let about_them = ["web/**", "web/.vscode/**", "web/.Envrc"];
+        let named = tree.audit(&about_them, None).await;
+        assert_eq!(named.touched_protected, [""; 0]);
+        assert_eq!(named.out_of_scope, [""; 0]);
     }
 }

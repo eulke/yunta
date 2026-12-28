@@ -134,6 +134,16 @@ impl SandboxBackend {
             Self::Bubblewrap => false,
         }
     }
+
+    /// Whether a box of this backend has ports of its own. Its programs start servers there and
+    /// reach them with no permission, and neither meets a port of this machine.
+    #[must_use]
+    pub const fn has_ports_of_its_own(self) -> bool {
+        match self {
+            Self::Bubblewrap => true,
+            Self::Seatbelt | Self::External => false,
+        }
+    }
 }
 
 /// What `session_opened` records of how the CLI was launched: the host config in force, which a
@@ -148,6 +158,10 @@ pub struct SessionLaunch {
     pub gateway: Option<LaunchGateway>,
     /// `permissions.read.mode` the session launched with; a receipt labels its box from this.
     pub read_mode: ReadMode,
+    /// Whether `permissions.system.allow` opened something of the machine to the box, which a
+    /// receipt labels too. What it opened is a fact of the machine, so the record does not say.
+    #[serde(default)]
+    pub system_allow: bool,
     pub upstream_proxy: bool,
     pub ca_bundle: bool,
     /// The sandbox that confined the session. A receipt labels its box from this, and the
@@ -181,6 +195,9 @@ impl SessionLaunch {
         ];
         if self.read_mode == ReadMode::Open {
             parts.push("read.mode open".to_string());
+        }
+        if self.system_allow {
+            parts.push("system.allow".to_string());
         }
         if self.upstream_proxy {
             parts.push("upstream proxy".to_string());
@@ -296,6 +313,7 @@ impl SessionLaunch {
             credential: CredentialSource::LoginFile,
             gateway: None,
             read_mode: ReadMode::default(),
+            system_allow: false,
             upstream_proxy: false,
             ca_bundle: false,
             sandbox: SandboxBackend::Seatbelt,

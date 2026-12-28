@@ -30,7 +30,7 @@ use yunta_providers::launch::{
     ProviderIssue, ProviderLaunch, ProviderRequest, StateAccess,
 };
 use yunta_sandbox::ca_bundle::CaBundle;
-use yunta_sandbox::confinement::Confinement;
+use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint};
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore as _;
@@ -125,6 +125,7 @@ impl CodexMachine {
             process_mark: &ProcessMark::new(&self.data_dir, session),
             step_id: Some("implement@1"),
             writable_tree: true,
+            scope: &[],
             approved_judge_paths: &BTreeSet::new(),
             spec_protected_files: &[],
             config,
@@ -601,10 +602,16 @@ fn read_only_launch(
     let mut request = machine.request(&provider, &config);
     request.state_access = StateAccess::ReadOnly;
     let resolved = resolve_provider(&request, None).unwrap();
+    let mut confinement = machine.session_box(&config, "expected", secrets);
+    // Its CLI asks the provider through the proxy.
+    confinement.network = Network::Proxy(ProxyEndpoint::LoopbackTcp {
+        port: 1,
+        token: String::new(),
+    });
     derive_launch(
         &resolved,
         LaunchSite {
-            confinement: machine.session_box(&config, "expected", secrets),
+            confinement,
             conversation_dir: &machine.root.join("expected-conversation"),
             run_token: None,
         },
@@ -718,10 +725,18 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         let before = codex_state(&machine.home);
 
         let facts = discovered_facts(&engine, provider).await;
-        let args = expected.args(["app-server".to_string(), "--stdio".to_string()]);
+        let codex_home = PathBuf::from(&facts["codex_home"]);
+        let folder = |of: Option<&Path>| of.unwrap().to_string_lossy().into_owned();
+        let args = expected
+            .args(["app-server".to_string(), "--stdio".to_string()])
+            .join(" ")
+            .replace(
+                &folder(expected.confinement.session_dir.as_deref()),
+                &folder(codex_home.parent()),
+            );
         assert_eq!(
             facts.get("args").map(String::as_str),
-            Some(as_reported(&args.join(" ")).as_str()),
+            Some(as_reported(&args).as_str()),
             "{case}: {facts:?}"
         );
         assert_eq!(
@@ -734,7 +749,6 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
             Some(linked(&expected, "auth.json").as_str()),
             "{case}"
         );
-        let codex_home = PathBuf::from(&facts["codex_home"]);
         assert!(
             codex_home.starts_with(machine.data_dir.join("b")) && codex_home.ends_with("home"),
             "{case}: {codex_home:?}"
@@ -754,11 +768,7 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
         assert_spy_wrote(&facts, wrote, case);
         assert_eq!(codex_state(&machine.home), before, "{case}");
         if case == "gateway" {
-            assert!(
-                args.iter()
-                    .any(|arg| arg.contains("https://gw.corp.example")),
-                "{args:?}"
-            );
+            assert!(args.contains("https://gw.corp.example"), "{args}");
         }
     }
 }
@@ -1800,6 +1810,7 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         readable: Vec::new(),
         network: yunta_sandbox::confinement::Network::None,
         sockets: Vec::new(),
+        system: Vec::new(),
         env_endpoints: Vec::new(),
         env: BTreeMap::new(),
         limits: yunta_sandbox::confinement::ResourceLimits::default(),
@@ -1810,6 +1821,7 @@ async fn network_ca_bundle_stages_0444_and_sets_all_seven_tls_env_vars() {
         replaceable: Vec::new(),
         session_dir: Some(sess.clone()),
         cache_templates: None,
+        tools_home: None,
         marker_dir: None,
         external: false,
         helper_binary: None,
@@ -3642,7 +3654,7 @@ async fn an_environment_seed_that_cannot_launch_fails_its_node_into_its_failure_
     );
     let engine = fx.engine(yunta_testkit::agent_double::ProtocolTestMode::AutoFulfill);
     engine
-        .set_compose_backend(yunta_sandbox::compose::ComposeBackend::InMemory)
+        .set_compose_backend(yunta_environments::ComposeBackend::InMemory)
         .unwrap();
     let done = a_refused_launch_fails_its_step_and_retries(&fx, &engine, "go", "step").await;
     let events = engine.events_for_run(&done.id).unwrap();

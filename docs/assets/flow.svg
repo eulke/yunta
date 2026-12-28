@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 392" role="img" aria-labelledby="title desc">
   <title id="title">How Yunta runs a scoped workflow</title>
-  <desc id="desc">A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**. Outside the agent, Yunta evaluates the invariant test suite. Passing tests open a human review gate that can accept or loop back to fix up to two times. Failing tests block review and offer only retry or stop. Every transition is recorded in the append-only event log.</desc>
+  <desc id="desc">A workflow in Git runs an editing agent inside an OS sandbox that opens only the worktree of the run. A change passes only inside src/**. Outside the agent, Yunta evaluates the invariant test suite. Passing tests open a human review gate that can accept or loop back to fix up to two times. Failing tests block review and offer only retry or stop. Every transition is recorded in the append-only event log.</desc>
   <defs>
     <style>
       :root {
@@ -136,7 +136,7 @@
     <g transform="translate(36, 112)" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6.5 1.5 L11.5 3.5 V7.2 C11.5 10.3 9.3 12.6 6.5 13.5 C3.7 12.6 1.5 10.3 1.5 7.2 V3.5 Z"/>
     </g>
-    <text x="54" y="123" class="scope-lbl mono">OS SANDBOX · src/**</text>
+    <text x="54" y="123" class="scope-lbl mono">OS SANDBOX · worktree</text>
     <text x="38" y="294" class="node-sub">Private home · Proxy egress only</text>
 
     <path d="M746 90 V74 Q746 64 736 64 H252 Q242 64 242 74 V133" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr-revise)"/>
@@ -168,7 +168,7 @@
     <text x="237" y="164" text-anchor="middle" class="badge mono" style="fill:var(--accent-fg)">agent</text>
     <line x1="38" y1="181" x2="272" y2="181" stroke="var(--border-subtle)"/>
     <text x="50" y="203" class="node-body">Edits code in isolated worktree</text>
-    <text x="50" y="224" class="node-sub">Cannot edit tests/** or .yunta/</text>
+    <text x="50" y="224" class="node-sub">Only changes to src/** pass</text>
     <rect x="50" y="237" width="136" height="20" rx="4" fill="var(--pill-bg)"/>
     <text x="58" y="250.5" class="node-sub mono" style="font-size:11px">permissions: edit</text>
     <circle cx="242" cy="138" r="3.8" fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>

@@ -53,7 +53,7 @@
 == 80 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;7m[S] Settin^[[0m
 ^[[0;2mlocal - cockpit                                              ^[[0m  Connected - rev 0
-^[[0;1m+ Settings - person - 64/69 ---------------------------------------------------+^[[0m
+^[[0;1m+ Settings - person - 65/70 ---------------------------------------------------+^[[0m
 ^[[0;1m|^[[0;1;7m person ^[[0m ^[[0;2m project ^[[0m ^[[0;2m organization ^[[0m                                             ^[[0;1m|^[[0m
 ^[[0;1m|^[[0m                                                                              ^[[0;1m|^[[0m
 ^[[0;1m|^[[0m  Git remote                   ^[[0;2morigin - inherited^[[0m                             ^[[0;1m|^[[0m

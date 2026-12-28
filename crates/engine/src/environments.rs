@@ -13,9 +13,9 @@ use yunta_domain::config::Config;
 use yunta_domain::environment::env_vars_for_endpoints;
 use yunta_domain::event::{Actor, EventBody};
 use yunta_domain::id::{CommandName, EnvName, RunId, StepId};
+use yunta_environments::ProvisionedEnvironment;
 use yunta_exec::command::run_confined_command;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_sandbox::compose::ProvisionedEnvironment;
 use yunta_sandbox::confinement::EnvEndpoint;
 use yunta_sandbox::process::ProcessMark;
 
@@ -354,9 +354,11 @@ async fn run_confined_seed_command(
         process_mark: &process_mark,
         step_id: Some(step_label),
         writable_tree: false,
+        scope: &[],
         config,
         secrets: &spec_runtime.secrets,
         proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
+        localhost: spec_runtime.localhost,
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: resolve_helper_binary(),
         host_paths: engine.host_paths(),
@@ -378,6 +380,7 @@ async fn run_confined_seed_command(
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
         crate::exec_loop::effective_inline_limit(&config.run),
         &spec_runtime.redactor,
+        spec_runtime.proxy.as_ref(),
     )
     .await
     .map_err(|e| {

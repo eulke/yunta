@@ -17,7 +17,7 @@ In the [local `backoff` workflow](guides/writing-workflows.md), each phase has a
 | Phase | Kind | Boundary | Responsibility |
 | --- | --- | --- | --- |
 | `plan` | `agent` | `permissions: read`, `network: none` | Inspect `src/` and identify the uncapped exponential shift |
-| `fix` | `agent` | `permissions: edit`, `scope: ["src/**"]` | Implement the 30-second cap without write access to `tests/**` |
+| `fix` | `agent` | `permissions: edit`, `scope: ["src/**"]` | Implement the 30-second cap; a change to `tests/**` does not pass |
 | `retry-tests` | `command` | `invariant: true` | Run `tests/retry.sh` outside the editing agent against the candidate diff |
 | `review` | `gate` | `ask: always`, `shows: [changes]` | Open human review only after `retry-tests` passes |
 
@@ -32,10 +32,10 @@ The editing agent returns “Done” in all three scenarios below. The invariant
 | `5` | `30000 ms` | `32000 ms` (fails) | — | `30000 ms` (passes) |
 | `10` | `30000 ms` | `1024000 ms` (fails) | — | `30000 ms` (passes) |
 
-![Yunta confines fix to src/**, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](assets/flow.svg)
+![Yunta lets only the changes of fix to src/** pass, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](assets/flow.svg)
 
 - **Uncapped shift:** `retry-tests` fails at attempt `5` and `10`. Yunta records a failed `delivery_judged` event and opens the failure recovery gate (`retry` or `stop`). Attempting `yunta decide <run-id> accept` returns `unknown_option` because `review` never opens.
-- **Weakened test attempt:** If the agent tries to change `tests/retry.sh` to relax the `30000 ms` assertion, both `PolicyBroker` and OS confinement deny the write because `tests/**` lies outside `scope: ["src/**"]`.
+- **Weakened test attempt:** `tests/**` lies outside `scope: ["src/**"]`. If the agent edits `tests/retry.sh` to relax the `30000 ms` assertion, the policy broker refuses the write. If a command of the agent changes the file, the step does not pass until the change is reverted. [Who holds what a step may write](explanation/security-and-sessions.md#who-holds-what-a-step-may-write)
 - **Bounded 30-second cap:** `retry-tests` passes on every boundary case. The run asks for `review`. A reviewer reads the diff, leaves notes on its lines if needed, and chooses `accept` or `revise` (which routes back to `fix`, up to `max: 2`).
 
 ## 3. Inspect the event trail and verify the receipt

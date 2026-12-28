@@ -4,7 +4,7 @@
 //! whatever [`Confinement`] data it is given and refuses to run unwrapped unless
 //! `external: true` was explicitly declared in the machine layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use path_clean::PathClean;
@@ -15,6 +15,12 @@ use yunta_domain::id::{ByteSize, DurationSpec};
 use yunta_domain::launch::SandboxBackend;
 
 use crate::host_paths::HostPaths;
+use crate::sight::Sight;
+use crate::tools_home::ToolsHome;
+
+/// What the HTTP clients of a box do not ask the proxy for: this machine, by its name and its
+/// addresses. Python compares the last one with its brackets, as a URL has it.
+pub const WITHOUT_THE_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 
 /// Local seed and lifetime policy for private tool directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +112,25 @@ pub struct ReplaceableFile {
     pub temporary: PathBuf,
 }
 
+/// Something of this machine, outside the box, that a person lets its programs use. It acts from
+/// outside, so what it does for them there has no limit but its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemPart {
+    /// The Unix socket of another program, or a device.
+    Path(PathBuf),
+    /// A service or a driver of macOS. One that ends in `*` is every name that starts so.
+    Name(String),
+}
+
+impl std::fmt::Display for SystemPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{}", path.display()),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
 /// Complete declarative confinement specification enforced for one child process tree. Its
 /// `Debug` prints the keys of `env` and none of its values, which carry secrets and run tokens.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,14 +153,19 @@ pub struct Confinement {
     pub network: Network,
     /// Explicit Unix domain sockets reachable from inside the box.
     pub sockets: Vec<PathBuf>,
+    /// What else of this machine its programs use, as `permissions.system.allow` says.
+    #[serde(default)]
+    pub system: Vec<SystemPart>,
     /// Dedicated forwarders for ephemeral environment services.
     pub env_endpoints: Vec<EnvEndpoint>,
     /// Complete fresh environment passed to the child (never inherits daemon env).
     pub env: BTreeMap<String, String>,
     /// Watchdog limits.
     pub limits: ResourceLimits,
-    /// Allows `localhost:*` bind/inbound/outbound on macOS Seatbelt when a CLI spawns
-    /// an internal loopback language server (for example Antigravity ACP).
+    /// The box starts servers on the ports of this machine and connects to them: a step whose
+    /// tests do, or a CLI that talks to itself so (Antigravity). On macOS every box shares the
+    /// ports, so without it they are closed, and with it so are those already in use. A box of
+    /// Linux has ports of its own, and this changes nothing there.
     pub loopback_ipc: bool,
     /// Loopback TCP ports explicitly denied even when [`Self::loopback_ipc`] is enabled
     /// (for example the daemon's own local web server and other runs' Compose forwarders).
@@ -158,6 +188,10 @@ pub struct Confinement {
     /// Local operator seed directory. Never accepted over the wire.
     #[serde(skip)]
     pub cache_templates: Option<CacheTemplates>,
+    /// The home that the tools find in the place of the person's. `None` in a box that hides no
+    /// home, where they find that one.
+    #[serde(default)]
+    pub tools_home: Option<ToolsHome>,
     /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
     /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
     /// and crash-recovery marker manifests.
@@ -176,6 +210,7 @@ impl std::fmt::Debug for Confinement {
             readable,
             network,
             sockets,
+            system,
             env_endpoints,
             env,
             limits,
@@ -187,6 +222,7 @@ impl std::fmt::Debug for Confinement {
             helper_binary,
             session_dir,
             cache_templates,
+            tools_home,
             marker_dir,
         } = self;
         f.debug_struct("Confinement")
@@ -198,6 +234,7 @@ impl std::fmt::Debug for Confinement {
             .field("readable", readable)
             .field("network", network)
             .field("sockets", sockets)
+            .field("system", system)
             .field("env_endpoints", env_endpoints)
             .field("env", &env.keys().collect::<Vec<_>>())
             .field("limits", limits)
@@ -209,17 +246,128 @@ impl std::fmt::Debug for Confinement {
             .field("helper_binary", helper_binary)
             .field("session_dir", session_dir)
             .field("cache_templates", cache_templates)
+            .field("tools_home", tools_home)
             .field("marker_dir", marker_dir)
             .finish()
     }
 }
 
+impl Confinement {
+    /// What the log of macOS calls this box: the mark that each of its processes carries.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.env
+            .get("YUNTA_SESSION")
+            .map_or("yunta", String::as_str)
+    }
+
+    /// Where the commands of this box write, as a phrase for whoever reads its rules.
+    #[must_use]
+    pub fn places_it_writes(&self) -> &'static str {
+        let in_the_tree = self.writable.contains(&self.tree);
+        match (in_the_tree, self.tools_home.is_some()) {
+            (true, true) => "in the worktree, `$HOME` and `$TMPDIR`",
+            (true, false) => "in the worktree and `$TMPDIR`",
+            (false, true) => "in `$HOME` and `$TMPDIR`, and not in the worktree",
+            (false, false) => "in `$TMPDIR`, and not in the worktree",
+        }
+    }
+
+    /// The sockets and the devices of `system`, by the names that the person gives them.
+    fn named_of_the_system(&self) -> impl Iterator<Item = &PathBuf> {
+        self.system.iter().filter_map(|part| match part {
+            SystemPart::Path(path) => Some(path),
+            SystemPart::Name(_) => None,
+        })
+    }
+
+    /// The sockets and the devices of `system`, each at the place where its links lead.
+    pub(crate) fn system_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.named_of_the_system()
+            .map(|path| canonicalize_best_effort(path))
+    }
+
+    /// What this box is given by name: the sockets of its session, of the services around it and of
+    /// its proxy, and the sockets and devices that a person lets it use.
+    pub(crate) fn named_places(&self) -> BTreeSet<PathBuf> {
+        let of_services = self.env_endpoints.iter().map(|ep| &ep.socket_path);
+        let of_ports = self.pinned_loopback.iter().flat_map(|ep| &ep.socket_path);
+        let of_the_proxy = match &self.network {
+            Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) => Some(socket_path),
+            _ => None,
+        };
+        self.sockets
+            .iter()
+            .chain(of_services)
+            .chain(of_ports)
+            .chain(of_the_proxy)
+            .map(|socket| canonicalize_best_effort(socket))
+            .chain(self.system_paths())
+            .collect()
+    }
+
+    /// The links between the names of what this box shows and the places where it is. A program
+    /// goes by the name, so it finds nothing where the box hides one of them.
+    pub(crate) fn links_to_what_it_shows(&self) -> BTreeSet<PathBuf> {
+        let sight = Sight::of(self);
+        self.readable
+            .iter()
+            .chain(self.named_of_the_system())
+            .filter(|path| !sight.hides(path))
+            .flat_map(|path| links_followed(path))
+            .map(|link| in_its_folder(&link))
+            .collect()
+    }
+
+    /// Whether its programs start servers and reach them at `localhost`.
+    #[must_use]
+    pub fn starts_servers(&self) -> bool {
+        self.loopback_ipc
+            || SandboxBackend::on_host(self.external)
+                .is_some_and(SandboxBackend::has_ports_of_its_own)
+    }
+
+    /// The variables of the commands that run in this box: its own process when it is a command,
+    /// and the ones that the CLI of an agent starts, which keeps the home of the person for
+    /// itself. They name the home of the tools, and keep an HTTP client from asking the proxy for
+    /// a server of this machine, which the proxy never opens. What the box has already, or a cache
+    /// template gives it, stays as it is.
+    #[must_use]
+    pub fn variables_of_commands(&self) -> BTreeMap<String, String> {
+        let templates = match &self.cache_templates {
+            Some(CacheTemplates::Session(folder) | CacheTemplates::Command(folder)) => Some(folder),
+            None => None,
+        };
+        let given = |name: &str| {
+            self.env.contains_key(name) || templates.is_some_and(|dir| dir.join(name).is_dir())
+        };
+        let mut variables: BTreeMap<String, String> = self
+            .tools_home
+            .iter()
+            .filter(|_| !self.external)
+            .flat_map(|home| home.variables(given))
+            .map(|(name, path)| (name, path.to_string_lossy().into_owned()))
+            .collect();
+        if self.starts_servers() && self.network != Network::None {
+            for name in ["NO_PROXY", "no_proxy"] {
+                variables.insert(name.to_string(), WITHOUT_THE_PROXY.to_string());
+            }
+        }
+        variables
+    }
+}
+
 /// Command line prepared to launch a confined process. Its `Debug` prints the environment's keys
-/// and the number of arguments: the values, and on Linux the arguments that pass them to the
-/// sandbox, hold the session's secrets.
+/// and the number of options and arguments: the values, and on Linux the options that pass them to
+/// the sandbox, hold the session's secrets.
 pub struct WrappedCommand {
-    pub(crate) cache: Option<tempfile::TempDir>,
+    /// What was made on the disk for this process alone, and goes with it.
+    pub(crate) belongings: Vec<Box<dyn std::any::Any + Send + Sync>>,
     pub program: PathBuf,
+    /// The options of `bwrap`, which it reads from a descriptor before `args`: the variables of the
+    /// box are among them, and any account of the machine reads the arguments of a process. Empty
+    /// for any other program.
+    pub options: Vec<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
@@ -231,8 +379,9 @@ pub struct WrappedCommand {
 impl std::fmt::Debug for WrappedCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
-            cache: _,
+            belongings: _,
             program,
+            options,
             args,
             env,
             cwd,
@@ -241,6 +390,7 @@ impl std::fmt::Debug for WrappedCommand {
         } = self;
         f.debug_struct("WrappedCommand")
             .field("program", program)
+            .field("options", &options.len())
             .field("args", &args.len())
             .field("env", &env.keys().collect::<Vec<_>>())
             .field("cwd", cwd)
@@ -265,6 +415,8 @@ pub enum SandboxError {
     ProtectedSymlinkEscape { path: PathBuf, detail: String },
     #[error("`{list}` entry `{path}` contains `*`, which no sandbox backend matches there; list each path")]
     WildcardPath { list: &'static str, path: PathBuf },
+    #[error("`permissions.system.allow` names `{path}`, which is neither a socket nor a device; `permissions.read.allow` opens files")]
+    NotOfTheSystem { path: PathBuf },
     #[error("replaceable file `{target}` names its temporary files `{temporary}`, which is not a leaf glob in the target's own directory")]
     ReplaceableTemporaryNotSibling { target: PathBuf, temporary: PathBuf },
     #[error("writable entry `{path}` passes through a symbolic link inside another writable entry, where an earlier launch could have planted it; grant the path the link points at instead, or remove the link")]
@@ -280,6 +432,15 @@ pub enum SandboxError {
     Process(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// `path` in its folder by the name that the disk has for it. For what is not followed: a link that
+/// is itself the matter, or a leaf glob.
+pub(crate) fn in_its_folder(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => canonicalize_best_effort(folder).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Canonicalizes `path` through its longest existing ancestor so symlinked roots
@@ -731,6 +892,12 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
             });
         }
     }
+    if let Some(path) = confinement
+        .system_paths()
+        .find(|path| is_file_or_folder(path))
+    {
+        return Err(SandboxError::NotOfTheSystem { path });
+    }
     for file in &confinement.replaceable {
         if has_wildcard(&file.target) {
             return Err(SandboxError::WildcardPath {
@@ -748,6 +915,11 @@ pub(crate) fn verify_declared_paths(confinement: &Confinement) -> Result<(), San
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a file or a folder, and not a socket or a device.
+fn is_file_or_folder(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() || meta.is_dir())
 }
 
 /// Refuses a writable entry whose path passes through a symbolic link that stands inside a
@@ -844,12 +1016,22 @@ impl DirectoryIdentity {
 }
 
 /// Whether resolving the absolute `path` passes through a symbolic link that stands inside one
-/// of `roots`: in such a directory, or in one below it on the way the path takes. It resolves
-/// as the kernel does: `..` leaves the directory the links before it led to, and a link's
-/// target is resolved in the link's place, so a link an alias reaches is judged like one the
-/// path names. It stops at a component that does not exist, below which there is no link to
-/// follow.
+/// of `roots`: in such a directory, or in one below it on the way the path takes.
 fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
+    links_followed(path).iter().any(|link| {
+        link.ancestors()
+            .skip(1)
+            .filter_map(DirectoryIdentity::of)
+            .any(|above| roots.contains(&above))
+    })
+}
+
+/// The symbolic links that resolving the absolute `path` passes through, each at the place where it
+/// stands, which holds no other link. It resolves as the kernel does: `..` leaves the directory the
+/// links before it led to, and a link's target is resolved in the link's place, so a link an alias
+/// reaches is found like one the path names. It stops at a component that does not exist, below
+/// which there is no link to follow.
+fn links_followed(path: &Path) -> Vec<PathBuf> {
     use std::path::Component;
 
     // Components still to resolve, the next one last.
@@ -862,7 +1044,7 @@ fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
     let mut pending = unresolved(path);
     // What the components resolved so far name, with no link left in it.
     let mut resolved = PathBuf::new();
-    let mut links_followed = 0_usize;
+    let mut links = Vec::new();
     while let Some(part) = pending.pop() {
         match Path::new(&part).components().next() {
             None | Some(Component::CurDir) => {}
@@ -874,32 +1056,22 @@ fn passes_link_inside(path: &Path, roots: &[DirectoryIdentity]) -> bool {
             Some(Component::Normal(name)) => {
                 let next = resolved.join(name);
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    return false;
+                    break;
                 };
                 if !meta.file_type().is_symlink() {
                     resolved = next;
                     continue;
                 }
-                // `resolved` holds no link, so the directories above the link are its ancestors.
-                if resolved
-                    .ancestors()
-                    .filter_map(DirectoryIdentity::of)
-                    .any(|above| roots.contains(&above))
-                {
-                    return true;
-                }
-                links_followed += 1;
-                let Ok(target) = std::fs::read_link(&next) else {
-                    return false;
+                let target = std::fs::read_link(&next);
+                links.push(next);
+                let Some(target) = target.ok().filter(|_| links.len() <= MAX_LINKS_FOLLOWED) else {
+                    break;
                 };
-                if links_followed > MAX_LINKS_FOLLOWED {
-                    return false;
-                }
                 pending.extend(unresolved(&target));
             }
         }
     }
-    false
+    links
 }
 
 fn protected_paths_within_writable_roots(confinement: &Confinement) -> Vec<PathBuf> {
@@ -940,6 +1112,37 @@ pub fn wrap_command(
     crate::hardlink::verify_no_hardlink_aliases(&writable_protected)?;
     verify_no_protected_symlink_escapes(confinement)?;
 
+    let wrapped = wrap_with_caches(confinement, program, args)?;
+    #[cfg(unix)]
+    let wrapped = with_tools_home(confinement, wrapped)?;
+    Ok(wrapped)
+}
+
+/// Puts the home of the tools in its place, for as long as `wrapped` or its process lives.
+#[cfg(unix)]
+fn with_tools_home(
+    confinement: &Confinement,
+    mut wrapped: WrappedCommand,
+) -> Result<WrappedCommand, SandboxError> {
+    if let Some(home) = confinement
+        .tools_home
+        .as_ref()
+        .filter(|_| !confinement.external)
+    {
+        let furnished = yunta_blocking::run(|| home.furnish(&Sight::of(confinement)))?;
+        wrapped
+            .belongings
+            .extend(furnished.map(|home| Box::new(home) as _));
+    }
+    Ok(wrapped)
+}
+
+/// Wraps the command with a private copy of each cache template in its environment.
+fn wrap_with_caches(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+) -> Result<WrappedCommand, SandboxError> {
     #[cfg(unix)]
     if let (Some(templates), Some(scratch)) =
         (&confinement.cache_templates, &confinement.session_dir)
@@ -959,7 +1162,9 @@ pub fn wrap_command(
             .map(|copy| copy.root.as_path())
             .filter(|path| path.is_symlink());
         let mut wrapped = wrap_prepared(&prepared, program, args, alias)?;
-        wrapped.cache = cache.map(|copy| copy.owner);
+        wrapped
+            .belongings
+            .extend(cache.map(|copy| Box::new(copy.owner) as _));
         return Ok(wrapped);
     }
     wrap_prepared(confinement, program, args, None)
@@ -974,8 +1179,9 @@ fn wrap_prepared(
     if confinement.external {
         verify_declared_paths(confinement)?;
         return Ok(WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: program.to_path_buf(),
+            options: Vec::new(),
             args: args.to_vec(),
             env: confinement.env.clone(),
             cwd: canonicalize_best_effort(&confinement.tree),
@@ -991,8 +1197,8 @@ fn wrap_prepared(
 
     #[cfg(target_os = "linux")]
     {
-        let mode = crate::probe::probe_bwrap_mode()?;
-        crate::bwrap::wrap(confinement, program, args, mode)
+        let view = crate::probe::probe_proc_view()?;
+        crate::bwrap::wrap(confinement, program, args, view)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1096,10 +1302,16 @@ pub fn matches_read_deny(candidate: &Path, read_deny: &[String], host_paths: &Ho
 /// Whether `name` matches a leaf glob in which `*` stands for any run of characters and every
 /// other character for itself: the one pattern language of `permissions.read.deny` and of a
 /// replaceable file's temporaries, which Seatbelt renders as a regular expression and `bwrap`
-/// expands against the directory.
+/// expands against the directory. Seatbelt takes no account of letter case, like the disk of a Mac.
 pub(crate) fn leaf_glob_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = name.chars().collect();
+    let letters = |text: &str| -> Vec<char> {
+        if cfg!(target_os = "macos") {
+            text.to_lowercase().chars().collect()
+        } else {
+            text.chars().collect()
+        }
+    };
+    let (p, t) = (letters(pattern), letters(name));
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
@@ -1126,7 +1338,7 @@ pub(crate) fn leaf_glob_matches(pattern: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1208,6 +1420,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1218,6 +1431,7 @@ mod tests {
             replaceable: Vec::new(),
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: true,
             helper_binary: None,
@@ -1258,6 +1472,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1267,6 +1482,7 @@ mod tests {
             readonly_file_overlays: Vec::new(),
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
             external: true,
             helper_binary: None,
@@ -1294,6 +1510,15 @@ mod tests {
                 list: "readable",
                 ..
             })
+        ));
+
+        let opens_a_folder = Confinement {
+            system: vec![SystemPart::Path(td.path().to_path_buf())],
+            ..base.clone()
+        };
+        assert!(matches!(
+            wrap(&opens_a_folder),
+            Err(SandboxError::NotOfTheSystem { .. })
         ));
 
         for temporary in [
@@ -1329,7 +1554,7 @@ mod tests {
         assert!(wrap(&sibling).is_ok());
     }
 
-    fn writable_box(tree: &Path, writable: Vec<PathBuf>) -> Confinement {
+    pub(crate) fn writable_box(tree: &Path, writable: Vec<PathBuf>) -> Confinement {
         Confinement {
             tree: tree.to_path_buf(),
             writable,
@@ -1339,6 +1564,7 @@ mod tests {
             readable: Vec::new(),
             network: Network::None,
             sockets: Vec::new(),
+            system: Vec::new(),
             env_endpoints: Vec::new(),
             env: BTreeMap::new(),
             limits: ResourceLimits::default(),
@@ -1350,6 +1576,7 @@ mod tests {
             helper_binary: None,
             session_dir: None,
             cache_templates: None,
+            tools_home: None,
             marker_dir: None,
         }
     }
@@ -1369,7 +1596,7 @@ mod tests {
                     conf,
                     Path::new("/bin/sh"),
                     &[],
-                    crate::bwrap::DevProcMode::FreshDevProc,
+                    crate::bwrap::ProcView::Own,
                     PathBuf::from("/usr/bin/bwrap"),
                 )
             }),
@@ -1687,17 +1914,18 @@ mod tests {
     }
 
     /// A wrapped command's `Debug` names each environment variable and prints neither a value nor
-    /// an argument, since the Linux sandbox receives the values as arguments.
+    /// an option, since the Linux sandbox receives the values as options.
     #[test]
     fn a_wrapped_command_prints_its_environment_keys_and_no_value() {
         let wrapped = WrappedCommand {
-            cache: None,
+            belongings: Vec::new(),
             program: PathBuf::from("/usr/bin/bwrap"),
-            args: vec![
+            options: vec![
                 "--setenv".to_string(),
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-secret-value".to_string(),
             ],
+            args: Vec::new(),
             env: BTreeMap::from([(
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-secret-value".to_string(),
