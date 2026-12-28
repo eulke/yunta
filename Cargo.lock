@@ -6908,7 +6908,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -6982,7 +6982,7 @@ dependencies = [
 
 [[package]]
 name = "yunta"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -7034,14 +7034,14 @@ dependencies = [
 
 [[package]]
 name = "yunta-blocking"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "yunta-bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7070,7 +7070,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-github"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -7094,7 +7094,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-jira"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7125,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-bridge-slack"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7153,7 +7153,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "backon",
@@ -7182,7 +7182,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-contract"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -7192,7 +7192,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "brush-parser",
@@ -7226,7 +7226,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7236,7 +7236,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "const-hex",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-environments"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bollard",
  "bytesize",
@@ -7302,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-exec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7317,7 +7317,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-forge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backon",
  "gix-url",
@@ -7335,7 +7335,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -7350,7 +7350,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jsonrpsee-types",
  "proptest",
@@ -7363,7 +7363,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-provider-catalog"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -7371,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-providers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol",
  "const-hex",
@@ -7396,7 +7396,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dot-writer",
  "serde",
@@ -7412,7 +7412,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -7452,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -7516,7 +7516,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -7550,7 +7550,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7568,7 +7568,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -7597,7 +7597,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backon",
  "clap",
@@ -7621,7 +7621,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-workspace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gix-quote",
  "gix-ref",
