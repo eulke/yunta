@@ -154,6 +154,7 @@ impl Engine {
             let mut session_box = build_session_box(&SessionBoxInput {
                 tree: &dir.join("t"),
                 project_root: self.project_root(),
+                git_folder: self.workspace().git_folder(),
                 data_dir,
                 session_dir: dir,
                 knowledge_ro_dir: &dir.join("k"),

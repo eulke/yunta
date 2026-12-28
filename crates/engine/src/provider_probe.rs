@@ -472,6 +472,7 @@ impl ProbeWorkspace {
         SessionBoxInput {
             tree: &self.tree,
             project_root: engine.project_root(),
+            git_folder: engine.workspace().git_folder(),
             data_dir: engine.data_dir(),
             session_dir,
             knowledge_ro_dir: &self.knowledge,

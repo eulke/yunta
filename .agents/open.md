@@ -65,6 +65,11 @@ Paths: `crates/sandbox/src/confinement.rs`
 
 A fault in the kernel opens every box. A small virtual machine for each is a third form of `Confinement`, once somebody measures what it costs a command.
 
+### A box shows the main checkout of a project outside the home
+Paths: `crates/engine/src/exec_loop/confinement.rs`
+
+There a box hides the project's folder alone. It hides the checkout a linked worktree comes from too.
+
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`
 

@@ -1272,6 +1272,7 @@ pub(crate) async fn resolve_context_reads(
                 let Ok(conf) = build_command_confinement(&CommandConfinementInput {
                     tree,
                     project_root: engine.project_root(),
+                    git_folder: engine.workspace().git_folder(),
                     data_dir: engine.data_dir(),
                     session_dir: &sess_dir,
                     process_mark: &process_mark,
@@ -3143,6 +3144,7 @@ mod tests {
             let confinement = build_command_confinement(&CommandConfinementInput {
                 tree: &td.path().join("w"),
                 project_root: &td.path().join("w"),
+                git_folder: None,
                 data_dir: &td.path().join("data"),
                 session_dir: &td.path().join("data/r/one"),
                 process_mark: &ProcessMark::new(td.path(), "one"),

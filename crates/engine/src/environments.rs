@@ -349,6 +349,7 @@ async fn run_confined_seed_command(
     let mut conf = build_command_confinement(&CommandConfinementInput {
         tree,
         project_root: engine.project_root(),
+        git_folder: engine.workspace().git_folder(),
         data_dir: engine.data_dir(),
         session_dir: &sess_dir,
         process_mark: &process_mark,

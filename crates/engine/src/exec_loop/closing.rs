@@ -103,7 +103,7 @@ pub(crate) async fn judge_specs_with_command_specs(
         phase,
         specs,
         tree,
-        engine.project_root(),
+        engine.workspace(),
         engine.data_dir(),
         engine.host_paths(),
         sess_dir,
@@ -134,7 +134,7 @@ async fn judge_specs_core(
     phase: JudgmentPhase,
     specs: &[CheckSpec],
     tree: &Path,
-    project_root: &Path,
+    workspace: &yunta_workspace::manager::WorktreeManager,
     data_dir: &Path,
     host_paths: &yunta_sandbox::host_paths::HostPaths,
     sess_dir: &Path,
@@ -160,11 +160,13 @@ async fn judge_specs_core(
     });
     let redaction_patterns = active_policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
     let helper = crate::exec_loop::confinement::resolve_helper_binary();
+    let project_root = workspace.repo_root();
 
     if !any_privileged {
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree,
             project_root,
+            git_folder: workspace.git_folder(),
             data_dir,
             session_dir: sess_dir,
             process_mark,
@@ -231,6 +233,7 @@ async fn judge_specs_core(
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree,
             project_root,
+            git_folder: workspace.git_folder(),
             data_dir,
             session_dir: &spec_dir,
             process_mark: &spec_mark,
@@ -1324,6 +1327,7 @@ pub(crate) async fn eval_criterion_command(
     let built = build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
+        git_folder: engine.workspace.git_folder(),
         data_dir: &engine.data_dir,
         session_dir: &sess_dir,
         process_mark: &process_mark,
@@ -1738,7 +1742,7 @@ pub(crate) async fn run_live_check(
             JudgmentPhase::Work,
             &specs,
             tree,
-            &engine.project_root,
+            &engine.workspace,
             &engine.data_dir,
             &engine.host_paths,
             &sess_dir,
