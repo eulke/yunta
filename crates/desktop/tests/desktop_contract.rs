@@ -5956,10 +5956,11 @@ fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
 /// Reached by: `crates/desktop/src/inbox.rs`
 #[test]
 fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
-    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_desktop::inbox::Inbox;
     use yunta_domain::event::RunStatus;
     use yunta_domain::id::{Digest, RunId};
     use yunta_protocol::views::VerifyReport;
+    use yunta_render::run_window::record::ReceiptStanding;
 
     let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
     let digest = Digest::of_bytes(b"receipt");
@@ -5968,8 +5969,8 @@ fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
     inbox.begin_check(run.id.clone(), digest.clone());
     inbox.finish_check(&run.id, &digest, Err("Disconnected".into()));
     assert_eq!(
-        inbox.check(&run),
-        Some(&ReceiptCheck::Unavailable("Disconnected".into()))
+        inbox.receipt_of(&run),
+        (ReceiptStanding::Unavailable, Some("Disconnected"))
     );
 
     inbox.begin_check(run.id.clone(), digest.clone());
@@ -5982,17 +5983,18 @@ fn receipt_verification_distinguishes_no_response_from_a_rejected_receipt() {
     };
     inbox.finish_check(&run.id, &digest, Ok(report));
     assert_eq!(
-        inbox.check(&run),
-        Some(&ReceiptCheck::Failed("Log digest mismatch".into()))
+        inbox.receipt_of(&run),
+        (ReceiptStanding::Failed, Some("Log digest mismatch"))
     );
 }
 
 #[test]
 fn receipt_verification_cannot_move_to_another_delivery() {
-    use yunta_desktop::inbox::{Inbox, ReceiptCheck};
+    use yunta_desktop::inbox::Inbox;
     use yunta_domain::event::RunStatus;
     use yunta_domain::id::{Digest, RunId};
     use yunta_protocol::views::VerifyReport;
+    use yunta_render::run_window::record::ReceiptStanding;
     let mut run = make_test_run(RunId::example(), RunStatus::Finished, "check");
     let original = Digest::of_bytes(b"one");
     let next = Digest::of_bytes(b"two");
@@ -6005,20 +6007,18 @@ fn receipt_verification_cannot_move_to_another_delivery() {
         reasons: vec![],
         receipt: None,
     };
+    let stands = |inbox: &Inbox, run: &_| inbox.receipt_of(run).0;
     inbox.begin_check(run.id.clone(), original.clone());
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Checking);
     inbox.finish_check(&run.id, &original, Ok(report.clone()));
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Verified));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Verified);
     run.receipt = Some(next.clone());
-    assert_eq!(inbox.check(&run), None);
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::NotVerified);
     inbox.begin_check(run.id.clone(), next.clone());
     inbox.finish_check(&run.id, &original, Ok(report.clone()));
-    assert_eq!(inbox.check(&run), Some(&ReceiptCheck::Checking));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Checking);
     inbox.finish_check(&run.id, &next, Ok(report));
-    assert!(matches!(
-        inbox.check(&run),
-        Some(ReceiptCheck::Unavailable(_))
-    ));
+    assert_eq!(stands(&inbox, &run), ReceiptStanding::Unavailable);
 }
 
 /// A new workflow appears among runnable definitions on save. A trip to Runs keeps the active delivery tab.
@@ -6381,6 +6381,54 @@ fn inbox_uses_one_order_for_open_decisions_progress_and_history() {
     assert_eq!(s.pending_decision_count(), 0);
 }
 
+/// One total says how many cases need the person, and its parts say how each one stands. A run
+/// that a person stopped is not one of them, and a run that broke is, until the reader can only
+/// look.
+/// Reached by: `crates/domain/src/breakdown.rs`, `crates/domain/src/mark.rs`
+#[test]
+fn what_needs_the_person_is_one_total_with_its_parts() {
+    use yunta_desktop::inbox::cases_in_words;
+    use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+    use yunta_domain::id::{DecisionId, RunId};
+    let preview = DaemonTarget::OfflinePreview.to_option();
+    let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+    let mut waiting = make_test_run(RunId::example(), RunStatus::Waiting, "review");
+    s.apply_runs_snapshot(vec![waiting.clone()]);
+    assert_eq!(
+        cases_in_words(&s.needs_you()),
+        "1 case needs you: 1 waits for your answer"
+    );
+
+    let mut questions = waiting.decisions[0].clone();
+    questions.kind = DecisionKind::Questions;
+    questions.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    let mut failure = questions.clone();
+    failure.kind = DecisionKind::Failure;
+    failure.id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FEZ").unwrap();
+    waiting.decisions.extend([questions, failure]);
+    let stopped = |id, reason| {
+        let id = RunId::parse(id).unwrap();
+        let mut run = make_test_run(id, RunStatus::Stopped, "check");
+        run.decisions.clear();
+        run.stop_reason = Some(reason);
+        run
+    };
+    let broke = StopReason::EngineFault {
+        fault_id: "f1".into(),
+    };
+    s.apply_runs_snapshot(vec![
+        waiting,
+        stopped("01ARZ3NDEKTSV4RRFFQ69G5FBW", broke),
+        stopped("01ARZ3NDEKTSV4RRFFQ69G5FCW", StopReason::Person),
+    ]);
+    assert_eq!(
+        cases_in_words(&s.needs_you()),
+        "4 cases need you: 1 failed, 2 wait for your answer, 1 stopped"
+    );
+    s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+    assert_eq!(s.needs_you().total(), 0);
+}
+
 /// The keys go from the text of one run to the Inbox and back, and find it as it was left.
 #[gpui::test]
 fn the_keys_go_to_the_inbox_and_back_to_what_was_written(cx: &mut TestAppContext) {
@@ -6611,10 +6659,11 @@ fn native_studio_preserves_properties_and_treats_an_option_as_one_edit() {
 fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &mut TestAppContext) {
     use std::sync::Mutex;
     use surco_tokens::Tone;
-    use yunta_desktop::views::factory_views::provider_probe_rows;
-    use yunta_desktop::workspace::{FactorySection, ProviderProbe};
+    use yunta_desktop::views::factory_views::{provider_probe_rows, ProbeLine};
+    use yunta_desktop::workspace::FactorySection;
     use yunta_domain::config::LoadsPolicy;
     use yunta_domain::launch::LaunchPart;
+    use yunta_domain::mark::Mark;
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
         ProbeCli, ProbePlan, ProbePlanLine, ProbeStep, ProbeStepKind, ProbeStepState,
@@ -6623,6 +6672,7 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
     use yunta_protocol::views::{
         DaemonStatusView, LaunchIssueView, MigrationPlanView, ProviderStatusView,
     };
+    use yunta_render::provider_probe::ProviderProbe;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6872,24 +6922,34 @@ fn providers_view_shows_issues_runs_the_probe_and_paints_its_typed_answer(cx: &m
         ],
         "the probe sends no turn and no loads override"
     );
+    let words = |lead: &str, tone| ProbeLine {
+        lead: lead.to_string(),
+        step: None,
+        tone,
+    };
+    let step = |lead: &str, mark, says: &str, tone| ProbeLine {
+        step: Some((mark, says.to_string())),
+        ..words(lead, tone)
+    };
     assert_eq!(
         provider_probe_rows(&answer),
         vec![
-            ("claude  2.1.352  /usr/local/bin/claude".to_string(), Tone::Strong),
-            ("Plan (loads: run)".to_string(), Tone::Strong),
-            ("  home        built for the conversation".to_string(), Tone::Default),
-            (
-                "  route       \u{2715} http://127.0.0.1:18787 is not declared".to_string(),
+            words("claude  2.1.352  /usr/local/bin/claude", Tone::Strong),
+            words("Plan (loads: run)", Tone::Strong),
+            words("  home        built for the conversation", Tone::Default),
+            step(
+                "  route       ",
+                Mark::Failed,
+                "http://127.0.0.1:18787 is not declared",
                 Tone::Danger
             ),
-            (
-                "              fix: providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }"
-                    .to_string(),
+            words(
+                "              fix: providers.claude.gateway: { url: http://127.0.0.1:18787, access: private }",
                 Tone::Muted
             ),
-            ("Proof".to_string(), Tone::Strong),
-            ("  \u{2713} starts inside the sandbox".to_string(), Tone::Success),
-            ("Not ready: 1 problem.".to_string(), Tone::Danger),
+            words("Proof", Tone::Strong),
+            step("  ", Mark::Done, "starts inside the sandbox", Tone::Success),
+            words("Not ready: 1 problem.", Tone::Danger),
         ]
     );
     // A full layout and paint with the answer, the failure and the issue on the cards.
@@ -7349,7 +7409,7 @@ mod new_run_script {
     use yunta_domain::event::{DecisionKind, RunStatus, RunTarget};
     use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
-    use yunta_domain::outline::RouteStopMark;
+    use yunta_domain::outline::{SessionStanding, StepStanding};
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
@@ -7881,7 +7941,7 @@ mod new_run_script {
             stand_in: None,
             earlier_stand_ins: Vec::new(),
             active: true,
-            parked: false,
+            standing: SessionStanding::Running,
             backend: SandboxBackend::Seatbelt,
         }
     }
@@ -7915,6 +7975,7 @@ mod new_run_script {
             "outlook": { "text": "Nothing for you yet" },
             "moment": "Planning",
             "entries": [],
+            "visits": [],
             "addressees": [{ "to": to, "label": label, "prompt": "Message the agent…" }],
         })
     }
@@ -8873,8 +8934,14 @@ mod new_run_script {
                     same(&summary, words, "the summary");
                 }
                 Step::StopsShow { stops } => {
+                    // After its name, a stop tells who does not see its icon that it will ask.
+                    let name = |says: &str| says.split(", ").next().unwrap_or_default().to_string();
                     let shown = self.numbered("new-run-stop-").into_iter();
-                    same(&shown.map(|stop| stop.label).collect(), stops, "the route");
+                    same(
+                        &shown.map(|stop| name(&stop.label)).collect(),
+                        stops,
+                        "the route",
+                    );
                 }
                 Step::WarningsShow { words } => {
                     let shown = self.numbered("new-run-warning-").into_iter();
@@ -10151,7 +10218,7 @@ mod new_run_script {
 
         run.revision += 1;
         run.sessions.push(agent("plan", "builder", 1));
-        run.route.stops[0].mark = RouteStopMark::Running;
+        run.route.stops[0].standing = StepStanding::Running;
         desk.daemon.holds(&run);
         desk.push_run(run);
         let text = desk.run_box();
@@ -10172,7 +10239,9 @@ mod new_run_script {
         desk.take(json!([step("open"), asked("acme/build"), picked("check")]));
         let mut run = started("check", None);
         run.status = RunStatus::Waiting;
-        run.route.stops[1].mark = RouteStopMark::Waiting;
+        run.route.stops[1].standing = StepStanding::Waiting {
+            on: DecisionKind::Gate,
+        };
         run.decisions.push(DecisionSummaryView {
             can_resolve: Some(true),
             id: DecisionId::example(),

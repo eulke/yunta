@@ -3,7 +3,7 @@
 ### A command a worker runs reads no grant
 Paths: `crates/worker/src/executor.rs`, `crates/domain/src/fold.rs`
 
-Its box takes memory, processes and wall time from the workspace's configuration and the worker defaults, so a grant of `memory`, `processes` or `wall_time` raises the limit of a step the daemon runs and not of a command a worker runs. The worker box honors grants once the lease carries the run's grants for the node it runs.
+Its box takes memory, processes and wall time from the workspace's configuration and the worker defaults, so a grant of one of them raises the limit of a step the daemon runs and not of a command a worker runs. The worker box honors grants once the lease carries the run's grants for the node it runs.
 
 ### Runs the daemon starts itself skip the launch report
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
@@ -13,7 +13,7 @@ A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage
 ### A start reads its files again after its launch report passes
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
-`run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a file edited between the two is judged by the start's own checks alone: a fault only the launch check sees fails its node with `launch_refused` when it launches, instead of refusing the start. One read decides a start once the report and the admission take the same loaded configuration and workflow.
+`run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a fault that only the launch check sees, in a file edited between the two, fails its node with `launch_refused` instead of refusing the start. One read decides a start once both take what it loaded.
 
 ### Two control planes can drive one run
 Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
@@ -23,12 +23,12 @@ Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 ### A retried start key lives only in memory
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
 
-The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
+The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding the two. The key outlives the daemon once a store keeps it with its run.
 
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
-`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback, and a request flagged as unsafe from that protocol alone. The other causes follow once their driver reads one; the variant no driver produces is deleted.
+`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. They come from each CLI's own protocol, as a refused model and a flagged request do, once its driver reads them; the variant no driver produces is deleted.
 
 ### A stop leaves the command of a step running
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -38,7 +38,7 @@ Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
 ### A run resumed right after its stop can fail a step
 Paths: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
 
-A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. The drive tells the two apart once the state counts the stops and the drive compares that count with the one it began with.
+A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. It tells the two apart once the state counts the stops and it compares that count with the one it began with.
 
 ### A run stopped by a provider's rate limit waits for a person
 Paths: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`
@@ -120,7 +120,12 @@ Paths: `crates/providers/src/launch/resolve.rs`, `crates/engine/src/exec_loop/co
 
 `upstream_proxy_invalid` refuses a provider's launch, while a command box takes the raw `network.upstream_proxy` string. A command's launch refuses it too.
 
+### The checks at the end of a called workflow fail as its call
+Paths: `crates/domain/src/visits.rs`, `crates/engine/src/exec_loop/judge.rs`
+
+The question names the call and not the checks that failed, and a retry after a judgment that cannot launch runs every step of the call again. Both end once the question opens at that end, as the run's own opens at `delivery`.
+
 ### A receipt can fail verification when the stored event format changes
 Paths: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
 
-`verify_run_receipt` computes the log digest by serializing typed events again, so an event the current types write in another way changes the digest of a log nobody touched. Two stored shapes do: a `RunCreated` with the full project configuration, which reads back with a narrower `RunConfig`, and a `turn_finished` that counted weighted tokens, which reads back with its real tokens. Verification needs to preserve the recorded representation and still reject modified events. SQLite keeps the recorded text; PostgreSQL keeps the body as JSONB, which orders the keys anew, so there the digest needs a definition of its own.
+`verify_run_receipt` computes the log digest by serializing typed events again, so an event the current types write in another way changes the digest of a log nobody touched: a `RunCreated` with the full configuration, a `node_started` with `owed_by_route`, or a `turn_finished` with weighted tokens. It needs to keep the recorded form and still reject modified events. SQLite keeps the recorded text; PostgreSQL keeps the body as JSONB, which orders the keys anew, so there the digest needs its own definition.

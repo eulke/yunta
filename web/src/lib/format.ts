@@ -1,12 +1,4 @@
-import type {
-  Part,
-  RunnerChangeView,
-  RunStatus,
-  RunView,
-  SpendLimit,
-  StopReason,
-  Usd,
-} from "../protocol/generated";
+import type { Part, RunnerChangeView, SpendLimit, StopReason, Usd } from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** As many letters as git itself shows, which tell the commits of a repository apart. */
@@ -241,7 +233,7 @@ export function formatStopReason(reason: StopReason | null | undefined): string 
   }
   switch (reason.kind) {
     case "person":
-      return "Stopped by person";
+      return "Stopped by a person";
     // Its run says who reached it, in `limit_reached`.
     case "cap":
     case "project_limit":
@@ -283,49 +275,6 @@ export function partKey(part: Part): string {
     case "qualified_shown":
       return `qualified:${part.index}:${partKey(part.inner)}`;
   }
-}
-
-export type RunGroupKey = "needs_you" | "running" | "stopped" | "finished_closed";
-
-export const RUN_GROUP_ORDER: readonly RunGroupKey[] = [
-  "needs_you",
-  "running",
-  "stopped",
-  "finished_closed",
-];
-
-export const RUN_GROUP_LABELS: Record<RunGroupKey, string> = {
-  needs_you: "Needs you",
-  running: "Running",
-  stopped: "Stopped",
-  finished_closed: "Finished / Closed",
-};
-
-export function runGroupForStatus(status: RunStatus): RunGroupKey {
-  switch (status) {
-    case "waiting":
-      return "needs_you";
-    case "running":
-      return "running";
-    case "stopped":
-      return "stopped";
-    case "finished":
-    case "closed":
-      return "finished_closed";
-  }
-}
-
-export function groupRuns(runs: readonly RunView[]): Record<RunGroupKey, RunView[]> {
-  const groups: Record<RunGroupKey, RunView[]> = {
-    needs_you: [],
-    running: [],
-    stopped: [],
-    finished_closed: [],
-  };
-  for (const run of runs) {
-    groups[runGroupForStatus(run.status)].push(run);
-  }
-  return groups;
 }
 
 export function inferLanguageFromPath(path: string): string {

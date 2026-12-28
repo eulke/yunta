@@ -67,6 +67,7 @@ fn answer_blocks(chat: &SideChat, exchange: &SideChatExchange) -> Vec<Block> {
     let answer = answer.filter(|words| !words.is_empty());
     let answer = answer.map(|words| paragraph(with_inline_code(words)));
     let mut blocks: Vec<Block> = by.into_iter().chain(answer).collect();
+    // by hand: what the one who answers does, and why the answer ends there
     match &exchange.state {
         ExchangeState::Answering {
             reading: Some(what),

@@ -1475,7 +1475,7 @@ fi
                 LivePtyHarness::spawn(&sock_c, &proj, 120, 35, &["decide", &run_id_c], &[]);
             pty.wait_for("the questions stand in the thread", |scr| {
                 let txt = scr.contents();
-                txt.contains("Needs you") && txt.contains("Questions 2 of 3")
+                txt.contains("Needs you") && txt.contains("Questions \u{2713} 2/3")
             });
 
             // An answer without what is required signs nothing, and says what is left.
@@ -1494,7 +1494,7 @@ fi
             pty.send(b"Ready for canary\r");
             pty.wait_for("the written answer", |scr| {
                 let txt = scr.contents();
-                txt.contains("Ready for canary") && txt.contains("Questions 3 of 3")
+                txt.contains("Ready for canary") && txt.contains("Questions \u{2713} 3/3")
             });
             // The agent assumed the other two, and the person takes another of one.
             pty.goes_to("▸( ) lenient", b"\t");

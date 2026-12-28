@@ -131,6 +131,17 @@ impl Watched {
         self.gets(effects);
     }
 
+    /// The connection drops and comes back, with the run as it was.
+    pub(super) fn reconnects(&mut self) {
+        for connected in [false, true] {
+            self.tell(News::ConnectionChanged {
+                connected,
+                resyncing: false,
+                detail: None,
+            });
+        }
+    }
+
     pub(super) fn tell_answer(&mut self, call: RunCall, answer: Result<Value, ProtocolError>) {
         self.tell(News::RunAnswered {
             run_id: self.run.run.id.clone(),

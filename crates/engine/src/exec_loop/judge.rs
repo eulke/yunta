@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use globset::GlobBuilder;
+use yunta_domain::breakdown::counted;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{
@@ -32,6 +33,7 @@ use yunta_domain::network::NetworkSpec;
 use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
 use yunta_domain::spend::Prices;
+use yunta_domain::visits::asks_about_the_checks_at;
 use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
@@ -302,7 +304,6 @@ pub async fn execute_run_command(
             visit,
             base_commit,
             reads: read_bindings,
-            owed_by_route: None,
             run_changed_digest: None,
         },
     )?;
@@ -334,7 +335,6 @@ pub async fn execute_run_command(
                 node: node.clone(),
                 visit,
                 failure: Failure::LaunchRefused { issues },
-                retry_at: None,
             },
         )
     };
@@ -609,7 +609,6 @@ pub async fn execute_run_command(
                                     .map(|p| (p, "protected path".to_string()))
                                     .collect(),
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -623,7 +622,6 @@ pub async fn execute_run_command(
                             failure: Failure::Scope {
                                 paths: out_of_scope,
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -682,7 +680,6 @@ pub async fn execute_run_command(
                                 output,
                                 problems: vec![detail],
                             },
-                            retry_at: None,
                         },
                     );
                 }
@@ -710,7 +707,6 @@ pub async fn execute_run_command(
                     exit_code: outcome.exit_code,
                     output: output_digest,
                 },
-                retry_at: None,
             },
         )
     }
@@ -755,7 +751,6 @@ pub(crate) fn build_open_gate_events(
             visit,
             base_commit: base_commit.clone(),
             reads: Vec::new(),
-            owed_by_route: None,
             run_changed_digest: diff_digest,
         },
     ));
@@ -954,7 +949,6 @@ pub async fn execute_delivery_judge(
         run_id,
         state,
         delivery_point: &delivery_point,
-        call_path,
     };
     let launch_config = match engine.run_launch_config(state) {
         Ok(config) => config,
@@ -1443,19 +1437,12 @@ pub async fn execute_delivery_judge(
             engine,
             run_id,
             state,
-            delivery_node(&delivery_point, call_path),
+            asks_about_the_checks_at(&delivery_point),
         )?;
         return Ok(true);
     }
 
     Ok(false)
-}
-
-/// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
-/// `delivery`) when the point is no node path.
-fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
-    NodePath::parse(delivery_point)
-        .unwrap_or_else(|_| call_path.cloned().unwrap_or_else(NodePath::delivery))
 }
 
 /// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,
@@ -1507,7 +1494,6 @@ struct RefusedDelivery<'a> {
     run_id: &'a RunId,
     state: &'a RunState,
     delivery_point: &'a str,
-    call_path: Option<&'a NodePath>,
 }
 
 impl RefusedDelivery<'_> {
@@ -1516,7 +1502,7 @@ impl RefusedDelivery<'_> {
             LaunchFailure::Refused(issue) => issue,
             LaunchFailure::Engine(err) => return Err(err),
         };
-        let node = delivery_node(self.delivery_point, self.call_path);
+        let node = asks_about_the_checks_at(self.delivery_point);
         let local = self
             .delivery_point
             .rsplit_once('/')
@@ -1534,7 +1520,6 @@ impl RefusedDelivery<'_> {
                 failure: Failure::LaunchRefused {
                     issues: vec![issue],
                 },
-                retry_at: None,
             },
         )?;
         open_delivery_failure_decision(self.engine, self.run_id, self.state, node)?;
@@ -1573,7 +1558,6 @@ pub async fn execute_open_pull_request(
             visit,
             base_commit: head_commit.clone(),
             reads: Vec::new(),
-            owed_by_route: None,
             run_changed_digest: None,
         },
     )?;
@@ -1590,7 +1574,6 @@ pub async fn execute_open_pull_request(
                     response: "run has no committed changes to open a pull request".to_string(),
                     no_changes: true,
                 },
-                retry_at: None,
             },
         )?;
         return Ok(());
@@ -1647,7 +1630,6 @@ pub async fn execute_open_pull_request(
                         response: err,
                         no_changes: false,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(());
@@ -1687,7 +1669,6 @@ pub async fn execute_open_pull_request(
                                 response: msg,
                                 no_changes: false,
                             },
-                            retry_at: None,
                         },
                     )?;
                     return Ok(());
@@ -1800,7 +1781,6 @@ pub async fn execute_open_pull_request(
                             response: err.to_string(),
                             no_changes: false,
                         },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(());
@@ -1878,7 +1858,6 @@ pub async fn execute_open_pull_request(
                         response: err.to_string(),
                         no_changes: false,
                     },
-                    retry_at: None,
                 },
             )?;
             return Ok(());
@@ -2399,8 +2378,9 @@ fn render_receipt_markdown(
     if !resolved_decisions.is_empty() {
         out.push_str("\n### Decisions & Notes\n");
         for (node, opt, how, actor, notes) in &resolved_decisions {
+            let notes = counted(*notes, "note", "notes");
             out.push_str(&format!(
-                "- `{node}`: `{opt}` ({how}, by `{actor}`, {notes} notes)\n"
+                "- `{node}`: `{opt}` ({how}, by `{actor}`, {notes})\n"
             ));
         }
         if dec_answers > 0 {
@@ -2413,8 +2393,10 @@ fn render_receipt_markdown(
         for pin in &receipt.knowledge_pins {
             let sha = pin.pinned_sha.as_deref().unwrap_or("local");
             out.push_str(&format!(
-                "- `{}` (`{}`): `{sha}` ({} docs)\n",
-                pin.source_id, pin.kind, pin.doc_count
+                "- `{}` (`{}`): `{sha}` ({})\n",
+                pin.source_id,
+                pin.kind,
+                counted(pin.doc_count, "doc", "docs")
             ));
         }
     }

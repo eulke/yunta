@@ -1,5 +1,6 @@
 import { RefreshCw } from "lucide-react";
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useId, useState, useSyncExternalStore } from "react";
+import { Signed } from "../../components/count/Total";
 import {
   EmptyState,
   ErrorBanner,
@@ -7,6 +8,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
+import { marked } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
 import { useNow } from "../../lib/useNow";
 import { hasMinimumRole } from "../../protocol/client";
@@ -25,7 +27,7 @@ import {
 } from "../../protocol/queries";
 import { Connected } from "../models/connected";
 import { knownCli, providerName } from "../models/model";
-import { CHECKING, LOOK_FOR_NEW_MODELS } from "../models/modelPicker";
+import { CHECKING, LOOK_FOR_NEW_MODELS, wordsOfProvider } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
 import { type ProviderList, ProviderLists } from "../models/providerLists";
 import { ModelPrices } from "./ModelPrices";
@@ -81,11 +83,16 @@ function ProviderIssuesBlock({ issues }: { issues: LaunchIssueView[] }) {
   );
 }
 
-const STEP_META: Record<ProbeStepState, { glyph: string; className: string }> = {
-  passed: { glyph: "\u2713", className: "text-tone-success-fg" },
-  failed: { glyph: "\u2715", className: "text-tone-danger-fg" },
-  not_run: { glyph: "\u00b7", className: "text-ink-muted" },
-};
+/** What one part of the probe came to: its sign, and the word of it for who sees none. */
+function Verdict({ of, children }: { of: ProbeStepState; children: ReactNode }) {
+  const { mark, word } = marked("ProbeStepState", of);
+  return (
+    <Signed mark={mark}>
+      <span className="sr-only">{word}: </span>
+      {children}
+    </Signed>
+  );
+}
 
 /** One probe answer as the daemon typed it: the CLI, the machine, the plan, the proof, the verdict. */
 export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
@@ -122,9 +129,7 @@ export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
               <dt className="text-ink-muted">{line.part}</dt>
               {line.problem ? (
                 <dd className="min-w-0 break-words">
-                  <span className="text-tone-danger-fg">
-                    {STEP_META.failed.glyph} {line.problem.message}
-                  </span>
+                  <Verdict of="failed">{line.problem.message}</Verdict>
                   <span className="block text-ink-muted">fix: {line.problem.fix}</span>
                 </dd>
               ) : (
@@ -146,9 +151,7 @@ export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
                 key={step.step.kind === "host" ? `host:${step.step.host}` : step.step.kind}
                 className="break-words"
               >
-                <span className={STEP_META[step.state].className}>
-                  {STEP_META[step.state].glyph} {step.text}
-                </span>
+                <Verdict of={step.state}>{step.text}</Verdict>
                 {(step.seen ?? []).map((seen) => (
                   <span key={seen} className="block pl-4 text-ink-muted break-all">
                     {seen}
@@ -375,8 +378,8 @@ export function ProvidersPage() {
                         name={view?.provider_name ?? providerName(provider.id, cli ?? null)}
                         cli={cli}
                       />
-                      <TonePill tone={provider.available ? "success" : "danger"}>
-                        {provider.available ? "available" : "unavailable"}
+                      <TonePill tone={provider.issues?.length ? "danger" : "success"}>
+                        {wordsOfProvider(provider)}
                       </TonePill>
                     </div>
 

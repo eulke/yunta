@@ -2855,13 +2855,14 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
     }
 }
 
-/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which is
-/// failed until a person answers, and every step done once the retry finishes.
+/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which waits for
+/// a person to say how to go on, and every step done once the retry finishes.
 ///
 /// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn the_stops_of_a_run_move_as_it_goes() {
-    use yunta_domain::outline::RouteStopMark;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::outline::StepStanding;
 
     let fx = LaunchRepo::new();
     let engine = fx.engine();
@@ -2873,15 +2874,16 @@ async fn the_stops_of_a_run_move_as_it_goes() {
             .route
             .stops
             .into_iter()
-            .map(|stop| (stop.label, stop.mark))
+            .map(|stop| (stop.label, stop.standing))
             .collect::<Vec<_>>()
     };
-    let at = |label: &str, mark| (label.to_owned(), mark);
+    let at = |label: &str, standing| (label.to_owned(), standing);
+    let asks = |on| StepStanding::Waiting { on };
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Waiting),
-            at("work", RouteStopMark::Ahead)
+            at("entry", asks(DecisionKind::Gate)),
+            at("work", StepStanding::Ahead)
         ]
     );
 
@@ -2890,8 +2892,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Done),
-            at("work", RouteStopMark::Failed)
+            at("entry", StepStanding::Done),
+            at("work", asks(DecisionKind::Failure))
         ]
     );
 
@@ -2922,8 +2924,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry", RouteStopMark::Done),
-            at("work", RouteStopMark::Done)
+            at("entry", StepStanding::Done),
+            at("work", StepStanding::Done)
         ]
     );
 }

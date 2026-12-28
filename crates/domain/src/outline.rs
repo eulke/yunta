@@ -9,9 +9,16 @@
 //! The walk is the scheduler's own, so the route agrees with what runs. It adds one thing: an
 //! answer given at the start decides the steps after its gate before the run reaches it, for as
 //! long as the scheduler would take that answer. A step no walk contains shows by what it does:
-//! an invariant always, a repair on standby once the run owes it a visit. What fails holds the
-//! mark: a red invariant and not the step it keeps from starting. The end of the run is a stop
-//! only while it failed with no step to say so.
+//! an invariant always, a repair on standby once the run owes it a visit. What failed says it: a
+//! red invariant and not the step it keeps from starting. The end of the run is a stop only while
+//! it failed with no step to say so.
+//!
+//! [`Route`] gives the [`StepStanding`] of every step of the workflow, those a rail leaves out
+//! included. Nothing else works out how a step stands. [`standing_by_log`] is the part of it that
+//! needs no walk, for a workflow that no longer checks and for a step inside a called one.
+//!
+//! The log tells the judgment of a delivery once it ends. [`Judgment`] is what is known of it while
+//! it goes on, so the rail, the record and the row of the checks count the same visits.
 //!
 //! [`Progress`] says the last two over the same route as the rail, so the words and the stops
 //! never disagree. It promises a stop for a person only when the walk is certain of it: a gate
@@ -23,16 +30,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::breakdown::counted;
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
-use crate::event::{CriterionVerdict, DecisionKind, DecisionOption, RunOutcome, RunStatus};
-use crate::expr::{collect_refs, ValueEnv};
-use crate::fold::{OpenDecision, RedChecks, RunState};
-use crate::id::{DecisionId, NodeId, NodePath, RunnerName, Timestamp};
-use crate::scheduler::{
-    asks_always, expiry_option, foreseen_walk, next, nodes_inputs_rule_out, project_call_state,
-    standing_given_answer, walk_progress, Step, Visit, Walk,
+use crate::event::{
+    CriterionVerdict, DecisionKind, DecisionOption, Failure, RunOutcome, RunStatus,
 };
+use crate::expr::{collect_refs, ValueEnv};
+use crate::fold::{OpenDecision, RunState};
+use crate::grant::who_reached;
+use crate::id::{DecisionId, NodeId, NodePath, RunnerName, SessionId, Timestamp};
+use crate::mark::{Mark, Marked};
+use crate::model::capital;
+use crate::scheduler::{
+    asks_always, expiry_option, foreseen_walk, next, next_for_call, nodes_inputs_rule_out,
+    prefix_step, project_call_state, standing_given_answer, walk_progress, Step, Visit, Walk,
+};
+use crate::visits::{step_of_check, StepOutcome, StepVisit, VisitTarget, Visits, VisitsSign};
 use crate::workflow::{
     GateNode, GateOption, IfMissing, InputType, Node, NodeKind, OutputType, PullRequestNode,
     ReadKind, TaskPlanSource, WorkflowInput,
@@ -68,7 +82,10 @@ pub struct RouteStop {
     pub node: Option<NodePath>,
     /// The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.
     pub label: String,
-    pub mark: RouteStopMark,
+    pub standing: StepStanding,
+    /// Its visits, once the run had to come back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<VisitsSign>,
     /// The runners the sessions of an agent start on, before their fallbacks: one for each of
     /// its reviewers. Empty for every other kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,15 +108,15 @@ impl RouteStop {
 /// last that failed or stopped, else the last it left behind. `None` before it starts.
 #[must_use]
 pub fn current_stop(stops: &[RouteStop]) -> Option<usize> {
-    let by_need: [&[RouteStopMark]; 4] = [
-        &[RouteStopMark::Waiting],
-        &[RouteStopMark::Running],
-        &[RouteStopMark::Failed, RouteStopMark::Stopped],
-        &[RouteStopMark::Done],
+    let by_need: [fn(StepStanding) -> bool; 4] = [
+        |standing| matches!(standing, StepStanding::Waiting { .. }),
+        |standing| standing == StepStanding::Running,
+        |standing| matches!(standing, StepStanding::Failed | StepStanding::Stopped),
+        |standing| standing == StepStanding::Done,
     ];
     by_need
         .iter()
-        .find_map(|marks| stops.iter().rposition(|at| marks.contains(&at.mark)))
+        .find_map(|needs| stops.iter().rposition(|at| needs(at.standing)))
 }
 
 /// What a stop is, for the sign a screen draws beside its label.
@@ -115,24 +132,52 @@ pub enum RouteStopKind {
     Undecided,
 }
 
-/// Where a run is with a stop.
+/// How a run stands with a step. Not how one visit to it ended, which is a
+/// [`StepOutcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteStopMark {
-    /// Runs, or may run, with nobody asked.
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepStanding {
+    /// Runs, or may run, with nobody asked. Also a step that did its work and runs again.
     Ahead,
     /// A gate that stops the run for a person.
     Asks,
     /// A gate whose answer is known before the run reaches it.
     Answered,
     Running,
-    /// Waits for a person now.
-    Waiting,
+    /// The run asks a person here. When the step failed, how to go on.
+    Waiting {
+        on: DecisionKind,
+    },
     Done,
-    /// It failed, and the run tries it again or asks a person how to go on.
+    /// It failed and nobody is asked: the run takes care of it, or it is over.
     Failed,
     /// The run stopped, or was closed, before it ended.
     Stopped,
+    /// The run does not enter it: a branch it did not take, or a step it ended without.
+    LeftOut,
+}
+
+/// How a run stands with the session of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStanding {
+    Running,
+    /// A person must answer it, whether its process lives or not.
+    Waiting,
+    Closed,
+}
+
+impl SessionStanding {
+    #[must_use]
+    pub fn of(state: &RunState, session: &SessionId) -> Self {
+        if state.parked_sessions.contains_key(session) {
+            Self::Waiting
+        } else if state.active_sessions.contains_key(session) {
+            Self::Running
+        } else {
+            Self::Closed
+        }
+    }
 }
 
 /// A gate a person can answer before the run starts, so the run does not stop at it.
@@ -227,19 +272,12 @@ impl From<&CriterionVerdict> for BaseStatus {
     }
 }
 
-/// The route of a run, or of a request when `state` holds only its inputs, its answers and its
-/// configuration.
-#[must_use]
-pub fn stops(state: &RunState, plan: &CheckedWorkflow) -> Vec<RouteStop> {
-    Route::of(state, plan).stops()
-}
-
 /// What a run of a request does: `state` holds its inputs, its answers and its configuration.
 /// `project_base` is the branch the configuration names for the project's pull requests, `None`
 /// when it names none and the forge's own default takes them.
 #[must_use]
 pub fn outline(state: &RunState, plan: &CheckedWorkflow, project_base: Option<&str>) -> RunOutline {
-    let route = Route::of(state, plan);
+    let route = Route::of(state, plan, &BTreeMap::new());
     RunOutline {
         summary: route.summary(project_base),
         stops: route.stops(),
@@ -297,21 +335,15 @@ pub fn gate_question(gate: Option<&GateNode>, node: &NodePath) -> String {
 /// starts with a capital letter and has no backticks.
 #[must_use]
 pub fn option_name(label: &str) -> String {
-    capitalized(&label.replace('`', ""))
-}
-
-fn capitalized(words: &str) -> String {
-    let mut letters = words.chars();
-    letters.next().map_or_else(String::new, |first| {
-        format!("{}{}", first.to_uppercase(), letters.as_str())
-    })
+    capital(&label.replace('`', ""))
 }
 
 /// One step of the route, before the undecided ones are folded into the stop a person reads.
 struct RouteStep<'a> {
     id: &'a NodeId,
     node: &'a Node,
-    mark: RouteStopMark,
+    standing: StepStanding,
+    sign: Option<VisitsSign>,
     /// The option a gate is answered with, known before the run reaches it.
     answer: Option<&'a GateOption>,
     /// The step this one waits on to know whether it runs.
@@ -334,22 +366,171 @@ impl RouteStep<'_> {
                 Some(answer) => format!("{}: {}", self.id, answer.label),
                 None => self.id.to_string(),
             },
-            mark: self.mark,
+            standing: self.standing,
+            sign: self.sign.clone(),
             runners: self.runners.clone(),
         }
     }
 }
 
-struct Route<'a> {
+/// The judgment of a delivery that goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judgment {
+    pub commit: String,
+    /// The step it is for, as the log will name it, or `end` for the end of the run.
+    pub point: String,
+    /// The checks it runs that are steps of a workflow.
+    pub checks: BTreeSet<NodePath>,
+    /// The ones of the run, with what the log will say of these checks.
+    pub visits: Visits,
+}
+
+impl Judgment {
+    /// Whether the run can be at one: it goes on, no step works, and neither a question nor checks
+    /// that failed hold it. The state of a call does not tell the last two.
+    #[must_use]
+    pub fn may_be_under_way(state: &RunState) -> bool {
+        let is_held = !state.open_decisions.is_empty() || state.red_checks.is_some();
+        state.status == RunStatus::Running && !is_held && !state.has_work_under_way()
+    }
+
+    /// The one that `state` is at, of the run that goes through `plan` or of a workflow it called.
+    /// `calls` has each of those by the path of its call, and what it does not have is not seen.
+    /// `None` also for one with nothing to check, which says nothing.
+    #[must_use]
+    pub fn under_way(
+        state: &RunState,
+        plan: &CheckedWorkflow,
+        calls: &BTreeMap<NodePath, CheckedWorkflow>,
+    ) -> Option<Self> {
+        if !Self::may_be_under_way(state) {
+            return None;
+        }
+        let innermost = state.innermost_call();
+        let steps = match innermost {
+            None => next(state, plan),
+            Some((call, frame)) => {
+                let steps =
+                    next_for_call(&project_call_state(state, call, frame), calls.get(call)?);
+                let steps = steps.into_iter();
+                steps
+                    .map(|step| prefix_step(call, frame.visit, step))
+                    .collect()
+            }
+        };
+        let (commit, point, of_them_all) = steps.into_iter().find_map(|step| match step {
+            Step::DeliveryJudge {
+                commit,
+                delivery_point,
+                includes_enclosing_invariants,
+                ..
+            } => Some((commit, delivery_point, includes_enclosing_invariants)),
+            _ => None,
+        })?;
+        let here = innermost.map(|(call, _)| call);
+        let called = calls.iter().map(|(call, plan)| (Some(call), plan));
+        let judged: Vec<_> = std::iter::once((None, plan))
+            .chain(called)
+            .filter(|(call, _)| of_them_all || *call == here)
+            .collect();
+        let checks: BTreeSet<NodePath> = judged
+            .iter()
+            .flat_map(|(call, plan)| checks_of(state, plan, *call))
+            .collect();
+        let within = here.filter(|_| !of_them_all);
+        let mut others = judged.iter();
+        let has_more_to_check = checks_the_project_or_a_task(state, within)
+            || others.any(|(call, plan)| approved_a_plan(state, plan, *call));
+        if checks.is_empty() && !has_more_to_check {
+            return None;
+        }
+        let at = state.last_point()?;
+        let visits = state.visits.while_judging(&commit, &point, &checks, at);
+        Some(Self {
+            commit,
+            point,
+            checks,
+            visits,
+        })
+    }
+}
+
+/// Whether a delivery answers to a guard of the project or to the tasks that the run went through,
+/// which are no steps of a workflow, or one before it did `within` the call.
+fn checks_the_project_or_a_task(state: &RunState, within: Option<&NodePath>) -> bool {
+    let commands = &state.config.commands;
+    let mut guards = state.config.guards.iter();
+    let mut visited = state.visits.iter();
+    guards.any(|guard| commands.contains_key(guard))
+        || visited.any(|(target, _)| match target {
+            VisitTarget::Task { .. } => true,
+            VisitTarget::Checks { at } => within.is_none_or(|call| at.strip_prefix(call).is_some()),
+            VisitTarget::Step { .. } | VisitTarget::Check { .. } => false,
+        })
+}
+
+/// Whether somebody approved a plan at a gate of the workflow at `call`, or of the one of the run.
+/// A delivery answers to it whoever builds it.
+fn approved_a_plan(state: &RunState, plan: &CheckedWorkflow, call: Option<&NodePath>) -> bool {
+    let mut nodes = plan.workflow.nodes.iter();
+    nodes.any(|(id, node)| {
+        matches!(&node.kind, NodeKind::Gate(gate) if shows_a_plan(gate, plan))
+            && standing_by_log(state, &inside(call, id)) == StepStanding::Done
+    })
+}
+
+/// The checks that a delivery runs of the workflow at `call`, or of the one of the run.
+fn checks_of(state: &RunState, plan: &CheckedWorkflow, call: Option<&NodePath>) -> Vec<NodePath> {
+    let checks = plan.invariants.iter();
+    checks
+        .filter(|check| runs(state, plan, check))
+        .map(|check| match call {
+            Some(call) => call.join(check),
+            None => NodePath::from_node(check),
+        })
+        .collect()
+}
+
+/// Whether a delivery runs the check. One whose command the project does not have says nothing.
+fn runs(state: &RunState, plan: &CheckedWorkflow, check: &NodeId) -> bool {
+    let command = match plan.workflow.nodes.get(check).map(|node| &node.kind) {
+        Some(NodeKind::Command(command)) => command,
+        _ => return false,
+    };
+    let configured = command.run.as_ref();
+    let configured = configured.is_some_and(|(_, name)| state.config.commands.contains_key(name));
+    configured || command.script.is_some()
+}
+
+/// How a run stands with one step of its workflow, and what a screen counts of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepNow {
+    pub standing: StepStanding,
+    pub visits: u32,
+    pub sign: Option<VisitsSign>,
+}
+
+/// A run against its workflow, or a request when `state` holds only its inputs, its answers and its
+/// configuration.
+pub struct Route<'a> {
     state: &'a RunState,
     plan: &'a CheckedWorkflow,
     walk: Walk,
+    judgment: Option<Judgment>,
+    standings: BTreeMap<&'a NodeId, StepStanding>,
     /// The steps that can run, in the order the workflow declares them.
     steps: Vec<RouteStep<'a>>,
 }
 
 impl<'a> Route<'a> {
-    fn of(state: &'a RunState, plan: &'a CheckedWorkflow) -> Self {
+    /// `calls` has the workflow of each call the run went into, by the path of the call: a step of
+    /// one can have the checks of the run judged. Whoever has none of them reads the rest.
+    #[must_use]
+    pub fn of(
+        state: &'a RunState,
+        plan: &'a CheckedWorkflow,
+        calls: &BTreeMap<NodePath, CheckedWorkflow>,
+    ) -> Self {
         let walk = foreseen_walk(state, plan);
         let up_to_date: BTreeSet<_> = walk_progress(state, plan, &walk.active)
             .into_iter()
@@ -360,28 +541,35 @@ impl<'a> Route<'a> {
             state,
             plan,
             walk,
+            judgment: Judgment::under_way(state, plan, calls),
+            standings: BTreeMap::new(),
             steps: Vec::new(),
         };
+        let nodes = plan.workflow.nodes.iter();
+        route.standings = nodes
+            .map(|(id, node)| (id, route.standing_of(id, node, up_to_date.contains(id))))
+            .collect();
         route.steps = plan
             .workflow
             .nodes
             .iter()
             .filter_map(|(id, node)| {
                 let given = route.given_answer(id, node);
-                let mark = route.mark(id, node, up_to_date.contains(id), given.is_some());
+                let standing = *route.standings.get(id)?;
                 let on_the_way = matches!(
-                    mark,
-                    RouteStopMark::Waiting
-                        | RouteStopMark::Running
-                        | RouteStopMark::Failed
-                        | RouteStopMark::Stopped
+                    standing,
+                    StepStanding::Waiting { .. }
+                        | StepStanding::Running
+                        | StepStanding::Failed
+                        | StepStanding::Stopped
                 );
                 // The edits of a step can turn its own condition false while it runs.
                 (on_the_way || route.can_run(id, node)).then(|| RouteStep {
                     id,
                     node,
-                    mark,
-                    answer: given.filter(|_| mark == RouteStopMark::Answered),
+                    standing,
+                    sign: route.visits().sign_of_node(&NodePath::from_node(id)),
+                    answer: given.filter(|_| standing == StepStanding::Answered),
                     decided_by: deciders.get(id).copied().filter(|_| !on_the_way),
                     runners: (node.seats(&plan.workflow.defaults).into_iter())
                         .map(|seat| seat.runner)
@@ -392,119 +580,114 @@ impl<'a> Route<'a> {
         route
     }
 
-    /// Where the run is with the step. `up_to_date` is the scheduler's word for a finished step
-    /// nothing asks to run again.
-    fn mark(&self, id: &NodeId, node: &Node, up_to_date: bool, given: bool) -> RouteStopMark {
+    /// How the run stands with each step of the workflow.
+    #[must_use]
+    pub fn steps_now(&self) -> BTreeMap<NodePath, StepNow> {
+        let each = self.standings.iter().map(|(id, standing)| {
+            let path = NodePath::from_node(id);
+            let (target, visits) = self.visits().of_node(&path);
+            let now = StepNow {
+                standing: *standing,
+                visits: u32::try_from(visits.len()).unwrap_or(u32::MAX),
+                sign: VisitsSign::of(&target, visits),
+            };
+            (path, now)
+        });
+        each.collect()
+    }
+
+    fn visits(&self) -> &Visits {
+        let judgment = self.judgment.as_ref();
+        judgment.map_or(&self.state.visits, |judgment| &judgment.visits)
+    }
+
+    /// `up_to_date` is the scheduler's word for a finished step nothing asks to run again.
+    fn standing_of(&self, id: &NodeId, node: &Node, up_to_date: bool) -> StepStanding {
         if node.is_invariant() {
-            return self.mark_of_check(id);
+            return self.standing_of_check(id);
         }
         let path = NodePath::from_node(id);
         let visit = self.state.nodes.get(&path);
         let finished = visit.is_some_and(|visit| visit.last_finished_visit >= Some(visit.visits));
         let ended = self.state.status.is_final();
+        let owes_nothing = ended || self.is_excluded(id, node);
         let done = if node.common.standby {
             finished && !visit.is_some_and(|visit| visit.owed_by_route)
         } else {
-            // A run that ended owes no step another visit.
-            up_to_date || (finished && ended)
+            up_to_date || (finished && owes_nothing)
         };
         let goes_on = !ended && self.state.status != RunStatus::Stopped;
-        if let Some(held) = self.held(&path) {
-            held
-        } else if visit.is_some_and(|visit| visit.in_flight) {
-            RouteStopMark::Running
-        } else if let Some(failed) = self.failed_at(&path) {
-            failed
+        if let Some(now) = now_or_failed(self.state, &path) {
+            now
         } else if done {
-            RouteStopMark::Done
+            StepStanding::Done
         } else if !goes_on && visit.is_some_and(|visit| visit.visits > 0) && !finished {
-            RouteStopMark::Stopped
+            StepStanding::Stopped
+        } else if owes_nothing {
+            StepStanding::LeftOut
         } else if self.walk.unresolved.contains(id) {
-            RouteStopMark::Ahead
-        } else if given {
-            RouteStopMark::Answered
+            StepStanding::Ahead
+        } else if self.given_answer(id, node).is_some() {
+            StepStanding::Answered
         } else if self.stops_for_a_person(node) {
-            RouteStopMark::Asks
+            StepStanding::Asks
         } else {
-            RouteStopMark::Ahead
+            StepStanding::Ahead
         }
     }
 
-    fn red_checks(&self) -> Option<&RedChecks> {
-        let red = self.state.red_checks.as_ref();
-        red.filter(|red| red.commit == self.state.head_commit)
-    }
-
-    /// What a failure makes of the step, once nobody is asked about it: [`RouteStopMark::Stopped`]
-    /// when a person stopped the run over it.
-    fn failed_at(&self, path: &NodePath) -> Option<RouteStopMark> {
-        let red = self.red_checks().filter(|red| red.at == *path);
-        if red.is_some_and(|red| !red.invariants.is_empty()) {
-            // They say it themselves.
-            return None;
+    /// Nothing starts an invariant: each judgment of a delivery runs them all on one commit.
+    fn standing_of_check(&self, id: &NodeId) -> StepStanding {
+        let path = NodePath::from_node(id);
+        let judgment = self.judgment.as_ref();
+        if judgment.is_some_and(|it| it.checks.contains(&path)) {
+            return StepStanding::Running;
         }
-        let visit = self.state.nodes.get(path);
-        let failed = red.is_some() || visit.is_some_and(|visit| visit.last_failed.is_some());
-        match visit.is_some_and(|visit| visit.stopped) {
-            true => Some(RouteStopMark::Stopped),
-            false => failed.then_some(RouteStopMark::Failed),
-        }
+        check_by_log(self.state, &path).unwrap_or(StepStanding::Ahead)
     }
 
-    /// An invariant has no visit: each judgment of a delivery runs them all on one commit.
-    fn mark_of_check(&self, id: &NodeId) -> RouteStopMark {
-        if let Some(red) = self.red_checks() {
-            let visit = self.state.nodes.get(&red.at);
-            return match red.invariants.contains(id) {
-                true if visit.is_some_and(|visit| visit.stopped) => RouteStopMark::Stopped,
-                true => RouteStopMark::Failed,
-                false => RouteStopMark::Done,
-            };
-        }
-        let judges = |step: &Step| matches!(step, Step::DeliveryJudge { .. });
-        let head = &self.state.head_commit;
-        if self.state.delivery_judgments.contains_key(head) {
-            RouteStopMark::Done
-        } else if next(self.state, self.plan).iter().any(judges) {
-            RouteStopMark::Running
-        } else {
-            RouteStopMark::Ahead
-        }
-    }
-
-    /// What an open decision makes of the step it is at, or of the call it is inside of.
-    fn held(&self, path: &NodePath) -> Option<RouteStopMark> {
-        let within =
-            |open: &&OpenDecision| open.node == *path || open.node.strip_prefix(path).is_some();
-        let marks = self.state.open_decisions.values().filter(within);
-        let marks = marks.filter_map(|open| match open.kind {
-            DecisionKind::Failure if self.is_said_by_a_check(open) => None,
-            DecisionKind::Failure => Some(RouteStopMark::Failed),
-            _ => Some(RouteStopMark::Waiting),
-        });
-        marks.min_by_key(|mark| *mark != RouteStopMark::Waiting)
-    }
-
-    fn is_said_by_a_check(&self, open: &OpenDecision) -> bool {
-        let red = self.state.red_checks.as_ref();
-        self.state.asks_about_the_checks(open) && red.is_some_and(|red| !red.invariants.is_empty())
-    }
-
-    /// The end of the run, while it failed and no step says so.
+    /// The end of the run, once it failed and no step says so.
     fn end(&self) -> Option<RouteStop> {
         let node = NodePath::delivery();
         let is_a_step = self
             .steps
             .iter()
             .any(|step| NodePath::from_node(step.id) == node);
-        let mark = self.held(&node).or_else(|| self.failed_at(&node));
+        let judged = VisitTarget::Checks { at: node.clone() };
+        let again = || self.runs_again(&judged).then_some(StepStanding::Running);
+        let standing = held(self.state, &node)
+            .or_else(|| failed_at(self.state, &node))
+            .or_else(again);
         Some(RouteStop {
             kind: RouteStopKind::Command,
             label: node.to_string(),
             node: Some(node),
-            mark: mark.filter(|_| !is_a_step)?,
+            standing: standing.filter(|_| !is_a_step)?,
+            sign: self.visits().sign(&judged),
             runners: Vec::new(),
         })
+    }
+
+    /// Whether the run goes over `checks`, which failed, and no stop says so. A check that failed
+    /// and has a stop of its own says by itself that it runs.
+    fn runs_again(&self, checks: &VisitTarget) -> bool {
+        let judgment = self.judgment.as_ref();
+        if !judgment.is_some_and(|it| VisitTarget::checks_at(&it.point) == *checks) {
+            return false;
+        }
+        let failed = self.state.visits.of(checks).last();
+        match failed.and_then(StepVisit::failure) {
+            None => false,
+            Some(Failure::Criteria { red }) => {
+                let mut failed = red.iter().filter_map(|name| step_of_check(name));
+                let is_a_stop = |check| {
+                    let mut stops = self.standings.keys();
+                    stops.any(|id| NodePath::from_node(id) == check)
+                };
+                !failed.any(is_a_stop)
+            }
+            Some(_) => true,
+        }
     }
 
     fn can_run(&self, id: &NodeId, node: &Node) -> bool {
@@ -512,13 +695,14 @@ impl<'a> Route<'a> {
             let visit = self.state.nodes.get(&NodePath::from_node(id));
             visit.is_some_and(|visit| visit.visits > 0 || visit.owed_by_route)
         } else {
-            node.is_invariant() || !self.leaves_out(id)
+            node.is_invariant() || !self.is_excluded(id, node)
         }
     }
 
-    /// Whether the walk excludes the step with what is known.
-    fn leaves_out(&self, id: &NodeId) -> bool {
-        !self.walk.active.contains(id) && !self.walk.unresolved.contains(id)
+    /// Whether the walk excludes the step with what is known. Never a repair on standby, which
+    /// no walk contains until the run owes it a visit.
+    fn is_excluded(&self, id: &NodeId, node: &Node) -> bool {
+        !node.common.standby && !self.walk.active.contains(id) && !self.walk.unresolved.contains(id)
     }
 
     fn given_answer(&self, id: &NodeId, node: &'a Node) -> Option<&'a GateOption> {
@@ -537,24 +721,129 @@ impl<'a> Route<'a> {
                 || gate.recommended_by.is_none()))
     }
 
-    fn stops(&self) -> Vec<RouteStop> {
+    #[must_use]
+    pub fn stops(&self) -> Vec<RouteStop> {
         self.steps
             .chunk_by(|a, b| a.decided_by.is_some() && a.decided_by == b.decided_by)
             .flat_map(|steps| match steps {
                 [RouteStep {
                     decided_by: Some(decider),
+                    standing,
                     ..
                 }, _, ..] => vec![RouteStop {
                     kind: RouteStopKind::Undecided,
                     node: None,
                     label: format!("steps depend on {decider}"),
-                    mark: RouteStopMark::Ahead,
+                    standing: *standing,
+                    sign: None,
                     runners: Vec::new(),
                 }],
                 _ => steps.iter().map(RouteStep::stop).collect(),
             })
             .chain(self.end())
             .collect()
+    }
+}
+
+/// How a run stands with the step at `path` by its log alone. Only [`Route::steps_now`] knows the
+/// steps that the run does not enter while it goes on.
+#[must_use]
+pub fn standing_by_log(state: &RunState, path: &NodePath) -> StepStanding {
+    if let Some(now) = now_or_failed(state, path) {
+        return now;
+    }
+    let ended = state.status.is_final();
+    let (target, visits) = state.visits.of_node(path);
+    if matches!(target, VisitTarget::Check { .. }) {
+        return check_by_log(state, path).unwrap_or(StepStanding::Ahead);
+    }
+    let last = visits.last().and_then(|visit| visit.end.as_ref());
+    let sent_back = last.is_some_and(|end| end.how == StepOutcome::SentBack);
+    let visit = state.nodes.get(path).filter(|visit| visit.visits > 0);
+    let finished = visit.is_some_and(|visit| visit.last_finished_visit >= Some(visit.visits));
+    let stands_still = ended || state.status == RunStatus::Stopped;
+    if finished && (ended || !sent_back) {
+        StepStanding::Done
+    } else if visit.is_some() && !finished && stands_still {
+        StepStanding::Stopped
+    } else if ended {
+        StepStanding::LeftOut
+    } else {
+        StepStanding::Ahead
+    }
+}
+
+/// What the last judgment of the work made of a check of the delivery. `None` while the run has yet
+/// to judge it.
+fn check_by_log(state: &RunState, check: &NodePath) -> Option<StepStanding> {
+    let red = state.red_checks.as_ref();
+    if let Some(red) = red.filter(|red| red.invariants.contains(check)) {
+        let visit = state.nodes.get(&red.asked_at);
+        let mut open = state.open_decisions.values();
+        return Some(if visit.is_some_and(|visit| visit.stopped) {
+            StepStanding::Stopped
+        } else if open.any(|open| state.checks_asked_about(open).is_some()) {
+            let on = DecisionKind::Failure;
+            StepStanding::Waiting { on }
+        } else {
+            StepStanding::Failed
+        });
+    }
+    let head = &state.head_commit;
+    if state.delivery_judgments.contains_key(head) || state.visits.passed_on(head, check) {
+        return Some(StepStanding::Done);
+    }
+    if !state.status.is_final() {
+        return None;
+    }
+    let (_, visits) = state.visits.of_node(check);
+    let last = visits.last().and_then(|visit| visit.end.as_ref());
+    Some(match last.map(|end| end.how.mark()) {
+        None => StepStanding::LeftOut,
+        Some(Mark::Failed) => StepStanding::Failed,
+        Some(_) => StepStanding::Done,
+    })
+}
+
+/// What the run does or asks at the step, or what became of it when its last visit failed.
+fn now_or_failed(state: &RunState, path: &NodePath) -> Option<StepStanding> {
+    let in_flight = state.nodes.get(path).is_some_and(|visit| visit.in_flight);
+    held(state, path)
+        .or_else(|| in_flight.then_some(StepStanding::Running))
+        .or_else(|| failed_at(state, path))
+}
+
+/// The decision that holds the step, or the call it is inside of. What the run asks goes before
+/// what failed there. An agent that asks to answer a gate again holds its own step too.
+fn held(state: &RunState, path: &NodePath) -> Option<StepStanding> {
+    let is_within = |node: &NodePath| node == path || node.strip_prefix(path).is_some();
+    let within = |open: &&OpenDecision| {
+        let asker = state.visits.asker(&open.decision);
+        is_within(&open.node) || asker.is_some_and(|asker| is_within(asker.node()))
+    };
+    let is_said_by_a_check = |open: &&OpenDecision| {
+        let red = state.checks_asked_about(open);
+        red.is_some_and(|red| red.speak_for(path))
+    };
+    let held = state.open_decisions.values().filter(within);
+    let held = held.filter(|open| !is_said_by_a_check(open));
+    let first = held.min_by_key(|open| (open.kind == DecisionKind::Failure, open.opened_at_seq))?;
+    Some(StepStanding::Waiting { on: first.kind })
+}
+
+/// What a failure makes of the step, once nobody is asked about it: [`StepStanding::Stopped`] when
+/// a person stopped the run over it.
+fn failed_at(state: &RunState, path: &NodePath) -> Option<StepStanding> {
+    let red = state.red_checks.as_ref();
+    let red = red.filter(|red| red.asked_at == *path);
+    if red.is_some_and(|red| red.speak_for(path)) {
+        return None;
+    }
+    let visit = state.nodes.get(path);
+    let failed = red.is_some() || visit.is_some_and(|visit| visit.last_failed.is_some());
+    match visit.is_some_and(|visit| visit.stopped) {
+        true => Some(StepStanding::Stopped),
+        false => failed.then_some(StepStanding::Failed),
     }
 }
 
@@ -624,14 +913,13 @@ impl<'a> Route<'a> {
         if !asks.says_the_pull_request {
             parts.extend(pull_request.map(|pull_request| pull_request.outcome));
         }
-        format!("{}.", capitalized(&enumeration(&parts, "and")))
+        format!("{}.", capital(&enumeration(&parts, "and")))
     }
 
     /// Whether a step that runs, or may run, writes the tree. A repair on standby may.
     fn may_edit(&self) -> bool {
         self.plan.workflow.nodes.iter().any(|(id, node)| {
-            self.plan.can_edit(id, node)
-                && (node.common.standby || node.is_invariant() || !self.leaves_out(id))
+            self.plan.can_edit(id, node) && (node.is_invariant() || !self.is_excluded(id, node))
         })
     }
 
@@ -692,14 +980,14 @@ impl<'a> Route<'a> {
                 "runs the {} workflows",
                 enumeration(&called, "and")
             )),
-            many => Some(format!("runs {many} workflows")),
+            many => Some(format!("runs {}", counted(many, "workflow", "workflows"))),
         }
     }
 
     /// Where the run stops for a person, and why while the gates are few enough to name.
     fn asks(&self, pull_request: Option<&PullRequest<'_>>) -> Asks {
         let gates: Vec<(&str, String)> = self
-            .gates_marked(RouteStopMark::Asks)
+            .gates_that_are(StepStanding::Asks)
             .map(|(id, gate)| {
                 let whom = if gate.approvers.is_empty() {
                     "you"
@@ -737,7 +1025,7 @@ impl<'a> Route<'a> {
         Asks {
             words: Some(words),
             says_the_pull_request: self
-                .gates_marked(RouteStopMark::Asks)
+                .gates_that_are(StepStanding::Asks)
                 .any(|(id, _)| pull_request.is_some_and(|pull_request| pull_request.waits_on(id))),
         }
     }
@@ -758,34 +1046,13 @@ impl<'a> Route<'a> {
             "to settle the findings".to_owned()
         } else if shows_changes(gate) {
             "to approve the changes".to_owned()
-        } else if gate.shows.iter().any(|read| self.is_plan(&read.kind)) {
+        } else if shows_a_plan(gate, self.plan) {
             "to approve the plan".to_owned()
         } else if self.steps.last().is_some_and(|last| last.id == id) {
             "to accept the result".to_owned()
         } else {
             format!("at {id}")
         }
-    }
-
-    /// Whether the read is a document that says what the run will build or prove.
-    fn is_plan(&self, read: &ReadKind) -> bool {
-        let document = match read {
-            ReadKind::NodeOutput { node, output, .. } => {
-                match self.plan.declared_outputs_for(node).get(output) {
-                    Some(OutputType::Document(kind)) => Some(*kind),
-                    _ => None,
-                }
-            }
-            ReadKind::Input { name, .. } => match self.plan.workflow.inputs.get(name) {
-                Some(WorkflowInput {
-                    kind: InputType::Document(kind),
-                    ..
-                }) => Some(*kind),
-                _ => None,
-            },
-            _ => None,
-        };
-        matches!(document, Some(DocumentKind::Tasks | DocumentKind::Spec))
     }
 
     /// The step whose tasks the gate shows. Not a proof written for them, nor a document that
@@ -804,20 +1071,20 @@ impl<'a> Route<'a> {
     }
 
     fn asks_only_about_findings(&self, pull_request: Option<&PullRequest<'_>>) -> bool {
-        self.gates_marked(RouteStopMark::Answered)
+        self.gates_that_are(StepStanding::Answered)
             .any(|(id, gate)| {
                 shows_findings(gate)
                     && pull_request.is_none_or(|pull_request| !pull_request.gates.contains(&id))
             })
     }
 
-    fn gates_marked(
+    fn gates_that_are(
         &self,
-        mark: RouteStopMark,
+        standing: StepStanding,
     ) -> impl Iterator<Item = (&'a NodeId, &'a GateNode)> + '_ {
         self.steps
             .iter()
-            .filter(move |step| step.mark == mark)
+            .filter(move |step| step.standing == standing)
             .filter_map(|step| match &step.node.kind {
                 NodeKind::Gate(gate) => Some((step.id, gate)),
                 _ => None,
@@ -836,19 +1103,19 @@ impl<'a> Route<'a> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        declared.sort_by_key(|(id, node, _)| !node.common.standby && self.leaves_out(id));
+        declared.sort_by_key(|(id, node, _)| self.is_excluded(id, node));
         let (id, node, pull_request) = declared.into_iter().next()?;
 
         let name = pull_request_name(pull_request, project_base);
         let gates = gates_deciding(node, self.plan);
-        let decided = |mark| {
-            self.gates_marked(mark)
+        let decided = |standing| {
+            self.gates_that_are(standing)
                 .filter(|(gate, _)| gates.contains(gate))
                 .map(|(_, gate)| gate)
                 .collect::<Vec<_>>()
         };
-        let given = decided(RouteStopMark::Answered);
-        let left_out = !node.common.standby && self.leaves_out(id);
+        let given = decided(StepStanding::Answered);
+        let left_out = self.is_excluded(id, node);
         let outcome = if left_out {
             if given.is_empty() {
                 return None;
@@ -856,7 +1123,7 @@ impl<'a> Route<'a> {
             "keeps the result on a local branch".to_owned()
         } else if node.common.standby || self.walk.unresolved.contains(id) {
             format!("may open {name}")
-        } else if given.is_empty() || !decided(RouteStopMark::Asks).is_empty() {
+        } else if given.is_empty() || !decided(StepStanding::Asks).is_empty() {
             format!("opens {name}")
         } else if given.into_iter().any(shows_findings) {
             format!("opens {name} unless a finding is open")
@@ -933,6 +1200,29 @@ fn shows_findings(gate: &GateNode) -> bool {
     gate.shows
         .iter()
         .any(|read| read.kind == ReadKind::Findings)
+}
+
+/// Whether the gate shows a document that says what the run will build or prove.
+fn shows_a_plan(gate: &GateNode, plan: &CheckedWorkflow) -> bool {
+    gate.shows.iter().any(|read| {
+        let document = match &read.kind {
+            ReadKind::NodeOutput { node, output, .. } => {
+                match plan.declared_outputs_for(node).get(output) {
+                    Some(OutputType::Document(kind)) => Some(*kind),
+                    _ => None,
+                }
+            }
+            ReadKind::Input { name, .. } => match plan.workflow.inputs.get(name) {
+                Some(WorkflowInput {
+                    kind: InputType::Document(kind),
+                    ..
+                }) => Some(*kind),
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(document, Some(DocumentKind::Tasks | DocumentKind::Spec))
+    })
 }
 
 fn writes_a_plan(output: Option<&OutputType>) -> bool {
@@ -1099,13 +1389,10 @@ impl<'a> Progress<'a> {
 
     #[must_use]
     pub fn moment(&self, reader: &Reader<'_>) -> Moment {
+        let word = || capital(self.state.word());
         match self.state.status {
-            RunStatus::Finished if self.state.outcome == Some(RunOutcome::NoChanges) => {
-                Moment::at(Stage::Ended, "Finished without changes")
-            }
-            RunStatus::Finished => Moment::at(Stage::Ended, "Delivered"),
-            RunStatus::Closed => Moment::at(Stage::Ended, "Closed"),
-            RunStatus::Stopped => Moment::at(Stage::Stopped, "Stopped"),
+            RunStatus::Finished | RunStatus::Closed => Moment::at(Stage::Ended, word()),
+            RunStatus::Stopped => Moment::at(Stage::Stopped, word()),
             RunStatus::Running | RunStatus::Waiting => match self.decision_for(reader) {
                 Some(open) => self.asking(open, reader),
                 None => self.working(reader),
@@ -1118,6 +1405,11 @@ impl<'a> Progress<'a> {
         if open.kind == DecisionKind::Failure {
             let what = self.red_checks.unwrap_or(&name);
             return Moment::at(Stage::Failed, format!("{what} failed"));
+        }
+        let failed = self.state.nodes.get(&open.node);
+        let failed = failed.and_then(|visit| visit.last_failed.as_ref());
+        if let (DecisionKind::Cap, Some(Failure::Cap(stop))) = (open.kind, failed) {
+            return Moment::at(Stage::Asks, who_reached(stop.cap, &name));
         }
         let whom = if reader.answers.contains(&open.decision) {
             "you"
@@ -1132,7 +1424,7 @@ impl<'a> Progress<'a> {
             Some((_, gate)) if shows_changes(gate) => {
                 Moment::at(Stage::ChangeGate, format!("The change is ready for {whom}"))
             }
-            Some((plan, gate)) => match Route::of(self.state, plan).plan_shown(gate) {
+            Some((plan, gate)) => match self.route_of(plan).plan_shown(gate) {
                 Some(writer) => Moment::at(
                     Stage::PlanGate {
                         takes_changes: open.menu.iter().any(sends_back),
@@ -1146,6 +1438,10 @@ impl<'a> Progress<'a> {
             },
             None => Moment::at(Stage::Asks, format!("{name} asks {whom}")),
         }
+    }
+
+    fn route_of(&self, plan: &'a CheckedWorkflow) -> Route<'a> {
+        Route::of(self.state, plan, self.calls)
     }
 
     fn gate_of(&self, open: &OpenDecision) -> Option<(&'a CheckedWorkflow, &'a GateNode)> {
@@ -1190,7 +1486,7 @@ impl<'a> Progress<'a> {
         let step = at_work
             .first()
             .map(|(_, path)| step_name(path))
-            .or_else(|| self.next_step(&Route::of(self.state, self.plan), None));
+            .or_else(|| self.next_step(&self.route_of(self.plan), None));
         Moment::at(
             Stage::Working,
             step.map_or_else(|| "Working".to_owned(), |step| format!("At {step}")),
@@ -1217,16 +1513,21 @@ impl<'a> Progress<'a> {
         }
     }
 
-    /// The first step nobody started yet, while the run is between two.
+    /// The check that runs, else the first step nobody started yet, while the run is between two.
     fn next_step(&self, route: &Route<'_>, within: Option<&NodePath>) -> Option<String> {
+        let runs = |step: &&RouteStep<'_>| {
+            step.node.is_invariant() && step.standing == StepStanding::Running
+        };
+        if let Some(check) = route.steps.iter().find(runs) {
+            return Some(step_name(&inside(within, check.id)));
+        }
         route.steps.iter().find_map(|step| {
             let path = inside(within, step.id);
-            match step.mark {
-                RouteStopMark::Running if step.node.is_invariant() => Some(step_name(&path)),
-                RouteStopMark::Running => {
+            match step.standing {
+                StepStanding::Running => {
                     self.in_the_call(&path, |called| self.next_step(called, Some(&path)))
                 }
-                RouteStopMark::Ahead | RouteStopMark::Asks if route.runs_for_certain(step) => {
+                StepStanding::Ahead | StepStanding::Asks if route.runs_for_certain(step) => {
                     Some(step_name(&path))
                 }
                 _ => None,
@@ -1243,7 +1544,7 @@ impl<'a> Progress<'a> {
         let plan = self.calls.get(call)?;
         let frame = self.state.active_calls.get(call)?;
         let state = project_call_state(self.state, call, frame);
-        read(&Route::of(&state, plan))
+        read(&Route::of(&state, plan, &BTreeMap::new()))
     }
 
     #[must_use]
@@ -1257,7 +1558,7 @@ impl<'a> Progress<'a> {
             RunStatus::Stopped => "It goes on when you resume it".into(),
             RunStatus::Running | RunStatus::Waiting => match self.decision_for(reader) {
                 Some(open) => self.waits_on(open, reader),
-                None => match self.next_ask(&Route::of(self.state, self.plan), None) {
+                None => match self.next_ask(&self.route_of(self.plan), None) {
                     None => "Nothing for you unless something fails".into(),
                     Some(NextAsk::Maybe) => "Nothing for you right now".into(),
                     Some(NextAsk::At { shows, gate }) => match shows {
@@ -1308,7 +1609,7 @@ impl<'a> Progress<'a> {
     fn holds_the_pull_request(&self, node: &NodePath) -> bool {
         std::iter::successors(Some(node.clone()), NodePath::parent).any(|path| {
             self.plan_of(&path).is_some_and(|plan| {
-                Route::of(self.state, plan)
+                self.route_of(plan)
                     .pull_request(None)
                     .is_some_and(|pull_request| pull_request.waits_on(&path.leaf()))
             })
@@ -1319,8 +1620,8 @@ impl<'a> Progress<'a> {
         let in_order = route.plan.topo_order.iter();
         in_order.filter_map(|id| route.step(id)).find_map(|step| {
             let path = inside(within, step.id);
-            match (&step.node.kind, step.mark) {
-                (NodeKind::Gate(gate), RouteStopMark::Asks) => Some(NextAsk::At {
+            match (&step.node.kind, step.standing) {
+                (NodeKind::Gate(gate), StepStanding::Asks) => Some(NextAsk::At {
                     gate: step_name(&path),
                     shows: route.plan_shown(gate).map(|writer| {
                         let plans = self.plans.get(&beside(&path, writer)).copied();
@@ -1328,7 +1629,7 @@ impl<'a> Progress<'a> {
                         let one_more = !plans.in_this_visit
                             && route
                                 .step(writer)
-                                .is_some_and(|step| step.mark != RouteStopMark::Done);
+                                .is_some_and(|step| step.standing != StepStanding::Done);
                         if plans.rounds + u32::from(one_more) > 1 {
                             Shown::PlanAgain
                         } else {
@@ -1336,19 +1637,19 @@ impl<'a> Progress<'a> {
                         }
                     }),
                 }),
-                (NodeKind::Gate(_), RouteStopMark::Ahead)
+                (NodeKind::Gate(_), StepStanding::Ahead)
                     if route.walk.unresolved.contains(step.id)
                         && route.stops_for_a_person(step.node) =>
                 {
                     Some(NextAsk::Maybe)
                 }
-                (NodeKind::Gate(gate), RouteStopMark::Answered) if shows_findings(gate) => {
+                (NodeKind::Gate(gate), StepStanding::Answered) if shows_findings(gate) => {
                     Some(NextAsk::Maybe)
                 }
-                (NodeKind::Call(_), RouteStopMark::Running) => {
+                (NodeKind::Call(_), StepStanding::Running) => {
                     self.in_the_call(&path, |called| self.next_ask(called, Some(&path)))
                 }
-                (NodeKind::Call(_), RouteStopMark::Ahead) if route.plan.may_ask_inside(step.id) => {
+                (NodeKind::Call(_), StepStanding::Ahead) if route.plan.may_ask_inside(step.id) => {
                     Some(NextAsk::Maybe)
                 }
                 _ => None,
@@ -1363,6 +1664,7 @@ impl<'a> Progress<'a> {
             stale,
         }) = pull_request
         {
+            // by hand: what became of the pull request, by the states of its forge
             let became = match state {
                 "merged" => "was merged",
                 "closed" => "was closed",
@@ -1398,7 +1700,7 @@ pub fn beside(node: &NodePath, step: &NodeId) -> NodePath {
 }
 
 /// `a`, `a and b`, `a, b and c`, with `or` where one of them is enough.
-fn enumeration(words: &[String], joined: &str) -> String {
+pub(crate) fn enumeration(words: &[String], joined: &str) -> String {
     match words {
         [] => String::new(),
         [only] => only.clone(),
@@ -1416,14 +1718,16 @@ mod tests {
     use crate::config::{parse_single_config, AskPolicy, Config};
     use crate::document::{FindingLocation, FindingSeverity};
     use crate::event::{
-        Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
-        DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, StopReason,
+        Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind,
+        DecisionOption, DecisionResolutionHow, Event, EventBody, Failure, LimitStop, RouteRule,
+        RoutingDecision, RunOutcome, StopReason,
     };
     use crate::fold::fold;
     use crate::id::{
-        CommandName, DecisionId, Digest, FindingId, GateId, OptionId, ProjectId, RunId, Seq,
-        StepId, Timestamp, WorkflowName,
+        CommandName, DecisionId, Digest, FindingId, GateId, OptionId, ProjectId, ProviderId, RunId,
+        Seq, StepId, Timestamp, WorkflowName,
     };
+    use crate::launch::SessionLaunch;
     use crate::workflow::parse_workflow;
 
     /// What `yunta practice` writes: a check of the project and a person who accepts it.
@@ -1526,23 +1830,30 @@ nodes:
         outline(&state, &plan, Some("main")).summary
     }
 
-    /// `sort, depth: Thorough (answered), ship (asks), pr`: a stop with nothing to mark is ahead.
+    /// `sort, depth: Thorough (answered), ship (asks), pr`: a stop with nothing to say is ahead.
     fn written(stops: &[RouteStop]) -> String {
         stops
             .iter()
             .map(|stop| {
-                let mark = match (stop.kind, stop.mark) {
-                    (RouteStopKind::Undecided, RouteStopMark::Ahead) => "undecided",
-                    (_, RouteStopMark::Ahead) => return stop.label.clone(),
-                    (_, RouteStopMark::Asks) => "asks",
-                    (_, RouteStopMark::Answered) => "answered",
-                    (_, RouteStopMark::Running) => "running",
-                    (_, RouteStopMark::Waiting) => "waiting",
-                    (_, RouteStopMark::Done) => "done",
-                    (_, RouteStopMark::Failed) => "failed",
-                    (_, RouteStopMark::Stopped) => "stopped",
+                let standing = match (stop.kind, stop.standing) {
+                    (RouteStopKind::Undecided, StepStanding::Ahead) => "undecided",
+                    (_, StepStanding::Ahead) => return stop.label.clone(),
+                    (_, StepStanding::Asks) => "asks",
+                    (_, StepStanding::Answered) => "answered",
+                    (_, StepStanding::Running) => "running",
+                    (
+                        _,
+                        StepStanding::Waiting {
+                            on: DecisionKind::Failure,
+                        },
+                    ) => "failed, and asks",
+                    (_, StepStanding::Waiting { .. }) => "waiting",
+                    (_, StepStanding::Done) => "done",
+                    (_, StepStanding::Failed) => "failed",
+                    (_, StepStanding::Stopped) => "stopped",
+                    (_, StepStanding::LeftOut) => "left out",
                 };
-                format!("{} ({mark})", stop.label)
+                format!("{} ({standing})", stop.label)
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1550,7 +1861,7 @@ nodes:
 
     fn route(source: &str, given: &str) -> String {
         let (state, plan) = request(source, given);
-        written(&stops(&state, &plan))
+        written(&Route::of(&state, &plan, &BTreeMap::new()).stops())
     }
 
     #[test]
@@ -1675,7 +1986,6 @@ nodes:
                 node,
                 base_commit: "base".into(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             });
         }
@@ -1695,14 +2005,16 @@ nodes:
         }
 
         fn fails(&mut self, node: &str) {
+            let red = vec!["test".into()];
+            self.fails_with(node, Failure::Guards { red });
+        }
+
+        fn fails_with(&mut self, node: &str, failure: Failure) {
             let node = NodePath::parse(node).unwrap();
             self.log(EventBody::NodeFailed {
                 visit: self.visit(&node),
                 node,
-                failure: Failure::Guards {
-                    red: vec!["test".into()],
-                },
-                retry_at: None,
+                failure,
             });
         }
 
@@ -1711,7 +2023,10 @@ nodes:
                 from: NodePath::parse(from).unwrap(),
                 to: NodePath::parse(to).unwrap(),
                 round: 1,
-                rule: "revise".into(),
+                rule: RouteRule::Option {
+                    of: RoutingDecision::Gate,
+                    option: OptionId::parse("revise").unwrap(),
+                },
             });
         }
 
@@ -1775,7 +2090,9 @@ nodes:
         }
 
         fn asks_at(&mut self, node: &str) {
-            let menu = match self.plan.workflow.nodes.get(&NodeId::parse(node).unwrap()) {
+            let path = NodePath::parse(node).unwrap();
+            let plan = path.parent().map_or(&self.plan, |call| &self.calls[&call]);
+            let menu = match plan.workflow.nodes.get(&path.leaf()) {
                 Some(Node {
                     kind: NodeKind::Gate(gate),
                     ..
@@ -1810,6 +2127,38 @@ nodes:
             });
         }
 
+        /// The agent that works on `node` asks to answer `gate` again.
+        fn asks_to_reopen(&mut self, gate: &str, node: &str) {
+            let node = NodePath::parse(node).unwrap();
+            self.log(EventBody::SessionOpened {
+                session: SessionId::example(),
+                visit: self.visit(&node),
+                node,
+                task: None,
+                provider: ProviderId::parse("claude").unwrap(),
+                model: "auto".into(),
+                resume_handle: None,
+                model_name: None,
+                cli: None,
+                effort: None,
+                review_role: None,
+                runner_name: None,
+                goes_on_from: None,
+                launch: SessionLaunch::example(),
+            });
+            self.log(EventBody::DecisionOpened {
+                decision: DecisionId::example(),
+                decision_kind: DecisionKind::Reopen,
+                node: NodePath::parse(gate).unwrap(),
+                menu: Vec::new(),
+                commit: None,
+                expires_at: None,
+                parked_session: Some(SessionId::example()),
+                discarded_auto: None,
+                allowed_approvers: None,
+            });
+        }
+
         fn commits(&mut self) {
             self.log(EventBody::CommitRecorded {
                 sha: format!("commit-{}", self.seq.get()),
@@ -1831,13 +2180,13 @@ nodes:
             let node = NodePath::parse(call).unwrap();
             self.calls.insert(node.clone(), checked(source));
             self.log(EventBody::CallEntered {
+                call_depth: u32::try_from(node.depth()).unwrap(),
                 node,
                 visit: 1,
                 workflow: WorkflowName::parse("audit").unwrap(),
                 workflow_digest: Digest::example(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
-                call_depth: 1,
                 workflow_pack: None,
                 workflow_pack_digest: None,
                 input_documents: BTreeMap::new(),
@@ -1903,8 +2252,49 @@ nodes:
             });
         }
 
+        fn now(&self) -> Route<'_> {
+            Route::of(&self.state, &self.plan, &self.calls)
+        }
+
         fn route(&self) -> String {
-            written(&stops(&self.state, &self.plan))
+            let route = self.now();
+            self.its_log_says_as_much(&route);
+            written(&route.stops())
+        }
+
+        /// What a screen says of the visits to a stop, once the run had to come back to it.
+        fn visited(&self, label: &str) -> Option<String> {
+            let mut stops = self.now().stops().into_iter();
+            let stop = stops.find(|stop| stop.label == label).unwrap();
+            stop.sign.map(|sign| sign.sentence())
+        }
+
+        /// `end: a, b` for the judgment that goes on before `end`, with the checks it runs.
+        fn judged_now(&self) -> Option<String> {
+            let now = Judgment::under_way(&self.state, &self.plan, &self.calls)?;
+            let checks: Vec<&str> = now.checks.iter().map(NodePath::as_str).collect();
+            Some(format!("{}: {}", now.point, checks.join(", ")))
+        }
+
+        /// The walk adds what the run does not enter, what it has to do again and who answers a
+        /// gate. What happened at a step is in the log alone.
+        fn its_log_says_as_much(&self, route: &Route<'_>) {
+            for (node, StepNow { standing, .. }) in route.steps_now() {
+                let by_the_walk = match standing {
+                    StepStanding::Ahead
+                    | StepStanding::Asks
+                    | StepStanding::Answered
+                    | StepStanding::LeftOut => true,
+                    // Only the walk knows that the checks of a delivery run.
+                    StepStanding::Running => !self.state.nodes.contains_key(&node),
+                    // Some judgments here name none of the checks they went through.
+                    StepStanding::Done => self.state.visits.of_node(&node).1.is_empty(),
+                    _ => false,
+                };
+                if !by_the_walk {
+                    assert_eq!(standing_by_log(&self.state, &node), standing, "{node}");
+                }
+            }
         }
     }
 
@@ -1957,7 +2347,7 @@ nodes:
     }
 
     #[test]
-    fn what_fails_holds_the_mark_and_not_what_it_keeps_from_starting() {
+    fn what_fails_says_it_and_not_what_it_keeps_from_starting() {
         let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
         let check = "kind: command, script: 'true', invariant: true";
         let shows = ", after: [fix], shows: [changes]";
@@ -1977,7 +2367,7 @@ nodes:
         run.is_checked(&[("invariant:tests", false), ("invariant:lint", true)]);
         assert_eq!(
             run.route(),
-            "fix (done), tests (failed), lint (done), ship (asks)"
+            "fix (done), tests (failed, and asks), lint (done), ship (asks)"
         );
         run.is_answered("retry");
         assert_eq!(
@@ -1988,7 +2378,7 @@ nodes:
         run.is_checked(&[("task:cap:c1", false), ("invariant:tests", true)]);
         assert_eq!(
             run.route(),
-            "fix (done), tests (done), lint (done), ship (failed)"
+            "fix (done), tests (done), lint (done), ship (failed, and asks)"
         );
 
         let mut run = Run::start(&source("fix"), "");
@@ -1996,7 +2386,360 @@ nodes:
         run.fails("fix");
         let decision = DecisionId::example();
         run.opens(DecisionKind::Failure, decision, "fix", Vec::new());
-        assert_eq!(run.route(), "fix (failed), tests, ship (asks), pr");
+        assert_eq!(
+            run.route(),
+            "fix (failed, and asks), tests, ship (asks), pr"
+        );
+    }
+
+    /// The log tells a judgment once it ends, and the run is at its checks from the start of it.
+    #[test]
+    fn a_check_that_is_judged_again_counts_that_visit_while_it_goes_on() {
+        let mut run = Run::start(&source("fix"), "");
+        run.does("fix");
+        run.commits();
+        assert_eq!(
+            run.visited("tests"),
+            None,
+            "it is judged for the first time"
+        );
+        run.is_checked(&[("invariant:tests", false)]);
+        assert_eq!(run.visited("tests"), None);
+        run.is_answered("retry");
+        assert_eq!(
+            run.visited("tests").as_deref(),
+            Some("Visit 2: failed once before")
+        );
+        run.is_checked(&[("invariant:tests", true)]);
+        assert_eq!(
+            run.visited("tests").as_deref(),
+            Some("Visited 2 times: failed once, then passed")
+        );
+    }
+
+    fn passed(check: &str) -> Vec<CriterionJudgment> {
+        vec![CriterionJudgment {
+            name: format!("invariant:{check}"),
+            verdict: CriterionVerdict::Green,
+            output: None,
+            duration_ms: 1,
+            reused: false,
+            phase: CriterionPhase::Delivered,
+            red_on_base: false,
+        }]
+    }
+
+    /// The run goes on with the workflow it called last and with no other until that one ends. The
+    /// end of that one answers to its own checks alone, and what takes the work out of the run
+    /// answers to those of them all.
+    #[test]
+    fn the_checks_under_way_are_those_of_the_workflow_the_run_is_in() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let tests = "  tests: {kind: command, script: 'true', invariant: true}\n";
+        let write = format!("  write: {{{edits}}}\n{tests}");
+        let polish = format!("  polish: {{{edits}, after: [inner]}}\n{tests}");
+        let outer = format!("  inner: {{kind: call, workflow: publish}}\n{polish}");
+        let preview = gate("preview", ", shows: [changes]");
+        let root = of(&format!(
+            "  outer: {{kind: call, workflow: audit}}\n{preview}{tests}"
+        ));
+        let mut run = Run::start(&root, "");
+        run.enters("outer", &of(&outer));
+        run.enters("outer/inner", &of(&write));
+        run.does("outer/inner/write");
+        run.commits();
+        let inner = "outer/inner/end: outer/inner/tests";
+        assert_eq!(run.judged_now().as_deref(), Some(inner));
+        run.is_judged("outer/inner/end", passed("outer/inner/tests"));
+        run.finishes("outer/inner");
+        run.does("outer/polish");
+        run.commits();
+        let outer = "outer/end: outer/tests";
+        assert_eq!(run.judged_now().as_deref(), Some(outer));
+        run.is_judged("outer/end", passed("outer/tests"));
+        run.finishes("outer");
+        let all = "preview: outer/inner/tests, outer/tests, tests";
+        assert_eq!(run.judged_now().as_deref(), Some(all));
+
+        let open = "  open: {kind: pull_request, after: [write], title: It}\n";
+        let mut run = Run::start(&root, "");
+        run.enters("outer", &of(&format!("{write}{open}")));
+        run.does("outer/write");
+        run.commits();
+        let before_it = "outer/open: outer/tests, tests";
+        assert_eq!(run.judged_now().as_deref(), Some(before_it));
+
+        // One that changed nothing was not judged when it ended.
+        let write = format!("  write: {{{edits}, after: [outer]}}\n");
+        let root = format!("  outer: {{kind: call, workflow: audit}}\n{write}");
+        let mut run = Run::start(&of(&root), "");
+        run.enters("outer", &of(tests));
+        run.finishes("outer");
+        run.does("write");
+        run.commits();
+        assert_eq!(run.judged_now().as_deref(), Some("end: outer/tests"));
+    }
+
+    /// What takes the work out of the run answers to the checks of them all, also when it is a step
+    /// of a workflow that the run calls. A check of the run says what it does there by itself, and
+    /// its call goes on. One of the called workflow has no stop here, so its call says it.
+    #[test]
+    fn a_check_of_the_run_that_a_called_workflow_answers_to_says_it_by_itself() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let check = "kind: command, script: 'true', invariant: true";
+        let mut run = Run::start(
+            &of(&format!(
+                "  write: {{{edits}}}\n{}  outer: {{kind: call, workflow: audit, after: [preview]}}\n  tests: {{{check}}}\n",
+                gate("preview", ", after: [write], shows: [changes]")
+            )),
+            "",
+        );
+        let before = "write (done), preview (done), ";
+        run.does("write");
+        run.commits();
+        run.is_judged("preview", passed("tests"));
+        run.asks_at("preview");
+        run.is_answered("yes");
+        run.finishes("preview");
+        run.enters(
+            "outer",
+            &of(&format!(
+                "  lint: {{{check}}}\n  open: {{kind: pull_request, title: It}}\n"
+            )),
+        );
+        let working = format!("{before}outer (running), tests (running)");
+        assert_eq!(
+            run.judged_now().as_deref(),
+            Some("outer/open: outer/lint, tests")
+        );
+        assert_eq!(run.route(), working);
+
+        let judged = |lint, tests| [("invariant:outer/lint", lint), ("invariant:tests", tests)];
+        run.is_checked_before("outer/open", "outer/open", &judged(true, false));
+        let asks = format!("{before}outer (running), tests (failed, and asks)");
+        assert_eq!(run.route(), asks);
+        run.is_answered("retry");
+        assert_eq!(run.route(), working);
+        let again = "Visit 3: passed once, failed once before";
+        assert_eq!(run.visited("tests").as_deref(), Some(again));
+        run.is_checked_before("outer/open", "outer/open", &judged(false, true));
+        let its_own = format!("{before}outer (failed, and asks), tests (done)");
+        assert_eq!(run.route(), its_own);
+        run.is_answered("stop");
+        run.stops();
+        let stopped = format!("{before}outer (stopped), tests (done)");
+        assert_eq!(run.route(), stopped);
+    }
+
+    /// The scheduler would judge the same commit again, and what comes is the question.
+    #[test]
+    fn checks_that_failed_are_not_judged_again_until_somebody_answers() {
+        let mut run = Run::start(&source("fix"), "");
+        run.does("fix");
+        run.commits();
+        let mut red = passed("tests");
+        red[0].verdict = CriterionVerdict::Red { exit_code: 1 };
+        run.is_judged("ship", red.clone());
+        assert_eq!(run.judged_now(), None);
+        assert_eq!(run.route(), "fix (done), tests (failed), ship (asks), pr");
+        let decision = DecisionId::example();
+        run.opens(DecisionKind::Failure, decision, "ship", Vec::new());
+        run.is_answered("retry");
+        assert_eq!(run.judged_now().as_deref(), Some("ship: tests"));
+
+        // Whoever stops the run over them has them judged again once it goes on, and not before.
+        run.is_checked(&[("invariant:tests", false)]);
+        run.is_answered("stop");
+        let stopped = "fix (done), tests (stopped), ship (asks), pr";
+        assert_eq!(run.judged_now(), None);
+        assert_eq!(run.route(), stopped);
+        run.stops();
+        assert_eq!(run.route(), stopped);
+        run.resumes();
+        assert_eq!(run.judged_now().as_deref(), Some("ship: tests"));
+
+        // The engine can stop before it asks. Nobody holds them then, whatever ran meanwhile.
+        run.is_judged("ship", red.clone());
+        run.does("fix");
+        run.stops();
+        run.resumes();
+        assert_eq!(run.judged_now().as_deref(), Some("ship: tests"));
+
+        // The end of a called workflow is asked about at its call.
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let tests = "  tests: {kind: command, script: 'true', invariant: true}\n";
+        let mut run = Run::start(&of("  outer: {kind: call, workflow: audit}\n"), "");
+        run.enters("outer", &of(&format!("  write: {{{edits}}}\n{tests}")));
+        run.does("outer/write");
+        run.commits();
+        red[0].name = "invariant:outer/tests".into();
+        run.is_judged("outer/end", red);
+        assert_eq!(run.judged_now(), None);
+        let decision = DecisionId::example();
+        run.opens(DecisionKind::Failure, decision, "outer", Vec::new());
+        run.is_answered("retry");
+        let its_end = "outer/end: outer/tests";
+        assert_eq!(run.judged_now().as_deref(), Some(its_end));
+    }
+
+    /// A guard of the project is judged with the work and is no step. A run with nothing to check
+    /// is judged too, and says nothing of it.
+    #[test]
+    fn a_judgment_shows_while_it_goes_on_when_there_is_something_to_check() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let mut run = Run::start(&of(&format!("  fix: {{{edits}}}\n")), "");
+        run.state.config.commands.clear();
+        run.does("fix");
+        run.commits();
+        assert_eq!(run.judged_now(), None);
+        let lint = CommandName::parse("lint").unwrap();
+        run.state.config.guards = vec![lint.clone()];
+        assert_eq!(run.judged_now(), None, "the project has no such command");
+        let command = config().run.commands.into_values().next().unwrap();
+        run.state.config.commands.insert(lint, command);
+        assert_eq!(run.judged_now().as_deref(), Some("end: "));
+        run.is_checked_at_its_end(&[("guard:lint", false)]);
+        run.is_answered("retry");
+        assert_eq!(run.route(), "fix (done), delivery (running)");
+        let again = "Visit 2: failed once before";
+        assert_eq!(run.visited("delivery").as_deref(), Some(again));
+    }
+
+    /// It holds the delivery whoever builds it, and no step here builds its tasks.
+    #[test]
+    fn a_plan_that_somebody_approved_is_something_to_check() {
+        let mut run = Run::start(
+            &of(&format!(
+                "  plan: {{kind: agent, prompt: Plan it., outputs: {{tasks: tasks}}}}\n  fix: {{kind: agent, permissions: edit, scope: tree, prompt: Write it., after: [plan]}}\n{}{}  pr: {{kind: pull_request, after: [approve], title: It}}\n",
+                gate("preview", ", after: [fix], shows: [changes]"),
+                gate("approve", ", after: [preview], shows: [nodes.plan.tasks]"),
+            )),
+            "",
+        );
+        run.does("plan");
+        run.does("fix");
+        run.commits();
+        assert_eq!(run.judged_now(), None, "nobody approved it yet");
+        run.is_judged("preview", Vec::new());
+        for (gate, judged) in [("preview", None), ("approve", Some("pr: "))] {
+            run.asks_at(gate);
+            run.is_answered("yes");
+            run.finishes(gate);
+            assert_eq!(run.judged_now().as_deref(), judged, "{gate}");
+        }
+
+        // Also when a workflow that the run called had it approved, and ended.
+        let mut run = Run::start(
+            &of("  outer: {kind: call, workflow: audit}\n  fix: {kind: agent, permissions: edit, scope: tree, prompt: Write it., after: [outer]}\n"),
+            "",
+        );
+        let plans = "  plan: {kind: agent, prompt: Plan it., outputs: {tasks: tasks}}\n";
+        let approves = gate("approve", ", after: [plan], shows: [nodes.plan.tasks]");
+        run.enters("outer", &of(&format!("{plans}{approves}")));
+        run.does("outer/plan");
+        run.asks_at("outer/approve");
+        run.is_answered("yes");
+        run.finishes("outer/approve");
+        run.finishes("outer");
+        run.does("fix");
+        run.commits();
+        assert_eq!(run.judged_now().as_deref(), Some("end: "));
+    }
+
+    /// What the run had checked before the call is not checked for a gate inside it.
+    #[test]
+    fn a_called_workflow_with_nothing_to_check_says_nothing_of_it() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let mut run = Run::start(
+            &of(&format!(
+                "  fix: {{{edits}}}\n{}  outer: {{kind: call, workflow: audit, after: [preview]}}\n  tests: {{kind: command, script: 'true', invariant: true}}\n",
+                gate("preview", ", after: [fix], shows: [changes]")
+            )),
+            "",
+        );
+        run.does("fix");
+        run.commits();
+        run.is_judged("preview", passed("tests"));
+        run.asks_at("preview");
+        run.is_answered("yes");
+        run.finishes("preview");
+        let inside = gate("peek", ", after: [write], shows: [changes]");
+        run.enters("outer", &of(&format!("  write: {{{edits}}}\n{inside}")));
+        run.does("outer/write");
+        run.commits();
+        assert_eq!(run.judged_now(), None);
+    }
+
+    /// The next point judges the same commit again. That it says the same is one visit, and nobody
+    /// knows it until it ends.
+    #[test]
+    fn a_check_runs_at_each_point_and_counts_again_only_when_it_says_another_thing() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let mut run = Run::start(
+            &of(&format!(
+                "  write: {{{edits}}}\n{}  more: {{{edits}, after: [preview]}}\n  tests: {{kind: command, script: 'true', invariant: true}}\n",
+                gate("preview", ", after: [write], shows: [changes]")
+            )),
+            "",
+        );
+        let visits = |run: &Run| {
+            let now = run.now().steps_now();
+            now[&NodePath::parse("tests").unwrap()].visits
+        };
+        run.does("write");
+        run.commits();
+        run.is_judged("preview", passed("tests"));
+        run.asks_at("preview");
+        run.is_answered("yes");
+        run.finishes("preview");
+        run.does("more");
+        let working = "write (done), preview (done), more (done), tests (running)";
+        assert_eq!(run.route(), working);
+        assert_eq!(visits(&run), 1);
+        run.is_checked_at_its_end(&[("invariant:tests", false)]);
+        let asks = "write (done), preview (done), more (done), tests (failed, and asks)";
+        assert_eq!(run.route(), asks);
+        assert_eq!(visits(&run), 2);
+    }
+
+    /// The end of a run is no step, so what counts there is how many times it was judged.
+    #[test]
+    fn the_end_of_a_run_that_fails_again_counts_its_judgments() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let mut run = Run::start(&of(&format!("  fix: {{{edits}}}\n")), "");
+        run.does("fix");
+        run.commits();
+        run.is_checked_at_its_end(&[("task:cap:c1", false)]);
+        assert_eq!(run.visited("delivery"), None);
+        run.is_answered("retry");
+        assert_eq!(
+            run.visited("delivery").as_deref(),
+            Some("Visit 2: failed once before")
+        );
+        run.is_checked_at_its_end(&[("task:cap:c1", false)]);
+        assert_eq!(
+            run.visited("delivery").as_deref(),
+            Some("Visited 2 times: failed both times")
+        );
+    }
+
+    /// The question is at the gate, and whoever asked it waits where it works.
+    #[test]
+    fn a_step_whose_agent_asks_to_reopen_a_gate_waits_for_the_answer() {
+        let edits = "kind: agent, permissions: edit, scope: tree, after: [depth], prompt: Look.";
+        let mut run = Run::start(
+            &of(&format!("{}  look: {{{edits}}}\n", gate("depth", ""))),
+            "",
+        );
+        run.asks_at("depth");
+        run.is_answered("yes");
+        run.finishes("depth");
+        run.starts("look");
+        assert_eq!(run.route(), "depth (done), look (running)");
+        run.asks_to_reopen("depth", "look");
+        assert_eq!(run.route(), "depth (waiting), look (waiting)");
+        run.is_answered("keep");
+        assert_eq!(run.route(), "depth (done), look");
     }
 
     #[test]
@@ -2011,11 +2754,14 @@ nodes:
         run.passes_its_checks();
         run.asks_at("ship");
         run.log(EventBody::RunClosed);
-        assert_eq!(run.route(), "fix (done), tests (done), ship (stopped), pr");
+        assert_eq!(
+            run.route(),
+            "fix (done), tests (done), ship (stopped), pr (left out)"
+        );
     }
 
     #[test]
-    fn a_step_cut_in_a_later_round_says_that_it_stopped_there() {
+    fn a_step_cut_in_a_later_visit_says_that_it_stopped_there() {
         let sent_back = || {
             let mut run = Run::start(&source("fix"), "");
             run.does("fix");
@@ -2032,15 +2778,18 @@ nodes:
         run.log(EventBody::RunClosed);
         assert_eq!(
             run.route(),
-            "fix (stopped), tests (done), ship (done), pr",
-            "its first round had an answer"
+            "fix (stopped), tests (done), ship (done), pr (left out)",
+            "its first visit had an answer"
         );
 
         let mut run = sent_back();
         run.finishes("fix");
         run.asks_at("ship");
         run.log(EventBody::RunClosed);
-        assert_eq!(run.route(), "fix (done), tests (done), ship (stopped), pr");
+        assert_eq!(
+            run.route(),
+            "fix (done), tests (done), ship (stopped), pr (left out)"
+        );
     }
 
     #[test]
@@ -2064,11 +2813,14 @@ nodes:
         run.resumes();
         assert_eq!(
             run.route(),
-            "fix (done), tests (failed), ship (asks), pr",
+            "fix (done), tests (failed, and asks), ship (asks), pr",
             "nobody answered yet"
         );
         run.log(EventBody::RunClosed);
-        assert_eq!(run.route(), "fix (done), tests (failed), ship (asks), pr");
+        assert_eq!(
+            run.route(),
+            "fix (done), tests (failed), ship (left out), pr (left out)"
+        );
     }
 
     #[test]
@@ -2083,9 +2835,9 @@ nodes:
             run
         };
         let mut run = at_its_end();
-        assert_eq!(run.route(), "fix (done), delivery (failed)");
+        assert_eq!(run.route(), "fix (done), delivery (failed, and asks)");
         run.is_answered("retry");
-        assert_eq!(run.route(), "fix (done)");
+        assert_eq!(run.route(), "fix (done), delivery (running)");
         run.is_checked_at_its_end(proof);
         run.is_answered("stop");
         run.stops();
@@ -2102,7 +2854,7 @@ nodes:
         run.fails("delivery");
         let decision = DecisionId::example();
         run.opens(DecisionKind::Failure, decision, "delivery", Vec::new());
-        assert_eq!(run.route(), "fix (done), delivery (failed)");
+        assert_eq!(run.route(), "fix (done), delivery (failed, and asks)");
         run.is_answered("stop");
         run.stops();
         assert_eq!(run.route(), "fix (done), delivery (stopped)");
@@ -2111,8 +2863,11 @@ nodes:
         let mut run = Run::start(&source("fix"), "");
         run.does("fix");
         run.commits();
-        run.is_checked(proof);
-        assert_eq!(run.route(), "fix (done), tests (done), ship (failed), pr");
+        run.is_checked(&[("task:cap:c1", false), ("invariant:tests", true)]);
+        assert_eq!(
+            run.route(),
+            "fix (done), tests (done), ship (failed, and asks), pr"
+        );
         run.is_answered("stop");
         run.stops();
         assert_eq!(run.route(), "fix (done), tests (done), ship (stopped), pr");
@@ -2120,18 +2875,21 @@ nodes:
 
     #[test]
     fn a_run_is_at_the_stop_that_needs_most_and_else_at_the_last_one_behind() {
-        use RouteStopMark::{Ahead, Answered, Done, Failed, Running, Stopped, Waiting};
-        let at = |marks: &[RouteStopMark]| {
-            let stop = |mark: &RouteStopMark| RouteStop {
+        use StepStanding::{Ahead, Answered, Done, Failed, Running, Stopped, Waiting};
+        let on = DecisionKind::Gate;
+        let waiting = Waiting { on };
+        let at = |standings: &[StepStanding]| {
+            let stop = |standing: &StepStanding| RouteStop {
                 kind: RouteStopKind::Command,
                 node: None,
                 label: "tests".into(),
-                mark: *mark,
+                standing: *standing,
+                sign: None,
                 runners: Vec::new(),
             };
-            current_stop(&marks.iter().map(stop).collect::<Vec<_>>())
+            current_stop(&standings.iter().map(stop).collect::<Vec<_>>())
         };
-        assert_eq!(at(&[Done, Waiting, Running, Failed]), Some(1));
+        assert_eq!(at(&[Done, waiting, Running, Failed]), Some(1));
         // The checks failed, and the step before them repairs what they found.
         assert_eq!(at(&[Done, Running, Failed, Ahead]), Some(1));
         assert_eq!(at(&[Done, Running, Running, Ahead]), Some(2));
@@ -2701,16 +3459,29 @@ nodes:
 
     #[test]
     fn any_other_decision_waits_for_the_answer() {
-        for kind in [
-            DecisionKind::Questions,
-            DecisionKind::Scope,
-            DecisionKind::Cap,
-        ] {
+        for kind in [DecisionKind::Questions, DecisionKind::Scope] {
             let mut run = Run::start(&source("fix"), "");
             run.starts("fix");
             run.commits();
             run.opens(kind, DecisionId::example(), "fix", Vec::new());
             says(&run, "fix asks you", "The run waits for your answer");
+        }
+    }
+
+    #[test]
+    fn a_limit_says_whose_it_is() {
+        for (cap, says_so) in [
+            (CapKind::Cost, "The run reached its limit"),
+            (CapKind::SessionCost, "fix reached its limit"),
+            (CapKind::WallTime, "fix reached its limit of wall time"),
+            (CapKind::Visits, "The run reached its limit of visits"),
+        ] {
+            let mut run = Run::start(&source("fix"), "");
+            run.starts("fix");
+            run.commits();
+            run.fails_with("fix", Failure::Cap(LimitStop::at(cap, 3, 3)));
+            run.opens(DecisionKind::Cap, DecisionId::example(), "fix", Vec::new());
+            says(&run, says_so, "The run waits for your answer");
         }
     }
 
@@ -2881,7 +3652,8 @@ nodes:
     #[test]
     fn each_step_says_what_it_is() {
         let (state, plan) = request(&source("fragua"), "depth=quick");
-        let kinds: Vec<_> = stops(&state, &plan)
+        let kinds: Vec<_> = Route::of(&state, &plan, &BTreeMap::new())
+            .stops()
             .into_iter()
             .map(|stop| stop.kind)
             .collect();
@@ -2898,7 +3670,8 @@ nodes:
     fn each_stop_names_its_step_unless_it_stands_for_several() {
         let named = |answer: &str| -> Vec<Option<String>> {
             let (state, plan) = request(&source("fragua"), answer);
-            stops(&state, &plan)
+            Route::of(&state, &plan, &BTreeMap::new())
+                .stops()
                 .into_iter()
                 .map(|stop| stop.node.map(|node| node.to_string()))
                 .collect()
@@ -2920,7 +3693,8 @@ nodes:
         let settled = gate("accept", ", after: [own, default, both], shows: [findings]");
         let runners = |source: &str| -> Vec<String> {
             let (state, plan) = request(source, "");
-            let stops = stops(&state, &plan).into_iter();
+            let route = Route::of(&state, &plan, &BTreeMap::new());
+            let stops = route.stops().into_iter();
             stops
                 .map(|stop| {
                     let runners: Vec<_> = stop.runners.iter().map(RunnerName::as_str).collect();

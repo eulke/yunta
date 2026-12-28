@@ -2,6 +2,32 @@
 
 All notable product releases of Yunta are documented here.
 
+## 0.4.0
+
+### How each thing stands
+- A run, a step, a task, a check or a stage shows how it stands with one sign, a ring with a drawing in it. The web app, the desktop app and the terminal UI draw the same nine states in the same colors, and the command line, MCP and the bridges use the same words. Before, one failed step had a different drawing on each screen.
+- A sign is solid while a person's answer is missing and an outline otherwise, so what asks for you stands out by its shape too. Its word says who must answer: `needs you` when you can, `waiting for an approver` when you cannot, and `waiting for an answer` in a message that several people read.
+- A step the run had to come back to says how many times it was visited, `↻ 4`, and so do the checks and the stages of an initiative. Point at the count, move the focus to it or tap it to read how the visits ended: `Visited 4 times`, `failed 3 times`, `then done`. The terminal UI, the command line, MCP and the bridges say it in a sentence.
+- What a run repeats by itself is one row of its thread. The earlier visits and what ran between them open inside it. Before, each visit had a row of its own. One that comes while you read above the last line still has one, so nothing you read moves.
+- A total shows only its exceptions, `7 tools · 1 failed`, and one that fills up shows how much of it is done, `✓ 2/3`. Its parts are one ask away.
+- `yunta read <run-id> --step <node>` shows what a command printed and how it ended, and `--visit` reads an earlier visit of it.
+- A task whose run or step stopped says `stopped`. Before, it said that it worked or that it waited.
+- When the checks at the end of a run fail, the question about them names them: `tests failed. How should the run go on?`. Before, it said that `delivery` failed, which is no step of the workflow.
+- The merge queue counts what is left to merge. Before, a pull request that merged or left the queue counted too.
+- Health has one count of the work a run repeated, **Repeat visits**, with why each run had to come back: after a failure, or because a decision sent the work back. Before, **Extra visits** and **Reroutes** gave two numbers for the same runs, and a step that only asked a question counted as rework.
+- A list of providers says whether you can use each one in the words of the model picker: `Available`, `Not installed`, `Not signed in`. Before, each screen had words of its own, and a provider with no login read as available.
+
+### What you change
+- **Runs from an earlier release:** a run that the release before this one left at work or stopped goes on after the upgrade, and a stage of an initiative keeps the number of its visit. A grant of visits that it gave to one step counts for the whole run. `yunta verify` does not accept a receipt that an earlier release wrote.
+- **The visits of a run:** `limits.visits` counts the visits a run makes to all its steps, and so does a grant of them now. The decision of a run that reaches the limit says how many visits each step took, and offers the run enough for the step that asks to start. Before, a run that gates had taken past its limit was offered too few, and asked again. A step that `on_failure` runs again by itself, such as `{ retry: 1 }`, asks at the limit too. Before, it went over it. `yunta grant <run-id> 3 --cap visits` takes no `--node`, as `--cap tokens` takes none, and refuses one with `grant_scope`. A grant to one node was recorded before, and the next step stopped at the limit again.
+- **How things stand in the protocol:** a node of a route or of a graph, a stop and a session say it in `standing`, in place of `status`, `mark` and `parked`. A task of a run's view says it in `state`, in place of `status`. While one of them waits for a person, `on` has the kind of the decision. A fact of `run.thread` has a `mark` in place of its `tone`.
+- **Visits in the protocol:** a node, a stop, a failure, and a step or the checks of `run.thread` hold a `sign` once the run came back to them. `run.thread` returns every visit in `visits`, and a row holds the earlier ones in `inside`. A row of checks names in `nodes` the steps that they are. A run holds `repeat_visits`. A stage of an initiative, a run of a work item and the event `task_started` say `visit` where they said `attempt`.
+- **Health's count in the protocol:** `metrics.summary` returns `repeat_visits`, with `after_failure` and `sent_back`, in place of `total_reroutes`. `GET /metrics` serves `yunta_factory_repeat_visits_total` with the label `reason`, in place of `yunta_factory_reroutes_total`. Point your dashboards and alerts at the new name.
+- **Fields nothing ever set:** `owed_by_route` of `node_started`, `retry_at` of `node_failed` and of a failure, and the deadline `retry_wait` are gone.
+- **Reading `--tsv`:** it prints the words a person reads, such as `needs you`, and a value inside another with its place, such as `repeat_visits.after_failure=25`. On Windows its fields come in the order they have on macOS and Linux. Before, they came sorted by name there. Read `--json` from a script.
+- **Stored state:** a store keeps how many visits each run repeated, in place of its reroutes, and counts them for the runs it has. Its projections carry version 7 and are rebuilt, and an earlier release does not open it after that. Yunta upgrades a SQLite store when it opens it, and first writes a copy beside it, `<name>.pre-migrate-<version>.db`. A PostgreSQL store, and a SQLite store with more than 50,000 events, wait for `yunta migrate --apply`. For PostgreSQL, stop every server first.
+- **Protocol version:** `protocol_version` is `8`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK.
+
 ## 0.3.0
 
 ### One window for each run

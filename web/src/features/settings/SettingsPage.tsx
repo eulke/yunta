@@ -23,6 +23,7 @@ import { formatLimit } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
 import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
+import { counted } from "../../lib/words";
 import {
   extractConflictFoundSha,
   hasMinimumRole,
@@ -1801,9 +1802,23 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                     <div>
                       <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
                       <p className="text-caption text-ink-muted">
-                        {effectiveConfig?.knowledge_sources?.length ?? 0} sources ·{" "}
-                        {effectiveConfig?.knowledge_rag_sources?.length ?? 0} search indexes ·{" "}
-                        {effectiveConfig?.ingestion_routes?.length ?? 0} event triggers
+                        {counted(
+                          effectiveConfig?.knowledge_sources?.length ?? 0,
+                          "source",
+                          "sources",
+                        )}{" "}
+                        ·{" "}
+                        {counted(
+                          effectiveConfig?.knowledge_rag_sources?.length ?? 0,
+                          "search index",
+                          "search indexes",
+                        )}{" "}
+                        ·{" "}
+                        {counted(
+                          effectiveConfig?.ingestion_routes?.length ?? 0,
+                          "event trigger",
+                          "event triggers",
+                        )}
                       </p>
                     </div>
                     <Link

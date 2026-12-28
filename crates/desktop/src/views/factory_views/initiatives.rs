@@ -13,22 +13,22 @@ use std::time::Instant;
 use gpui::{div, prelude::*, Context, Div, Entity, Focusable, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::initiative::{
-    InitiativeStageSpec, InitiativeStageStatus, InitiativeState, StageWaitFor,
-    UpstreamNoChangesPolicy,
+    InitiativeStageSpec, InitiativeState, StageWaitFor, UpstreamNoChangesPolicy,
 };
 use yunta_domain::workspaces::Workspace;
 use yunta_protocol::methods::Method;
 
 use super::{
-    format_initiative_state, format_stage_status, primary_btn, section_label, small_btn,
-    DesktopTheme, FactoryWorkspaceView, PendingDestructiveAction,
+    primary_btn, section_label, small_btn, DesktopTheme, FactoryWorkspaceView,
+    PendingDestructiveAction,
 };
 use crate::theme::mono_font_family;
+use crate::views::signs::state;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::WorkSubtab;
 use crate::workspaces_model::{
-    available_operation_names, cycle_no_changes_policy, cycle_stage_wait_for, format_work_status,
-    operation_contract, runnable_projects, work_item_can_continue_in_initiative, AdminEditorMode,
+    available_operation_names, cycle_no_changes_policy, cycle_stage_wait_for, operation_contract,
+    runnable_projects, work_item_can_continue_in_initiative, AdminEditorMode,
     InitiativeEditorDraft, WorkInboxState,
 };
 
@@ -354,7 +354,6 @@ impl FactoryWorkspaceView {
             let init_id = init.id.clone();
             let id_resume = init.id.clone();
             let id_abort = init.id.clone();
-            let state_str = format_initiative_state(init.state);
             let highlighted = highlighted_id.as_deref() == Some(init.id.as_str());
             let is_starting = panel.starting_id.as_deref() == Some(init.id.as_str());
 
@@ -460,14 +459,16 @@ impl FactoryWorkspaceView {
                                 .gap(theme.space(Space::Xxs))
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x(theme.scaled(10.))
                                         .font_family(mono_font_family())
                                         .text_size(theme.scaled(12.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.ink_primary())
-                                        .child(SharedString::from(format!(
-                                            "{} [{}]",
-                                            init.id, state_str
-                                        ))),
+                                        .child(SharedString::from(init.id.clone()))
+                                        .child(state(&init.state, theme)),
                                 )
                                 .child(
                                     div()
@@ -652,15 +653,6 @@ impl FactoryWorkspaceView {
                 .gap(theme.space(Space::Sm));
 
             for st in init.stages {
-                let st_col = match st.status {
-                    InitiativeStageStatus::Succeeded => theme.tone_success_fg(),
-                    InitiativeStageStatus::Running => theme.tone_info_fg(),
-                    InitiativeStageStatus::Failed
-                    | InitiativeStageStatus::MergedNeedsCompensation => theme.tone_danger_fg(),
-                    InitiativeStageStatus::Pending
-                    | InitiativeStageStatus::NoChanges
-                    | InitiativeStageStatus::Skipped => theme.ink_muted(),
-                };
                 let target_label = if let Some(ref op) = st.operation {
                     format!("op:{op}")
                 } else if !st.workflow.is_empty() {
@@ -668,16 +660,12 @@ impl FactoryWorkspaceView {
                 } else {
                     "workflow".to_string()
                 };
-                let mut headline = format!(
-                    "{} ({} · {target_label}) : {}",
-                    st.id,
-                    st.project_id,
-                    format_stage_status(st.status)
-                );
-                if let Some(op_status) = st.operation_status {
-                    headline.push_str(&format!(" [{}]", format_work_status(op_status)));
-                }
-
+                let headline = format!("{} ({} · {target_label})", st.id, st.project_id);
+                let operation = st.operation_status.map(|status| {
+                    let row = div().flex().items_center().gap(theme.scaled(5.));
+                    row.child(caption("Operation", theme))
+                        .child(state(&status, theme))
+                });
                 let mut stage_card = div()
                     .id(SharedString::from(format!(
                         "init-stage-{}-{}",
@@ -693,10 +681,16 @@ impl FactoryWorkspaceView {
                     .gap(theme.space(Space::Xxs))
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(theme.scaled(10.))
                             .font_family(mono_font_family())
                             .text_size(theme.type_px(TypeRole::Caption))
-                            .text_color(st_col)
-                            .child(SharedString::from(headline)),
+                            .text_color(theme.ink_primary())
+                            .child(SharedString::from(headline))
+                            .child(state(&st.status, theme))
+                            .children(operation),
                     );
 
                 if !st.outputs.is_empty() {

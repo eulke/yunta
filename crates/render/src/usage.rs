@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use surco_core::{BarsPart, BarsRow, Certainty, RichText};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::config::KnownCli;
 use yunta_domain::grant::grouped;
 use yunta_domain::id::{NodePath, Timestamp};
@@ -29,7 +30,7 @@ use yunta_protocol::usage::{
 };
 use yunta_protocol::views::{RunView, SessionView};
 
-use crate::words::{counted, listed};
+use crate::words::listed;
 
 /// Over what each model used.
 pub const BY_PROVIDER: &str = "By provider";

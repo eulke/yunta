@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Delivered  Pull request #1 is open                                   $0.26   r Record  a Side chat
-      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+      ✓ plan ↻ 2 ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ↻ 2 ── ✓ ship ── ✓ pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Record 4 of 5                                                                            Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -11,24 +11,24 @@
 
       Reading the map of the workflow…
 
-      Tasks            3 of 3 passed
-      Review reports   2 of 2 on this candidate
-      plan
-      finished · 2 visits
+      Tasks            ✓ 3/3
+      Review reports   ✓ 2/2
+      plan ↻ 2
+      done
       Opus 5.6 · High
-      Visit 1 at event 91 · Visit 2 at event 95
+      1st · sent back                                                             10:00:00 UTC · event 2
+      2nd · done · sent back from approve-plan                                   10:01:33 UTC · event 24
       spec
-      finished · 2 visits
+      done
       Opus 5.6 · High
-      Visit 1 at event 92 · Visit 2 at event 96
+      1st · done                                                                 10:00:23 UTC · event 11
+      2nd · done · after plan                                                    10:01:47 UTC · event 33
       approve-plan
-      finished · 2 visits
+      done
+      1st · sent back                                                            10:00:33 UTC · event 18
+      2nd · done · after spec                                                    10:01:57 UTC · event 40
       Decided: Ask for changes
       Decided: Approve plan
       implement
-      finished
-      Opus 5.6 · High
-      review
-      finished
-      19 more below
+      24 more below
   ↑↓ Move  ] → Next  Esc Close  ? Keys

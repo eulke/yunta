@@ -16,6 +16,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
   white-space: nowrap;
 }
 .route-rail button {
@@ -34,36 +35,30 @@
 .route-rail li:not(:last-child)::after {
   content: "";
   width: 14px;
-  height: 1px;
+  height: 0;
   margin-left: 2px;
-  background: var(--s-border-default);
+  /* A border and not a background, which forced colors paint over. */
+  border-top: 1px solid var(--s-border-default);
 }
-.route-rail svg {
+.route-rail :is(li, button) > svg {
   flex: none;
   width: 14px;
   height: 14px;
 }
-.route-rail [data-mark="asks"] {
+.route-rail
+  li:is(
+    [data-asks="true"],
+    [data-mark="failed_needs_you"],
+    [data-mark="failed"],
+    [data-mark="needs_you"],
+    [data-mark="running"],
+    [data-mark="stopped"]
+  ) {
   font-weight: 600;
+}
+/* Before a run starts, what will ask stands out from the rest of what is ahead. */
+.route-rail li[data-asks="true"] {
   color: var(--s-ink-primary);
-}
-.route-rail :is([data-mark="answered"], [data-mark="running"]) {
-  font-weight: 600;
-  color: var(--s-tone-accent-fg);
-}
-.route-rail [data-mark="waiting"] {
-  font-weight: 600;
-  color: var(--s-tone-warning-fg);
-}
-.route-rail [data-mark="done"] {
-  color: var(--s-tone-success-fg);
-}
-.route-rail [data-mark="failed"] {
-  font-weight: 600;
-  color: var(--s-tone-danger-fg);
-}
-.route-rail [data-mark="stopped"] {
-  font-weight: 600;
 }
 .route-rail [data-kind="undecided"] > span:first-of-type {
   padding: 0 8px;

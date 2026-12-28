@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
@@ -19,7 +20,7 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    LimitStop, RunFollows, RunStatus, StopReason,
+    LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -43,11 +44,13 @@ use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::outline::{Judgment, Route};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
 use yunta_domain::spend::{ChosenLimit, Prices, Spend, SpendLimit, Usd, Used, WrittenLimit};
+use yunta_domain::visits::ordinal;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_environments::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -916,7 +919,9 @@ pub struct AdmittedWorkItem {
 #[derive(Debug, Clone)]
 pub struct StageCompletion {
     pub status: yunta_domain::initiative::InitiativeStageStatus,
-    pub expected_attempt: Option<u32>,
+    /// The visit of the stage that ends. One that ends late, after the stage started again, is
+    /// refused.
+    pub expected_visit: Option<u32>,
     pub pr_url: Option<String>,
     pub head_sha: Option<String>,
     pub merge_sha: Option<String>,
@@ -931,7 +936,7 @@ impl StageCompletion {
     pub fn new(status: yunta_domain::initiative::InitiativeStageStatus) -> Self {
         Self {
             status,
-            expected_attempt: None,
+            expected_visit: None,
             pr_url: None,
             head_sha: None,
             merge_sha: None,
@@ -2949,7 +2954,6 @@ impl Engine {
                     node: node.clone(),
                     visit,
                     failure: change.into_failure(),
-                    retry_at: None,
                 },
             )],
         )
@@ -3000,7 +3004,6 @@ impl Engine {
                 visit,
                 base_commit: state.head_commit.clone(),
                 reads: Vec::new(),
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         )?;
@@ -3789,6 +3792,7 @@ impl Engine {
         summary: &MetricsSummaryView,
     ) {
         use prometheus_client::metrics::counter::Counter;
+        use prometheus_client::metrics::family::Family;
         use prometheus_client::metrics::gauge::Gauge;
         use std::sync::atomic::AtomicU64;
 
@@ -3814,12 +3818,20 @@ impl Engine {
             );
         }
         if let Some(ref q) = summary.quality_rework {
-            let reroutes = Counter::<u64>::default();
-            reroutes.inc_by(q.total_reroutes);
+            let repeat_visits = Family::<[(&str, &str); 1], Counter>::default();
+            for (reason, visits) in [
+                ("after_failure", q.repeat_visits.after_failure),
+                ("sent_back", q.repeat_visits.sent_back),
+            ] {
+                let visits = u64::from(visits);
+                repeat_visits
+                    .get_or_create(&[("reason", reason)])
+                    .inc_by(visits);
+            }
             registry.register(
-                "yunta_factory_reroutes",
-                "Total workflow reroutes triggered by failures or rejections",
-                reroutes,
+                "yunta_factory_repeat_visits",
+                "Times a run came back to a step or to a delivery check",
+                repeat_visits,
             );
 
             let findings = Gauge::<i64>::default();
@@ -7847,7 +7859,12 @@ impl Engine {
             (by.clone(), EventBody::FindingSettled { id, how })
         });
         settled
-            .chain(Self::gate_completion(state, open, option, "gate"))
+            .chain(Self::gate_completion(
+                state,
+                open,
+                option,
+                RoutingDecision::Gate,
+            ))
             .collect()
     }
 
@@ -7856,7 +7873,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
-        rule: &str,
+        decided: RoutingDecision,
     ) -> Vec<(Actor, EventBody)> {
         let visit = state.nodes.get(&open.node).map_or(1, |n| n.visits.max(1));
         let mut batch = vec![(
@@ -7867,7 +7884,7 @@ impl Engine {
                 outputs: BTreeMap::new(),
             },
         )];
-        if let Some(route) = Self::decision_route(state, open, option, rule) {
+        if let Some(route) = Self::decision_route(state, open, option, decided) {
             batch.push(route);
         }
         batch
@@ -7877,7 +7894,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
-        rule: &str,
+        decided: RoutingDecision,
     ) -> Option<(Actor, EventBody)> {
         let target = open.menu.iter().find(|o| o.id == *option)?.to.as_ref()?;
         let round = state
@@ -7890,7 +7907,10 @@ impl Engine {
                 from: open.node.clone(),
                 to: target.clone(),
                 round,
-                rule: format!("{rule}:{option}"),
+                rule: RouteRule::Option {
+                    of: decided,
+                    option: option.clone(),
+                },
             },
         ))
     }
@@ -7953,7 +7973,12 @@ impl Engine {
                     how: DecisionResolutionHow::Expiry,
                 },
             ));
-            batch.extend(Self::gate_completion(state, open, option, "gate_expiry"));
+            batch.extend(Self::gate_completion(
+                state,
+                open,
+                option,
+                RoutingDecision::GateExpiry,
+            ));
         }
         if batch.is_empty() {
             return Ok(Written::Nothing);
@@ -8054,19 +8079,7 @@ impl Engine {
 
         let initial_visits_cap = self
             .fold_run_state(run_id)
-            .map(|s| {
-                // A grant of visits at any node adds a visit the driver must reach.
-                let granted = s
-                    .grants
-                    .iter()
-                    .filter(|(scope, _)| scope.cap == CapKind::Visits)
-                    .fold(0u64, |sum, (_, amount)| sum.saturating_add(*amount));
-                s.config
-                    .limits
-                    .visits
-                    .saturating_add(u32::try_from(granted).unwrap_or(u32::MAX))
-            })
-            .unwrap_or(256);
+            .map_or(256, |state| state.effective_visits_cap());
         let max_driver_iters = usize::try_from(initial_visits_cap)
             .unwrap_or(256)
             .saturating_mul(8)
@@ -8115,11 +8128,7 @@ impl Engine {
                 break;
             }
 
-            let active_call = state
-                .active_calls
-                .iter()
-                .max_by_key(|(_, f)| f.call_depth)
-                .map(|(p, f)| (p.clone(), f.clone()));
+            let active_call = state.innermost_call().map(|(p, f)| (p.clone(), f.clone()));
             let (active_call_frame, active_call_depth, mut active_state, active_checked, steps) =
                 if let Some((call_path, frame)) = active_call {
                     let Some(child_checked) =
@@ -8491,7 +8500,6 @@ impl Engine {
                                     node: node.clone(),
                                     visit,
                                     failure,
-                                    retry_at: None,
                                 },
                             )?;
                         }
@@ -8516,6 +8524,7 @@ impl Engine {
                         step,
                         commit,
                         delivery_point,
+                        includes_enclosing_invariants,
                     } => {
                         let events = self.events_for_run(run_id)?;
                         // Enforce all enclosing workflows' invariants before any child `pull_request`
@@ -8523,15 +8532,8 @@ impl Engine {
                         // Child `shows: [changes]` gates and `sub/end` judge only the child's own
                         // invariants and never satisfy `delivered_pr_judged_commits` or root judgment.
                         let mut extra_invariant_plans: Vec<(String, Workflow)> = Vec::new();
-                        let mut includes_enclosing_invariants = active_call_frame.is_none();
                         if let Some((ref call_path, _)) = active_call_frame {
-                            let is_child_pr = delivery_point
-                                .rsplit_once('/')
-                                .and_then(|(_, leaf)| NodeId::parse(leaf).ok())
-                                .and_then(|nid| active_checked.workflow.nodes.get(&nid))
-                                .is_some_and(|n| matches!(n.kind, NodeKind::PullRequest(_)));
-                            if is_child_pr {
-                                includes_enclosing_invariants = true;
+                            if includes_enclosing_invariants {
                                 extra_invariant_plans
                                     .push((String::new(), checked.workflow.clone()));
                                 let mut outer: Vec<(&NodePath, &ActiveCallFrame)> = state
@@ -8709,7 +8711,6 @@ impl Engine {
                                         failure: yunta_domain::event::Failure::LaunchRefused {
                                             issues: vec![issue],
                                         },
-                                        retry_at: None,
                                     },
                                 )?;
                             }
@@ -9801,12 +9802,12 @@ impl Engine {
         if open_dec.kind == DecisionKind::Failure
             || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
         {
-            let rule = if open_dec.kind == DecisionKind::Failure {
-                "failure"
+            let decided = if open_dec.kind == DecisionKind::Failure {
+                RoutingDecision::Failure
             } else {
-                "reopen"
+                RoutingDecision::Reopen
             };
-            if let Some(route) = Self::decision_route(&state, &open_dec, &params.option, rule) {
+            if let Some(route) = Self::decision_route(&state, &open_dec, &params.option, decided) {
                 batch.push(route);
             }
         }
@@ -10127,7 +10128,12 @@ impl Engine {
                 },
             ),
         ];
-        batch.extend(Self::gate_completion(&state, dec, option, "gate"));
+        batch.extend(Self::gate_completion(
+            &state,
+            dec,
+            option,
+            RoutingDecision::Gate,
+        ));
         self.commit_automatic_decision(run_id, &state, batch)
     }
 
@@ -10187,8 +10193,8 @@ impl Engine {
                 Err(ProtocolError::invalid(
                     "ambiguous_run_id",
                     format!(
-                        "run reference `{run_ref}` matches {} runs ({}); specify a longer unique suffix or full run ID",
-                        ids.len(),
+                        "run reference `{run_ref}` matches {} ({}); specify a longer unique suffix or full run ID",
+                        counted(ids.len(), "run", "runs"),
                         ids.join(", ")
                     ),
                 )
@@ -12403,19 +12409,21 @@ impl Engine {
         if let Some(checked) = checked.as_ref() {
             let state = events.iter().fold(RunState::default(), fold);
             let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
+            let calls = self.called_workflows(run_id, &events, &state);
+            let route = Route::of(&state, checked, &calls);
+            view.route.stops = route.stops();
+            let mut steps = route.steps_now();
             for entry in &mut view.route.nodes {
-                entry.excluded_reason = reasons.get(&entry.path).map(|s| s.to_string());
-                entry.in_walk = entry.excluded_reason.is_none();
-            }
-            view.route.stops = yunta_domain::outline::stops(&state, checked);
-            let stopped = |stop: &&yunta_domain::outline::RouteStop| {
-                stop.mark == yunta_domain::outline::RouteStopMark::Stopped
-            };
-            for stop in view.route.stops.iter().filter(stopped) {
-                let mut nodes = view.route.nodes.iter_mut();
-                if let Some(step) = nodes.find(|step| Some(&step.path) == stop.node.as_ref()) {
-                    step.status = "stopped".to_string();
+                if let Some(now) = steps.remove(&entry.path) {
+                    entry.standing = now.standing;
+                    entry.visits = now.visits;
+                    entry.sign = now.sign;
                 }
+                let excluded = reasons.get(&entry.path);
+                entry.in_walk = excluded.is_none();
+                entry.excluded_reason = excluded
+                    .filter(|_| entry.visits == 0)
+                    .map(ToString::to_string);
             }
         }
         if view.status == RunStatus::Stopped {
@@ -16861,7 +16869,6 @@ impl Engine {
                     network,
                     secrets: Vec::new(),
                 },
-                retry_at: None,
             },
         )];
         let work_spec_digest = work_spec
@@ -17454,7 +17461,7 @@ impl Engine {
                 for rt in &mut view.stages {
                     if rt.status == InitiativeStageStatus::Failed {
                         rt.status = InitiativeStageStatus::Pending;
-                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.visit = rt.visit.saturating_add(1);
                         rt.run_id = None;
                         rt.work_item_id = None;
                         rt.operation_status = None;
@@ -17545,8 +17552,12 @@ impl Engine {
                 id,
                 now_ms,
                 &format!(
-                    "initiative aborted ({} stages require revert compensation)",
-                    compensation_reverts.len()
+                    "initiative aborted ({} revert compensation)",
+                    counted(
+                        compensation_reverts.len(),
+                        "stage requires",
+                        "stages require"
+                    )
                 ),
             )
             .map_err(store_err)?;
@@ -17573,7 +17584,7 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
         let StageCompletion {
             status,
-            expected_attempt,
+            expected_visit,
             pr_url,
             head_sha,
             merge_sha,
@@ -17584,18 +17595,19 @@ impl Engine {
         let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) else {
             return Err(ProtocolError::not_found("initiative_stage", stage_id));
         };
-        if let Some(expected) = expected_attempt {
-            if rt.attempt != expected {
+        if let Some(expected) = expected_visit {
+            if rt.visit != expected {
                 return Err(ProtocolError::conflict(
-                    "initiative_stage_attempt",
+                    "initiative_stage_visit",
                     serde_json::json!({
                         "stage_id": stage_id,
-                        "expected_attempt": expected,
-                        "current_attempt": rt.attempt,
+                        "expected_visit": expected,
+                        "current_visit": rt.visit,
                     }),
                     format!(
-                        "stage `{stage_id}` is on attempt {}, not attempt {expected}",
-                        rt.attempt
+                        "stage `{stage_id}` is on its {} visit, not its {}",
+                        ordinal(rt.visit),
+                        ordinal(expected)
                     ),
                 ));
             }
@@ -18460,6 +18472,25 @@ impl Engine {
         )
     }
 
+    /// The workflow of each call the run is in, by the path of the call. Each is parsed from its
+    /// blob, so there are none while no delivery can be judged, which is what they tell of.
+    fn called_workflows(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+    ) -> BTreeMap<NodePath, CheckedWorkflow> {
+        if !Judgment::may_be_under_way(state) {
+            return BTreeMap::new();
+        }
+        let calls = state.active_calls.iter();
+        let calls = calls.filter_map(|(call, frame)| {
+            let checked = self.checked_workflow_for_call_in(run_id, events, state, call, frame)?;
+            Some((call.clone(), checked))
+        });
+        calls.collect()
+    }
+
     /// Canonical call-frame reconstruction helper shared by live execution (`checked_workflow_for_call`)
     /// and replay-based invariant verification (`completed_invariants`).
     pub(crate) fn checked_workflow_for_recorded_call(
@@ -18958,7 +18989,6 @@ impl Engine {
                     visit,
                     base_commit: root_state.head_commit.clone(),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ),
@@ -19238,7 +19268,6 @@ impl Engine {
                                 frame.workflow
                             )],
                         },
-                        retry_at: None,
                     },
                 )?;
                 return Ok(());

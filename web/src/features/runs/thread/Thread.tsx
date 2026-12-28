@@ -1,10 +1,11 @@
 import { ArrowDown } from "lucide-react";
 import { memo, type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { shortRunId } from "../../../lib/format";
-import type { ThreadEntry, ThreadEntryBody } from "../../../protocol/generated";
+import type { ThreadEntry } from "../../../protocol/generated";
 import { PlainText } from "../PlainText";
+import { entryId, isInside } from "../rowIds";
 import { useRunScreen } from "../runScreen";
-import type { RunWindow } from "../runWindow";
+import { insideOf, type RunWindow } from "../runWindow";
 import { useWindow } from "../useLiveRun";
 import { type SteadyScroll, useFresh } from "../useSteadyScroll";
 import { ChangesCard } from "./ChangesCard";
@@ -15,7 +16,7 @@ import { OutcomeCard } from "./OutcomeCard";
 import { MessageBubble, OutgoingBubble, RequestBubble } from "./PersonSays";
 import { PlanCard } from "./PlanCard";
 import { RunLink } from "./RunLink";
-import { opensByItself, StepRow } from "./StepRow";
+import { StepRow } from "./StepRow";
 
 /** The run told from top to bottom, and the way back to its last line. */
 export function Thread({
@@ -64,15 +65,15 @@ export function Thread({
     for (const { id } of entries ?? []) known.add(id);
   }, [entries, known]);
 
-  // What stands open while a person reads stays open until they go back to the end, though it would
-  // close by itself: they may be reading it.
-  const standing = useRef<ReadonlySet<string>>(new Set());
-  const stays = ({ id, body }: ThreadEntry) =>
-    !isOpen(body) && scroll.isHeld && standing.current.has(id);
-  const stand = (entries ?? []).filter((entry) => isOpen(entry.body) || stays(entry));
+  // What a person reads neither closes by itself nor goes inside the row of a later visit: all of
+  // it while they are over the end, and wherever they are the row that has the keyboard and the ones
+  // they opened something of. The rest does once more comes and they are at the end.
   useLayoutEffect(() => {
-    standing.current = new Set(stand.map(({ id }) => id));
-  });
+    live.keeps = (entry) =>
+      scroll.isHeld ||
+      hasTheKeyboard(entry) ||
+      [...rows].some(([id, open]) => open && isOf(entry, id));
+  }, [live, scroll, rows]);
 
   return (
     <div className="run-thread-pane">
@@ -84,9 +85,9 @@ export function Thread({
               key={entry.id}
               entry={entry}
               rows={rowsOf(entry, rows)}
-              stays={stays(entry)}
+              stays={live.heldOpen.has(entry.id)}
               arrives={arriving.has(entry.id)}
-              marked={marked?.entry === entry.id ? marked : null}
+              marked={marked && isOf(entry, marked.entry) ? marked : null}
             />
           ))}
           {model.outgoing().map((message) => (
@@ -99,7 +100,7 @@ export function Thread({
           </p>
         ) : null}
       </section>
-      <FreshRows scroll={scroll} />
+      <FreshRows pane={pane} scroll={scroll} />
     </div>
   );
 }
@@ -117,23 +118,21 @@ function entryIn(list: Element | null, id: string): Element | null {
   return [...(list?.children ?? [])].find((entry) => entry.id === entryId(id)) ?? null;
 }
 
-export function entryId(entry: string): string {
-  return `entry-${entry}`;
-}
-
 const NOTHING_OPENED: ReadonlyMap<string, boolean> = new Map();
 
 /** Whether the person opened something of `entry`, so that an entry they did not touch keeps. */
-function rowsOf({ id }: ThreadEntry, rows: ReadonlyMap<string, boolean>) {
-  for (const row of rows.keys()) if (row === id || row.startsWith(`${id}/`)) return rows;
+function rowsOf(entry: ThreadEntry, rows: ReadonlyMap<string, boolean>) {
+  for (const row of rows.keys()) if (isOf(entry, row)) return rows;
   return NOTHING_OPENED;
 }
 
-/** Whether `body` shows by itself what a line stands for once it is over. */
-function isOpen(body: ThreadEntryBody): boolean {
-  return body.kind === "step"
-    ? opensByItself(body)
-    : body.kind === "plan" && body.standing !== "replaced";
+/** Whether `row` is `entry`, one that it holds, or something that opens inside one of them. */
+function isOf(entry: ThreadEntry, row: string): boolean {
+  return [entry, ...insideOf(entry)].some(({ id }) => row === id || isInside(row, id));
+}
+
+function hasTheKeyboard({ id }: ThreadEntry): boolean {
+  return document.getElementById(entryId(id))?.contains(document.activeElement) ?? false;
 }
 
 /** One entry. It paints again only when what it says changes, or what the person opened in it. */
@@ -146,15 +145,15 @@ const Entry = memo(function Entry({
 }: {
   entry: ThreadEntry;
   rows: ReadonlyMap<string, boolean>;
-  /** Whether it is over and stands open for who reads. */
+  /** Whether it is over and stays open for who reads. */
   stays: boolean;
   arrives: boolean;
-  marked: object | null;
+  /** The row of this entry to mark, which can be one that it holds. */
+  marked: { readonly entry: string } | null;
 }) {
-  const element = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    const { current } = element;
-    if (!marked || !current) return;
+    const current = marked && document.getElementById(entryId(marked.entry));
+    if (!current) return;
     const done = () => current.classList.remove("run-marked");
     current.classList.add("run-marked");
     current.addEventListener("animationend", done, { once: true });
@@ -167,9 +166,8 @@ const Entry = memo(function Entry({
   const [came] = useState(arrives);
   return (
     <div
-      ref={element}
       id={entryId(entry.id)}
-      data-row
+      data-row={entry.id}
       tabIndex={-1}
       className={came ? "run-entry run-arrives" : "run-entry"}
     >
@@ -199,13 +197,13 @@ function Body({
     case "plan":
       return <PlanCard entry={entry} plan={body} rows={rows} stays={stays} />;
     case "checks":
-      return <Checks entry={entry} checks={body} />;
+      return <Checks entry={entry} checks={body} open={open ?? (stays || undefined)} />;
     case "decision":
       return <DecisionEntry decision={body} />;
     case "changes":
       return <ChangesCard changes={body} />;
     case "fact":
-      return <Fact text={body.text} tone={body.tone} />;
+      return <Fact mark={body.mark}>{body.text}</Fact>;
     case "outcome":
       return <OutcomeCard outcome={body} />;
     case "followed_by":
@@ -218,11 +216,22 @@ function Body({
 }
 
 /** `3 new`, while what came is under what the person reads. */
-function FreshRows({ scroll }: { scroll: SteadyScroll }) {
+function FreshRows({
+  pane,
+  scroll,
+}: {
+  pane: RefObject<HTMLDivElement | null>;
+  scroll: SteadyScroll;
+}) {
   const fresh = useFresh(scroll);
   if (fresh === 0) return null;
+  const goThere = () => {
+    scroll.toTheEnd();
+    // This goes away, and the thread is what the keyboard was on its way to.
+    pane.current?.focus({ preventScroll: true });
+  };
   return (
-    <button type="button" className="run-fresh" onClick={() => scroll.toTheEnd()}>
+    <button type="button" className="run-fresh" onClick={goThere}>
       <ArrowDown aria-hidden />
       {fresh} new
     </button>

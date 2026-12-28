@@ -16,13 +16,14 @@ use backon::{ExponentialBuilder, Retryable};
 use slack_blocks::Block;
 use yunta_bridge::domain::event::{DecisionKind, RunStatus};
 use yunta_bridge::domain::id::{DecisionId, RunId};
+use yunta_bridge::domain::mark::Answerer;
 use yunta_bridge::event_name;
 use yunta_bridge::links;
 use yunta_bridge::protocol::error::ProtocolError;
 use yunta_bridge::protocol::methods::{PublicEventRecord, RunIdParams};
 use yunta_bridge::protocol::views::{DecisionView, RunView};
 use yunta_bridge::refusal::is_for_later;
-use yunta_bridge::render::views::{checks_failed, failure_summary, run_status_label};
+use yunta_bridge::render::views::{checks_failed, failure_with_visits};
 use yunta_bridge::written_command::run_name;
 
 use super::blocks::{
@@ -200,7 +201,7 @@ impl SlackServerState {
         if decision.kind == DecisionKind::Failure {
             let checks = checks_failed(&decision.node, decision.about_the_checks);
             told = told.opens_with(&checks.unwrap_or_else(|| {
-                let step = failure_summary(run, Some(&decision.node));
+                let step = failure_with_visits(run, Some(&decision.node));
                 let unknown = || "Diagnostic unavailable. Inspect this step in Yunta.".into();
                 format!("Step failed · {}", step.unwrap_or_else(unknown))
             }));
@@ -221,7 +222,7 @@ impl SlackServerState {
             answered.node,
             answered.resolved_option.as_ref()?,
             run.id,
-            run_status_label(run.status)
+            Answerer::Unknown.word_of(&run.status)
         );
         Some(self.with_page(Message::of(told), run, run.receipt.is_some()))
     }

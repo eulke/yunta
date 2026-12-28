@@ -14,8 +14,8 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
+use crate::breakdown::counted;
 use crate::document::split_lines;
-use crate::grant::grouped;
 
 /// A function of fewer lines than this takes the room its fold would.
 const WORTH_FOLDING_A_FUNCTION: usize = 4;
@@ -121,7 +121,7 @@ pub fn of_change(lines: &[LineKind], in_sight: &[usize]) -> Vec<Fold> {
         folds.then(|| Fold {
             first,
             last,
-            says: format!("{} unchanged lines", grouped(hidden as u64)),
+            says: counted(hidden, "unchanged line", "unchanged lines"),
         })
     });
     folds.collect()
@@ -159,9 +159,9 @@ pub fn of_proof(path: &str, source: &str, in_sight: &[usize]) -> Vec<Fold> {
                 first: at + 1,
                 last: end + 1,
                 says: format!(
-                    "{} · {} lines",
+                    "{} · {}",
                     language.signature(line),
-                    grouped(count as u64)
+                    counted(count, "line", "lines")
                 ),
             });
             at = end + 1;

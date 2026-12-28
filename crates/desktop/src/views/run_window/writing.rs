@@ -10,8 +10,11 @@ use gpui::{
     canvas, div, prelude::*, AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Hsla,
     MouseButton, Role, SharedString, Stateful, Window,
 };
+use surco_tokens::Tone;
+use yunta_domain::mark::Marked;
+use yunta_render::mark::tone_of;
 use yunta_render::run_window::{
-    Action, Asks, Button, KeptNote, LineTone, NoteStanding, Press, TonedLine, Writing, WritingBox,
+    Action, Asks, Button, KeptNote, LineTone, Press, TonedLine, Writing, WritingBox,
     UNCHECKED_INPUTS,
 };
 
@@ -19,12 +22,13 @@ use super::amounts::{band, may_not_fit};
 use super::choose::Value;
 use super::fields::Field;
 use super::paint::ink_of;
-use super::piece::Does;
+use super::piece::{tone_of_telling, Does};
 use super::text::with_code;
 use super::{RunWindowView, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
+use crate::views::signs::sign;
 use crate::views::text_input::TextInput;
 use crate::views::writing_box::{inner_corner, writing_box, COLUMN_WIDTH, SEND_KEYS};
 use crate::workspaces_model::format_operation_inputs_for_display;
@@ -420,38 +424,18 @@ impl RunWindowView {
 
     fn asked(&mut self, writing: &Writing, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
         let (heading, painted) = with_code(writing.heading.as_deref()?, t);
-        let (sign, icon, ink, shade) = match writing.asks {
-            // A limit that was reached asks for an amount, and has the sign of its meter.
-            _ if writing.amount.is_some() => (
-                "run-asks-amount",
-                Icon::Octagon,
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Asks::Nothing => (
-                "run-asks-nothing",
-                Icon::Alert,
-                t.ink_muted(),
-                t.surface_subtle(),
-            ),
-            Asks::Decision => (
-                "run-asks-decision",
-                Icon::Waiting,
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Asks::Questions => (
-                "run-asks-questions",
-                Icon::Help,
-                t.tone_warning_fg(),
-                t.tone_warning_bg(),
-            ),
-            Asks::Failure => (
-                "run-asks-failure",
-                Icon::Alert,
-                t.tone_danger_fg(),
-                t.tone_danger_bg(),
-            ),
+        let mark = writing.asks.mark();
+        let shade = match tone_of(mark) {
+            Tone::Danger => t.tone_danger_bg(),
+            Tone::Warning => t.tone_warning_bg(),
+            _ => t.surface_subtle(),
+        };
+        // by hand: the names a test finds the sign by
+        let selector = match writing.asks {
+            Asks::Nothing => "run-asks-nothing",
+            Asks::Decision => "run-asks-decision",
+            Asks::Questions => "run-asks-questions",
+            Asks::Failure => "run-asks-failure",
         };
         let which = writing.which.as_ref().map(|(words, next)| {
             let goes = Does::Act(Action::GoTo(next.clone()));
@@ -493,9 +477,9 @@ impl RunWindowView {
                 })
                 .child(
                     div()
-                        .debug_selector(move || sign.to_string())
+                        .debug_selector(|| selector.to_string())
                         .mt(t.scaled(3.))
-                        .child(icon.draw(t, 16., ink)),
+                        .child(sign(mark, 16., t)),
                 )
                 .child(said)
                 .children(which),
@@ -503,12 +487,9 @@ impl RunWindowView {
     }
 
     fn note(&mut self, at: usize, note: &KeptNote, t: &DesktopTheme, cx: &Context<Self>) -> Div {
-        let says = note.says();
-        let says = match (&note.standing, says.is_empty()) {
-            (_, true) => Vec::new(),
-            (NoteStanding::NotKept { .. }, _) => vec![toned(LineTone::Bad, says)],
-            _ => vec![toned(LineTone::Plain, says)],
-        };
+        let says = Some(note.says()).filter(|says| !says.is_empty());
+        let tone = tone_of_telling(note.standing.mark());
+        let says: Vec<TonedLine> = says.map(|says| toned(tone, says)).into_iter().collect();
         let acts = [
             ("Open", Action::OpenNote(note.clone())),
             ("Remove", Action::RemoveNote(note.clone())),

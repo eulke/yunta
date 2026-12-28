@@ -1264,7 +1264,7 @@ nodes:
         assert!(!tsv.contains("\x1b["), "TSV must never contain ANSI");
         let cols: Vec<&str> = tsv.trim_end_matches('\n').split('\t').collect();
         assert_eq!(cols[0], run_id);
-        assert_eq!(cols[1], "waiting");
+        assert_eq!(cols[1], "needs you");
         assert_eq!(cols[2], "gated");
 
         // 3. `NO_COLOR=1` & `YUNTA_GLYPHS=ascii` emit strictly plain ASCII without ANSI escapes.
@@ -1358,10 +1358,10 @@ nodes:
         assert_eq!(graph_mermaid.status.code(), Some(0));
         let mmd = String::from_utf8(graph_mermaid.stdout).unwrap();
         assert!(mmd.contains("flowchart TD"));
-        assert!(mmd.contains("(waiting)"));
+        assert!(mmd.contains("(waiting for an answer)"), "{mmd}");
         assert!(
-            mmd.contains("class n_plan_gate waiting"),
-            "expected waiting status class in Mermaid:\n{mmd}"
+            mmd.contains("class n_plan_gate needs_you"),
+            "expected the class of a gate that waits in Mermaid:\n{mmd}"
         );
 
         let sock_c = sock.clone();
@@ -1581,7 +1581,10 @@ nodes:
         );
         let immut_json: Value = serde_json::from_slice(&immut_graph.stdout).unwrap();
         assert_eq!(immut_json["workflow"], "gated");
-        assert_eq!(immut_json["nodes"][0]["status"], "waiting");
+        assert_eq!(
+            immut_json["nodes"][0]["standing"],
+            serde_json::json!({ "kind": "waiting", "on": "gate" })
+        );
 
         // `status <run> --follow --node plan-gate` on waiting run exits 3.
         let follow_node = tokio::task::spawn_blocking({
@@ -1865,8 +1868,9 @@ nodes:
         assert_eq!(tsv_node_out.status.code(), Some(0));
         let tsv_node_stdout = String::from_utf8_lossy(&tsv_node_out.stdout);
         assert!(!tsv_node_stdout.contains('\x1b'));
+        // Somebody closed the run while it waited at that gate.
         assert!(
-            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\t")),
+            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\tgate\tstopped\t1\t")),
             "expected headerless TSV node row, got: {tsv_node_stdout:?}"
         );
 

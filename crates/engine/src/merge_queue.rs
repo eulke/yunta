@@ -204,10 +204,7 @@ pub(crate) fn pause_with_reason(
     now: Timestamp,
     reason: &str,
 ) -> Result<MergeQueueItem, ProtocolError> {
-    if matches!(
-        item.state,
-        MergeQueueItemState::Merged | MergeQueueItemState::Evicted
-    ) {
+    if item.state.is_over() {
         return Err(ProtocolError::conflict(
             "merge_queue_invalid_state",
             serde_json::json!({ "item_id": item.item_id, "state": item.state }),
@@ -487,10 +484,7 @@ where
             return Ok(None);
         }
     }
-    if matches!(
-        item.state,
-        MergeQueueItemState::Merged | MergeQueueItemState::Evicted
-    ) {
+    if item.state.is_over() {
         return Ok(None);
     }
     let prev_rev = item.updated_at_ms;

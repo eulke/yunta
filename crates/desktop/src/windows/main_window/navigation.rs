@@ -7,8 +7,10 @@ use gpui::{
 };
 
 use super::{MainWindow, STATUS_BAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
+use crate::inbox::cases_in_words;
 use crate::theme::{DesktopTheme, ThemeMode};
 use crate::views::components::{badge, icon_button, Icon};
+use crate::views::signs::{Card, WithCard};
 use crate::views::usage_meter::{usage_meter, MeterSize};
 use crate::windows::tearoff::execute_canonical_tear_off;
 use crate::workspace::{ConnectionState, DesktopStore, FactorySection, TabKind, WindowOrigin};
@@ -97,21 +99,33 @@ impl MainWindow {
         let t = &s.theme;
         let active = selected_destination(s) == Some(dest);
         let new_run = dest == FactorySection::NewRun;
-        let pending = if dest == FactorySection::Inbox {
-            s.pending_decision_count()
-        } else {
-            0
-        };
+        let needs_you = (dest == FactorySection::Inbox).then(|| s.needs_you());
+        let needs_you = needs_you.filter(|cases| cases.total() > 0);
         let id = format!("nav-{}", label.to_lowercase().replace(' ', "-"));
         let label = if new_run && s.corrected_run().is_some() {
             "Continue correction"
         } else {
             label
         };
+        let name = match &needs_you {
+            Some(cases) => format!("{label}, {}", cases_in_words(cases)),
+            None => label.to_owned(),
+        };
+        let count = needs_you.map(|cases| {
+            let count = badge(
+                cases.total().to_string(),
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+                t,
+            );
+            let id = SharedString::from(format!("{id}/count"));
+            let card = Card::of_cases(&cases);
+            WithCard::in_control(id.clone(), count.id(id), card, None, t)
+        });
         div()
             .id(SharedString::from(id.clone()))
             .role(gpui::Role::Button)
-            .aria_label(label)
+            .aria_label(name)
             .debug_selector(|| id)
             .cursor_pointer()
             .flex()
@@ -150,14 +164,7 @@ impl MainWindow {
             .when(new_run && s.corrected_run().is_none(), |btn| {
                 btn.child(key("N", t))
             })
-            .when(pending > 0, |btn| {
-                btn.child(badge(
-                    pending.to_string(),
-                    t.tone_warning_fg(),
-                    t.tone_warning_bg(),
-                    t,
-                ))
-            })
+            .children(count)
             .on_click(cx.listener(move |this, _, window, cx| this.navigate(dest, window, cx)))
     }
 

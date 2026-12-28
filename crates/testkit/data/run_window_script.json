@@ -11,8 +11,8 @@
     "project": "payments-api",
     "route": {
       "nodes": [
-        { "path": "plan", "kind": "agent", "in_walk": true, "status": "done", "visits": 1 },
-        { "path": "build", "kind": "agent", "in_walk": true, "status": "waiting", "visits": 1 }
+        { "path": "plan", "kind": "agent", "in_walk": true, "standing": { "kind": "done" }, "visits": 1 },
+        { "path": "build", "kind": "agent", "in_walk": true, "standing": { "kind": "running" }, "visits": 1 }
       ]
     },
     "tasks": [],
@@ -20,6 +20,7 @@
     "findings": [],
     "sessions": [],
     "usage": { "models": [], "steps": [] },
+    "repeat_visits": { "after_failure": 0, "sent_back": 0 },
     "trees": [],
     "delivery": []
   },
@@ -141,8 +142,24 @@
         "does": "agent",
         "label": "plan",
         "by": "builder · Opus 5.6 · High",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Reads the retry policy",
+        "sessions": ["01J00000000000000000S0P1AN"],
+        "findings": []
+      }
+    },
+    "planning_asks": {
+      "id": "step:plan:1",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "plan",
+        "visit": 1,
+        "does": "agent",
+        "label": "plan",
+        "by": "builder · Opus 5.6 · High",
+        "state": { "kind": "waiting", "on": "questions" },
+        "summary": "",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": []
       }
@@ -157,7 +174,7 @@
         "does": "agent",
         "label": "plan",
         "by": "builder · Opus 5.6 · High",
-        "state": "done",
+        "state": { "kind": "done" },
         "summary": "2 tasks, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": []
@@ -190,7 +207,7 @@
         "question": "Approve the plan?",
         "detail": "2 tasks. review recommends Approve plan: It covers the request.",
         "caution": "1 task has no proof.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "gate" }
       }
     },
     "plan_approved": {
@@ -217,7 +234,7 @@
         "does": "agent",
         "label": "cap",
         "by": "builder · Opus 5.6 · High",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP"],
         "findings": []
@@ -233,7 +250,7 @@
         "does": "agent",
         "label": "cap",
         "by": "builder · Opus 5.6 · High",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP", "01J00000000000000000S0CAP2"],
         "findings": []
@@ -250,7 +267,7 @@
         "label": "cap",
         "by": "builder · Opus 5.6 → Opus 4.8",
         "model_changed": true,
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP"],
         "findings": []
@@ -267,7 +284,7 @@
         "label": "cap",
         "by": "builder · Opus 5.6 + Opus 4.8",
         "model_changed": true,
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP"],
         "findings": []
@@ -284,7 +301,7 @@
         "label": "cap",
         "by": "builder · Opus 5.6 → GPT 6.2 Sol",
         "model_changed": true,
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP", "01J00000000000000000S0CAP2"],
         "findings": []
@@ -301,11 +318,12 @@
         "label": "cap",
         "by": "builder · Opus 5.6 → Opus 4.8",
         "model_changed": true,
-        "state": "done",
+        "state": { "kind": "asked" },
         "summary": "Asked 1 question",
         "sessions": ["01J000000000000000000S0CAP"],
         "findings": [],
-        "ended_at": 1766570200000
+        "ended_at": 1766570200000,
+        "over": true
       }
     },
     "review_out_of_quota": {
@@ -318,7 +336,7 @@
         "does": "agent",
         "label": "review · reviewer",
         "by": "reviewer · Opus 5.6 · High",
-        "state": "failed",
+        "state": { "kind": "failed" },
         "summary": "The provider account's quota is exhausted",
         "why": "The provider account's quota is exhausted",
         "sessions": ["01J0000000000000000REV1EWR"],
@@ -337,7 +355,7 @@
         "label": "cap",
         "by": "builder · Opus 5.6 → Opus 4.8",
         "model_changed": true,
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J00000000000000000S0CAP2"],
         "findings": []
@@ -353,7 +371,7 @@
         "does": "agent",
         "label": "overflow",
         "by": "builder · Opus 5.6 · High",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Stops the overflow",
         "sessions": ["01J000000000000000000S0VER"],
         "findings": []
@@ -389,11 +407,12 @@
       "body": {
         "kind": "checks",
         "commit": "9f3e1c7",
+        "nodes": ["tests"],
         "label": "tests",
-        "state": "failed",
+        "state": "asking",
         "passed": 213,
         "failed": 1,
-        "attempt": 1,
+        "visit": 1,
         "failures": [{ "name": "tests", "exit_code": 101, "output": "attempt_64_stays_bounded" }]
       }
     },
@@ -406,8 +425,8 @@
         "decision_kind": "failure",
         "node": "tests",
         "question": "tests failed. How should the run go on?",
-        "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit.",
-        "state": { "kind": "open" }
+        "detail": "Exit 101. Retry runs the same step again on the same commit.",
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "failure_retried": {
@@ -419,7 +438,7 @@
         "decision_kind": "failure",
         "node": "tests",
         "question": "tests failed. How should the run go on?",
-        "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit.",
+        "detail": "Exit 101. Retry runs the same step again on the same commit.",
         "state": { "kind": "answered", "answer": "Retry step", "by": "you signed", "notes": [] }
       }
     },
@@ -432,10 +451,59 @@
         "visit": 2,
         "does": "command",
         "label": "tests",
-        "state": "stopped",
+        "state": { "kind": "stopped" },
         "summary": "",
         "sessions": [],
-        "findings": []
+        "findings": [],
+        "sign": {
+          "total": 2,
+          "title": "Visited 2 times",
+          "parts": [
+            { "mark": "failed", "count": 1, "said": "failed once" },
+            { "mark": "stopped", "count": 1, "said": "then stopped" }
+          ]
+        }
+      }
+    },
+    "repair_after_the_tests": {
+      "id": "step:repair:3",
+      "at": 1766570300000,
+      "body": {
+        "kind": "step",
+        "node": "repair",
+        "visit": 3,
+        "does": "agent",
+        "label": "repair",
+        "state": { "kind": "stopped" },
+        "summary": "",
+        "sessions": [],
+        "findings": [],
+        "sign": {
+          "total": 3,
+          "title": "Visited 3 times",
+          "parts": [
+            { "mark": "done", "count": 2, "said": "done twice" },
+            { "mark": "stopped", "count": 1, "said": "then stopped" }
+          ]
+        },
+        "inside": [
+          {
+            "id": "step:tests:2",
+            "at": 1766570200000,
+            "body": {
+              "kind": "step",
+              "node": "tests",
+              "visit": 2,
+              "does": "command",
+              "label": "tests",
+              "state": { "kind": "failed" },
+              "summary": "exit 101",
+              "sessions": [],
+              "findings": [],
+              "ended_at": 1766570299000
+            }
+          }
+        ]
       }
     },
     "out_of_quota": {
@@ -448,7 +516,7 @@
         "node": "plan",
         "question": "Claude Code ran out of quota. How should the run go on?",
         "detail": "The plan step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "plan_failed_again": {
@@ -461,7 +529,7 @@
         "node": "plan",
         "question": "plan failed. How should the run go on?",
         "detail": "The provider process exited. Retry runs the same step again on the same commit.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "agent_lost": {
@@ -474,7 +542,7 @@
         "node": "plan",
         "question": "plan failed. How should the run go on?",
         "detail": "The provider process exited. Retry runs the same step again on the same commit.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "reviewer_lost": {
@@ -487,7 +555,7 @@
         "node": "review",
         "question": "review failed. How should the run go on?",
         "detail": "The provider process exited. Retry runs the same step again on the same commit.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "failure_of_the_checks": {
@@ -500,7 +568,7 @@
         "node": "ship-gate",
         "question": "tests failed. How should the run go on?",
         "detail": "Retry runs the checks again on the same commit.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "failure" }
       }
     },
     "scope": {
@@ -513,7 +581,7 @@
         "node": "build",
         "question": "Let overflow write src/clock.rs?",
         "detail": "It needs the clock of the tests.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "scope" }
       }
     },
     "cap": {
@@ -526,7 +594,7 @@
         "node": "build",
         "question": "build stopped: 30m 1s of wall time, over its limit of 30m",
         "detail": "",
-        "state": { "kind": "open", "deadline": { "at": 1766581200000, "takes": "Stop run" } }
+        "state": { "kind": "open", "on": "cap", "deadline": { "at": 1766581200000, "takes": "Stop run" } }
       }
     },
     "questions": {
@@ -539,7 +607,7 @@
         "node": "plan",
         "question": "builder asks 3 questions",
         "detail": "",
-        "state": { "kind": "open", "deadline": { "at": 1766570399999 } }
+        "state": { "kind": "open", "on": "questions", "deadline": { "at": 1766570399999 } }
       }
     },
     "questions_for_another": {
@@ -552,7 +620,7 @@
         "node": "plan",
         "question": "builder asks 3 questions",
         "detail": "builder waits for the answer.\nWhat is the limit?\nKeep the jitter?\nWhich level does it log at?",
-        "state": { "kind": "open", "deadline": { "at": 1766570399999 } }
+        "state": { "kind": "open", "on": "questions", "deadline": { "at": 1766570399999 } }
       }
     },
     "one_question": {
@@ -565,7 +633,7 @@
         "node": "plan",
         "question": "What is the limit?",
         "detail": "",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "questions" }
       }
     },
     "ship_gate": {
@@ -579,7 +647,7 @@
         "question": "Ship it?",
         "detail": "4 files, 214 checks passed.",
         "caution": "1 major finding is still open.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "gate" }
       }
     },
     "refund_gate": {
@@ -592,7 +660,7 @@
         "node": "refund-gate",
         "question": "Refund this order?",
         "detail": "",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "gate" }
       }
     },
     "merged_gate": {
@@ -605,13 +673,13 @@
         "node": "merged",
         "question": "Did it merge?",
         "detail": "",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "gate" }
       }
     },
     "stopped": {
       "id": "event:40",
       "at": 1766570399000,
-      "body": { "kind": "fact", "text": "You stopped the run", "tone": "neutral" }
+      "body": { "kind": "fact", "text": "You stopped the run", "mark": "stopped" }
     },
     "outcome": {
       "id": "outcome",
@@ -727,12 +795,18 @@
       "body": {
         "kind": "checks",
         "commit": "9f3e1c7",
+        "nodes": ["tests"],
         "label": "Checks",
-        "state": "working",
+        "state": "running",
         "passed": 0,
         "failed": 0,
-        "attempt": 2,
-        "failures": []
+        "visit": 2,
+        "failures": [],
+        "sign": {
+          "total": 2,
+          "title": "Visit 2",
+          "parts": [{ "mark": "failed", "count": 1, "said": "failed once before" }]
+        }
       }
     },
     "one_check_passed": {
@@ -741,12 +815,21 @@
       "body": {
         "kind": "checks",
         "commit": "9f3e1c7",
+        "nodes": ["tests"],
         "label": "Checks",
         "state": "passed",
         "passed": 1,
         "failed": 0,
-        "attempt": 2,
-        "failures": []
+        "visit": 2,
+        "failures": [],
+        "sign": {
+          "total": 2,
+          "title": "Visited 2 times",
+          "parts": [
+            { "mark": "failed", "count": 1, "said": "failed once" },
+            { "mark": "done", "count": 1, "said": "then passed" }
+          ]
+        }
       }
     },
     "checks_passed": {
@@ -755,12 +838,21 @@
       "body": {
         "kind": "checks",
         "commit": "9f3e1c7",
+        "nodes": ["tests"],
         "label": "tests",
         "state": "passed",
         "passed": 214,
         "failed": 0,
-        "attempt": 2,
-        "failures": []
+        "visit": 2,
+        "failures": [],
+        "sign": {
+          "total": 2,
+          "title": "Visited 2 times",
+          "parts": [
+            { "mark": "failed", "count": 1, "said": "failed once" },
+            { "mark": "done", "count": 1, "said": "then passed" }
+          ]
+        }
       }
     },
     "checks_unfinished": {
@@ -769,15 +861,21 @@
       "body": {
         "kind": "checks",
         "commit": "9f3e1c7",
+        "nodes": ["tests", "lint"],
         "label": "Checks",
         "state": "failed",
         "passed": 213,
         "failed": 2,
-        "attempt": 2,
+        "visit": 2,
         "failures": [
           { "name": "tests", "exit_code": 101, "output": "" },
           { "name": "lint", "output": "" }
-        ]
+        ],
+        "sign": {
+          "total": 2,
+          "title": "Visited 2 times",
+          "parts": [{ "mark": "failed", "count": 2, "said": "failed both times" }]
+        }
       }
     },
     "interruption": {
@@ -890,7 +988,7 @@
         "does": "agent",
         "label": "plan",
         "by": "builder · Fable 5.2 · High",
-        "state": "done",
+        "state": { "kind": "done" },
         "summary": "2 tasks, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": [],
@@ -907,7 +1005,7 @@
         "does": "agent",
         "label": "plan",
         "by": "builder · Fable 5.2 · High",
-        "state": "done",
+        "state": { "kind": "done" },
         "summary": "2 tasks, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": [],
@@ -924,7 +1022,7 @@
         "does": "agent",
         "label": "cap",
         "by": "fast · Gemini 4 Neon",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP"],
         "findings": [],
@@ -941,7 +1039,7 @@
         "does": "agent",
         "label": "overflow",
         "by": "fast · Gemini 4 Neon",
-        "state": "working",
+        "state": { "kind": "running" },
         "summary": "Stops the overflow",
         "sessions": ["01J000000000000000000S0VER"],
         "findings": [],
@@ -958,7 +1056,7 @@
         "node": "build",
         "question": "The run reached its limit. How should it go on?",
         "detail": "$26.45, over the run's limit of $25.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "cap" }
       }
     },
     "cap_with_no_prices": {
@@ -971,7 +1069,7 @@
         "node": "build",
         "question": "The run reached its limit. How should it go on?",
         "detail": "105% of the run's limit.",
-        "state": { "kind": "open" }
+        "state": { "kind": "open", "on": "cap" }
       }
     },
     "outcome_at_a_cost": {
@@ -986,6 +1084,7 @@
       }
     }
   },
+  "visits": {},
   "addressees": {
     "planner": {
       "to": { "kind": "session", "session": "01J00000000000000000S0P1AN" },
@@ -1927,7 +2026,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ]
@@ -2057,7 +2156,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2135,7 +2234,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2149,7 +2248,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2173,6 +2272,7 @@
       "run": {
         "revision": 24,
         "status": "running",
+        "repeat_visits": { "after_failure": 1, "sent_back": 0 },
         "sessions": [],
         "decisions": [
           {
@@ -2206,7 +2306,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2220,7 +2320,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2256,7 +2356,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2270,7 +2370,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2313,7 +2413,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "seatbelt"
           },
           {
@@ -2327,7 +2427,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2341,7 +2441,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2377,7 +2477,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
           },
@@ -2392,7 +2492,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2428,7 +2528,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "earlier_stand_ins": [
               { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
@@ -2445,7 +2545,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2481,7 +2581,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "seatbelt"
           },
           {
@@ -2495,7 +2595,7 @@
             "model_name": "GPT 6.2 Sol",
             "effort": "medium",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "goes_on_from": "01J000000000000000000S0CAP",
             "took_over": { "from": "Opus 5.6", "because": "flagged" }
@@ -2511,7 +2611,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2547,7 +2647,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "seatbelt",
             "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
           },
@@ -2562,7 +2662,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "goes_on_from": "01J000000000000000000S0CAP",
             "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
@@ -2578,7 +2678,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2621,7 +2721,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2635,7 +2735,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2697,7 +2797,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           },
           {
@@ -2711,7 +2811,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt"
           }
         ],
@@ -2773,7 +2873,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
@@ -2906,7 +3006,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
@@ -2941,7 +3041,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "overflow",
@@ -3071,7 +3171,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
@@ -3103,7 +3203,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "overflow",
@@ -3233,7 +3333,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
@@ -3268,7 +3368,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "overflow",
@@ -3393,7 +3493,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
@@ -3427,7 +3527,7 @@
             "model": "gemini-4-neon",
             "model_name": "Gemini 4 Neon",
             "active": true,
-            "parked": false,
+            "standing": "running",
             "backend": "seatbelt",
             "accounting": {
               "task": "overflow",
@@ -3849,7 +3949,7 @@
       },
       "outlook": { "text": "The run waits for your answer" },
       "says": "plan asks you",
-      "entries": ["request", "planning", "questions"],
+      "entries": ["request", "planning_asks", "questions"],
       "addressees": ["questions"],
       "decisions": ["questions"]
     },
@@ -3870,7 +3970,7 @@
       },
       "outlook": { "text": "Waiting for an approver" },
       "says": "plan asks you",
-      "entries": ["request", "planning", "questions_for_another"],
+      "entries": ["request", "planning_asks", "questions_for_another"],
       "addressees": []
     },
     "one_question": {
@@ -3890,7 +3990,7 @@
       },
       "outlook": { "text": "The run waits for your answer" },
       "says": "plan asks you",
-      "entries": ["request", "planning", "one_question"],
+      "entries": ["request", "planning_asks", "one_question"],
       "addressees": ["one_question"],
       "decisions": ["one_question"]
     },
@@ -4464,6 +4564,7 @@
       "run": {
         "revision": 46,
         "status": "stopped",
+        "repeat_visits": { "after_failure": 1, "sent_back": 0 },
         "decisions": [
           {
             "id": "01J0000000000000000000P1AN",
@@ -4496,10 +4597,48 @@
       ],
       "addressees": ["start_over"]
     },
+    "stopped_in_the_repair_after_it": {
+      "run": {
+        "revision": 48,
+        "status": "stopped",
+        "repeat_visits": { "after_failure": 3, "sent_back": 0 },
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "tests",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "retry"
+          }
+        ],
+        "stop_reason": { "kind": "person" }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": [
+        "request",
+        "planned",
+        "plan_approved",
+        "failure_retried",
+        "repair_after_the_tests",
+        "stopped"
+      ],
+      "addressees": ["start_over"]
+    },
     "stopped_after_the_checks_ran_again": {
       "run": {
         "revision": 47,
         "status": "stopped",
+        "repeat_visits": { "after_failure": 1, "sent_back": 0 },
         "decisions": [
           {
             "id": "01J0000000000000000000P1AN",
@@ -4649,7 +4788,12 @@
       "addressees": ["start_over"]
     },
     "told_in_full": {
-      "run": { "revision": 70, "status": "finished", "outcome": "delivered" },
+      "run": {
+        "revision": 70,
+        "status": "finished",
+        "outcome": "delivered",
+        "repeat_visits": { "after_failure": 1, "sent_back": 0 }
+      },
       "outlook": { "text": "It is on its branch" },
       "says": "Delivered",
       "entries": [
@@ -7866,7 +8010,7 @@
         {
           "step": "box_shows",
           "asks": "failure",
-          "details": ["Exit 101 · attempt 1. Retry runs the same step again on the same commit."],
+          "details": ["Exit 101. Retry runs the same step again on the same commit."],
           "buttons": [
             { "label": "Stop run" },
             {
@@ -7961,9 +8105,9 @@
           "heading": "This run is stopped.",
           "details": [
             "The run reached its limit: $26.45, over the run's limit of $25.",
-            "Retry recorded. No new attempt starts until you resume."
+            "Retry recorded. The step runs again when you resume."
           ],
-          "done": ["Retry recorded. No new attempt starts until you resume."]
+          "done": ["Retry recorded. The step runs again when you resume."]
         }
       ]
     },
@@ -7975,6 +8119,8 @@
         { "step": "open" },
         { "step": "box_shows", "heading": "This run is stopped.", "details": [] },
         { "step": "run_moves", "to": "stopped_after_the_checks_ran_again" },
+        { "step": "box_shows", "heading": "This run is stopped.", "details": [] },
+        { "step": "run_moves", "to": "stopped_in_the_repair_after_it" },
         { "step": "box_shows", "heading": "This run is stopped.", "details": [] }
       ]
     },
@@ -8011,7 +8157,7 @@
           "decisions": [
             {
               "question": "tests failed. How should the run go on?",
-              "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit."
+              "detail": "Exit 101. Retry runs the same step again on the same commit."
             }
           ]
         },
@@ -8740,7 +8886,7 @@
         {
           "step": "questions_show",
           "decision": "01J0000000000000000000ASKS",
-          "answered": "1 of 3 answered",
+          "answered": "1/3",
           "rows": [
             { "text": "What is the limit?", "answer": "one minute", "says": "Assumed" },
             { "text": "Keep the jitter?", "answer": "", "says": "Required" },
@@ -8765,7 +8911,7 @@
         {
           "step": "questions_show",
           "decision": "01J0000000000000000000ASKS",
-          "answered": "2 of 3 answered",
+          "answered": "2/3",
           "rows": [
             { "text": "What is the limit?", "answer": "one minute", "says": "Assumed" },
             { "text": "Keep the jitter?", "answer": "Yes", "says": "" },
@@ -8872,7 +9018,7 @@
         {
           "step": "questions_show",
           "decision": "01J0000000000000000000ASK1",
-          "answered": "0 of 1 answered",
+          "answered": "0/1",
           "rows": [{ "text": "What is the limit?", "answer": "", "says": "Required" }]
         },
         { "step": "press", "button": "Send answers" },
@@ -9831,7 +9977,7 @@
             "caps": [
               "Cost of the run",
               "Wall time",
-              "Step visits",
+              "Visits of the run",
               "Memory",
               "Processes",
               "Disk space"
@@ -10196,7 +10342,7 @@
               "Tokens of the run",
               "Cost of one session",
               "Wall time",
-              "Step visits",
+              "Visits of the run",
               "Memory",
               "Processes",
               "Disk space"
@@ -10229,6 +10375,14 @@
           "title": "Raise a limit",
           "lines": ["A session of build has used $4.51 of $5."],
           "confirm": "Grant build $2 more"
+        },
+        { "step": "set_limit", "cap": "visits" },
+        {
+          "step": "confirmation_shows",
+          "title": "Raise the limit of this run",
+          "limit": { "cap": "visits", "amount": "", "placeholder": "10", "nodes": [] },
+          "blocked": "Say how much to add.",
+          "confirm": "Raise limit"
         }
       ]
     },
@@ -10703,12 +10857,12 @@
           "said": [
             {
               "kind": "tools",
-              "summary": "3 tools · 3 finished",
+              "summary": "3 tools",
               "folded": true,
               "calls": [
-                { "about": "cargo check", "status": "finished", "took": "1.2 s" },
-                { "about": "cargo test", "status": "finished", "took": "900 ms" },
-                { "about": "cargo fmt", "status": "finished" }
+                { "about": "cargo check", "status": "done", "took": "1.2 s" },
+                { "about": "cargo test", "status": "done", "took": "900 ms" },
+                { "about": "cargo fmt", "status": "done" }
               ]
             }
           ]
@@ -10745,12 +10899,12 @@
           "said": [
             {
               "kind": "tools",
-              "summary": "3 tools · 3 finished",
+              "summary": "3 tools",
               "folded": true,
               "calls": [
-                { "about": "cargo check", "status": "finished", "took": "1.2 s" },
-                { "about": "cargo test", "status": "finished", "took": "900 ms" },
-                { "about": "cargo fmt", "status": "finished" }
+                { "about": "cargo check", "status": "done", "took": "1.2 s" },
+                { "about": "cargo test", "status": "done", "took": "900 ms" },
+                { "about": "cargo fmt", "status": "done" }
               ]
             },
             { "kind": "prose", "text": "Now the proof." },
@@ -11039,7 +11193,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             }
           ],
           "further_back": true
@@ -11061,7 +11215,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             }
           ]
         },
@@ -11076,7 +11230,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             }
           ]
         }
@@ -11100,7 +11254,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             },
             { "kind": "prose", "text": "The cap" }
           ]
@@ -11117,7 +11271,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             },
             { "kind": "prose", "text": "The cap holds." }
           ]
@@ -11150,7 +11304,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }]
             },
             { "kind": "prose", "text": "The cap holds." }
           ],
@@ -11273,7 +11427,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }],
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "1.2 s" }],
               "along": "goes_on"
             }
           ]
@@ -11464,7 +11618,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo check", "status": "finished", "took": "1.2 s" }]
+              "calls": [{ "about": "cargo check", "status": "done", "took": "1.2 s" }]
             },
             {
               "kind": "relay",
@@ -11477,7 +11631,7 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "900 ms" }],
+              "calls": [{ "about": "cargo test cap", "status": "done", "took": "900 ms" }],
               "along": "through"
             },
             {
@@ -11490,14 +11644,14 @@
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo fmt", "status": "finished", "took": "300 ms" }],
+              "calls": [{ "about": "cargo fmt", "status": "done", "took": "300 ms" }],
               "along": "ends"
             },
             {
               "kind": "tools",
               "summary": "",
               "folded": false,
-              "calls": [{ "about": "cargo test", "status": "finished", "took": "2.0 s" }]
+              "calls": [{ "about": "cargo test", "status": "done", "took": "2.0 s" }]
             },
             { "kind": "prose", "text": "I cap it there." }
           ]
@@ -11563,11 +11717,11 @@
             },
             {
               "kind": "tools",
-              "summary": "2 tools · 2 finished",
+              "summary": "2 tools",
               "folded": false,
               "calls": [
-                { "about": "cargo check", "status": "finished", "took": "1.2 s" },
-                { "about": "cargo test cap", "status": "finished", "took": "900 ms" }
+                { "about": "cargo check", "status": "done", "took": "1.2 s" },
+                { "about": "cargo test cap", "status": "done", "took": "900 ms" }
               ],
               "along": "goes_on"
             }
@@ -12245,9 +12399,9 @@
           "step": "entry_says",
           "entry": "checks:5",
           "lines": [
-            "Checks failed",
-            "tests exit 101 · attempt 2",
-            "lint did not finish · attempt 2"
+            "Checks · 2 of 215 failed",
+            "tests exit 101",
+            "lint did not finish"
           ]
         },
         {

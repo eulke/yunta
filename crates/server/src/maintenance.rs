@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
@@ -364,13 +365,14 @@ pub fn build_sqlite_migration_plan(
             risk: MigrationRisk::DerivedRebuild,
             target: target.clone(),
             summary: format!(
-                "Rebuild SQLite derived projections from version {} to {PROJECTION_VERSION} ({} events)",
-                inspection.projection_version, inspection.event_count
+                "Rebuild SQLite derived projections from version {} to {PROJECTION_VERSION} ({})",
+                inspection.projection_version,
+                counted(inspection.event_count as usize, "event", "events")
             ),
             preview: format!(
-                "Write 0600 VACUUM INTO backup beside `{}` and replay {} events into derived projection tables.",
+                "Write 0600 VACUUM INTO backup beside `{}` and replay {} into derived projection tables.",
                 db_path.display(),
-                inspection.event_count
+                counted(inspection.event_count as usize, "event", "events")
             ),
             backup_path: None,
             reversible: true,
@@ -1479,8 +1481,12 @@ impl DaemonService {
                     format!("Repaired and verified SQLite schema at version {SCHEMA_VERSION}")
                 }
                 MigrationDomain::StoreProjections => format!(
-                    "Rebuilt derived projections ({} events) at version {PROJECTION_VERSION}",
-                    outcome.rebuilt_events.unwrap_or(0)
+                    "Rebuilt derived projections ({}) at version {PROJECTION_VERSION}",
+                    counted(
+                        outcome.rebuilt_events.unwrap_or(0) as usize,
+                        "event",
+                        "events"
+                    )
                 ),
                 MigrationDomain::PolicyState => {
                     "Cleared orphaned policy_state and ensured local signing.key".to_string()

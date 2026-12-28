@@ -6,7 +6,10 @@
 
 use std::path::Path;
 
-use yunta_protocol::thread::{DecisionState, PlanStanding, ThreadEntryBody};
+use yunta_domain::mark::Marked;
+use yunta_protocol::thread::{
+    ChecksState, DecisionState, PlanStanding, TaskState, ThreadEntryBody,
+};
 use yunta_render::run_window::evidence::short_commit;
 use yunta_render::run_window::{checks_say, failure_says};
 use yunta_testkit::run_thread::RecordedRun;
@@ -120,11 +123,38 @@ fn every_section_of_the_record_reads_as_its_grid() {
     all_hold(sections);
 }
 
+/// The title of checks, in the parts a terminal paints apart: the count of their visits stands
+/// between the name and what came of them, and a card counts with signs.
+pub(super) fn checks_words(entry: &ThreadEntryBody) -> Vec<String> {
+    let ThreadEntryBody::Checks {
+        label,
+        state,
+        passed,
+        failed,
+        sign,
+        over,
+        ..
+    } = entry
+    else {
+        return Vec::new();
+    };
+    let mut words = vec![label.clone()];
+    words.extend(sign.as_ref().map(|sign| format!("↻ {}", sign.total)));
+    let is_card = !over && matches!(state, ChecksState::Asking | ChecksState::Failed);
+    let says = checks_say(label, *state, *passed, *failed);
+    words.push(match (is_card, *passed) {
+        (true, 0) if *failed == 1 => format!("{label} ✕ {}", state.word()),
+        (true, passed) => format!("{passed}/{}", passed + failed),
+        (false, _) => says.replacen(label, "", 1),
+    });
+    words
+}
+
 /// What an entry carries is on the grid, a scroll away at most.
 fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
     let mut words = match entry {
-        // The title names a check that failed alone, so its name is not said again.
-        ThreadEntryBody::Checks { .. } => Vec::new(),
+        // A card says these counts with signs.
+        ThreadEntryBody::Checks { .. } => checks_words(entry),
         ThreadEntryBody::Outcome { .. } => {
             let lines = entry_lines(entry).into_iter();
             let short = lines.map(|line| match line.strip_prefix("Commit ") {
@@ -148,7 +178,13 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             choices,
             ..
         } => {
-            words.push(headline.clone());
+            let done = tasks.iter().filter(|task| task.state == TaskState::Done);
+            words.push(match standing {
+                PlanStanding::Building | PlanStanding::Built => {
+                    format!("{}/{}", done.count(), tasks.len())
+                }
+                PlanStanding::Proposed | PlanStanding::Replaced => headline.clone(),
+            });
             if *standing != PlanStanding::Replaced {
                 words.push(summary.clone());
                 words.extend(
@@ -162,21 +198,14 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
         ThreadEntryBody::Changes { files, .. } => {
             words.extend(files.iter().map(|file| file.path.clone()));
         }
-        ThreadEntryBody::Checks {
-            label,
-            state,
-            passed,
-            attempt,
-            failures,
-            ..
-        } => {
-            words.push(checks_say(label, *state, *passed));
+        ThreadEntryBody::Checks { failures, over, .. } if !over => {
             for failure in failures {
                 words.push(failure.name.clone());
-                words.push(failure_says(failure, *attempt));
+                words.push(failure_says(failure));
                 words.extend(failure.output.lines().map(str::to_string));
             }
         }
+        ThreadEntryBody::Checks { .. } => {}
         ThreadEntryBody::Decision {
             question,
             detail,

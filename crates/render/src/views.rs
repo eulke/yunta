@@ -14,15 +14,17 @@ use surco_core::{
     TableRow, TextRun, WrapMode,
 };
 use surco_tokens::{Tone, TypeRole};
+use yunta_domain::breakdown::{counted, Breakdown};
 use yunta_domain::config::provider_name;
 use yunta_domain::document::{DocumentKind, PendingUsage, Receipt};
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunFollows, RunOutcome,
-    RunStatus, StopReason,
+    CriterionPhase, DecisionKind, Event, EventBody, FailureKind, RunFollows, RunOutcome, RunStatus,
+    StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{grouped, Notation};
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::meter::Meter;
 use yunta_domain::model::{at_effort, name_of, same_model, ExactModel, Model, ModelFamily};
 use yunta_domain::relay::{conversations, Conversation};
@@ -32,12 +34,13 @@ use yunta_domain::spend::{
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::usage::{amount_alone, LimitOrigin, LimitRoom, StatsView, UsageView};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, DecisionView, Distinct, ExecutionFallback, ExecutionPlan,
-    ExecutionRunner, ExecutionStep, LaunchIssueView, MigrationApplyResult, MigrationDomain,
-    MigrationPlanView, MigrationRisk, MigrationSeverity, PackSummary, PreflightReport,
-    ProviderModelsView, ProviderStatusView, RunTargetView, RunView, RunnerModelView, SessionView,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
-    WorkflowSourceView, WorkflowSummaryView,
+    DaemonNoticeTone, DaemonStatusView, DecisionSummaryView, DecisionView, Distinct,
+    ExecutionFallback, ExecutionPlan, ExecutionRunner, ExecutionStep, GraphNodeView,
+    LaunchIssueView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
+    MigrationSeverity, NodeFailureView, NodeRouteView, PackSummary, PreflightReport,
+    ProviderModelsView, ProviderStatusView, RunTargetView, RunView, RunnerModelView,
+    SessionStanding, SessionView, StepStanding, VerifyReport, WorkflowCheckView, WorkflowGraphView,
+    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -45,14 +48,17 @@ use crate::blocks::{
     kv_code, list_block, note, problem_callout, prose, ribbon_doc, section, section_toned,
     table_block, titled_doc,
 };
+use crate::mark::{tone_of, who_answers_a_task};
 use crate::method_views::usage::{
     amount_cell, amount_of, amounts_heading, cost_in_words, models_bars, models_table, moment,
     named_meter, prices_are_hidden, source_word, steps_bars, together, window_in_words,
 };
 use crate::method_views::workflow_place_label;
+use crate::model_picker::words_of_provider;
 use crate::plan::{brief_line, warning_line};
+use crate::run_window::record::step_says;
 use crate::usage;
-use crate::words::{counted, listed};
+use crate::words::{capital, listed};
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -62,30 +68,48 @@ pub use crate::method_views::{
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
 
-/// Last failed attempt for the selected step, or for the entire run when no step is selected.
+/// The last failure of a step, or of the whole run when none is given: `sort · command · exit 3`.
 #[must_use]
 pub fn failure_summary(run: &RunView, node: Option<&NodePath>) -> Option<String> {
-    let failure = run
-        .failures
-        .iter()
-        .rev()
-        .find(|f| node.is_none_or(|path| &f.node == path))?;
+    let failure = last_failure(run, node)?;
     let mut parts = vec![
         failure.node.to_string(),
         failure.kind.as_str().replace('_', " "),
-        format!("visit {}", failure.visit),
     ];
     if let Some(code) = failure.exit_code {
         parts.push(format!("exit {code}"));
     }
-    if let Some(next) = failure.retry_at {
-        let delay = next
-            .as_millis()
-            .saturating_sub(failure.at.as_millis())
-            .max(0);
-        parts.push(format!("retry scheduled after {delay} ms"));
-    }
     Some(parts.join(" · "))
+}
+
+/// The same with the visits that came to it, for a message, which has no list of steps to say them
+/// in: `sort · command · exit 3 · visited 2 times: failed both times`.
+#[must_use]
+pub fn failure_with_visits(run: &RunView, node: Option<&NodePath>) -> Option<String> {
+    let summary = failure_summary(run, node)?;
+    let sign = last_failure(run, node)?.sign.as_ref();
+    Some(match sign {
+        Some(sign) => format!("{summary} · {}", sign.clause()),
+        None => summary,
+    })
+}
+
+/// How a step failed, beside its name in a list: `Command failed · Exit 7`.
+#[must_use]
+pub fn how_it_failed(failure: &NodeFailureView) -> String {
+    let how = match failure.kind {
+        FailureKind::Command => "Command failed".to_owned(),
+        kind => format!("{} failure", capital(&kind.as_str().replace('_', " "))),
+    };
+    match failure.exit_code {
+        Some(code) => format!("{how} · Exit {code}"),
+        None => how,
+    }
+}
+
+fn last_failure<'a>(run: &'a RunView, node: Option<&NodePath>) -> Option<&'a NodeFailureView> {
+    let mut last_first = run.failures.iter().rev();
+    last_first.find(|failure| node.is_none_or(|path| failure.node == *path))
 }
 
 /// What a list says of a decision about the checks that failed before the step `node`:
@@ -259,14 +283,19 @@ pub fn render_run_in_brief(run: &RunView, asks: Option<&DecisionView>) -> Docume
 /// plan`, `The run reached its limit`.
 #[must_use]
 pub fn what_it_does(run: &RunView) -> String {
+    // by hand: what the run does, in a sentence
     match run.status {
         RunStatus::Running => {
             let steps = steps_at_work(run);
-            let agents = run.sessions.iter().filter(|s| s.active && !s.parked);
+            let standings = run.sessions.iter().map(|session| session.standing);
+            let agents = standings.filter(|standing| *standing == SessionStanding::Running);
             match (steps.is_empty(), agents.count()) {
                 (true, _) => "Working".to_owned(),
                 (false, 0 | 1) => format!("Working on {}", listed(&steps)),
-                (false, agents) => format!("Working on {}, {agents} agents", listed(&steps)),
+                (false, agents) => {
+                    let agents = counted(agents, "agent", "agents");
+                    format!("Working on {}, {agents}", listed(&steps))
+                }
             }
         }
         RunStatus::Waiting => match run.decisions.iter().find(|held| held.open) {
@@ -285,6 +314,7 @@ pub fn what_it_does(run: &RunView) -> String {
             (None, None) => "Stopped",
         }
         .to_owned(),
+        // by hand: how the run ended, in the same sentence
         RunStatus::Finished => match run.outcome {
             Some(RunOutcome::NoChanges) => "Finished without changes",
             Some(RunOutcome::Delivered) | None => "Finished",
@@ -297,7 +327,8 @@ pub fn what_it_does(run: &RunView) -> String {
 /// The steps `run` works on now, in the order of its workflow.
 #[must_use]
 pub fn steps_at_work(run: &RunView) -> Vec<String> {
-    let running = run.route.nodes.iter().filter(|n| n.status == "running");
+    let steps = run.route.nodes.iter();
+    let running = steps.filter(|node| node.standing == StepStanding::Running);
     running.map(|node| node.path.to_string()).collect()
 }
 
@@ -358,19 +389,13 @@ pub fn render_run_status_in_full(run: &RunView) -> Document {
 }
 
 fn run_status(run: &RunView, in_full: bool) -> Document {
-    let status_tone = run_status_tone(run.status);
-    let done_nodes = run
-        .route
-        .nodes
-        .iter()
-        .filter(|n| n.in_walk && (n.status == "done" || n.status == "finished"))
-        .count();
-    let total_nodes = run.route.nodes.iter().filter(|node| node.in_walk).count();
+    let steps = steps_of(run);
+    let all_steps = counted(steps.total() as usize, "step", "steps");
     let mut doc = ribbon_doc(
         format!("run {} ({})", run.id.short_id(), run.workflow),
-        run_status_label(run.status),
-        status_tone,
-        format!("{done_nodes}/{total_nodes}"),
+        run_word(run),
+        tone_of(run_mark(run)),
+        format!("{} of {all_steps} done", steps.done()),
     );
 
     if let Some(req) = &run.request {
@@ -383,15 +408,10 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         kv_code("base", &run.base_sha),
         kv_code("head", &run.head_commit),
         kv("revision", run.revision.to_string()),
-        kv(
-            "tasks",
-            format!(
-                "{}/{} passed",
-                run.tasks.iter().filter(|t| t.status == "passed").count(),
-                run.tasks.len()
-            ),
-        ),
     ];
+    if !run.tasks.is_empty() {
+        facts.push(kv("tasks", tasks_of(run).done_says(None)));
+    }
     if let Some(target) = &run.target {
         append_target_facts(
             &mut facts,
@@ -405,7 +425,7 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
     if required > 0 {
         facts.push(kv(
             "review reports",
-            format!("{reviewed}/{required} on this candidate"),
+            format!("{reviewed} of {required} on this candidate"),
         ));
     }
     if let Some(branch) = &run.branch {
@@ -424,9 +444,6 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         }
     } else if let Some(reason) = &run.stop_reason {
         facts.push(kv("stopped", stop_reason_label(reason)));
-    }
-    if let Some(outcome) = &run.outcome {
-        facts.push(kv("outcome", run_outcome_label(*outcome)));
     }
     if let Some(pr) = &run.pull_request {
         facts.push(kv(
@@ -453,12 +470,8 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
                 "uncertain"
             } else if reviewed == Some(&run.head_commit) {
                 "review recorded"
-            } else if last.parked {
-                "waiting"
-            } else if last.active {
-                "running"
             } else {
-                "closed"
+                last.standing.word()
             };
             let mut cells = vec![
                 cell_strong(conversation_label(conversation)),
@@ -491,51 +504,41 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
             .route
             .nodes
             .iter()
-            .map(|n| {
-                let state = if !n.in_walk {
-                    n.excluded_reason
-                        .clone()
-                        .unwrap_or_else(|| "outside walk".to_string())
-                } else {
-                    n.status.clone()
-                };
-                let tone = node_status_tone(n.status.as_str());
+            .map(|node| {
                 TableRow::new(vec![
-                    cell_strong(n.path.as_str()),
-                    cell_toned(tone, state),
-                    cell_plain(format!("visit {}", n.visits)),
+                    cell_strong(node.path.as_str()),
+                    cell_toned(tone_of(node.standing.mark()), step_says(run, node)),
+                    cell_plain(visits_cell(node)),
                 ])
             })
             .collect();
         doc = doc.with(section(
             "Route",
             vec![table_block(
-                vec![col_left("Node"), col_left("State"), col_right("Visits")],
+                vec![col_left("Node"), col_left("State"), col_left("Visits")],
                 rows,
             )],
         ));
     }
 
-    let open_decisions: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
-    if !open_decisions.is_empty() {
-        let items = open_decisions
-            .into_iter()
-            .map(|d| {
-                note(format!(
-                    "{} ({} on {}, {} notes){}",
-                    d.id.as_str(),
-                    decision_kind_label(d.kind),
-                    d.node.as_str(),
-                    d.note_count,
-                    if d.can_resolve == Some(false) {
-                        " · read only"
-                    } else {
-                        ""
-                    }
-                ))
+    for (answerer, title) in [
+        (Answerer::Reader, "Needs you"),
+        (Answerer::Approver, "Waiting for an approver"),
+    ] {
+        let open = run
+            .decisions
+            .iter()
+            .filter(|held| held.open && Answerer::of(held.can_resolve) == answerer);
+        let items: Vec<Block> = open
+            .map(|held| {
+                let kind = decision_kind_label(held.kind);
+                let notes = notes_after(held);
+                note(format!("{} ({kind} on {}{notes})", held.id, held.node))
             })
             .collect();
-        doc = doc.with(section_toned(Tone::Warning, "Waiting decisions", items));
+        if !items.is_empty() {
+            doc = doc.with(section_toned(tone_of(Mark::NeedsYou), title, items));
+        }
     }
 
     if !run.delivery.is_empty() {
@@ -543,10 +546,10 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
             .delivery
             .iter()
             .map(|d| {
-                let verdict = if d.passed { "passed" } else { "failed" };
+                let checks = checks_came_to(d.passed_checks, d.failed_checks);
                 note(format!(
-                    "{}: {verdict} ({} passed, {} failed; clone {}ms, commands {}ms)",
-                    d.commit, d.passed_checks, d.failed_checks, d.clone_ms, d.command_ms
+                    "{}: {checks} (clone {}ms, commands {}ms)",
+                    d.commit, d.clone_ms, d.command_ms
                 ))
             })
             .collect();
@@ -556,56 +559,154 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
     doc
 }
 
-/// An open decision with unknown permissions keeps the original waiting state.
-#[must_use]
-pub fn decisions_read_only(run: &RunView) -> bool {
-    let mut open = run.decisions.iter().filter(|d| d.open).peekable();
-    open.peek().is_some() && open.all(|d| d.can_resolve == Some(false))
+/// `, 2 notes`, to follow what a line says of a decision, and nothing for one without notes.
+pub(crate) fn notes_after(decision: &DecisionSummaryView) -> String {
+    match decision.note_count {
+        0 => String::new(),
+        notes => format!(", {}", counted(notes, "note", "notes")),
+    }
 }
 
-/// Returns `runs` in the canonical visual grouping order (`needs you`, `running`, `stopped`, `finished / closed`).
-#[must_use]
-pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
-    let mut out = Vec::with_capacity(runs.len());
-    out.extend(runs.iter().filter(|r| r.status == RunStatus::Waiting));
-    out.extend(runs.iter().filter(|r| r.status == RunStatus::Running));
-    out.extend(runs.iter().filter(|r| r.status == RunStatus::Stopped));
-    out.extend(
-        runs.iter()
-            .filter(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed)),
-    );
-    out
+/// The steps the run went through or still goes to, without the ones it left out.
+fn steps_of(run: &RunView) -> Breakdown {
+    let steps = run.route.steps().map(|step| step.standing);
+    Breakdown::of(steps.filter(|standing| standing.mark() != Mark::NotNeeded))
 }
 
-/// Returns non-empty run groups in canonical order (`needs you`, `running`, `stopped`, `finished / closed`).
+/// What the checks of a delivery came to: `3 checks passed`, `1 of 3 checks failed`.
 #[must_use]
-pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
-    let mut needs_you = Vec::new();
-    let mut active = Vec::new();
-    let mut stopped = Vec::new();
-    let mut finalized = Vec::new();
-    for run in ordered_runs(runs) {
-        match run.status {
-            RunStatus::Waiting => needs_you.push(run),
-            RunStatus::Running => active.push(run),
-            RunStatus::Stopped => stopped.push(run),
-            RunStatus::Finished | RunStatus::Closed => finalized.push(run),
+pub fn checks_came_to(passed: usize, failed: usize) -> String {
+    let all = passed.saturating_add(failed);
+    let checks = counted(all, "check", "checks");
+    match failed {
+        0 => format!("{checks} passed"),
+        1 if all == 1 => format!("{checks} failed"),
+        failed => format!("{} of {checks} failed", grouped(failed as u64)),
+    }
+}
+
+#[must_use]
+pub fn tasks_of(run: &RunView) -> Breakdown {
+    let states = run.tasks.iter().map(|task| task.state);
+    Breakdown::read_by(|state| who_answers_a_task(Some(run), *state), states)
+}
+
+/// The reports that the reviewers owe on the commit the run is at.
+#[must_use]
+pub fn review_reports_of(run: &RunView) -> Breakdown {
+    let (done, owed) = run.review_progress();
+    let report = |nth| {
+        if nth < done {
+            Mark::Done
+        } else {
+            Mark::NotStarted
+        }
+    };
+    Breakdown::of((0..owed).map(report))
+}
+
+/// Under `Visits`, so the title of the sentence shrinks to its number: `4: failed 3 times, then
+/// done`. Nothing for a step the run did not enter.
+pub(crate) fn visits_cell(node: &NodeRouteView) -> String {
+    match &node.sign {
+        Some(sign) => {
+            let parts: Vec<&str> = sign.parts.iter().map(|part| part.said.as_str()).collect();
+            format!("{}: {}", grouped(u64::from(sign.total)), parts.join(", "))
+        }
+        None if node.visits == 0 => String::new(),
+        None => grouped(u64::from(node.visits)),
+    }
+}
+
+/// Where a run goes in a list of them, for whoever reads it. Not its status, which does not say who
+/// must answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunGroup {
+    NeedsYou,
+    WaitingForApprover,
+    Running,
+    Stopped,
+    Over,
+}
+
+impl RunGroup {
+    /// In the order a list has them.
+    pub const ALL: [Self; 5] = [
+        Self::NeedsYou,
+        Self::WaitingForApprover,
+        Self::Running,
+        Self::Stopped,
+        Self::Over,
+    ];
+
+    /// One that works while the reader has something to answer needs them all the same.
+    #[must_use]
+    pub fn of(run: &RunView) -> Self {
+        let answerer = run
+            .named_decision()
+            .map(|held| Answerer::of(held.can_resolve));
+        match (run.status, answerer) {
+            (RunStatus::Stopped, _) => Self::Stopped,
+            (RunStatus::Finished | RunStatus::Closed, _) => Self::Over,
+            (_, Some(Answerer::Reader)) | (RunStatus::Waiting, None) => Self::NeedsYou,
+            (RunStatus::Waiting, Some(_)) => Self::WaitingForApprover,
+            (RunStatus::Running, _) => Self::Running,
         }
     }
-    let mut groups = Vec::new();
-    if !needs_you.is_empty() {
-        groups.push(needs_you);
+
+    #[must_use]
+    pub const fn says(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "Needs you",
+            Self::WaitingForApprover => "Waiting for an approver",
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+            Self::Over => "Finished and closed",
+        }
     }
-    if !active.is_empty() {
-        groups.push(active);
+}
+
+/// The sign of a run in a list: the one of the decision it is named by, while it waits for one.
+#[must_use]
+pub fn run_mark(run: &RunView) -> Mark {
+    match (RunGroup::of(run), run.outcome) {
+        (RunGroup::NeedsYou | RunGroup::WaitingForApprover, _) => run
+            .named_decision()
+            .map_or(Mark::NeedsYou, |held| held.kind.mark()),
+        (RunGroup::Over, Some(outcome)) => outcome.mark(),
+        (RunGroup::Running | RunGroup::Stopped | RunGroup::Over, _) => run.status.mark(),
     }
-    if !stopped.is_empty() {
-        groups.push(stopped);
+}
+
+/// How a run stands, in the word its reader needs. One that is over says how it ended.
+#[must_use]
+pub fn run_word(run: &RunView) -> &'static str {
+    let mark = run_mark(run);
+    match (RunGroup::of(run), run.outcome) {
+        (RunGroup::WaitingForApprover, _) => Answerer::Approver.word(mark),
+        (RunGroup::Over, Some(outcome)) => outcome.word(),
+        (RunGroup::Over | RunGroup::Running | RunGroup::Stopped, _) => run.status.word(),
+        (RunGroup::NeedsYou, _) => mark.word(),
     }
-    if !finalized.is_empty() {
-        groups.push(finalized);
-    }
-    groups
+}
+
+/// `runs` in the order a list has them, each group with its own together.
+#[must_use]
+pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
+    let mut ordered: Vec<&RunView> = runs.iter().collect();
+    ordered.sort_by_key(|run| RunGroup::of(run));
+    ordered
+}
+
+/// The groups that have some run, in the order a list has them.
+#[must_use]
+pub fn grouped_runs(runs: &[RunView]) -> Vec<(RunGroup, Vec<&RunView>)> {
+    let of_the_group = |group: RunGroup| {
+        let held = runs.iter().filter(|run| RunGroup::of(run) == group);
+        (group, held.collect::<Vec<_>>())
+    };
+    let groups = RunGroup::ALL.into_iter().map(of_the_group);
+    groups.filter(|(_, held)| !held.is_empty()).collect()
 }
 
 /// Minimum trailing suffix length highlighted for unique ULID identification (`4` chars).
@@ -639,8 +740,8 @@ pub fn shortest_unique_suffix_len(target: &str, universe: &[&str]) -> usize {
     max_len
 }
 
-/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`),
-/// highlighting each run's shortest unique trailing suffix (`4..=6` chars) against the full list.
+/// Renders a list of runs in the groups of [`RunGroup`], highlighting each run's shortest unique
+/// trailing suffix (`4..=6` chars) against the full list.
 #[must_use]
 pub fn render_run_list(runs: &[RunView]) -> Document {
     render_run_list_with_all_ids(runs, &[])
@@ -671,16 +772,10 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
     universe.sort_unstable();
     universe.dedup();
 
-    let mut needs_you = Vec::new();
-    let mut read_only = Vec::new();
-    let mut active = Vec::new();
-    let mut stopped = Vec::new();
-    let mut finalized = Vec::new();
-
     let show_target = runs.iter().any(|run| run.target.is_some());
     let meters = || runs.iter().filter_map(|run| run.usage.meter.as_ref());
     let amounts = meters().next().map(|_| amounts_heading(meters()));
-    for run in ordered_runs(runs) {
+    let row_of = |run: &RunView| {
         let full = run.id.as_str();
         let short = run.id.short_id();
         let k = shortest_unique_suffix_len(full, &universe);
@@ -707,7 +802,7 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
         };
         let mut cells = vec![
             id_cell,
-            cell_toned(run_status_tone(run.status), run_status_label(run.status)),
+            cell_toned(tone_of(run_mark(run)), run_word(run)),
             cell_plain(&run.workflow),
         ];
         if show_target {
@@ -718,42 +813,38 @@ pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Docu
                 .or_else(|| run.project.clone());
             cells.push(cell_plain(label.as_deref().unwrap_or("unknown")));
         }
-        cells.push(cell_plain(
-            run.request
-                .as_deref()
-                .unwrap_or_else(|| run_status_label(run.status)),
-        ));
+        cells.push(cell_plain(run.request.as_deref().unwrap_or_default()));
         if amounts.is_some() {
             let used = run.usage.meter.as_ref();
             cells.push(used.map(amount_cell).unwrap_or_default());
         }
-        let row = TableRow::new(cells);
-        match run.status {
-            RunStatus::Waiting if decisions_read_only(run) => read_only.push(row),
-            RunStatus::Waiting => needs_you.push(row),
-            RunStatus::Running => active.push(row),
-            RunStatus::Stopped => stopped.push(row),
-            RunStatus::Finished | RunStatus::Closed => finalized.push(row),
-        }
-    }
+        TableRow::new(cells)
+    };
 
     let mut doc = titled_doc("Runs");
-    for (label, tone, rows) in [
-        ("needs you", Tone::Warning, needs_you),
-        ("read only", Tone::Muted, read_only),
-        ("running", Tone::Info, active),
-        ("stopped", Tone::Warning, stopped),
-        ("finished / closed", Tone::Muted, finalized),
-    ] {
-        if !rows.is_empty() {
-            let mut columns = vec![col_left("Run"), col_left("State"), col_left("Workflow")];
-            if show_target {
-                columns.push(col_left("Target"));
-            }
-            columns.push(col_left("Summary"));
-            columns.extend(amounts.map(col_right));
-            doc = doc.with(section_toned(tone, label, vec![table_block(columns, rows)]));
+    for (group, held) in grouped_runs(runs) {
+        let mut columns = vec![col_left("Run"), col_left("State"), col_left("Workflow")];
+        if show_target {
+            columns.push(col_left("Target"));
         }
+        columns.push(col_left("Summary"));
+        columns.extend(amounts.map(col_right));
+        let standing = Breakdown::of(held.iter().map(|run| run_mark(run)));
+        // The title says the rest: every other run of a group stands as its title says.
+        let failed = match (group, standing.failed()) {
+            (RunGroup::NeedsYou | RunGroup::WaitingForApprover, failed @ 1..) => {
+                format!(" · {} failed", grouped(u64::from(failed)))
+            }
+            _ => String::new(),
+        };
+        let title = format!("{} {}{failed}", group.says(), grouped(held.len() as u64));
+        let tone = match group {
+            RunGroup::NeedsYou => Tone::Warning,
+            RunGroup::Running => Tone::Accent,
+            RunGroup::WaitingForApprover | RunGroup::Stopped | RunGroup::Over => Tone::Muted,
+        };
+        let rows = held.into_iter().map(row_of).collect();
+        doc = doc.with(section_toned(tone, title, vec![table_block(columns, rows)]));
     }
     doc
 }
@@ -862,27 +953,12 @@ pub fn workflow_graph_to_spec(graph: &WorkflowGraphView) -> GraphSpec {
             "command" => GraphShape::Box,
             _ => GraphShape::Round,
         };
-        let tone = n
-            .status
-            .as_deref()
-            .map(node_status_tone)
-            .unwrap_or(Tone::Default);
-        let icon = n.status.as_deref().and_then(|st| match st {
-            "done" | "finished" => Some(IconKind::Check),
-            "running" => Some(IconKind::Play),
-            "waiting" => Some(IconKind::Clock),
-            "failed" => Some(IconKind::Danger),
-            "stopped" | "parked" => Some(IconKind::Pause),
-            _ => None,
-        });
+        let mark = n.standing.map(|standing| standing.mark());
+        let tone = mark.map_or(Tone::Default, tone_of);
         let mut node = GraphNode::new(&n.id, &n.id).shape(shape).tone(tone);
-        let note_text = match n.status.as_deref() {
-            Some(status) => format!("{} ({status})", n.kind),
-            None => n.kind.clone(),
-        };
-        node = node.note(note_text);
-        if let Some(ic) = icon {
-            node = node.icon(ic);
+        node = node.note(format!("{}{}", n.kind, stands_in_a_graph(n)));
+        if let Some(icon) = mark.and_then(icon_of) {
+            node = node.icon(icon);
         }
         if n.standby {
             standby_nodes.push(n.id.clone());
@@ -914,6 +990,36 @@ pub fn workflow_graph_to_spec(graph: &WorkflowGraphView) -> GraphSpec {
     spec
 }
 
+/// ` (done, 4 visits)`, to follow the kind of a step in a graph of text. Nothing in the graph of a
+/// workflow that no run follows.
+fn stands_in_a_graph(node: &GraphNodeView) -> String {
+    let Some(standing) = node.standing else {
+        return String::new();
+    };
+    let word = Answerer::Unknown.word(standing.mark());
+    match &node.sign {
+        Some(sign) => {
+            let visits = counted(sign.total as usize, "visit", "visits");
+            format!(" ({word}, {visits})")
+        }
+        None => format!(" ({word})"),
+    }
+}
+
+/// The closest icon that a page of [`surco_core`] has for the drawing of `mark`.
+pub(crate) const fn icon_of(mark: Mark) -> Option<IconKind> {
+    // by hand: the one icon of each mark
+    match mark {
+        Mark::Done => Some(IconKind::Check),
+        Mark::Running => Some(IconKind::Play),
+        Mark::NeedsYou => Some(IconKind::Clock),
+        Mark::FailedNeedsYou | Mark::Failed => Some(IconKind::Danger),
+        Mark::Stopped => Some(IconKind::Pause),
+        Mark::NotNeeded => Some(IconKind::Minus),
+        Mark::NotStarted | Mark::SentBack | Mark::Asked => None,
+    }
+}
+
 /// Formats [`WorkflowGraphView`] as escaped Mermaid flowchart syntax.
 #[must_use]
 pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
@@ -941,16 +1047,12 @@ pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
             .get(&n.id)
             .map(String::as_str)
             .unwrap_or(n.id.as_str());
-        let status = n
-            .status
-            .as_deref()
-            .map(|s| format!(" ({s})"))
-            .unwrap_or_default();
-        let label = escape_mermaid_label(&format!("{} [{}]{}", n.id, n.kind, status));
+        let stands = stands_in_a_graph(n);
+        let label = escape_mermaid_label(&format!("{} [{}]{stands}", n.id, n.kind));
         out.push(format!("  {node_id}[\"{label}\"]"));
-        if let Some(st) = n.status.as_deref() {
-            let class_name = mermaid_status_class(st);
-            status_classes.push((node_id.to_string(), class_name.to_string()));
+        if let Some(mark) = n.standing.map(|standing| standing.mark()) {
+            let class = mark.word().replace(' ', "_");
+            status_classes.push((node_id.to_string(), class));
         } else if n.standby {
             status_classes.push((node_id.to_string(), "standby".to_string()));
         }
@@ -981,18 +1083,6 @@ pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
     out.join("\n")
 }
 
-fn mermaid_status_class(status: &str) -> &'static str {
-    match status {
-        "done" | "finished" => "done",
-        "running" => "running",
-        "waiting" => "waiting",
-        "stopped" | "parked" => "stopped",
-        "failed" => "failed",
-        "standby" => "standby",
-        _ => "pending",
-    }
-}
-
 /// Formats [`WorkflowGraphView`] as escaped Graphviz DOT syntax using `dot-writer`.
 #[must_use]
 pub fn format_graph_dot(graph: &WorkflowGraphView) -> String {
@@ -1004,19 +1094,12 @@ pub fn format_graph_dot(graph: &WorkflowGraphView) -> String {
         let mut digraph = writer.digraph();
         digraph.set_label(&escape_dot_string(&graph.workflow));
         for n in &graph.nodes {
-            let label = match &n.status {
-                Some(s) => format!(
-                    "{}\\n[{}] ({})",
-                    escape_dot_string(&n.id),
-                    escape_dot_string(&n.kind),
-                    escape_dot_string(s)
-                ),
-                None => format!(
-                    "{}\\n[{}]",
-                    escape_dot_string(&n.id),
-                    escape_dot_string(&n.kind)
-                ),
-            };
+            let label = format!(
+                "{}\\n[{}]{}",
+                escape_dot_string(&n.id),
+                escape_dot_string(&n.kind),
+                stands_in_a_graph(n)
+            );
             digraph.node_named(dot_quoted_id(&n.id)).set_label(&label);
         }
         for e in &graph.edges {
@@ -1481,7 +1564,11 @@ fn receipt_facts(receipt: &Receipt) -> Block {
         let sha = pin.pinned_sha.as_deref().unwrap_or("local");
         rows.push(kv(
             format!("knowledge {}", pin.source_id),
-            format!("{} ({}, {} docs)", sha, pin.kind, pin.doc_count),
+            format!(
+                "{sha} ({}, {})",
+                pin.kind,
+                counted(pin.doc_count, "doc", "docs")
+            ),
         ));
     }
     kv_block(rows)
@@ -1703,14 +1790,8 @@ pub fn render_receipt_pr_document(
                     CriterionPhase::Head => 2,
                     CriterionPhase::Delivered => 3,
                 };
-                let label = match &r.verdict {
-                    CriterionVerdict::Green => "green",
-                    CriterionVerdict::Red { .. } => "red",
-                    CriterionVerdict::Skipped { .. } => "skipped",
-                    CriterionVerdict::NoResult { .. } => "no_result",
-                };
                 if let Some(slot) = entry.get_mut(idx) {
-                    *slot = Some(label);
+                    *slot = Some(r.verdict.word());
                 }
                 if let Some(d) = &r.output {
                     task_digests
@@ -1770,12 +1851,6 @@ pub fn render_receipt_pr_document(
             let rows: Vec<TableRow> = results
                 .iter()
                 .map(|r| {
-                    let (status, tone) = match &r.verdict {
-                        CriterionVerdict::Green => ("green", Tone::Success),
-                        CriterionVerdict::Red { .. } => ("red", Tone::Danger),
-                        CriterionVerdict::Skipped { .. } => ("skipped", Tone::Muted),
-                        CriterionVerdict::NoResult { .. } => ("no_result", Tone::Warning),
-                    };
                     let digest = r
                         .output
                         .as_ref()
@@ -1783,7 +1858,7 @@ pub fn render_receipt_pr_document(
                         .unwrap_or_else(|| "-".to_string());
                     TableRow::new(vec![
                         cell_strong(&r.name),
-                        cell_toned(tone, status),
+                        cell_toned(tone_of(r.verdict.mark()), r.verdict.word()),
                         cell_plain(digest),
                     ])
                 })
@@ -2090,7 +2165,7 @@ pub(crate) fn daemon_status_rows(status: &DaemonStatusView) -> Vec<KeyValueRow> 
         kv("uptime", format!("{}s", status.uptime_secs)),
         kv("sandbox", &status.sandbox_backend),
         kv("live runs", status.live_runs.to_string()),
-        kv("waiting runs", status.waiting_runs.to_string()),
+        kv("waiting for an answer", status.waiting_runs.to_string()),
         kv("active clients", status.active_clients.to_string()),
         kv_code("socket", &status.socket_path),
     ];
@@ -2401,14 +2476,14 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     let rows = providers
         .iter()
         .map(|p| {
-            let (state, tone) = if p.available {
-                ("available", Tone::Success)
+            let tone = if p.issues.is_empty() {
+                Tone::Success
             } else {
-                ("missing", Tone::Muted)
+                Tone::Muted
             };
             let mut cells = vec![
                 cell_strong(&p.id),
-                cell_toned(tone, state),
+                cell_toned(tone, words_of_provider(p)),
                 cell_plain(&p.binary),
                 cell_plain(p.hosts.join(", ")),
             ];
@@ -2472,45 +2547,24 @@ pub(crate) fn error_title(err: &ProtocolError) -> String {
     }
 }
 
-/// Maps a [`RunStatus`] to its semantic [`Tone`].
+/// How a decision stands, for its reader: `needs you`, `waiting for an approver`, `resolved
+/// (approve)`.
 #[must_use]
-pub fn run_status_tone(status: RunStatus) -> Tone {
-    match status {
-        RunStatus::Finished => Tone::Success,
-        RunStatus::Running => Tone::Info,
-        RunStatus::Waiting => Tone::Warning,
-        RunStatus::Stopped => Tone::Warning,
-        RunStatus::Closed => Tone::Danger,
+pub fn decision_stands(decision: &DecisionSummaryView) -> String {
+    if decision.open {
+        let answerer = Answerer::of(decision.can_resolve);
+        return answerer.word(Mark::NeedsYou).to_owned();
     }
-}
-
-/// Maps a projected node status string to its semantic [`Tone`].
-#[must_use]
-pub fn node_status_tone(status: &str) -> Tone {
-    match status {
-        "done" | "finished" => Tone::Success,
-        "running" => Tone::Info,
-        "failed" => Tone::Danger,
-        "waiting" | "parked" | "stopped" => Tone::Warning,
-        _ => Tone::Muted,
-    }
-}
-
-/// Human-facing label for [`RunStatus`].
-#[must_use]
-pub const fn run_status_label(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Running => "running",
-        RunStatus::Waiting => "waiting",
-        RunStatus::Stopped => "stopped",
-        RunStatus::Finished => "finished",
-        RunStatus::Closed => "closed",
+    match &decision.resolved_option {
+        Some(option) => format!("resolved ({option})"),
+        None => "resolved".to_owned(),
     }
 }
 
 /// Human-facing label for [`DecisionKind`].
 #[must_use]
 pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
+    // by hand: what is asked, and not how it stands
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
@@ -2535,15 +2589,6 @@ pub const fn stop_reason_label(reason: &StopReason) -> &'static str {
     }
 }
 
-/// Human-facing label for [`RunOutcome`].
-#[must_use]
-pub const fn run_outcome_label(outcome: RunOutcome) -> &'static str {
-    match outcome {
-        RunOutcome::Delivered => "delivered",
-        RunOutcome::NoChanges => "no changes",
-    }
-}
-
 /// Human-facing label for [`ErrorCode`].
 #[must_use]
 pub const fn error_code_label(code: ErrorCode) -> &'static str {
@@ -2565,7 +2610,8 @@ mod tests {
     use super::*;
     use yunta_domain::config::KnownCli;
     use yunta_domain::model::{models, ListedModel};
-    use yunta_protocol::views::{GraphEdgeView, GraphNodeView, ModelListSource};
+    use yunta_domain::visits::VisitsSign;
+    use yunta_protocol::views::{GraphEdgeView, ModelListSource};
 
     #[test]
     fn a_provider_says_the_model_it_runs_by_default_and_its_versions_by_family() {
@@ -2606,6 +2652,46 @@ mod tests {
     }
 
     #[test]
+    fn every_graph_says_how_each_step_stands_and_its_visits_once_the_run_came_back() {
+        let sign = VisitsSign {
+            total: 4,
+            title: "Visit 4".into(),
+            parts: Vec::new(),
+        };
+        let step =
+            |id: &str, standing: Option<StepStanding>, sign: Option<VisitsSign>| GraphNodeView {
+                id: id.into(),
+                kind: "command".into(),
+                standing,
+                sign,
+                standby: false,
+            };
+        let asks = StepStanding::Waiting {
+            on: DecisionKind::Questions,
+        };
+        let graph = WorkflowGraphView {
+            workflow: "guide".into(),
+            nodes: vec![
+                step("check", Some(asks), Some(sign)),
+                step("publish", Some(StepStanding::Ahead), None),
+                step("copy", None, None),
+            ],
+            edges: Vec::new(),
+        };
+        let drawn = workflow_graph_to_spec(&graph);
+        let notes = drawn.nodes.iter().filter_map(|node| node.note.clone());
+        for text in [
+            notes.collect::<Vec<_>>().join("\n"),
+            format_graph_dot(&graph),
+            format_graph_mermaid(&graph),
+        ] {
+            assert!(text.contains("(waiting for an answer, 4 visits)"), "{text}");
+            assert!(text.contains("(not started)"), "{text}");
+            assert_eq!(text.matches('(').count(), 2, "{text}");
+        }
+    }
+
+    #[test]
     fn format_graph_dot_and_mermaid_escape_special_chars_and_reserved_ids() {
         let graph = WorkflowGraphView {
             workflow: "deploy \"prod\"\nmain".into(),
@@ -2613,19 +2699,24 @@ mod tests {
                 GraphNodeView {
                     id: "plan-1".into(),
                     kind: "session".into(),
-                    status: Some("waiting".into()),
+                    standing: Some(StepStanding::Waiting {
+                        on: DecisionKind::Questions,
+                    }),
+                    sign: None,
                     standby: false,
                 },
                 GraphNodeView {
                     id: "end".into(),
                     kind: "gate".into(),
-                    status: None,
+                    standing: None,
+                    sign: None,
                     standby: false,
                 },
                 GraphNodeView {
                     id: "node \"q\"".into(),
-                    kind: "command".into(),
-                    status: Some("a\nb".into()),
+                    kind: "command\nlocal".into(),
+                    standing: Some(StepStanding::LeftOut),
+                    sign: None,
                     standby: false,
                 },
             ],
@@ -2679,8 +2770,8 @@ mod tests {
             "Mermaid newlines must be escaped:\n{mermaid}"
         );
         assert!(
-            mermaid.contains("class n_plan_1 waiting"),
-            "live status class must be emitted:\n{mermaid}"
+            mermaid.contains("class n_plan_1 needs_you"),
+            "the class of how a step stands must be emitted:\n{mermaid}"
         );
 
         let spec = workflow_graph_to_spec(&graph);
@@ -2716,6 +2807,7 @@ mod tests {
             findings: Vec::new(),
             sessions: Vec::new(),
             usage: yunta_protocol::usage::UsageView::default(),
+            repeat_visits: yunta_protocol::views::RepeatVisits::default(),
             trees: Vec::new(),
             delivery: Vec::new(),
             pull_request: None,

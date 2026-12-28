@@ -2,7 +2,7 @@
 run 000001 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Nothing used yet
 
@@ -11,7 +11,7 @@ cost  $0.00 of $25  ░░░░░░░░░░░░░░░  $25 left
 run 000001 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Nothing used yet
 
@@ -20,7 +20,7 @@ cost  $0.00 of $25  ░░░░░░░░░░░░░░░░░░░░
 run 000001 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Nothing used yet
 
@@ -29,7 +29,7 @@ cost  $0.00 of $25  ░░░░░░░░░░░░░░░░░░░░
 run 000002 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Far from its limit
 
@@ -42,7 +42,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000002 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Far from its limit
 
@@ -55,7 +55,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000002 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Far from its limit
 
@@ -68,7 +68,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000003 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Agents at work
 
@@ -82,7 +82,7 @@ Gemini 4 Neon, A…   3.90M  $2.74        $2.74
 run 000003 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Agents at work
 
@@ -96,7 +96,7 @@ Gemini 4 Neon, Antigravity   3.90M  $2.74        $2.74
 run 000003 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Agents at work
 
@@ -110,7 +110,7 @@ Gemini 4 Neon, Antigravity   3.90M  $2.74        $2.74
 run 000004 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A turn about to start
 
@@ -124,7 +124,7 @@ Gemini 4 Neon, A…   3.90M  $2.74        $2.74
 run 000004 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A turn about to start
 
@@ -138,7 +138,7 @@ Gemini 4 Neon, Antigravity   3.90M  $2.74        $2.74
 run 000004 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A turn about to start
 
@@ -152,7 +152,7 @@ Gemini 4 Neon, Antigravity   3.90M  $2.74        $2.74
 run 000005 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Near its limit
 
@@ -166,7 +166,7 @@ Gemini 4 Neon, …   8.19M   $5.56        $5.56
 run 000005 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Near its limit
 
@@ -180,7 +180,7 @@ Gemini 4 Neon, Antigravity   8.19M   $5.56        $5.56
 run 000005 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Near its limit
 
@@ -194,7 +194,7 @@ Gemini 4 Neon, Antigravity   8.19M   $5.56        $5.56
 run 000006 (fragua)
 ─────────────────────────────────────────────
 
-[waiting] [1/2]
+[needs you] [1 of 2 steps done]
 
 Past its limit
 
@@ -208,7 +208,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 000006 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[waiting] [1/2]
+[needs you] [1 of 2 steps done]
 
 Past its limit
 
@@ -222,7 +222,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 000006 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[waiting] [1/2]
+[needs you] [1 of 2 steps done]
 
 Past its limit
 
@@ -236,7 +236,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 000007 (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 No limit
 
@@ -249,7 +249,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000007 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 No limit
 
@@ -262,7 +262,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000007 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 No limit
 
@@ -275,7 +275,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000008 (fragua)
 ─────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 Finished
 
@@ -288,7 +288,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000008 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 Finished
 
@@ -301,7 +301,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000008 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 Finished
 
@@ -314,7 +314,7 @@ Fable 5.2, Claude Code   2.05M  $3.95
 run 000009 (fragua)
 ─────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 A turn never said what it used
 
@@ -328,7 +328,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 000009 (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 A turn never said what it used
 
@@ -342,7 +342,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 000009 (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[finished] [1/2]
+[finished] [2 of 2 steps done]
 
 A turn never said what it used
 
@@ -356,7 +356,7 @@ Gemini 4 Neon, Antigravity   18.4M   $9.69
 run 00000A (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model with no price
 
@@ -369,7 +369,7 @@ internal-coder-2, kiln   4.10M  no price
 run 00000A (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model with no price
 
@@ -382,7 +382,7 @@ internal-coder-2, kiln   4.10M  no price
 run 00000A (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model with no price
 
@@ -395,7 +395,7 @@ internal-coder-2, kiln   4.10M  no price
 run 00000B (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 With and without a price
 
@@ -409,7 +409,7 @@ internal-coder-2, kiln   2.10M  no price
 run 00000B (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 With and without a price
 
@@ -423,7 +423,7 @@ internal-coder-2, kiln   2.10M  no price
 run 00000B (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 With and without a price
 
@@ -437,7 +437,7 @@ internal-coder-2, kiln   2.10M  no price
 run 00000C (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Prices hidden by the organization
 
@@ -451,7 +451,7 @@ Gemini 4 Neon, Antigrav…   8.19M        8.19M
 run 00000C (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Prices hidden by the organization
 
@@ -465,7 +465,7 @@ Gemini 4 Neon, Antigravity   8.19M        8.19M
 run 00000C (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 Prices hidden by the organization
 
@@ -479,7 +479,7 @@ Gemini 4 Neon, Antigravity   8.19M        8.19M
 run 00000E (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model that costs nothing
 
@@ -492,7 +492,7 @@ qwen4-coder, local   4.10M  $0.00
 run 00000E (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model that costs nothing
 
@@ -505,7 +505,7 @@ qwen4-coder, local   4.10M  $0.00
 run 00000E (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A model that costs nothing
 
@@ -518,7 +518,7 @@ qwen4-coder, local   4.10M  $0.00
 run 00000D (fragua)
 ─────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A limit in tokens
 
@@ -532,7 +532,7 @@ Gemini 4 Neon, …   8.19M   $5.56        $5.56
 run 00000D (fragua)
 ────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A limit in tokens
 
@@ -546,7 +546,7 @@ Gemini 4 Neon, Antigravity   8.19M   $5.56        $5.56
 run 00000D (fragua)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-[running] [1/2]
+[running] [1 of 2 steps done]
 
 A limit in tokens
 
@@ -567,13 +567,13 @@ Gemini 4 Neon, Antigravity   8.19M   $5.56        $5.56
 
 000005  fragua  implement  ! $22.31 of $25
 
-000006  fragua  implement  ! $26.45 of $25
+000006  fragua  ! $26.45 of $25  ███████████┃
 
 000007  fragua  implement  $3.95
 
-000008  fragua  implement  $3.95
+000008  fragua  $3.95
 
-000009  fragua  implement  at least $26.45
+000009  fragua  at least $26.45
 
 00000A  fragua  implement  4.10M tokens · no
 price
@@ -598,13 +598,13 @@ tokens · $22.31
 
 000005  fragua  implement  ! $22.31 of $25  ████████████████████████▓▓▓▓▓▓▓▓░░░░
 
-000006  fragua  implement  ! $26.45 of $25  ██████████████████████████████████┃█
+000006  fragua  ! $26.45 of $25  █████████████████████████████████████┃██
 
 000007  fragua  implement  $3.95
 
-000008  fragua  implement  $3.95
+000008  fragua  $3.95
 
-000009  fragua  implement  at least $26.45
+000009  fragua  at least $26.45
 
 00000A  fragua  implement  4.10M tokens · no price
 
@@ -626,13 +626,13 @@ tokens · $22.31
 
 000005  fragua  implement  ! $22.31 of $25  ███████████████████████████▓▓▓▓▓▓▓▓▓░░░░
 
-000006  fragua  implement  ! $26.45 of $25  █████████████████████████████████████┃██
+000006  fragua  ! $26.45 of $25  █████████████████████████████████████┃██
 
 000007  fragua  implement  $3.95
 
-000008  fragua  implement  $3.95
+000008  fragua  $3.95
 
-000009  fragua  implement  at least $26.45
+000009  fragua  at least $26.45
 
 00000A  fragua  implement  4.10M tokens · no price
 
@@ -647,13 +647,13 @@ tokens · $22.31
 Runs
 ─────────────────────────────────────────────
 
-needs you
+Needs you 1
 
-Run     State    Workf…  Summary         Used
+Run     State      Workf…  Summary       Used
 ─────────────────────────────────────────────
-000006  waiting  fragua  Past its …  ! $26.45
+000006  needs you  fragua  Past it…  ! $26.45
 
-running
+Running 11
 
 Run     State    Workf…  Summa…          Used
 ─────────────────────────────────────────────
@@ -669,7 +669,7 @@ Run     State    Workf…  Summa…          Used
 00000E  running  fragua  A mod…         $0.00
 00000D  running  fragua  A lim…        $22.31
 
-finished / closed
+Finished and closed 2
 
 Run     State  Workf…  Summ…             Used
 ─────────────────────────────────────────────
@@ -679,13 +679,13 @@ Run     State  Workf…  Summ…             Used
 Runs
 ────────────────────────────────────────────────────────────────────────────────
 
-needs you
+Needs you 1
 
-Run     State    Workflow  Summary             Used
+Run     State      Workflow  Summary             Used
 ────────────────────────────────────────────────────────────────────────────────
-000006  waiting  fragua    Past its limit  ! $26.45
+000006  needs you  fragua    Past its limit  ! $26.45
 
-running
+Running 11
 
 Run     State    Workflow  Summary                                    Used
 ────────────────────────────────────────────────────────────────────────────────
@@ -701,7 +701,7 @@ Run     State    Workflow  Summary                                    Used
 00000E  running  fragua    A model that costs nothing                $0.00
 00000D  running  fragua    A limit in tokens                        $22.31
 
-finished / closed
+Finished and closed 2
 
 Run     State     Workflow  Summary                                    Used
 ────────────────────────────────────────────────────────────────────────────────
@@ -711,13 +711,13 @@ Run     State     Workflow  Summary                                    Used
 Runs
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-needs you
+Needs you 1
 
-Run     State    Workflow  Summary             Used
+Run     State      Workflow  Summary             Used
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-000006  waiting  fragua    Past its limit  ! $26.45
+000006  needs you  fragua    Past its limit  ! $26.45
 
-running
+Running 11
 
 Run     State    Workflow  Summary                                    Used
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -733,7 +733,7 @@ Run     State    Workflow  Summary                                    Used
 00000E  running  fragua    A model that costs nothing                $0.00
 00000D  running  fragua    A limit in tokens                        $22.31
 
-finished / closed
+Finished and closed 2
 
 Run     State     Workflow  Summary                                    Used
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

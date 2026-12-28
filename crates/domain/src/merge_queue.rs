@@ -98,6 +98,11 @@ impl MergeQueueItemState {
             Self::Paused => "paused",
         }
     }
+
+    /// Whether the queue has nothing more to do with it.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Merged | Self::Evicted)
+    }
 }
 
 /// Durable merge queue item stored in `merge_queue_items`.

@@ -48,7 +48,7 @@ use yunta_domain::spend::Measure;
 /// not.
 pub const ARMED_AFTER_MS: i64 = 400;
 
-pub(super) const RETRY_WAITS: &str = "Retry recorded. No new attempt starts until you resume.";
+pub(super) const RETRY_WAITS: &str = "Retry recorded. The step runs again when you resume.";
 const ALREADY_ANSWERED: &str = "What you were about to sign is already answered.";
 const MOVED: &str = "The run moved while this was open. Read it again before you sign.";
 const NOBODY_KNOWS: &str = "Nobody knows whether it counted. Read it again before you sign.";
@@ -388,7 +388,7 @@ const fn cap_name(cap: CapKind) -> &'static str {
         CapKind::SessionCost => "Cost of one session",
         CapKind::SessionTokens => "Tokens in one session",
         CapKind::WallTime => "Wall time",
-        CapKind::Visits => "Step visits",
+        CapKind::Visits => "Visits of the run",
         CapKind::Memory => "Memory",
         CapKind::Processes => "Processes",
         CapKind::Disk => "Disk space",
@@ -1374,9 +1374,12 @@ impl RunWindow {
             1 => Some(TonedLine::caution(
                 "One private note stays here. Go back to send it with your answer.",
             )),
-            many => Some(TonedLine::caution(format!(
-                "{many} private notes stay here. Go back to send them with your answer."
-            ))),
+            many => {
+                let private = counted(many, "private note", "private notes");
+                Some(TonedLine::caution(format!(
+                    "{private} stay here. Go back to send them with your answer."
+                )))
+            }
         });
         it.answers = desk.answers_said();
         if open.shown.is_some() {
@@ -1561,9 +1564,10 @@ impl RunWindow {
                         "After a grant the run stays stopped. Resume it separately.",
                     ));
                 }
-                let title = match open.limit.cap {
-                    CapKind::Cost | CapKind::Tokens => "Raise the limit of this run",
-                    _ => "Raise a limit",
+                let title = if open.limit.cap.belongs_to_run() {
+                    "Raise the limit of this run"
+                } else {
+                    "Raise a limit"
                 };
                 says(title.into(), open.limit.label(), false, lines);
                 it.limit = Some(limit_form(run, &open.limit));

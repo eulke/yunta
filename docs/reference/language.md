@@ -122,6 +122,11 @@ nodes:
 
 [What a run costs](../guides/costs-and-limits.md) · [Keys of the configuration](cli-and-config.md#limit-keys)
 
+### Visits and attempts
+
+- **`limits.visits`:** counts each time the run enters a step, over all its steps. A retry under `on_failure` is a visit too. A run that reaches the limit asks, and a grant of `visits` raises it for the whole run.
+- **`attempts`:** on an `agent` or `tasks` node, how many times the session may hand in work that its criteria reject, inside one visit, before the step fails (default `3`).
+
 ### Multi-role reviews and task recovery
 
 - **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.

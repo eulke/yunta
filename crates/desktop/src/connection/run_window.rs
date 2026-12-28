@@ -36,7 +36,9 @@ use yunta_render::run_window::{Action, Call, Focus, Opens, Reaction, RunWindow};
 
 use super::{DaemonConnection, WindowOrigin};
 use crate::preview;
-use crate::run_window::{Evidence, EvidenceRead, Goal, Pointed, RecordSection, RunPlace};
+use crate::run_window::{
+    Evidence, EvidenceRead, Goal, Pointed, RecordSection, RunPlace, RunScreen,
+};
 use crate::workspace::FactorySection;
 
 /// The clock the header and the box read moves once a second, as a person reads one.
@@ -163,6 +165,16 @@ impl DaemonConnection {
         let reactions = self.store.update(cx, |s, cx| {
             cx.notify();
             s.turn_run_row(run, row, open)
+        });
+        self.follow_the_person(&place, reactions, cx);
+    }
+
+    /// Opens whatever keeps the row `row` of the thread out of sight.
+    pub fn bring_run_row(&mut self, run: &RunId, row: &str, cx: &mut Context<Self>) {
+        let place = self.store.read(cx).run_place(run);
+        let reactions = self.store.update(cx, |s, cx| {
+            cx.notify();
+            s.bring_run_row(run, row)
         });
         self.follow_the_person(&place, reactions, cx);
     }
@@ -385,11 +397,23 @@ impl DaemonConnection {
         cx: &mut Context<Self>,
         tell: impl FnOnce(&mut RunWindow, Timestamp) -> Reaction,
     ) {
+        self.tell_run_screen(place, cx, |screen, now| {
+            screen.answer(now, |window| tell(window, now))
+        });
+    }
+
+    /// The same, for what the rules of the window alone cannot take.
+    fn tell_run_screen(
+        &mut self,
+        place: &RunPlace,
+        cx: &mut Context<Self>,
+        tell: impl FnOnce(&mut RunScreen, Timestamp) -> Vec<Reaction>,
+    ) {
         let reactions = self.store.update(cx, |s, cx| {
             let now = s.clock.now();
             let screen = s.run_screen_at(place)?;
             cx.notify();
-            Some(screen.answer(now, |window| tell(window, now)))
+            Some(tell(screen, now))
         });
         self.follow_all(vec![(place.clone(), reactions.unwrap_or_default())], cx);
     }
@@ -438,9 +462,9 @@ impl DaemonConnection {
                 params,
                 cx,
                 |conn, place, answer, cx| {
-                    conn.tell_run(place, cx, |window, _| match answer {
-                        Ok(thread) => window.thread_read(thread),
-                        Err(error) => window.thread_unread(error),
+                    conn.tell_run_screen(place, cx, |screen, now| match answer {
+                        Ok(thread) => screen.thread_read(thread, now),
+                        Err(error) => screen.answer(now, |window| window.thread_unread(error)),
                     });
                 },
             ),
@@ -464,17 +488,12 @@ impl DaemonConnection {
                     params,
                     cx,
                     move |conn, place, answer, cx| {
-                        let reactions = conn.store.update(cx, |s, cx| {
-                            let now = s.clock.now();
-                            let screen = s.run_screen_at(place)?;
-                            cx.notify();
-                            Some(screen.hear_page(&asked.session_id, |window| match answer {
+                        conn.tell_run_screen(place, cx, |screen, now| {
+                            screen.hear_page(&asked.session_id, |window| match answer {
                                 Ok(page) => window.voice_read(&asked, page, now),
                                 Err(error) => window.voice_unread(&asked, error),
-                            }))
+                            })
                         });
-                        let reactions = reactions.unwrap_or_default();
-                        conn.follow_all(vec![(place.clone(), reactions)], cx);
                     },
                 );
             }

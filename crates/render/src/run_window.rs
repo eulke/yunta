@@ -20,6 +20,8 @@
 //! - [`evidence`]: what stands beside the thread says: a task and its proof, a finding, the round
 //!   before.
 //! - [`record`]: what the record of the run says: its sessions, its steps, its receipt.
+//! - `earlier`: the visits to a step before the last one, as the row that has them inside says them.
+//! - `rows_kept`: the rows of the thread that stay as they are because somebody reads them.
 //!
 //! The daemon decides who can do what: a reader writes to the addressees `run.thread` lists and
 //! to nobody else. What a person typed stays with its addressee, so an entry that arrives, a
@@ -40,10 +42,12 @@
 mod asking;
 mod confirming;
 mod deciding;
+mod earlier;
 pub mod evidence;
 mod going_on;
 mod listening;
 pub mod record;
+mod rows_kept;
 mod saying;
 mod spending;
 mod writing;
@@ -51,9 +55,11 @@ mod writing;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
+use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
@@ -69,7 +75,7 @@ use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::next_model::NextModel;
-use crate::words::counted;
+use crate::words::capital;
 
 use confirming::{Confirming, RETRY_WAITS};
 use deciding::Desk;
@@ -87,8 +93,10 @@ pub use confirming::{
 pub use deciding::{
     KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
 };
+pub use earlier::{visits_say, EarlierRow};
 pub use going_on::ModelAct;
-pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS};
+pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS, TOOLS};
+pub use rows_kept::{held_open, opens_by_itself, rows_kept};
 pub use saying::{
     changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
     lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
@@ -403,17 +411,10 @@ pub enum Standing {
 }
 
 impl Standing {
+    /// Its word as the header opens with it.
     #[must_use]
-    pub const fn words(self) -> &'static str {
-        match self {
-            Self::Running => "Running",
-            Self::NeedsYou => "Needs you",
-            Self::WaitingForApprover => "Waiting for an approver",
-            Self::Stopped => "Stopped",
-            Self::Delivered => "Delivered",
-            Self::FinishedWithoutChanges => "Finished without changes",
-            Self::Closed => "Closed",
-        }
+    pub fn words(self) -> String {
+        capital(self.word())
     }
 }
 
@@ -877,8 +878,8 @@ impl RunWindow {
         self.run.as_ref()
     }
 
-    /// The thread as the daemon words it. [`RunWindow::waiting`] and [`RunWindow::outgoing`] add
-    /// what only this window knows.
+    /// The thread as the daemon words it, with the rows its screen kept: see [`rows_kept()`].
+    /// [`RunWindow::waiting`] and [`RunWindow::outgoing`] add what only this window knows.
     #[must_use]
     pub fn thread(&self) -> Option<&RunThread> {
         self.thread.as_ref()
@@ -945,16 +946,20 @@ impl RunWindow {
         Some(at.id.as_str())
     }
 
-    /// The entry a stop of the rail goes to: the last one of its step.
+    /// The entry a stop of the rail goes to: the last one of its step, or the one that has it
+    /// inside.
     #[must_use]
     pub fn entry_of(&self, step: &NodePath) -> Option<&str> {
-        let of_the_step = |entry: &&ThreadEntry| match &entry.body {
-            ThreadEntryBody::Step { node, .. }
-            | ThreadEntryBody::Plan { node, .. }
-            | ThreadEntryBody::Decision { node, .. } => node == step,
-            _ => false,
-        };
-        let at = self.entries().iter().rev().find(of_the_step)?;
+        let mut entries = self.entries().iter().rev();
+        let at = entries.find(|entry| entry.with_inside().any(|row| row.is_of(step)))?;
+        Some(at.id.as_str())
+    }
+
+    /// The last row of `step`, for a screen that opens the entry it is inside of.
+    #[must_use]
+    pub fn row_of(&self, step: &NodePath) -> Option<&str> {
+        let mut rows = self.entries().iter().flat_map(ThreadEntry::with_inside);
+        let at = rows.rfind(|row| row.is_of(step))?;
         Some(at.id.as_str())
     }
 

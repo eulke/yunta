@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::id::Timestamp;
 use yunta_domain::prices::{PriceList, PriceListCopy};
 use yunta_engine::prices::{download, Answer, HttpsListClient, ListAddress};
@@ -34,10 +35,10 @@ pub fn run(mode: Mode) -> Result<(), String> {
             std::fs::write(&path, &written)
                 .map_err(|err| format!("cannot write `{}`: {err}", path.display()))?;
             println!(
-                "wrote {} ({} models, {} bytes)",
+                "wrote {} ({}, {})",
                 path.display(),
-                copy.prices.len(),
-                written.len()
+                counted(copy.prices.len(), "model", "models"),
+                counted(written.len(), "byte", "bytes")
             );
             Ok(())
         }
@@ -82,7 +83,8 @@ fn check(path: &Path) -> Result<(), String> {
             "`{BUILT_IN}` is not as `cargo xtask prices` writes it; run it and commit the result"
         ));
     }
-    println!("prices: {} models in their written form", copy.prices.len());
+    let models = counted(copy.prices.len(), "model", "models");
+    println!("prices: {models} in their written form");
     Ok(())
 }
 

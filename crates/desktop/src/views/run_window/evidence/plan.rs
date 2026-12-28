@@ -5,7 +5,7 @@ use yunta_domain::id::Digest;
 use yunta_render::run_window::evidence::{prepared_by, prepared_says, proofs_say};
 use yunta_render::run_window::Quoted;
 
-use super::{entries, planned_code, read, Desk};
+use super::{planned_code, read, Desk};
 use crate::run_window::Pointed;
 use crate::views::run_window::piece::{Does, Piece, Telling, Voice, SECTION};
 use crate::views::run_window::thread::why;
@@ -48,7 +48,8 @@ pub(super) fn rest(tell: &mut Telling, desk: &mut Desk, document: &Digest) {
     listed(tell, document, risks, &plan.risks);
     tell.heading("proofs", SECTION, "Its proofs");
     tell.say("proofs/say", 4., Voice::Body, proofs_say(&held));
-    if let Some(by) = prepared_by(entries(tell.screen), document) {
+    let thread = tell.screen.window.thread();
+    if let Some(by) = thread.and_then(|thread| prepared_by(thread, document)) {
         tell.say("prepared", SECTION, Voice::Soft, prepared_says(by));
     }
 }

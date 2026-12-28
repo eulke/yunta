@@ -676,7 +676,6 @@ mod fragua_guided {
                     node: NodePath::parse(name).unwrap(),
                     visit: 1,
                     failure: failure.clone(),
-                    retry_at: None,
                 },
                 ..events[index].clone()
             };
@@ -1052,7 +1051,6 @@ nodes:
                 visit: 1,
                 base_commit: "base".to_string(),
                 reads: vec![],
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         ),
@@ -1627,7 +1625,6 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                     visit: 1,
                     digest: Digest::example(),
                 }],
-                owed_by_route: None,
                 run_changed_digest: None,
             },
         },

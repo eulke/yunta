@@ -26,6 +26,7 @@ import {
 } from "../../components/StateNotice";
 import { Button, ModalDialog, type SemanticTone, TonePill } from "../../components/ui";
 import { useActiveProject } from "../../lib/project";
+import { counted } from "../../lib/words";
 import {
   getAvailableOperationContracts,
   resolveProjectAccess,
@@ -422,13 +423,13 @@ function WorkspaceHubContent({
                     </Button>
                   </div>
                   <div className="flex flex-wrap gap-2 text-caption text-ink-muted">
+                    <span>{counted(ws.projects.length, "project", "projects")}</span>
+                    <span>·</span>
                     <span>
-                      {ws.projects.length} {ws.projects.length === 1 ? "project" : "projects"}
+                      {counted(ws.operations?.length ?? 0, "published op", "published ops")}
                     </span>
                     <span>·</span>
-                    <span>{ws.operations?.length ?? 0} published ops</span>
-                    <span>·</span>
-                    <span>{autoCount} active automations</span>
+                    <span>{counted(autoCount, "active automation", "active automations")}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {ws.projects.map((project) => (
@@ -575,7 +576,7 @@ function WorkspaceHubContent({
             <StatTile
               icon={<Zap className="h-4 w-4 text-ink-muted" />}
               label="Automations"
-              value={`${activeAutomationsCount}/${workspaceAutomations.length}`}
+              value={`${activeAutomationsCount} of ${workspaceAutomations.length} on`}
               onClick={() => setTab("automations")}
             />
           </section>

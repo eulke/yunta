@@ -18,6 +18,7 @@ import {
   writeTokens,
 } from "../../lib/format";
 import { levelAt } from "../../lib/meterLevel";
+import { counted } from "../../lib/words";
 import type {
   CostByKind,
   KnownCli,
@@ -35,7 +36,7 @@ import type {
   Used,
 } from "../../protocol/generated";
 import { nameOf } from "../models/model";
-import { counted, listed } from "../models/words";
+import { listed } from "../models/words";
 
 /** Beside figures that are the least they can be. */
 export const UNCERTAIN =

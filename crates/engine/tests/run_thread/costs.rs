@@ -15,8 +15,10 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_domain::prices::PriceList;
 use yunta_domain::spend::{Prices, Usd, WrittenLimit};
 use yunta_engine::prices::PriceFeed;
+use yunta_engine::thread::RunReader;
 use yunta_forge::port::ForgePort as _;
 use yunta_protocol::methods::{RunRequest, RunStartParams};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
 use yunta_protocol::usage::WorkflowUsageView;
 use yunta_protocol::views::DecisionView;
 use yunta_store::traits::EventStore as _;
@@ -248,6 +250,62 @@ async fn a_pull_request_says_what_its_run_cost() {
             "### Cost\n\n$8.61\n\n- `claude-opus-5-6`: $7.38\n- `claude-sonnet-5-6`: $1.23\n",
             "### Usage\n\n174K tokens\n\n- `claude-opus-5-6`: 149K tokens\n\
              - `claude-sonnet-5-6`: 24.9K tokens\n",
+        ]
+    );
+}
+
+/// A review that fails until somebody fixes the guide, which takes no agent.
+const TRIES: &str = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  review:
+    kind: agent
+    permissions: read
+    attempts: 2
+    prompt: Review the guide.
+    criteria:
+      - { cmd: "test -f fixed.txt", proves: Somebody fixed it }
+      - { expect: 'open("major") == 0', proves: nothing is wrong }
+    on_failure: { criteria: { to: fix, max: 5 }, "*": ask }
+  fix: { kind: command, standby: true, permissions: edit, scope: tree, script: "echo fixed > fixed.txt" }
+"#;
+
+/// The row of a step the run came back to says what its last visit cost, and each visit inside it
+/// what that one did. None of them says it to who may not see prices.
+///
+/// Reached by: `crates/engine/src/thread/repeats.rs`, `crates/protocol/src/thread.rs`
+#[tokio::test]
+async fn each_visit_says_what_it_cost() {
+    let mut at = project(&[("tries", TRIES)], reads);
+    let run = at.runs("tries", None).await;
+    let costs = |prices: Prices| -> Vec<(String, Option<String>)> {
+        let reader = RunReader {
+            prices,
+            ..RunReader::default()
+        };
+        let thread = at.engine.run_thread(&run, &reader).unwrap();
+        let cost_of = |row: &ThreadEntry| match &row.body {
+            ThreadEntryBody::Step { node, cost, .. } => Some((node.to_string(), cost.clone())),
+            _ => None,
+        };
+        thread.every_row().filter_map(cost_of).collect()
+    };
+    let says = |step: &str, cost: Option<&str>| (step.to_owned(), cost.map(str::to_owned));
+    assert_eq!(
+        costs(Prices::Shown),
+        [
+            says("review", Some("$2.46")),
+            says("fix", None),
+            says("review", Some("$1.23")),
+        ],
+        "the first one took both of its turns to fail"
+    );
+    assert_eq!(
+        costs(Prices::Hidden),
+        [
+            says("review", None),
+            says("fix", None),
+            says("review", None)
         ]
     );
 }

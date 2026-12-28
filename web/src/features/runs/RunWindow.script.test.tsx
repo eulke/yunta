@@ -24,6 +24,7 @@ import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetsAt } from "../../components/QuotaWindows";
+import { markOf } from "../../lib/marks";
 import type { ErrorCode, MeterLevel, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
@@ -31,7 +32,6 @@ import type { Along } from "../models/relay";
 import { liveRunsOf } from "./liveRuns";
 import {
   ANSWER,
-  type Asks,
   OPEN_USAGE,
   RAISE_THE_LIMIT,
   READ_AGAIN,
@@ -149,12 +149,10 @@ function shownButton(button: HTMLElement) {
   };
 }
 
-/** What the sign beside the heading of the box tells a person. */
-function signOf(box: HTMLElement): Asks {
-  const sign = box.querySelector(".run-asked > svg");
-  if (sign?.matches(".lucide-diamond, .lucide-octagon-alert")) return "decision";
-  if (sign?.matches(".lucide-circle-question-mark")) return "questions";
-  return box.querySelector(".run-asked[data-tone=bad]") ? "failure" : "nothing";
+/** The sign beside the heading of the box. With no heading nothing is asked. */
+function signOf(box: HTMLElement): string {
+  const sign = box.querySelector<SVGElement>(".run-asked > svg");
+  return sign?.dataset.mark ?? markOf("Asks", "nothing");
 }
 
 /** What there is of each when a step leaves it out, and when the page has none of it. */
@@ -322,12 +320,12 @@ function signedBy(prose: HTMLElement): { said: string; by: string } {
   return { said: text(copy), by: words(name) };
 }
 
-const CALL_WORDS = ["running", "failed", "no final status"];
+const CALL_WORDS = ["running", "failed", "incomplete"];
 
 function shownCall(call: HTMLElement): ShownCall {
   const said = words(one(".run-time", call)).split(" · ");
   const took = said.filter((it) => it && !CALL_WORDS.includes(it)).join(" · ");
-  const status = call.dataset.status ?? "";
+  const status = words(one(".run-mark", call));
   return {
     about: words(call.querySelector(".run-call-about > code")),
     status,
@@ -1209,7 +1207,7 @@ class Driver {
         return;
       case "questions_show": {
         const card = one(".run-questions");
-        expect(words(one("header > span", card))).toBe(step.answered);
+        expect(words(one(".count-filled", card))).toContain(step.answered);
         expect(all(".run-question", card).map(shownQuestion)).toEqual(step.rows);
         return;
       }
@@ -1296,7 +1294,7 @@ class Driver {
       why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
-    const { buttons, notes, new_limit, may_not_fit, ...rest } = stated;
+    const { asks, buttons, notes, new_limit, may_not_fit, ...rest } = stated;
     // What the box asks says whom the answer is for, so nothing repeats it.
     const isSaid = to === undefined && /^(Answer|Start) /.test(stated.to ?? "");
     if (isSaid) expect(seen.heading).not.toBe("");
@@ -1304,6 +1302,7 @@ class Driver {
       {
         step: "box_shows",
         ...rest,
+        ...(asks ? { asks: markOf("Asks", asks) } : {}),
         ...(isSaid ? { to: undefined } : {}),
         ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
         ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
@@ -1367,7 +1366,12 @@ class Driver {
   private entrySays({ entry: id, lines }: StepOf<"entry_says">) {
     const entry = found(document.getElementById(`entry-${id}`), id);
     const facts = all("dl > div", entry).map((row) => all("dt, dd", row).map(words).join(" "));
-    const said = [...facts, words(entry)];
+    // The count of the visits stands between the name and its words, which the script has together.
+    const read = entry.cloneNode(true) as HTMLElement;
+    for (const pill of all(".visits-pill", read)) pill.remove();
+    // A card shows its total as a fraction with its exceptions, and has the sentence as its name.
+    const named = all(".run-card", entry).map((card) => card.getAttribute("aria-label") ?? "");
+    const said = [...facts, ...named, words(read)];
     for (const line of lines) {
       expect(
         said.some((it) => it.includes(line)),

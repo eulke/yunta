@@ -280,14 +280,20 @@
 }
 .health-grid dl > div {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 10px;
+  gap: 0 10px;
   padding: 7px 0;
   min-height: 37px;
   align-items: center;
 }
 .health-grid dt {
   color: var(--s-ink-muted);
+}
+/* A value that does not fit beside its name goes under it, whole. */
+.health-grid dd {
+  margin-inline-start: auto;
+  text-align: right;
 }
 .health-grid dl > div + div {
   border-top: 1px solid var(--s-border-subtle);

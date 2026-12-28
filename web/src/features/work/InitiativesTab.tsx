@@ -2,15 +2,17 @@ import { Link } from "@tanstack/react-router";
 import { Check, ExternalLink, Link2, OctagonX, Pause, Play, Plus, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { Stands } from "../../components/count/Sign";
 import {
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import { Button, ModalDialog, type SemanticTone, TonePill } from "../../components/ui";
+import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { WhichPlace } from "../../components/WhichPlace";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
+import { marked } from "../../lib/marks";
 import { parseProjectEntry, useActiveProject } from "../../lib/project";
 import { getAvailableOperationContracts } from "../../lib/workspaceAccess";
 import { hasMinimumRole } from "../../protocol/client";
@@ -18,8 +20,6 @@ import type {
   InitiativeCheckResult,
   InitiativeSpec,
   InitiativeStageSpec,
-  InitiativeStageStatus,
-  InitiativeState,
   StageWaitFor,
   UpstreamNoChangesPolicy,
 } from "../../protocol/generated";
@@ -38,27 +38,6 @@ import {
   type StageDraft,
   validateInitiativeStageInputs,
 } from "./initiativePlan";
-
-function initiativeTone(state: InitiativeState | InitiativeStageStatus): SemanticTone {
-  switch (state) {
-    case "completed":
-    case "succeeded":
-      return "success";
-    case "running":
-      return "info";
-    case "paused":
-    case "merged_needs_compensation":
-      return "warning";
-    case "failed":
-    case "aborted":
-      return "danger";
-    case "defined":
-    case "pending":
-    case "no_changes":
-    case "skipped":
-      return "neutral";
-  }
-}
 
 function isSafeHttpUrl(raw: string | null | undefined): raw is string {
   if (!raw) return false;
@@ -171,9 +150,7 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-title3 text-ink-primary">{init.id}</h2>
-                  <TonePill tone={initiativeTone(init.state)}>
-                    {init.state.replaceAll("_", " ")}
-                  </TonePill>
+                  <Stands of={marked("InitiativeState", init.state)} />
                   <span className="text-caption text-ink-muted">
                     Updated {formatRelativeAge(init.updated_at_ms)}
                   </span>
@@ -250,9 +227,7 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
                       <span className="font-mono text-label text-ink-primary truncate">
                         {stage.id}
                       </span>
-                      <TonePill tone={initiativeTone(stage.status)}>
-                        {stage.status.replaceAll("_", " ")}
-                      </TonePill>
+                      <Stands of={marked("InitiativeStageStatus", stage.status)} />
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-caption text-ink-muted">
                       <span className="font-mono text-ink-body">{stage.project_id}</span>
@@ -263,9 +238,7 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
                         <span className="font-mono">{stage.workflow}</span>
                       )}
                       {stage.operation_status ? (
-                        <TonePill tone="neutral">
-                          {stage.operation_status.replaceAll("_", " ")}
-                        </TonePill>
+                        <Stands of={marked("WorkStatus", stage.operation_status)} />
                       ) : null}
                     </div>
                     {stage.failure_reason ? (

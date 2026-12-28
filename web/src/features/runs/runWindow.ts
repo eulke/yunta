@@ -15,12 +15,16 @@
 // The page alone lets go of its memory when it reloads, so this twin also gives what the person
 // wrote and did not send (`written`) and takes it back (`restore`).
 
+import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
 import { formatRunnerChange, partKey, shortRunId } from "../../lib/format";
+import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
+import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import {
   type Addressee,
   type AddresseeKind,
   CAP_KINDS,
+  CAP_NOUNS,
   type CapKind,
   type ChangedFile,
   type CheckFailure,
@@ -108,7 +112,7 @@ import {
   type Relay,
   type Writer,
 } from "../models/relay";
-import { counted } from "../models/words";
+import { capital } from "../models/words";
 import { startsAgain } from "./limitWords";
 import { closestLimit, limitToRaise } from "./runView";
 import { about, due, span } from "./timeWords";
@@ -150,7 +154,7 @@ export const ARMED_AFTER_MS = 400;
  */
 export const SILENT_AFTER_MS = 5_000;
 
-const RETRY_WAITS = "Retry recorded. No new attempt starts until you resume.";
+const RETRY_WAITS = "Retry recorded. The step runs again when you resume.";
 /** The option of a failure that runs its step again, the one that takes a model. */
 const RETRY = "retry";
 /** What a grant is called while its amount is the one a person wrote and the daemon has not read. */
@@ -421,14 +425,12 @@ export interface TonedLine {
 }
 
 /** The run's status as its reader meets it. */
-export type Standing =
-  | "Running"
-  | "Needs you"
-  | "Waiting for an approver"
-  | "Stopped"
-  | "Delivered"
-  | "Finished without changes"
-  | "Closed";
+export type Standing = keyof (typeof SCREEN_MARKS)["Standing"];
+
+/** `Needs you`, `Finished without changes`. */
+export function standingSays(standing: Standing): string {
+  return capital(wordOf("Standing", standing));
+}
 
 export interface Header {
   readonly title: string;
@@ -743,8 +745,8 @@ export interface QuestionRow {
 /** The card with the questions of a decision, which stands in the thread. */
 export interface QuestionsCard {
   readonly decision: string;
-  /** `2 of 3 answered`. */
-  readonly answered: string;
+  /** Its questions, of which the answered ones are done: `✓ 2/3`. */
+  readonly answered: Breakdown;
   readonly rows: readonly QuestionRow[];
 }
 
@@ -762,6 +764,9 @@ export type RunAct =
   | { readonly kind: "start_over" };
 
 export interface ToolRow {
+  /** The first frame of it, which names it while it runs. */
+  readonly seq: number;
+  /** The last one, which says how it stands. */
   readonly frame: VoiceMessage;
   readonly call: ToolCallView;
   readonly status: "running" | "finished" | "failed" | "incomplete";
@@ -1028,8 +1033,6 @@ function beat(heard: number, now: number): string {
 }
 
 interface LimitWords {
-  /** What it counts, in the middle of a sentence. */
-  readonly noun: string;
   /** Its name in the form that raises it. */
   readonly label: string;
   /** How a person writes an amount of it. */
@@ -1039,25 +1042,23 @@ interface LimitWords {
 }
 
 const LIMITS: Readonly<Record<CapKind, LimitWords>> = {
-  cost: { noun: "cost", label: "Cost of the run", example: "$5", measure: "cost" },
-  tokens: { noun: "tokens", label: "Tokens of the run", example: "10M", measure: "tokens" },
+  cost: { label: "Cost of the run", example: "$5", measure: "cost" },
+  tokens: { label: "Tokens of the run", example: "10M", measure: "tokens" },
   session_cost: {
-    noun: "cost of one session",
     label: "Cost of one session",
     example: "$5",
     measure: "cost",
   },
   session_tokens: {
-    noun: "tokens in one session",
     label: "Tokens in one session",
     example: "10M",
     measure: "tokens",
   },
-  wall_time: { noun: "wall time", label: "Wall time", example: "10m or 1h 30m", measure: null },
-  visits: { noun: "step visits", label: "Step visits", example: "10", measure: null },
-  memory: { noun: "memory", label: "Memory", example: "512MiB", measure: null },
-  processes: { noun: "processes", label: "Processes", example: "10", measure: null },
-  disk: { noun: "disk space", label: "Disk space", example: "512MiB", measure: null },
+  wall_time: { label: "Wall time", example: "10m or 1h 30m", measure: null },
+  visits: { label: "Visits of the run", example: "10", measure: null },
+  memory: { label: "Memory", example: "512MiB", measure: null },
+  processes: { label: "Processes", example: "10", measure: null },
+  disk: { label: "Disk space", example: "512MiB", measure: null },
 };
 
 /**
@@ -1078,6 +1079,7 @@ export function changesSay(files: readonly ChangedFile[]): string {
 
 /** The title of a plan's card and, for a plan another round took the place of, its one line. */
 export function planSays(standing: PlanStanding, round: number): string {
+  // by hand: the title of a card, whose subject is the plan
   switch (standing) {
     case "proposed":
       return "Plan";
@@ -1090,32 +1092,53 @@ export function planSays(standing: PlanStanding, round: number): string {
   }
 }
 
-/** The line of a run of the checks, or the title of its card when some failed. */
-export function checksSay(label: string, state: ChecksState, passed: number): string {
+/** What repeated before a row of the thread and has no row of its own, oldest first. None of these
+ *  holds others. */
+export function insideOf({ body }: ThreadEntry): readonly ThreadEntry[] {
+  return (body.kind === "step" || body.kind === "checks" ? body.inside : undefined) ?? [];
+}
+
+/** The line of a run of the checks: `tests · 1 check passed`, `Checks · 1 of 3 failed`. */
+export function checksSay(
+  label: string,
+  state: ChecksState,
+  passed: number,
+  failed: number,
+): string {
+  const word = wordOf("ChecksState", state);
+  const all = passed + failed;
   switch (state) {
-    case "working":
-      return `${label} · running`;
-    case "failed":
-      return `${label} failed`;
+    case "running":
+      return `${label} · ${word}`;
     case "passed":
-      return `${label} · ${counted(passed, "check", "checks")} passed`;
+      return `${label} · ${counted(passed, "check", "checks")} ${word}`;
+    case "asking":
+    case "failed":
+      // Its label is the name of the only one.
+      return all < 2 ? `${label} ${word}` : `${label} · ${failed} of ${all} ${word}`;
   }
 }
 
-/** How one check failed, beside its name: `exit 101 · attempt 1`. */
-export function failureSays(failure: CheckFailure, attempt: number): string {
-  const ended = failure.exit_code == null ? "did not finish" : `exit ${failure.exit_code}`;
-  return `${ended} · attempt ${attempt}`;
+/** The checks of a delivery by how they came out. */
+export function checksOf({
+  state,
+  passed,
+  failed,
+}: Pick<Extract<ThreadEntryBody, { kind: "checks" }>, "state" | "passed" | "failed">): Breakdown {
+  return breakdownOf([
+    ...Array.from({ length: failed }, () => marked("ChecksState", state)),
+    ...Array.from({ length: passed }, () => marked("ChecksState", "passed")),
+  ]);
+}
+
+/** How one check failed, beside its name: `exit 101`. */
+export function failureSays({ exit_code: code }: CheckFailure): string {
+  return code == null ? "did not finish" : `exit ${code}`;
 }
 
 /** What a check, a call or a command printed. */
 export function printedSays(output: string | null | undefined): string {
   return output?.trim() ? output : "It printed nothing.";
-}
-
-/** An attempt of a step that failed before the one its row tells: `Attempt 1 failed · exit 101`. */
-export function attemptSays(attempt: number, exitCode: number | null | undefined): string {
-  return `Attempt ${attempt} failed${exitCode == null ? "" : ` · exit ${exitCode}`}`;
 }
 
 /** Under a person's words to an agent, once they are with it. */
@@ -1128,6 +1151,7 @@ export function messageSays(to: string, interrupts: boolean): string {
  * words when they wrote some. `null` while it is open.
  */
 export function decisionSays(state: DecisionState): string | null {
+  // by hand: what was answered and by whom
   switch (state.kind) {
     case "open":
       return null;
@@ -1431,9 +1455,15 @@ function doing(call: ToolCallView, status: ToolRow["status"]): string {
   const about = preview(call);
   const isCommand = call.command != null && about !== "";
   const what = isCommand ? about : [call.name, about].filter(Boolean).join(" ");
-  if (status === "failed") return `Failed: ${what}`;
-  if (!isCommand) return what;
-  return status === "running" ? `Running ${what}` : `Ran ${what}`;
+  // by hand: what the agent does with it, as a verb
+  switch (status) {
+    case "failed":
+      return `Failed: ${what}`;
+    case "running":
+      return isCommand ? `Running ${what}` : what;
+    default:
+      return isCommand ? `Ran ${what}` : what;
+  }
 }
 
 function duration(ms: number): string {
@@ -1442,20 +1472,21 @@ function duration(ms: number): string {
   return `${Math.floor(tenths / 10)}.${tenths % 10} s`;
 }
 
-/** `7 tools · 1 failed · 6 finished`, or `null` for a call alone. */
-export function toolsSummary(calls: readonly ToolRow[]): string | null {
-  if (calls.length < 2) return null;
-  const counts = (["failed", "running", "incomplete", "finished"] as const)
-    .map((status) => ({ status, count: calls.filter((call) => call.status === status).length }))
-    .filter(({ count }) => count > 0)
-    .map(({ status, count }) => `${count} ${status}`);
-  return [`${calls.length} tools`, ...counts].join(" · ");
+/** The calls of a group by how they stand, for the line over them: `7 tools · 1 failed`. `null` for a
+ *  call alone, which says it itself. */
+export function callsOf(calls: readonly ToolRow[]): Breakdown | null {
+  return calls.length < 2
+    ? null
+    : breakdownOf(calls.map(({ status }) => marked("CallStatus", status)));
 }
+
+/** What is counted in a group of them. */
+export const TOOLS: Noun = ["tool", "tools"];
 
 /** What the row of a call says at its end: how it stands, unless it finished, and its time. */
 export function callSays({ status, took }: ToolRow): string {
-  const stands = { running: status, finished: null, failed: status, incomplete: "no final status" };
-  return [stands[status], took].filter(Boolean).join(" · ");
+  const stands = status === "finished" ? null : wordOf("CallStatus", status);
+  return [stands, took].filter(Boolean).join(" · ");
 }
 
 /** Everything a call holds, name and value. One with no result says why. */
@@ -1470,6 +1501,7 @@ export function callFacts({ call, status }: ToolRow): readonly (readonly [string
     ["Command", call.command],
     ["Arguments", call.arguments],
     ["Exit code", call.exit_code == null ? null : String(call.exit_code)],
+    // by hand: the name of what it gave back
     [status === "failed" ? "Error" : "Result", result],
   ];
   return facts.flatMap(([name, value]) => (value ? [[name, value] as const] : []));
@@ -1484,6 +1516,8 @@ export function restsFolded(calls: readonly ToolRow[]): boolean {
 class Listening {
   /** Its row is open. */
   open = false;
+  /** What it said is read, since its row opened. */
+  isRead = false;
   readonly reading = new Reading();
   /** As `run.voice` gives them, oldest first. */
   private kept: VoiceMessage[] = [];
@@ -1505,6 +1539,11 @@ class Listening {
    */
   private get lastKept(): number {
     return this.kept.reduce((last, row) => Math.max(last, row.seq), 0);
+  }
+
+  /** The last thing it said, by its `seq`, or 0. */
+  get last(): number {
+    return Math.max(this.lastKept, this.live.at(-1)?.seq ?? 0);
   }
 
   hear(frame: VoiceMessage) {
@@ -1570,7 +1609,9 @@ class Listening {
           (group) => group.kind === "tools" && group.calls.some((call) => sameCall(call, row)),
         );
         if (held?.kind === "tools") {
-          held.calls = held.calls.map((call) => (sameCall(call, row) ? row : call));
+          held.calls = held.calls.map((call) =>
+            sameCall(call, row) ? { ...row, seq: call.seq } : call,
+          );
         } else if (block?.kind === "tools" && goesWith(block.calls.at(-1), row)) {
           block.calls.push(row);
         } else {
@@ -1642,6 +1683,7 @@ function beforeItsRun(said: Said): TalkLine {
 
 function rowOf(frame: VoiceMessage, call: ToolCallView): ToolRow {
   return {
+    seq: frame.first_seq,
     frame,
     call,
     status: statusOf(frame.kind),
@@ -1765,9 +1807,11 @@ class Desk {
     return answered;
   }
 
-  answered(): string {
-    const answered = this.questions.filter((asked) => this.answer(asked)).length;
-    return `${answered} of ${this.questions.length} answered`;
+  /** Its questions by whether they have an answer. */
+  answered(): Breakdown {
+    return breakdownOf(
+      this.questions.map((asked) => markedAs(this.answer(asked) ? "done" : "not_started")),
+    );
   }
 
   /**
@@ -1777,7 +1821,8 @@ class Desk {
   answeredLines(): TonedLine[] {
     if (this.questions.length < 2) return [];
     const required = this.missing().map((asked) => caution(`Required: ${asked.text}`));
-    return [plain(this.answered()), ...required];
+    const answered = this.answered();
+    return [plain(`${doneOf(answered)} of ${totalOf(answered)} answered`), ...required];
   }
 
   /** Each answer that goes, the assumed ones marked. */
@@ -1910,6 +1955,7 @@ function writtenBy(name: string): string {
 }
 
 function noteSays(standing: NoteStanding): string {
+  // by hand: what to know of a note, in a sentence
   switch (standing.kind) {
     case "kept":
       return standing.by === null ? "" : writtenBy(standing.by);
@@ -2293,7 +2339,7 @@ function whatFollows(
   }
   if (entry.grant && adds !== null) {
     const { cap, node } = entry.grant;
-    lines.push(plain(`Adds ${adds} to the limit of ${LIMITS[cap].noun} of ${node ?? "the run"}.`));
+    lines.push(plain(`Adds ${adds} to the limit of ${CAP_NOUNS[cap]} of ${node ?? "the run"}.`));
   }
   if (entry.to_node != null) {
     lines.push(plain(`Goes back to ${entry.to_node}.${whatIsLeft(entry)}`));
@@ -2589,7 +2635,10 @@ export class RunWindow {
       }
       case "stop_listening": {
         const listening = this.listening.get(action.session);
-        if (listening) listening.open = false;
+        if (listening) {
+          listening.open = false;
+          listening.isRead = false;
+        }
         return NOTHING;
       }
       case "read_further_back": {
@@ -2752,19 +2801,21 @@ export class RunWindow {
   }
 
   private standing(run: RunView): Standing {
-    switch (run.status) {
+    const { status } = run;
+    // by hand: the standing of a run is its status, and who must answer while it waits
+    switch (status) {
       case "stopped":
-        return "Stopped";
       case "closed":
-        return "Closed";
+        return status;
       case "finished":
-        return run.outcome === "no_changes" ? "Finished without changes" : "Delivered";
+        // by hand: a standing of the window, whose word is in its table
+        return run.outcome === "no_changes" ? "finished_without_changes" : "delivered";
       case "running":
       case "waiting":
-        if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "Needs you";
-        return run.status === "waiting" && !this.isAheadOfItsThread(run)
-          ? "Waiting for an approver"
-          : "Running";
+        if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "needs_you";
+        return status === "waiting" && !this.isAheadOfItsThread(run)
+          ? "waiting_for_approver"
+          : "running";
     }
   }
 
@@ -2780,7 +2831,7 @@ export class RunWindow {
     const outlook = this.thread_?.outlook;
     if (!outlook) return "";
     if (outlook.at != null) return `${outlook.text} ${due(outlook.at, now)}`;
-    return outlook.text === standing ? "" : outlook.text;
+    return outlook.text === standingSays(standing) ? "" : outlook.text;
   }
 
   /** Every act on the run the reader may take, in the order the menu shows them. */
@@ -2881,7 +2932,7 @@ export class RunWindow {
    */
   stepAmount(entry: ThreadEntryBody): StepAmount | null {
     if (entry.kind !== "step") return null;
-    const last = entry.state === "working" ? entry.sessions.at(-1) : undefined;
+    const last = entry.state.kind === "running" ? entry.sessions.at(-1) : undefined;
     const session = this.held?.sessions.find(({ id }) => id === last);
     const meter = session?.accounting?.meter;
     if (meter?.bar) return { kind: "of_its_limit", meter };
@@ -2894,7 +2945,10 @@ export class RunWindow {
     return this.held;
   }
 
-  /** The thread as the daemon words it. `waiting` and `outgoing` add what only this window knows. */
+  /**
+   * The thread as the daemon words it, with the rows its screen kept, see `rowsKept.ts`. `waiting`
+   * and `outgoing` add what only this window knows.
+   */
   get thread(): RunThread | null {
     return this.thread_;
   }
@@ -2942,14 +2996,29 @@ export class RunWindow {
     return ((failure ? failed : undefined) ?? card ?? question)?.id ?? null;
   }
 
-  /** The entry a stop of the rail goes to: the last one of its step. */
+  /** The entry a stop of the rail goes to: the last one of its step, which another may hold. */
   entryOf(step: string): string | null {
-    const last = this.entries.findLast(
-      ({ body }) =>
-        (body.kind === "step" || body.kind === "plan" || body.kind === "decision") &&
-        body.node === step,
-    );
+    const rows = this.entries.flatMap((entry) => [...insideOf(entry), entry]);
+    const last = rows.findLast(({ body }) => {
+      switch (body.kind) {
+        case "step":
+        case "plan":
+        case "decision":
+          return body.node === step;
+        case "checks":
+          return body.nodes?.includes(step);
+        default:
+          return false;
+      }
+    });
     return last?.id ?? null;
+  }
+
+  /** The row of the thread that shows `entry`: its own, or the one that holds it. */
+  rowOf(entry: string): ThreadEntry | null {
+    const holds = (row: ThreadEntry) =>
+      row.id === entry || insideOf(row).some(({ id }) => id === entry);
+    return this.entries.find(holds) ?? null;
   }
 
   // What the parts share.
@@ -3138,7 +3207,8 @@ export class RunWindow {
     const { entries } = this;
     const its = entries.findIndex(({ body }) => body.kind === "decision" && body.decision === id);
     const later = its < 0 ? [] : entries.slice(its + 1);
-    return later.some(({ body }) => {
+    const rows = later.flatMap((entry) => [...insideOf(entry), entry]);
+    return rows.some(({ body }) => {
       if (body.kind !== "step" && body.kind !== "plan") return checks && body.kind === "checks";
       return !checks && (body.node === node || body.node.startsWith(`${node}/`));
     });
@@ -3190,7 +3260,7 @@ export class RunWindow {
     const index = open.indexOf(at);
     const next = open[(index + 1) % open.length];
     if (index < 0 || open.length < 2 || next === undefined) return null;
-    return { words: `${index + 1} of ${open.length} decisions`, next };
+    return { words: `${index + 1} of ${counted(open.length, "decision", "decisions")}`, next };
   }
 
   private aDecisionTakesAnEmptyBox(before: RunThread | null) {
@@ -3478,8 +3548,8 @@ export class RunWindow {
   outgoing(): readonly OutgoingMessage[] {
     const listed = new Set(this.addressees.map(({ to }) => keyOf(to)));
     const cameOfIt = (state: MessageState) => {
-      if (state.kind === "not_sent") return `Not sent. ${state.reason}`;
-      return state.kind === "sending" ? "Sending" : "Accepted by Yunta";
+      const word = capital(wordOf("MessageState", state));
+      return state.kind === "not_sent" ? `${word}. ${state.reason}` : word;
     };
     return this.outgoing_.map(({ ticket, text, state, addressed, sent, to }) => ({
       ticket,
@@ -4916,9 +4986,8 @@ export class RunWindow {
     if (stay === 1) {
       lines.push(caution("One private note stays here. Go back to send it with your answer."));
     } else if (stay > 1) {
-      lines.push(
-        caution(`${stay} private notes stay here. Go back to send them with your answer.`),
-      );
+      const notes = counted(stay, "private note", "private notes");
+      lines.push(caution(`${notes} stay here. Go back to send them with your answer.`));
     }
     const unopened = desk.unopened();
     const places = counted(unopened.length, "place", "places");
@@ -5132,6 +5201,7 @@ export class RunWindow {
       return NOTHING;
     }
     listening.heardAt = now;
+    listening.isRead = true;
     listening.read(page.items, cursor);
     return listening.reading.done() ? this.readVoice(asked.session_id) : NOTHING;
   }
@@ -5208,6 +5278,15 @@ export class RunWindow {
 
   private said(session: string): readonly Said[] {
     return this.listening.get(session)?.said() ?? [];
+  }
+
+  /**
+   * The last thing that `session` said, by its `seq`, or 0. `null` until it is read, each time that
+   * its row opens.
+   */
+  lastSaid(session: string): number | null {
+    const listening = this.listening.get(session);
+    return listening?.isRead ? listening.last : null;
   }
 
   /** Whether there is more before the first row, for `read_further_back`. */

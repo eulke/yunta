@@ -445,8 +445,8 @@ describe("AppShell maintenance gating and auth retry", () => {
             request: `Review ${workspace}`,
             route: {
               nodes: [
-                { path: "build", status: "done", in_walk: true },
-                { path: "release", status: "waiting", in_walk: true },
+                { path: "build", standing: { kind: "done" }, in_walk: true },
+                { path: "release", standing: { kind: "waiting", on: "gate" }, in_walk: true },
               ],
             },
             decisions: [
@@ -513,6 +513,8 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(screen.queryByText("Someone else's task")).toBeNull();
     expect(screen.queryByText("Unrelated request")).toBeNull();
     expect(screen.getByText("2 cases need your attention")).toBeTruthy();
+    const inbox = { name: "Inbox, 2 cases need you: 2 wait for your answer" };
+    expect(screen.getAllByRole("link", inbox).length).toBeGreaterThan(0);
     expect(screen.getByRole("link", { name: "New run" })).toBeTruthy();
     expect(await screen.findByText("Ready to release?")).toBeTruthy();
     expect(

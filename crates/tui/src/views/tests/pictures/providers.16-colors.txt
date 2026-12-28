@@ -1,6 +1,6 @@
 == 100 columns, claude
 ^[[0;90m┌ Provider ───────────────────────────────────────────┐^[[0m
-^[[0;90m│^[[0;1mclaude [ready] binary: claude (egress)^[[0m               ^[[0;90m│^[[0m
+^[[0;90m│^[[0;1mclaude [Available] binary: claude (egress)^[[0m           ^[[0;90m│^[[0m
 ^[[0;90m│Hosts: none^[[0m                                          ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m                                                     ^[[0;90m│^[[0m
 ^[[0;90m│^[[0mSigned in with a plan                                ^[[0;90m│^[[0m
@@ -47,7 +47,7 @@
 
 == 100 columns, codex
 ^[[0;90m┌ Provider ───────────────────────────────────────────┐^[[0m
-^[[0;90m│^[[0;1mcodex [ready] binary: codex (egress)^[[0m                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0;1mcodex [Available] binary: codex (egress)^[[0m             ^[[0;90m│^[[0m
 ^[[0;90m│Hosts: none^[[0m                                          ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m                                                     ^[[0;90m│^[[0m
 ^[[0;90m│^[[0mBilled to your API key                               ^[[0;90m│^[[0m
@@ -94,7 +94,7 @@
 
 == 100 columns, antigravity
 ^[[0;90m┌ Provider ───────────────────────────────────────────┐^[[0m
-^[[0;90m│^[[0;1mantigravity [ready] binary: antigravity (egress)^[[0m     ^[[0;90m│^[[0m
+^[[0;90m│^[[0;1mantigravity [Available] binary: antigravity (egress)^[[0m ^[[0;90m│^[[0m
 ^[[0;90m│Hosts: none^[[0m                                          ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m                                                     ^[[0;90m│^[[0m
 ^[[0;90m│p probes how this provider would launch on the ^[[0m      ^[[0;90m│^[[0m

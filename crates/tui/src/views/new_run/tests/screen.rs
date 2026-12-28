@@ -9,7 +9,7 @@ use yunta_protocol::methods::Role;
 use yunta_protocol::thread::{Addressee, AddresseeKind};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, PreflightIssue, PreflightIssueKind, ProjectInitView,
-    RemediationAction, RunTargetView, SessionView, WorkflowInputView,
+    RemediationAction, RunTargetView, SessionStanding, SessionView, WorkflowInputView,
 };
 use yunta_render::run_window::Press;
 
@@ -248,7 +248,7 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         stand_in: None,
         earlier_stand_ins: Vec::new(),
         active: true,
-        parked: false,
+        standing: SessionStanding::Running,
         backend: SandboxBackend::External,
     }
 }

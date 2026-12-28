@@ -6,23 +6,26 @@ use gpui::{
 };
 use yunta_domain::document::{Part, PlanChoice};
 use yunta_domain::id::{DecisionId, Digest};
-use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
+use yunta_domain::mark::{Mark, Marked};
+use yunta_protocol::thread::{ChangedFile, TaskState, ThreadTask};
 use yunta_protocol::views::FindingView;
+use yunta_render::mark::task_word;
 use yunta_render::run_window::evidence::short_commit;
 use yunta_render::run_window::{
     moved_says, Action, QuestionControl, QuestionRow, WaitingDecision, ANSWER,
 };
 
-use super::{chevron, round_as_its_card, severity};
+use super::{chevron, round_as_its_card, severity, OPENS_A_ROW, VISITED};
 use crate::run_window::Evidence;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::run_window::fields::Field;
-use crate::views::run_window::piece::{Does, Mark, Piece, Title};
+use crate::views::run_window::piece::{Does, Piece, Stands, Title};
 use crate::views::run_window::roll::Row;
 use crate::views::run_window::text::with_code;
 use crate::views::run_window::RunWindowView;
+use crate::views::signs::{self, sign};
 
 /// The start of a row, where its number or its mark stands.
 const SIGN_WIDTH: f32 = 18.;
@@ -31,6 +34,7 @@ pub(super) fn rule(
     key: &SharedString,
     words: &SharedString,
     beside: &SharedString,
+    in_card: bool,
     t: &DesktopTheme,
 ) -> AnyElement {
     div()
@@ -43,11 +47,13 @@ pub(super) fn rule(
         .flex()
         .items_baseline()
         .gap(t.scaled(8.))
-        .px(t.scaled(14.))
         .pt(t.scaled(10.))
         .pb(t.scaled(8.))
-        .border_t_1()
-        .border_color(t.border_subtle())
+        .when(in_card, |rule| {
+            rule.px(t.scaled(14.))
+                .border_t_1()
+                .border_color(t.border_subtle())
+        })
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .child(
@@ -106,6 +112,11 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let visits = title.visits.as_ref().map(|sign| {
+            let id = SharedString::from(format!("{}/{VISITED}", row.key));
+            let focus = self.handle(&id, cx);
+            signs::visits(id, sign, Some(focus), t)
+        });
         let beside = match &title.opens {
             Some(does) => {
                 let id = format!("{}/0", row.key).into();
@@ -119,6 +130,14 @@ impl RunWindowView {
                 .child(counted(&title.beside, t))
                 .into_any_element(),
         };
+        let beside = (!title.beside.is_empty()).then_some(beside);
+        let stands = (title.stands.as_ref()).map(|stands| self.stands(&row.key, stands, t, cx));
+        let heard = [&title.heard, &title.beside];
+        let heard = heard.into_iter().find(|words| !words.is_empty()).cloned();
+        let words = match title.stands {
+            Some(Stands::Alone { .. }) => [stands, beside],
+            Some(Stands::Filled { .. }) | None => [beside, stands],
+        };
         let link = title.link.as_ref().map(|(label, does)| {
             let id = format!("{}/1", row.key).into();
             let link = self.link(&id, label, does, 13., t, cx);
@@ -127,7 +146,7 @@ impl RunWindowView {
         div()
             .w_full()
             .flex()
-            .items_baseline()
+            .items_center()
             .gap(t.scaled(8.))
             .px(t.scaled(14.))
             .pt(t.scaled(11.))
@@ -138,7 +157,7 @@ impl RunWindowView {
                     .role(Role::Heading)
                     .aria_level(2)
                     .aria_label(title.title.clone())
-                    .aria_description(title.beside.clone())
+                    .aria_description(heard.unwrap_or_default())
                     .flex_shrink_0()
                     .max_w(gpui::relative(0.7))
                     .text_size(t.scaled(14.))
@@ -146,7 +165,8 @@ impl RunWindowView {
                     .text_color(t.ink_primary())
                     .child(title.title.clone()),
             )
-            .child(beside)
+            .children(visits)
+            .children(words.into_iter().flatten())
             .children(link)
             .into_any_element()
     }
@@ -179,22 +199,19 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        // One that waits its turn asks nothing of the reader, so it has no mark.
-        let number = || {
-            div()
+        let mark = task.state.mark();
+        let sign = match mark {
+            // Its number is what it is called by until somebody works on it.
+            Mark::NotStarted => div()
                 .text_size(t.scaled(13.))
                 .text_color(t.ink_muted())
                 .child(SharedString::from(number.to_string()))
-                .into_any_element()
+                .into_any_element(),
+            mark => sign(mark, OPENS_A_ROW, t),
         };
-        let (sign, state) = match task.state {
-            ThreadTaskState::Proposed => (number(), ""),
-            ThreadTaskState::Waiting => (number(), "waiting"),
-            ThreadTaskState::Working => (self.mark(Mark::Working, 15., t), "working"),
-            ThreadTaskState::Done => (self.mark(Mark::Done, 15., t), "done"),
-            ThreadTaskState::Failed => (self.mark(Mark::Failed, 15., t), "failed"),
-        };
-        let works = task.state == ThreadTaskState::Working;
+        let run = self.screen(cx).and_then(|screen| screen.window.run());
+        let state = run.map_or(task.state.word(), |run| task_word(run, task.state));
+        let works = task.state == TaskState::Running;
         let who = task.by.clone().filter(|_| works);
         let at = task.commit.as_deref().map(short_commit).or(who);
         let change = task.change.as_deref().unwrap_or_default();
@@ -472,6 +489,7 @@ impl RunWindowView {
         &mut self,
         row: &Row<Piece>,
         waits: &WaitingDecision,
+        mark: Mark,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -497,7 +515,7 @@ impl RunWindowView {
             .gap(t.scaled(10.))
             .px(t.scaled(14.))
             .py(t.scaled(10.))
-            .child(Icon::Waiting.draw(t, 16., t.tone_warning_fg()))
+            .child(sign(mark, OPENS_A_ROW, t))
             .child(
                 div()
                     .flex_1()

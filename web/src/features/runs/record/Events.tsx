@@ -1,4 +1,5 @@
 import { memo, useState } from "react";
+import { counted } from "../../../lib/words";
 import type { Event, RunView } from "../../../protocol/generated";
 import { useRunEvents } from "../../../protocol/queries";
 import { Reading } from "../evidence/Reading";
@@ -49,7 +50,7 @@ export const Events = memo(function Events({ run }: { run: RunView }) {
             {chosen.length === 0 ? <p className="run-quiet">{SENTENCES.no_events}</p> : null}
             {earlier > 0 ? (
               <button type="button" className="run-link" onClick={() => setShown(shown + PAGE)}>
-                Show {Math.min(earlier, PAGE)} earlier events
+                Show {counted(Math.min(earlier, PAGE), "earlier event", "earlier events")}
               </button>
             ) : null}
             <ol className="run-events">

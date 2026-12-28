@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                            Connected
  Cap webhook retry backoff at 30 seconds and cover the a...
  Running  Nothing for you until the plan is ready
- * plan -- spec -- ? approve-plan -- implement -- review --
+ * plan -- spec -- <> approve-plan -- implement --
 ------------------------------------------------------------
  > Cap webhook retry backoff at 30 seconds and cover the
    attempt 64 overflow

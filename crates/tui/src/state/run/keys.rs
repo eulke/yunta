@@ -928,11 +928,8 @@ impl RunScreen {
                 let whole = self.is_open(&Fold::Files(entry.clone()), false);
                 words(if whole { "Show fewer" } else { "Show them all" })
             }
-            Stop::Step(id) => {
-                let mut entries = self.entries().iter();
-                let entry = entries.find(|entry| entry.id == *id)?;
-                Some(open(self.is_step_open(entry)))
-            }
+            Stop::Row(id) => self.is_row_open(id).map(open),
+            Stop::Visits(id) => Some(open(self.is_open(&Fold::Visits(id.clone()), false))),
             Stop::FurtherBack(_) => words("Read further back"),
             Stop::Relay(at) => {
                 let says_why = self.is_open(&Fold::Relay(at.clone()), false);

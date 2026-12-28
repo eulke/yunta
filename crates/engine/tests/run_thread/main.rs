@@ -2,10 +2,10 @@
 //! its commands and its forge, all in this process.
 //!
 //! `cast` is the agents, `project` where they work, `stories` the workflows and what each agent
-//! does in them. `rows` is what each kind of row says; `models` is what they say when a model cannot
-//! go on; `choices` is what each answer to a decision is called and leads to; `costs` is what they
-//! say that a run costs, and everything else that tells it; `recording` is the runs the screens are
-//! built with.
+//! does in them. `rows` is what each kind of row says; `repeats` is where the rows of a step go when
+//! the run comes back to it; `models` is what they say when a model cannot go on; `choices` is what
+//! each answer to a decision is called and leads to; `costs` is what they say that a run costs, and
+//! everything else that tells it; `recording` is the runs the screens are built with.
 
 #![cfg(unix)]
 #![allow(
@@ -21,5 +21,6 @@ mod costs;
 mod models;
 mod project;
 mod recording;
+mod repeats;
 mod rows;
 mod stories;

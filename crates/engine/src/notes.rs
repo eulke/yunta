@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, Part, Passage, TasksDocument};
 use yunta_domain::event::{DecisionKind, DecisionOption, Event, EventBody, NoteKey};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId};
@@ -501,7 +502,10 @@ pub(crate) fn extract_passage_with_task_proofs(
     if end > total {
         return Err(ProtocolError::invalid(
             "passage_out_of_bounds",
-            format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+            format!(
+                "passage `{pass}` exceeds `{part}`, which holds {}",
+                counted(total, "line", "lines")
+            ),
         )
         .with_data(serde_json::json!({ "total_lines": total, "requested_end": end })));
     }

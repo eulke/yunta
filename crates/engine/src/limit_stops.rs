@@ -46,7 +46,7 @@ pub fn notice(event: PublicEvent, prices: Prices) -> Option<PublicEvent> {
             limit: Some(stop),
             says: _,
         } => Some(PublicEvent::NodeFailed {
-            says: Some(cap_stop(&node, &stop, prices)),
+            says: Some(cap_stop(&node, &stop, prices, None)),
             limit: (!stop.cap.is_hidden(prices)).then_some(stop),
             node,
             visit,
@@ -223,7 +223,6 @@ mod tests {
             node: NodePath::parse("sort").unwrap(),
             visit: 1,
             failure: Failure::Cap(LimitStop::at(cap, used, allowed)),
-            retry_at: None,
         };
         let stopped = |reason| EventBody::RunStopped { reason };
         let of_project = ProjectLimit::reached(
@@ -249,8 +248,8 @@ mod tests {
             ),
             (
                 failed(CapKind::Visits, 3, 3),
-                "sort stopped: 3 visits, at its limit of 3",
-                "sort stopped: 3 visits, at its limit of 3",
+                "The run reached its limit of visits. 3 visits, at the run's limit of 3",
+                "The run reached its limit of visits. 3 visits, at the run's limit of 3",
             ),
             (
                 stopped(StopReason::Cap { cap: CapKind::Cost }),

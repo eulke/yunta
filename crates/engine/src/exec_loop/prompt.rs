@@ -3428,7 +3428,7 @@ nodes:
             EventBody::TaskStarted {
                 node: node.clone(),
                 task: task.clone(),
-                attempt: 1,
+                visit: 1,
                 base_commit: "base".into(),
                 repair: None,
                 isolated: false,

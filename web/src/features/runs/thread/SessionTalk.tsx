@@ -1,18 +1,23 @@
 import { ChevronDown, SquareTerminal } from "lucide-react";
-import { memo, type ReactNode, useState } from "react";
+import { Fragment, memo, type ReactNode, useContext, useState } from "react";
+import { Part } from "../../../components/count/Total";
+import { exceptionsOf, totalOf } from "../../../lib/breakdown";
+import { marked } from "../../../lib/marks";
+import { counted } from "../../../lib/words";
 import type { RunView } from "../../../protocol/generated";
 import type { Along, Relay } from "../../models/relay";
 import { ModelRelay } from "../ModelRelay";
 import { PlainText } from "../PlainText";
-import { useRunScreen } from "../runScreen";
+import { OpenRows, useRunScreen } from "../runScreen";
 import {
   callFacts,
   callSays,
+  callsOf,
   restsFolded,
   type Said,
   type TalkLine,
+  TOOLS,
   type ToolRow,
-  toolsSummary,
 } from "../runWindow";
 import { useClock, useListening, useTalk } from "../useLiveRun";
 import { Mark } from "./Mark";
@@ -90,11 +95,15 @@ function SessionTalk({
   const { live } = useRunScreen();
   useListening(live, session);
   const { model } = live;
+  const lastSaid = model.lastSaid(session);
+  // What it had said is no news to a person, however long it takes to come.
+  const [found, setFound] = useState(lastSaid);
+  if (found === null && lastSaid !== null) setFound(lastSaid);
   const goesFurtherBack = model.goesFurtherBack(session);
   const problem = model.voiceProblem(session);
   const last = lines.at(-1);
   return (
-    <div className="run-talk">
+    <div className="run-talk" data-live={working || undefined}>
       {goesFurtherBack || problem ? (
         <Beside along={goesInto ? "through" : null}>
           {goesFurtherBack ? (
@@ -119,8 +128,17 @@ function SessionTalk({
             isNews={isNews(line)}
           />
         ) : (
-          <Beside key={keyOf(line.said)} along={line.along}>
-            <OneSaid said={line.said} by={line.by} writing={working && line === last} />
+          <Beside
+            key={keyOf(line.said)}
+            along={line.along}
+            isNews={found !== null && seqOf(line.said) > found}
+          >
+            <OneSaid
+              row={`${of}/${session}/${keyOf(line.said)}`}
+              said={line.said}
+              by={line.by}
+              writing={working && line === last}
+            />
           </Beside>
         ),
       )}
@@ -130,40 +148,67 @@ function SessionTalk({
 }
 
 /** Something of a session, with the line of another model at its side as far as that one goes. */
-function Beside({ along, children }: { along: Along | null; children: ReactNode }) {
+function Beside({
+  along,
+  isNews = false,
+  children,
+}: {
+  along: Along | null;
+  /** Whether it is said while the person has the session on screen. */
+  isNews?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <div className="run-said" data-along={along ?? undefined}>
+    <div className="run-said" data-along={along ?? undefined} data-news={isNews || undefined}>
       {children}
     </div>
   );
 }
 
+/** What tells it from all else that its session said, the same while it goes on. */
 function keyOf(said: Said): string {
-  return said.kind === "tools" ? `tools:${said.calls[0]?.frame.seq}` : `${said.kind}:${said.seq}`;
+  return `${said.kind}:${seqOf(said)}`;
+}
+
+/** The first frame of it. */
+function seqOf(said: Said): number {
+  return said.kind === "tools" ? (said.calls[0]?.seq ?? 0) : said.seq;
 }
 
 /** Something it said. A frame paints only the last one, since the others stay as they were. */
 const OneSaid = memo(
-  function OneSaid({ said, by, writing }: { said: Said; by: string | null; writing: boolean }) {
+  function OneSaid({
+    row,
+    said,
+    by,
+    writing,
+  }: {
+    /** What tells it from every other row of the thread. */
+    row: string;
+    said: Said;
+    by: string | null;
+    writing: boolean;
+  }) {
     switch (said.kind) {
       case "prose":
         return (
-          <p data-row className={writing ? "run-prose run-writes" : "run-prose"}>
+          <p data-row={row} className={writing ? "run-prose run-writes" : "run-prose"}>
             <PlainText text={said.text.trim()} />
             {by === null ? null : <small className="run-by">{by}</small>}
           </p>
         );
       case "output":
         return (
-          <pre data-row className="run-output">
+          <pre data-row={row} className="run-output">
             {said.text}
           </pre>
         );
       case "tools":
-        return <Tools calls={said.calls} working={writing} />;
+        return <Tools row={row} calls={said.calls} working={writing} />;
     }
   },
   (before, after) =>
+    before.row === after.row &&
     before.writing === after.writing &&
     before.by === after.by &&
     (before.said === after.said || JSON.stringify(before.said) === JSON.stringify(after.said)),
@@ -190,22 +235,46 @@ function LiveLine({ session, along }: { session: string; along: Along | null }) 
 }
 
 /** The calls between two things it said. A failed one always shows. */
-function Tools({ calls, working }: { calls: readonly ToolRow[]; working: boolean }) {
-  const [open, setOpen] = useState<boolean>();
-  const summary = toolsSummary(calls);
+function Tools({
+  row,
+  calls,
+  working,
+}: {
+  row: string;
+  calls: readonly ToolRow[];
+  working: boolean;
+}) {
+  const { fold } = useRunScreen();
+  const open = useContext(OpenRows).get(row);
+  const all = callsOf(calls);
   const shows = open ?? !restsFolded(calls);
   // The line of a session at work says what it runs.
   const shown = working && !open ? calls.filter(({ status }) => status !== "running") : calls;
-  const rows = shown.map((call) => <OneCall key={callKey(call)} call={call} />);
-  if (summary === null) return <div data-row>{rows}</div>;
+  const rows = shown.map((call) => {
+    const key = callKey(call);
+    return <OneCall key={key} row={`${row}/${key}`} call={call} />;
+  });
+  if (all === null) return <div data-row={row}>{rows}</div>;
   return (
-    <div data-row className="run-tools">
-      <button type="button" aria-expanded={shows} onClick={() => setOpen(!shows)}>
+    <div data-row={row} className="run-tools">
+      <button
+        type="button"
+        aria-expanded={shows}
+        onClick={({ currentTarget }) => fold(row, currentTarget, !shows)}
+      >
         <SquareTerminal aria-hidden />
-        <span>{summary}</span>
+        <span>
+          {counted(totalOf(all), ...TOOLS)}
+          {exceptionsOf(all).map((part) => (
+            <Fragment key={part.mark}>
+              {" · "}
+              <Part of={part} plain />
+            </Fragment>
+          ))}
+        </span>
         <ChevronDown aria-hidden className="run-chevron" />
       </button>
-      {shows ? rows : null}
+      {shows ? <div>{rows}</div> : null}
     </div>
   );
 }
@@ -214,29 +283,39 @@ function callKey({ frame, call }: ToolRow): string {
   return [frame.turn, call.id].join(":");
 }
 
-const CALL_MARKS = {
-  running: "working",
-  finished: "done",
-  failed: "failed",
-  incomplete: "stopped",
-} as const;
-
-function OneCall({ call: row }: { call: ToolRow }) {
-  const { call, status, about } = row;
+function OneCall({ row, call: made }: { row: string; call: ToolRow }) {
+  const { fold } = useRunScreen();
+  const open = useContext(OpenRows).get(row) ?? false;
+  const { call, status, about } = made;
   const hint = status === "failed" ? call.result?.trim().split("\n")[0] : null;
   return (
-    <details className="run-call" data-status={status}>
-      <summary>
-        <Mark state={CALL_MARKS[status]} />
+    <details
+      className="run-call"
+      data-status={status}
+      open={open}
+      onToggle={({ currentTarget }) => {
+        // The browser opens the one that has the words it searches for.
+        const { open: shows, firstElementChild: line } = currentTarget;
+        if (line && shows !== open) fold(row, line, shows);
+      }}
+    >
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: a summary is a button */}
+      <summary
+        onClick={(press) => {
+          press.preventDefault();
+          fold(row, press.currentTarget, !open);
+        }}
+      >
+        <Mark of={marked("CallStatus", status)} />
         <span className="run-call-about">
           {call.name}
           {about ? <code>{about}</code> : null}
         </span>
-        <span className="run-time">{callSays(row)}</span>
+        <span className="run-time">{callSays(made)}</span>
         {hint ? <span className="run-call-hint">{hint}</span> : null}
       </summary>
       <dl>
-        {callFacts(row).map(([name, value]) => (
+        {callFacts(made).map(([name, value]) => (
           <div key={name}>
             <dt>{name}</dt>
             <dd>

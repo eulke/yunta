@@ -7,7 +7,7 @@ A team sees more repairs after a change to its review process. Start in **Health
 ## Investigate a change
 
 1. Open **System snapshot** and check **Flow** for delivered versus waiting or failed runs across the selected time range.
-2. Check **Quality & rework** for reroutes, findings, and flaky tests. Open linked runs in **Work** to inspect their decisions.
+2. Check **Quality & rework** for repeat visits, findings, and flaky tests. A repeat visit is one time that a run came back to a step or to a delivery check, after a failure or because the work was sent back. Open linked runs in **Work** to inspect their decisions.
 3. Check **Harness health** for confined runs, policy refusals, and engine faults, and **Cost & economics** for what the runs cost at API prices and the tokens they used. Choose **Table** to inspect raw rows.
 
 ```bash

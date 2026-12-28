@@ -7,7 +7,7 @@
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
  ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                    ^[[0;90m$3.85^[[0m       ^[[0;90m▾^[[0m
- ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
  ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                     ^[[0;1m$1.05^[[0;90m of $5^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
 
@@ -33,7 +33,7 @@
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
  ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                    ^[[0;90m$3.85^[[0m       ^[[0;90m▾^[[0m
- ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
  ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                           ^[[0;90m$1.05^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
 
@@ -59,7 +59,7 @@
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
  ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                             ^[[0;90m1.41M tokens^[[0m       ^[[0;90m▾^[[0m
- ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
  ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                ^[[0;1m20%^[[0;90m of its limit^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
 
@@ -85,7 +85,7 @@
    ^[[0;94mAttempt 64 overflows^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
                        ^[[0;96m│^[[0m ^[[0;90mSpent^[[0m        $16.75                                                      ^[[0;96m│^[[0m
  ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 with^[[0;96m│^[[0m ^[[0;90mIn progress^[[0m   $5.56                                                      ^[[0;96m│^[[0m
- ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you s^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you s^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
                        ^[[0;96m│^[[0m ^[[0;1mBy provider^[[0m                                                              ^[[0;96m│^[[0m
  ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 ^[[0;96m│^[[0m Claude Code  Fable 5.2      ^[[0;90m8.68M tokens^[[0m  ^[[0;1m$16.75^[[0m                         ^[[0;96m│^[[0m
                        ^[[0;96m│^[[0m Antigravity  Gemini 4 Neon  ^[[0;90m8.19M tokens^[[0m   ^[[0;1m$5.56^[[0m                         ^[[0;96m│^[[0m
@@ -111,7 +111,7 @@
    ^[[0;94mAttempt 64 overflows today.^[[0m
 
  ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
- ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
 
  ^[[0;1mDelivered^[[0m
  ^[[0;90mTook          ^[[0m19 m, 2 decisions by you

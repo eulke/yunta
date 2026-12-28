@@ -44,7 +44,20 @@ const READY_STATUS: DaemonStatusView = {
 const PROVIDERS: ProviderStatusView[] = [
   { id: "codex", available: true, binary: "/usr/bin/codex", loopback_ipc: true, hosts: [] },
   { id: "claude", available: true, binary: "/usr/bin/claude", loopback_ipc: false, hosts: [] },
-  { id: "offline", available: false, binary: "offline-cli", loopback_ipc: false, hosts: [] },
+  {
+    id: "offline",
+    available: false,
+    binary: "offline-cli",
+    loopback_ipc: false,
+    hosts: [],
+    issues: [
+      {
+        code: "provider_binary_not_found",
+        message: "`offline-cli`, the binary of provider `offline`, is not on `PATH`",
+        fix: "install the CLI",
+      },
+    ],
+  },
 ];
 
 const NOW = Date.now();
@@ -204,6 +217,7 @@ describe("ProvidersPage", () => {
     expect(codex.getByText("Checked 3 hours ago")).toBeTruthy();
     expect(codex.getByText("Ran out of quota 20 min ago")).toBeTruthy();
     const offline = await card("offline");
+    expect(offline.getByText("Not installed")).toBeTruthy();
     expect(offline.getByText("offline-cli is not installed.")).toBeTruthy();
     expect(offline.getByText("Not checked yet")).toBeTruthy();
     expect(offline.queryByText(/default/)).toBeNull();
@@ -436,15 +450,18 @@ describe("ProvidersPage", () => {
       "env.ANTHROPIC_BASE_URL http://127.0.0.1:18787",
       "apiKeyHelper set, not shown",
       "Plan (loads: run)",
-      "\u2713 starts inside the sandbox",
-      "\u2715 the organization's helper fails inside the sandbox and works outside it",
       "inside   exit 2",
       'fix: permissions.read.allow: ["~/corp"]',
-      "\u00b7 no turn sent: a step above failed",
     ]) {
       expect(screen.getByText(text, { normalizer: (s) => s })).toBeTruthy();
     }
-    expect(screen.getByText(`\u2715 ${routeIssue.message}`, { normalizer: (s) => s })).toBeTruthy();
+    const verdicts = [...document.querySelectorAll<HTMLElement>(".count-signed")];
+    expect(verdicts.map((it) => [it.dataset.mark, it.textContent])).toEqual([
+      ["failed", `failed: ${routeIssue.message}`],
+      ["done", "passed: starts inside the sandbox"],
+      ["failed", "failed: the organization's helper fails inside the sandbox and works outside it"],
+      ["not_started", "not run: no turn sent: a step above failed"],
+    ]);
     expect(await screen.findByText("Probe failed: ask an admin to probe")).toBeTruthy();
 
     const press = (name: string) =>

@@ -35,6 +35,22 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
+Each step, check, task and run starts with its sign. The [states](web.md#what-each-sign-means) are the ones of the browser. A reversed sign waits for a person's answer. In a terminal without these signs, or with `--glyphs ascii`, the second one shows.
+
+| Sign | State |
+| --- | --- |
+| `?` reversed | It needs you. |
+| `✕` or `x` | It failed. Reversed while somebody must say how to go on. |
+| `●` or `*` | It is running. |
+| `■` or `#` | It stopped before its work was done. |
+| `·` or `.` | It has not started. A gate ahead shows `◆` or `<>`. |
+| `−` or `-` | It is not needed in this run. |
+| `✓` or `+` | It is done. |
+| `←` or `<` | An earlier visit, whose work a decision sent back. |
+| `?` or `q` | An earlier visit, whose agent asked something. |
+
+`↻ 4` beside a step says that [the run came back to it](web.md#when-a-run-comes-back-to-a-step). Without those signs it reads `4 visits`. Press `Enter` on the row of the step to read how its visits ended, and on that line to list them.
+
 - [When another model answers](web.md#when-another-model-answers), `⇄` starts the line where it came in and `┆` runs beside what it does. Press `Enter` on that line to read what happened, and `f` to choose who takes over the next time, which an administrator can. `Esc` comes back. A terminal without those signs shows `~`, `:` and `->`.
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.

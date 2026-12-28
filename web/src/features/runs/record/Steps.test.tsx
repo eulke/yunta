@@ -29,11 +29,12 @@ const step = (path: string, more: Partial<NodeRouteView> = {}): NodeRouteView =>
   path,
   kind: "agent",
   in_walk: true,
-  status: "pending",
+  standing: { kind: "ahead" },
   visits: 0,
   ...more,
 });
-const stop = (node: string) => ({ kind: "agent", label: node, mark: "ahead", node }) as RouteStop;
+const stop = (node: string) =>
+  ({ kind: "agent", label: node, standing: { kind: "ahead" }, node }) as RouteStop;
 const seat = { runner: "builder", picked: false };
 
 /** What the record says of each step, one text for each. */
@@ -59,7 +60,7 @@ async function steps(
 it("stand in the order of the rail, and the ones it leaves out come after", async () => {
   const nodes = ["optional", "review", "plan", "build"].map((path) => step(path));
   const said = await steps(nodes, ["plan", "build", "review"]);
-  expect(said.map((words) => words.match(/^[a-z]+(?=Optional|pending)/)?.[0])).toEqual([
+  expect(said.map((words) => words.match(/^[a-z]+(?=not started)/)?.[0])).toEqual([
     "plan",
     "build",
     "review",
@@ -78,7 +79,7 @@ it("say the model they start with, whose it is among several, and then the ones 
     effort: "high",
   } as const;
   const visited = {
-    status: "running",
+    standing: { kind: "running" },
     visits: 1,
     seats: [{ ...seat, role: "builder", cli: "claude", model: "Haiku 5.5 · Medium" }],
   } as const;
@@ -117,7 +118,7 @@ it("say the model they start with, whose it is among several, and then the ones 
   expect(docs).toContain("Haiku 5.5 · High");
   expect(review).toContain("reviewer Opus 5.6 · High");
   expect(review).toContain("reviewer-2 Antigravity default");
-  expect(ship).toBe("shippending");
+  expect(ship).toBe("shipnot started");
 });
 
 /** Its thread takes longer than everything else a page reads. */
@@ -144,7 +145,10 @@ it("name what was decided, and lead to their place, as soon as the thread is rea
   if (!approved) throw new Error("the script has no answered decision while it builds");
   const { decision: id, node } = approved;
   Object.assign(daemon.at.run, {
-    route: { nodes: [step(node, { kind: "gate", status: "finished", visits: 1 })], stops: [] },
+    route: {
+      nodes: [step(node, { kind: "gate", standing: { kind: "done" }, visits: 1 })],
+      stops: [],
+    },
     decisions: [{ id, node, kind: "gate", open: false, note_count: 0 }],
   });
   daemon.answers["workflow.graph"] = () => ({ nodes: [], edges: [] });

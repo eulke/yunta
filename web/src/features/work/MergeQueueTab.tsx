@@ -1,21 +1,20 @@
 import { Link } from "@tanstack/react-router";
-import { CheckCircle2, Pause, Play, Plus, ShieldCheck, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Pause, Play, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { Fragment, useState } from "react";
+import { Sign, Stands } from "../../components/count/Sign";
+import { Part } from "../../components/count/Total";
 import {
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
   MaintenanceNotice,
 } from "../../components/StateNotice";
-import {
-  Button,
-  EvidenceDrawer,
-  ModalDialog,
-  type SemanticTone,
-  TonePill,
-} from "../../components/ui";
+import { Button, EvidenceDrawer, ModalDialog, TonePill } from "../../components/ui";
+import { breakdownOf, exceptionsOf, totalOf } from "../../lib/breakdown";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
+import { marked, markedAs } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
+import { grouped } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import type { MergeQueueItemState } from "../../protocol/generated";
 import {
@@ -25,23 +24,9 @@ import {
   useMergeQueueVerify,
 } from "../../protocol/queries";
 
-function queueTone(state: MergeQueueItemState): SemanticTone {
-  switch (state) {
-    case "merged":
-    case "ready_to_merge":
-      return "success";
-    case "evicted":
-      return "danger";
-    case "paused":
-    case "repairing":
-    case "awaiting_reapproval":
-      return "warning";
-    case "syncing":
-    case "rejudging":
-      return "info";
-    case "queued":
-      return "neutral";
-  }
+/** Whether the queue has nothing more to do with it. */
+function isOver(state: MergeQueueItemState): boolean {
+  return state === "merged" || state === "evicted";
 }
 
 export function MergeQueueTab() {
@@ -75,6 +60,11 @@ export function MergeQueueTab() {
 
   const status = mqQuery.data;
   const items = status?.items ?? [];
+  const toMerge = breakdownOf(
+    items
+      .filter(({ state }) => !isOver(state))
+      .map(({ state }) => marked("MergeQueueItemState", state)),
+  );
   const parsedPrNumber = /^\d+$/.test(enqPr.trim())
     ? Number.parseInt(enqPr.trim(), 10)
     : Number.NaN;
@@ -86,8 +76,16 @@ export function MergeQueueTab() {
         <div className="flex flex-wrap items-center gap-2.5 text-label">
           <span className="text-ink-muted">Mode:</span>
           <TonePill tone="info">{status?.mode ?? "direct"}</TonePill>
-          {status?.paused ? <TonePill tone="warning">paused</TonePill> : null}
-          <span className="text-ink-muted tabular-nums">{items.length} queued items</span>
+          {status?.paused ? <Stands of={markedAs("stopped")} /> : null}
+          <span className="text-ink-muted tabular-nums">
+            {grouped(totalOf(toMerge))} in the queue
+            {exceptionsOf(toMerge).map((part) => (
+              <Fragment key={part.mark}>
+                {" · "}
+                <Part of={part} />
+              </Fragment>
+            ))}
+          </span>
         </div>
         {canMutate ? (
           <Button variant="secondary" size="sm" onClick={() => setEnqueueOpen(true)}>
@@ -117,7 +115,7 @@ export function MergeQueueTab() {
             >
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <TonePill tone={queueTone(item.state)}>{item.state}</TonePill>
+                  <Stands of={marked("MergeQueueItemState", item.state)} />
                   <span className="font-mono text-code text-ink-primary">PR #{item.pr_number}</span>
                   <Link
                     to="/runs/$runId"
@@ -147,7 +145,7 @@ export function MergeQueueTab() {
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Verify
                 </Button>
-                {canMutate && item.state !== "merged" && item.state !== "evicted" ? (
+                {canMutate && !isOver(item.state) ? (
                   item.state === "paused" ? (
                     <Button
                       variant="secondary"
@@ -170,7 +168,7 @@ export function MergeQueueTab() {
                     </Button>
                   )
                 ) : null}
-                {canMutate && item.state !== "merged" && item.state !== "evicted" ? (
+                {canMutate && !isOver(item.state) ? (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -206,9 +204,7 @@ export function MergeQueueTab() {
         ) : verifyQuery.data ? (
           <div className="space-y-4">
             <div className="flex items-center gap-2">
-              <CheckCircle2
-                className={`h-4 w-4 ${verifyQuery.data.ok ? "text-tone-success-fg" : "text-tone-danger-fg"}`}
-              />
+              <Sign of={verifyQuery.data.ok ? "done" : "failed"} />
               <span className="text-label text-ink-primary">
                 {verifyQuery.data.ok ? "Verification passed" : "Verification problems detected"}
               </span>

@@ -75,7 +75,7 @@ async fn a_run_is_followed_on_its_issue() {
     assert_eq!(question["properties"][0]["key"], "yunta.bridge");
     let text = text_of(&question["body"]);
     assert!(
-        text.contains("Yunta gate waiting at untrusted-entry"),
+        text.contains("Yunta waits for an answer at untrusted-entry"),
         "{text}"
     );
     // Jira would show a hidden mark of the text to everybody.

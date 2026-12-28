@@ -335,9 +335,9 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         ),
         (
             "Ev-step",
-            "/yunta grant 5 --cap visits --node nowhere",
+            "/yunta grant 10m --cap wall_time --node nowhere",
             &format!(
-                "invalid [unknown_node]: /yunta grant 5 --cap visits --node nowhere\nfix: {no_node}"
+                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere\nfix: {no_node}"
             ),
         ),
         (
@@ -388,7 +388,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         ),
         (
             "trig-step",
-            "grant 5 --cap visits --node nowhere",
+            "grant 10m --cap wall_time --node nowhere",
             "invalid [unknown_node]",
             &no_node,
         ),

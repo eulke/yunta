@@ -13,6 +13,7 @@ import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
 import { formatUptime } from "../../lib/format";
+import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import type {
   DaemonNoticeTone,
@@ -236,7 +237,7 @@ export function DaemonPage() {
 
           <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-body">
             <MetricCell label="Live runs" value={String(status.live_runs)} />
-            <MetricCell label="Waiting runs" value={String(status.waiting_runs)} />
+            <MetricCell label="Runs waiting for an answer" value={String(status.waiting_runs)} />
             <MetricCell label="Active clients" value={String(status.active_clients ?? 0)} />
             <MetricCell
               label="Failed webhook deliveries"
@@ -437,7 +438,7 @@ export function DaemonPage() {
           <h2 className="text-title3 text-ink-primary">Redacted diagnostics</h2>
           <p className="text-caption text-ink-muted">
             Version {diagnoseBundle.version} · sandbox {diagnoseBundle.sandbox_backend} ·{" "}
-            {diagnoseBundle.daemon_log_tail.length} recent log lines
+            {counted(diagnoseBundle.daemon_log_tail.length, "recent log line", "recent log lines")}
           </p>
           <pre className="max-h-72 overflow-auto rounded-sm bg-surface-subtle p-3 font-mono text-caption text-ink-body">
             {diagnoseBundle.daemon_log_tail.join("\n") || "No log lines recorded."}

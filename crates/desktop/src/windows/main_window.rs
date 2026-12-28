@@ -20,6 +20,7 @@ use gpui::{
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::{Action, Press};
+use yunta_render::views::{run_mark, run_word};
 
 use crate::actions::{
     CloseTab, CycleTheme, DismissOverlay, FocusComposer, FocusFiles, FocusSessions,
@@ -43,6 +44,7 @@ use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::run_window::{hands_to_the_run, Key, RunPane, RunWindowView};
+use crate::views::signs::{sign, SIGN};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{
     execute_canonical_tear_off, follow_lost_focus, render_tab_body, walk_controls, TabViewHosts,
@@ -753,7 +755,6 @@ impl MainWindow {
                             )
                         }));
             let (key, title) = run_identity(run);
-            let (icon, color, _) = crate::views::components::run_status(run.status, &theme);
             let rid_click = rid_str.clone();
             let rid_close = rid_str.clone();
             let rid_ctx = rid.clone();
@@ -762,6 +763,7 @@ impl MainWindow {
                 div()
                     .id(SharedString::from(format!("left-run-row-{rid_str}")))
                     .role(gpui::Role::Button)
+                    .aria_label(format!("{key}. {title}. {}", run_word(run)))
                     .debug_selector(|| format!("sidebar-run-{rid_str}"))
                     .cursor_pointer()
                     .flex()
@@ -797,7 +799,11 @@ impl MainWindow {
                             })
                         }),
                     )
-                    .child(icon.draw(&theme, 15., color).mt(theme.scaled(2.)))
+                    .child(
+                        div()
+                            .mt(theme.scaled(2.))
+                            .child(sign(run_mark(run), 15., &theme)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2049,14 +2055,12 @@ impl MainWindow {
         let s = self.store.read(cx);
         let t = s.theme;
         let target = s.inbox.notice.clone()?;
-        let (sign, title) = match s.limit_reached(&target) {
-            Some(limit) => (Icon::Octagon, limit.title.as_str()),
-            None => match target {
-                crate::inbox::InboxTarget::Decision(..) => (Icon::Waiting, "Decision waiting"),
-                crate::inbox::InboxTarget::Run(_) => (Icon::Waiting, "Run stopped"),
-            },
+        let mark = s.mark_of(&target);
+        let about = format!("r/{}", target.run().short_id());
+        let says = match s.limit_reached(&target) {
+            Some(limit) => format!("{} · {about}", limit.title),
+            None => format!("{about} {}", mark.word()),
         };
-        let says = format!("{title} · r/{}", target.run().short_id());
         let button = |id: &'static str| {
             div()
                 .id(id)
@@ -2087,7 +2091,7 @@ impl MainWindow {
             .child(
                 button("review-inbox-notice")
                     .gap(t.scaled(7.))
-                    .child(sign.draw(&t, 14., t.tone_warning_fg()))
+                    .child(sign(mark, SIGN, &t))
                     .child(says)
                     .child(div().text_color(t.tone_accent_fg()).child("Open"))
                     .on_click(cx.listener(move |this, _, window, cx| {

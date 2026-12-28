@@ -1,15 +1,19 @@
 //! A plan with the state of its tasks. One that another round replaced is a line.
 
 use gpui::SharedString;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::document::{Part, PlanChoice};
 use yunta_domain::id::Digest;
+use yunta_domain::mark::Marked;
 use yunta_protocol::thread::{PlanStanding, ThreadEntryBody};
+use yunta_render::mark::who_answers_a_task;
 use yunta_render::run_window::evidence::{choice_adds, rest_says};
 use yunta_render::run_window::{plan_says, Quoted};
 
 use super::{fact, put_title, show, title, ENTRY};
 use crate::run_window::Evidence;
-use crate::views::run_window::piece::{Mark, Piece, Telling, Title, Voice};
+use crate::views::run_window::piece::{Piece, Stands, Telling, Title, Voice};
+use crate::views::signs::TASKS;
 
 pub(super) fn plan(tell: &mut Telling, body: &ThreadEntryBody) {
     let ThreadEntryBody::Plan {
@@ -28,10 +32,25 @@ pub(super) fn plan(tell: &mut Telling, body: &ThreadEntryBody) {
     };
     let says = plan_says(*standing, *round);
     if *standing == PlanStanding::Replaced {
-        fact(tell, Mark::Quiet, "", &says);
+        fact(tell, Some(standing.mark()), "", &says);
         return;
     }
     let came_before = decision.as_ref().filter(|_| *round > 1);
+    let is_counted = *standing != PlanStanding::Proposed;
+    let beside = match came_before {
+        // The count takes the place of the words that say what changed.
+        Some(_) if is_counted => format!("round {round}"),
+        None if is_counted => String::new(),
+        _ => headline.clone(),
+    };
+    let stands = is_counted.then(|| {
+        let run = tell.screen.window.run();
+        let states = tasks.iter().map(|task| task.state);
+        Stands::Filled {
+            of: Breakdown::read_by(|state| who_answers_a_task(run, *state), states),
+            things: TASKS,
+        }
+    });
     let whole = (tell.screen.shelf.plans.get(document)).and_then(|paper| paper.here.clone());
     tell.card(ENTRY, |tell| {
         let opens = came_before.map(|decision| {
@@ -43,7 +62,8 @@ pub(super) fn plan(tell: &mut Telling, body: &ThreadEntryBody) {
             tell,
             Title {
                 opens,
-                ..title(says, headline.clone())
+                stands,
+                ..title(says, beside)
             },
         );
         if !summary.is_empty() {

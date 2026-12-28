@@ -18,10 +18,13 @@ use surco_core::{Block, Document};
 use surco_tokens::Theme;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::document::{PendingUsage, Receipt, ReceiptSession};
-use yunta_domain::event::{Actor, Event, EventBody, RunStatus, StopReason, TurnMetrics};
+use yunta_domain::event::{
+    Actor, DecisionKind, Event, EventBody, RunStatus, StopReason, TurnMetrics,
+};
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, Seq, SessionId, Timestamp};
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::metrics::{EconomicsMetrics, MetricsSummaryView};
+use yunta_domain::outline::StepStanding;
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::quota::QuotaWindow;
 use yunta_domain::spend::{
@@ -34,8 +37,8 @@ use yunta_protocol::usage::{
     ProviderQuotaView, ProviderQuotasView, StatsView, StepUsageView, UsageView, WorkflowUsageView,
 };
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, PreflightReport, RunView, SessionAccounting, SessionView,
-    WrittenAmount,
+    DecisionView, GrantProposalView, PreflightReport, RepeatVisits, RunView, SessionAccounting,
+    SessionView, WrittenAmount,
 };
 use yunta_render::method_views::{
     render_grant_preview, render_metrics_summary, render_policy_status, render_provider_prices,
@@ -196,17 +199,27 @@ fn usage(models: Vec<ModelUsageView>, more: Metered) -> UsageView {
 }
 
 fn run(short: &str, status: RunStatus, request: &str, usage: UsageView) -> RunView {
+    let last = match status {
+        RunStatus::Running => StepStanding::Running,
+        RunStatus::Waiting => StepStanding::Waiting {
+            on: DecisionKind::Cap,
+        },
+        RunStatus::Finished => StepStanding::Done,
+        RunStatus::Stopped | RunStatus::Closed => StepStanding::Stopped,
+    };
     serde_json::from_value(json!({
         "id": run_id(short), "revision": 214, "workflow": "fragua", "status": status,
         "stop_reason": null, "outcome": null, "request": request, "base_sha": "4f1c2ab",
         "head_commit": "9be0d31", "branch": null,
         "route": { "nodes": [
-            { "path": "plan", "kind": "agent", "in_walk": true, "status": "done", "visits": 1 },
-            { "path": "implement", "kind": "agent", "in_walk": true, "status": "running",
+            { "path": "plan", "kind": "agent", "in_walk": true, "standing": { "kind": "done" },
+              "visits": 1 },
+            { "path": "implement", "kind": "agent", "in_walk": true, "standing": last,
               "visits": 1 },
         ] },
         "tasks": [], "decisions": [], "findings": [], "sessions": [], "usage": usage,
-        "trees": [], "delivery": [], "pull_request": null, "receipt": null,
+        "repeat_visits": RepeatVisits::default(), "trees": [], "delivery": [],
+        "pull_request": null, "receipt": null,
     }))
     .unwrap()
 }
@@ -372,7 +385,8 @@ fn session(at: &str, model: &str, used: Option<(&str, &str)>, active: bool) -> S
     let mut session: SessionView = serde_json::from_value(json!({
         "id": SessionId::from_parts(at.len() as u64, 0), "node": at, "visit": 1,
         "runner": "builder", "provider": "claude", "model": "the-id", "model_name": model,
-        "active": active, "parked": false, "backend": "seatbelt",
+        "active": active, "standing": if active { "running" } else { "closed" },
+        "backend": "seatbelt",
     }))
     .unwrap();
     session.accounting = Some(SessionAccounting {

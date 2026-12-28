@@ -211,6 +211,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -227,6 +228,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -244,6 +246,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -261,6 +264,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -278,6 +282,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     },
@@ -295,6 +300,7 @@
       "findings": [],
       "sessions": [],
       "usage": { "models": [], "steps": [] },
+      "repeat_visits": { "after_failure": 0, "sent_back": 0 },
       "trees": [],
       "delivery": []
     }
@@ -336,19 +342,19 @@
       "outline": {
         "summary": "Edits in its own worktree, runs tests and asks you before opening a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["reviewer"] },
-          { "kind": "gate", "label": "depth", "mark": "ahead" },
-          { "kind": "undecided", "label": "steps depend on depth", "mark": "ahead" },
-          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "gate", "label": "depth", "standing": { "kind": "ahead" } },
+          { "kind": "undecided", "label": "steps depend on depth", "standing": { "kind": "ahead" } },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer-alt"]
           },
-          { "kind": "command", "label": "tests", "mark": "ahead" },
-          { "kind": "gate", "label": "ship", "mark": "asks" },
-          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+          { "kind": "command", "label": "tests", "standing": { "kind": "ahead" } },
+          { "kind": "gate", "label": "ship", "standing": { "kind": "asks" } },
+          { "kind": "pull_request", "label": "pr", "standing": { "kind": "ahead" } }
         ],
         "decisions": [
           {
@@ -469,8 +475,8 @@
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "pull_request", "label": "pr", "standing": { "kind": "ahead" } }
         ]
       }
     },
@@ -504,28 +510,28 @@
       ],
       "outline": {
         "summary": "Edits in its own worktree.",
-        "stops": [{ "kind": "agent", "label": "tidy", "mark": "ahead", "runners": ["reviewer"] }]
-      },
-      "usage": {
-        "runs": [
-          {
-            "run": "01J000000000000000000FREE1",
-            "started_at": 1789913600000,
-            "status": "finished",
-            "meter": {
-              "spent": { "cost": "0", "tokens": 4100000, "unpriced_tokens": 4100000 },
-              "in_progress": { "cost": "0", "tokens": 0 },
-              "reserved": { "cost": "0", "tokens": 0 },
-              "limit": {},
-              "measure": "tokens",
-              "level": "clear",
-              "amount": "4.10M tokens",
-              "aside": "no price",
-              "reader": "4.10M tokens, no price"
+          "stops": [{ "kind": "agent", "label": "tidy", "standing": { "kind": "ahead" }, "runners": ["reviewer"] }]
+        },
+        "usage": {
+          "runs": [
+            {
+              "run": "01J000000000000000000FREE1",
+              "started_at": 1789913600000,
+              "status": "finished",
+              "meter": {
+                "spent": { "cost": "0", "tokens": 4100000, "unpriced_tokens": 4100000 },
+                "in_progress": { "cost": "0", "tokens": 0 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "tokens",
+                "level": "clear",
+                "amount": "4.10M tokens",
+                "aside": "no price",
+                "reader": "4.10M tokens, no price"
+              }
             }
-          }
-        ],
-        "steps": []
+          ],
+          "steps": []
       }
     },
     {
@@ -539,8 +545,8 @@
       "outline": {
         "summary": "Reads only, runs one command and asks you to accept the result.",
         "stops": [
-          { "kind": "command", "label": "check", "mark": "ahead" },
-          { "kind": "gate", "label": "review", "mark": "asks" }
+          { "kind": "command", "label": "check", "standing": { "kind": "ahead" } },
+          { "kind": "gate", "label": "review", "standing": { "kind": "asks" } }
         ]
       }
     },
@@ -567,8 +573,8 @@
       "outline": {
         "summary": "Edits in its own worktree and runs the acme/publish workflow.",
         "stops": [
-          { "kind": "agent", "label": "notes", "mark": "ahead", "runners": ["reviewer"] },
-          { "kind": "call", "label": "publish", "mark": "ahead" }
+          { "kind": "agent", "label": "notes", "standing": { "kind": "ahead" }, "runners": ["reviewer"] },
+          { "kind": "call", "label": "publish", "standing": { "kind": "ahead" } }
         ]
       }
     },
@@ -601,13 +607,13 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
-          { "kind": "agent", "label": "fix", "mark": "ahead", "runners": ["fixer"] },
+          { "kind": "agent", "label": "plan", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "implement", "standing": { "kind": "ahead" }, "runners": ["builder"] },
+          { "kind": "agent", "label": "fix", "standing": { "kind": "ahead" }, "runners": ["fixer"] },
           {
             "kind": "agent",
             "label": "audit",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer-alt"]
           }
         ]
@@ -635,11 +641,11 @@
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
-          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "change", "standing": { "kind": "ahead" }, "runners": ["builder"] },
           {
             "kind": "agent",
             "label": "review",
-            "mark": "ahead",
+            "standing": { "kind": "ahead" },
             "runners": ["reviewer", "reviewer"]
           }
         ]

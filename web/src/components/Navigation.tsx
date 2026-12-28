@@ -17,7 +17,11 @@ import {
   Workflow,
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
+import { casesCard } from "../features/inbox/inbox";
+import { type Breakdown, sentenceOf, totalOf } from "../lib/breakdown";
 import { useTheme } from "../lib/theme";
+import { grouped } from "../lib/words";
+import { WithCard } from "./count/CountCard";
 
 export const deliveryTabs = [
   ["queue", "Merge Queue"],
@@ -70,37 +74,45 @@ function useSection() {
   });
 }
 
-export function SectionLinks({ mobile = false, count }: { mobile?: boolean; count: number }) {
+/** `needs` is what needs the reader, which the Inbox counts beside its name. */
+export function SectionLinks({ mobile = false, needs }: { mobile?: boolean; needs: Breakdown }) {
   const current = useSection();
+  const card = needs.length > 0 ? casesCard(needs) : null;
   return primary.map(({ label, icon: Icon, link }) => {
     if (mobile && label === "Health") return null;
     const active = label === current;
+    const holds = label === "Inbox" ? card : null;
     return (
-      <Link
-        key={label}
-        {...link}
-        activeOptions={{ exact: true }}
-        aria-current={active ? "page" : undefined}
-        className={
-          mobile
-            ? `relative flex min-h-11 flex-col justify-center items-center gap-1 rounded-sm py-1 text-[0.7rem] ${active ? "text-tone-accent-fg font-medium" : "text-ink-muted"}`
-            : `inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-label transition-colors ${active ? "bg-tone-accent-bg/50 font-semibold text-tone-accent-fg" : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"}`
-        }
-      >
-        {mobile && <Icon className="size-[18px]" />}
-        <span>{label}</span>
-        {label === "Inbox" && count > 0 && (
-          <span
-            className={
-              mobile
-                ? "absolute top-0 left-[55%] rounded-full px-1 text-[10px] bg-tone-warning-bg text-tone-warning-fg"
-                : "font-mono text-caption text-tone-warning-fg tabular-nums"
-            }
-          >
-            {count}
-          </span>
-        )}
-      </Link>
+      <WithCard key={label} card={holds}>
+        <Link
+          {...link}
+          activeOptions={{ exact: true }}
+          aria-current={active ? "page" : undefined}
+          className={
+            mobile
+              ? `relative flex min-h-11 flex-col justify-center items-center gap-1 rounded-sm py-1 text-[0.7rem] ${active ? "text-tone-accent-fg font-medium" : "text-ink-muted"}`
+              : `inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-label transition-colors ${active ? "bg-tone-accent-bg/50 font-semibold text-tone-accent-fg" : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"}`
+          }
+        >
+          {mobile && <Icon className="size-[18px]" />}
+          <span>{label}</span>
+          {holds && (
+            <>
+              <span
+                aria-hidden
+                className={
+                  mobile
+                    ? "absolute top-0 left-[55%] rounded-full px-1 text-[10px] bg-tone-warning-bg text-tone-warning-fg"
+                    : "font-mono text-caption text-tone-warning-fg tabular-nums"
+                }
+              >
+                {grouped(totalOf(needs))}
+              </span>
+              <span className="sr-only">, {sentenceOf(holds)}</span>
+            </>
+          )}
+        </Link>
+      </WithCard>
     );
   });
 }

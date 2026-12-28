@@ -458,6 +458,7 @@ impl DesktopTheme {
         rgb_to_hsla(self.tokens.track())
     }
 
+    /// The color of words, signs and bars with `tone`.
     #[must_use]
     pub fn tone_fg(&self, tone: Tone) -> Hsla {
         rgb_to_hsla(self.tokens.tone_fg(tone))
@@ -471,6 +472,7 @@ impl DesktopTheme {
     }
 
     // Semantic tone foregrounds and backgrounds.
+
     #[must_use]
     pub fn tone_accent_fg(&self) -> Hsla {
         rgb_to_hsla(self.tokens.tones.accent.fg)

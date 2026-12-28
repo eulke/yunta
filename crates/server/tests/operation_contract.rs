@@ -977,7 +977,7 @@ nodes:
     .await
     .unwrap();
     assert_eq!(resumed["state"], "running");
-    assert_eq!(resumed["stages"][1]["attempt"], 2);
+    assert_eq!(resumed["stages"][1]["visit"], 2);
     assert!(resumed["stages"][1]["work_item_id"].as_str().is_some());
 
     let bad_render_plan = json!({

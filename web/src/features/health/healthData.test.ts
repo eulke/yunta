@@ -71,6 +71,7 @@ function makeRun(partial: Partial<RunView> & { id: string; status: RunView["stat
     decisions: [],
     delivery: [],
     findings: [],
+    repeat_visits: { after_failure: 0, sent_back: 0 },
     sessions: [],
     tasks: [],
     trees: [],
@@ -205,7 +206,7 @@ describe("buildHealthData arithmetic invariants", () => {
       summary: {
         quality_rework: {
           clean_delivery_rate_bps: 9250,
-          total_reroutes: 2,
+          repeat_visits: { after_failure: 2, sent_back: 0 },
           open_findings: 1,
           quarantined_flaky_tests: 0,
         },
@@ -298,7 +299,7 @@ describe("buildHealthData arithmetic invariants", () => {
       summary: {
         quality_rework: {
           clean_delivery_rate_bps: 20_000,
-          total_reroutes: 0,
+          repeat_visits: { after_failure: 0, sent_back: 0 },
           open_findings: 0,
           quarantined_flaky_tests: 0,
         },
@@ -391,9 +392,7 @@ describe("Run history", () => {
     const waiting = makeRun({
       id: "gate",
       status: "waiting",
-      route: {
-        nodes: [{ path: "review", kind: "gate", status: "waiting", in_walk: true, visits: 4 }],
-      },
+      repeat_visits: { after_failure: 2, sent_back: 1 },
     });
     const rows = [
       delivered,
@@ -407,15 +406,15 @@ describe("Run history", () => {
       rate: 50,
       tokens: 5100,
       repeated: 1,
-      extra: 3,
+      visits: 3,
       waiting: 1,
     });
     expect(stats.unit).toBe(1_530_000);
     expect(rows.filter((r) => contributes("rate", r)).map((r) => r.id)).toEqual(["done", "empty"]);
-    expect(rows.filter((r) => contributes("extra", r))).toEqual([waiting]);
+    expect(rows.filter((r) => contributes("visits", r))).toEqual([waiting]);
     expect(totals(rows, new Set(["quality_rework", "economics"]))).toMatchObject({
       repeat: null,
-      extra: null,
+      visits: null,
       open: null,
       unit: null,
       cost: null,
@@ -442,7 +441,18 @@ describe("Run history", () => {
       nowMs,
     });
     expect(data.outcomes).toMatchObject({ total: 1, finished: 1, noChanges: 1, failed: 0 });
-    expect(data.byRepo[0]?.reroutes).toBe(0);
+    expect(data.byRepo).toEqual([
+      {
+        repo: "default",
+        runs: 1,
+        delivered: 0,
+        waiting: 0,
+        running: 0,
+        stopped: 0,
+        noChanges: 1,
+        failed: 0,
+      },
+    ]);
   });
 
   it("adds up what the runs used, and says what the cost leaves out", () => {

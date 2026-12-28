@@ -6,6 +6,7 @@
 // and `runWords.test.ts` proves that this one says the same.
 
 import { shortCommit } from "../../lib/format";
+import { counted } from "../../lib/words";
 import type {
   BaseCriterionView,
   BaseStatus,
@@ -20,8 +21,7 @@ import type {
   ThreadEntryBody,
   ThreadTask,
 } from "../../protocol/generated";
-import { counted } from "../models/words";
-import { placeLabel, printedSays, type TonedLine } from "./runWindow";
+import { insideOf, placeLabel, printedSays, type TonedLine } from "./runWindow";
 
 export type Plan = Extract<ThreadEntryBody, { kind: "plan" }>;
 export type Step = Extract<ThreadEntryBody, { kind: "step" }>;
@@ -42,17 +42,21 @@ export const SENTENCES = {
 
 // ---- A plan.
 
-/** Who wrote the plan `document`: the last step of its node before it. */
+/** Who wrote the plan `document`: the last visit of its step that began before it was there. */
 export function preparedBy(entries: Entries, document: string): string | null {
-  const at = entries.findLastIndex(
-    ({ body }) => body.kind === "plan" && body.document === document,
+  const shown = entries.findLast(({ body }) => body.kind === "plan" && body.document === document);
+  if (shown?.body.kind !== "plan") return null;
+  const { node } = shown.body;
+  // A visit can be inside the row of a later one, so its place says nothing of when it was.
+  const wrote = everyRow(entries).flatMap(({ at, body }) =>
+    body.kind === "step" && body.node === node && at <= shown.at ? [body] : [],
   );
-  const plan = entries[at]?.body;
-  if (plan?.kind !== "plan") return null;
-  const wrote = entries
-    .slice(0, at)
-    .findLast(({ body }) => body.kind === "step" && body.node === plan.node);
-  return wrote?.body.kind === "step" ? (wrote.body.by ?? null) : null;
+  return wrote.toSorted((one, other) => one.visit - other.visit).at(-1)?.by ?? null;
+}
+
+/** Every row of the thread, the ones that others hold too: these before the one that holds them. */
+function everyRow(entries: Entries): readonly ThreadEntry[] {
+  return entries.flatMap((entry) => [...insideOf(entry), entry]);
 }
 
 /** What a plan says besides its tasks, for the last row of its card. `null` when it says nothing. */
@@ -70,13 +74,13 @@ export function proofsSay({ plan: { tasks }, base_criteria: judged }: RunPlan): 
   const proven = tasks.filter(({ criteria, unproven }) => criteria.length > 0 && !unproven).length;
   const says = `${proven} of ${counted(tasks.length, "task has", "tasks have")} a proof.`;
   const known = [
-    ["red", "fail before the work"],
-    ["green", "pass before it"],
-    ["pending", "wait for somebody to judge them"],
+    ["red", "fails before the work", "fail before the work"],
+    ["green", "passes before it", "pass before it"],
+    ["pending", "waits for somebody to judge it", "wait for somebody to judge them"],
   ] as const;
-  const told = known.flatMap(([status, words]) => {
+  const told = known.flatMap(([status, one, many]) => {
     const some = judged.filter(({ base_status }) => base_status === status).length;
-    return some > 0 ? [`${some} ${words}`] : [];
+    return some > 0 ? [counted(some, one, many)] : [];
   });
   return told.length > 0 ? `${says} Of their checks, ${told.join(", ")}.` : says;
 }
@@ -125,6 +129,7 @@ function howOf(criterion: TaskItem["criteria"][number]): string {
   return `no ${criterion.gone} in ${criterion.in}`;
 }
 
+// by hand: what a check gave before the work
 const BEFORE_THE_WORK: Readonly<Record<BaseStatus, string>> = {
   pending: "Nobody has judged it yet",
   red: "Fails before the work",
@@ -157,7 +162,9 @@ export function waitsFor({ depends_on: waits = [] }: TaskItem, { plan }: Pick<Ru
 
 /** Every finding of the run as its last review left it: the open ones first. */
 export function findingsOf(entries: Entries): readonly FindingView[] {
-  const found = entries.flatMap(({ body }) => (body.kind === "step" ? body.findings : []));
+  const found = everyRow(entries).flatMap(({ body }) =>
+    body.kind === "step" ? body.findings : [],
+  );
   const all = [...new Map(found.map((one) => [one.id, one])).values()];
   return [...all.filter(({ settled }) => !settled), ...all.filter(({ settled }) => settled)];
 }
@@ -291,8 +298,8 @@ function titleOf(part: string, entries: Entries): string {
 // ---- What a step and a file say.
 
 /** What stands in a step that has nothing inside. */
-export function emptySays({ does, state }: Step): string {
-  if (state === "working") {
+export function emptySays({ does, state }: Pick<Step, "does" | "state">): string {
+  if (state.kind === "running") {
     return does === "agent" ? "Its agent is starting." : "Nothing printed yet.";
   }
   return does === "agent" ? "Its agent said nothing." : printedSays(null);

@@ -1,10 +1,10 @@
 == 80 columns, the run reached its limit
 ^[[0;1m  yunta  / Inbox                               ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                              ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                / Filter
    ──────────────────────────────────────────────────────────────────────────
-   ^[[0;2mNeeds a decision^[[0m                   │
-   ^[[0;1;7m▸ 000001  fragua          waiting ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
-   ^[[0;1;7m  The run reached its l…  ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+   ^[[0;2mNeeds you^[[0m                          │
+   ^[[0;1;7m▸ ? 000001  fragua      needs you ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
+   ^[[0;1;7m    The run reached its…  ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                       │  ^[[0;2mStopped   ^[[0;1mThe run reached its^[[0m
                                       │  ^[[0;2m          ^[[0;1mlimit.^[[0m
                                       │  ^[[0;2m          ^[[0m$26.45, over the run's
@@ -26,11 +26,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 80 columns, a step reached its limit
 ^[[0;1m  yunta  / Inbox                               ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                              ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                / Filter
    ──────────────────────────────────────────────────────────────────────────
-   ^[[0;2mNeeds a decision^[[0m                   │
-   ^[[0;1;7m▸ 000002  fragua          waiting ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
-   ^[[0;1;7m  sort reached its limit.  ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+   ^[[0;2mNeeds you^[[0m                          │
+   ^[[0;1;7m▸ ? 000002  fragua      needs you ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
+   ^[[0;1;7m    sort reached its lim…  ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                       │  ^[[0;2mStopped   ^[[0;1msort reached its limit.^[[0m
                                       │  ^[[0;2m          ^[[0m$0.52, over its limit of
                                       │  ^[[0;2m          ^[[0m$0.50 for one session.
@@ -52,11 +52,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 80 columns, the project reached its daily limit
 ^[[0;1m  yunta  / Inbox                               ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                  ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                  / Filter
    ──────────────────────────────────────────────────────────────────────────
-   ^[[0;2mPaused or stopped / needs you^[[0m      │
-   ^[[0;1;7m▸ 000003  fragua          stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
-   ^[[0;1;7m  The project reached …  ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
+   ^[[0;2mNeeds you^[[0m                          │
+   ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000003  fragua       ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
+   ^[[0;1;7m    The project reache…  ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
                                       │  ^[[0;2mStopped   ^[[0;1mThe project reached its^[[0m
                                       │  ^[[0;2m          ^[[0;1mdaily limit.^[[0m
                                       │  ^[[0;2m          ^[[0m$101.20, over the
@@ -78,11 +78,11 @@ Enter Open  u Resume  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 80 columns, the project has room again
 ^[[0;1m  yunta  / Inbox                               ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                  ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                  / Filter
    ──────────────────────────────────────────────────────────────────────────
-   ^[[0;2mPaused or stopped / needs you^[[0m      │
-   ^[[0;1;7m▸ 000004  fragua          stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
-   ^[[0;1;7m  The project reached i…  ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
+   ^[[0;2mNeeds you^[[0m                          │
+   ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000004  fragua       ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
+   ^[[0;1;7m    The project reached…  ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
                                       │  ^[[0;2mStopped   ^[[0;1mThe project reached its^[[0m
                                       │  ^[[0;2m          ^[[0;1mmonthly limit.^[[0m
                                       │  ^[[0;2m          ^[[0m$1,502, over the
@@ -104,11 +104,11 @@ Enter Open  u Resume  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 100 columns, the run reached its limit
 ^[[0;1m  yunta  / Inbox                                                   ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                                                  ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                                    / Filter
    ──────────────────────────────────────────────────────────────────────────────────────────────
-   ^[[0;2mNeeds a decision^[[0m                            │
-   ^[[0;1;7m▸ 000001  fragua                   waiting ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
-   ^[[0;1;7m  The run reached its limit.       ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+   ^[[0;2mNeeds you^[[0m                                   │
+   ^[[0;1;7m▸ ? 000001  fragua               needs you ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
+   ^[[0;1;7m    The run reached its limit.     ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                                │  ^[[0;2mStopped   ^[[0;1mThe run reached its limit.^[[0m
                                                │  ^[[0;2m          ^[[0m$26.45, over the run's limit of
                                                │  ^[[0;2m          ^[[0m$25.
@@ -130,11 +130,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 100 columns, a step reached its limit
 ^[[0;1m  yunta  / Inbox                                                   ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                                                  ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                                    / Filter
    ──────────────────────────────────────────────────────────────────────────────────────────────
-   ^[[0;2mNeeds a decision^[[0m                            │
-   ^[[0;1;7m▸ 000002  fragua                   waiting ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
-   ^[[0;1;7m  sort reached its limit.           ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+   ^[[0;2mNeeds you^[[0m                                   │
+   ^[[0;1;7m▸ ? 000002  fragua               needs you ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
+   ^[[0;1;7m    sort reached its limit.         ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                                │  ^[[0;2mStopped   ^[[0;1msort reached its limit.^[[0m
                                                │  ^[[0;2m          ^[[0m$0.52, over its limit of $0.50 for
                                                │  ^[[0;2m          ^[[0mone session.
@@ -156,11 +156,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 100 columns, the project reached its daily limit
 ^[[0;1m  yunta  / Inbox                                                   ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                                      ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                                      / Filter
    ──────────────────────────────────────────────────────────────────────────────────────────────
-   ^[[0;2mPaused or stopped / needs you^[[0m               │
-   ^[[0;1;7m▸ 000003  fragua                   stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
-   ^[[0;1;7m  The project reached its daily…  ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
+   ^[[0;2mNeeds you^[[0m                                   │
+   ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000003  fragua                ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
+   ^[[0;1;7m    The project reached its dai…  ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
                                                │  ^[[0;2mStopped   ^[[0;1mThe project reached its daily^[[0m
                                                │  ^[[0;2m          ^[[0;1mlimit.^[[0m
                                                │  ^[[0;2m          ^[[0m$101.20, over the project's limit
@@ -182,11 +182,11 @@ Enter Open  u Resume  j/k Move  s New run  1 Runs  : Jump  q Quit
 
 == 100 columns, the project has room again
 ^[[0;1m  yunta  / Inbox                                                   ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
-   ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                                      ^[[0m / Filter
+   ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                                      / Filter
    ──────────────────────────────────────────────────────────────────────────────────────────────
-   ^[[0;2mPaused or stopped / needs you^[[0m               │
-   ^[[0;1;7m▸ 000004  fragua                   stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
-   ^[[0;1;7m  The project reached its monthl…  ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
+   ^[[0;2mNeeds you^[[0m                                   │
+   ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000004  fragua                ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
+   ^[[0;1;7m    The project reached its mont…  ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
                                                │  ^[[0;2mStopped   ^[[0;1mThe project reached its monthly^[[0m
                                                │  ^[[0;2m          ^[[0;1mlimit.^[[0m
                                                │  ^[[0;2m          ^[[0m$1,502, over the project's limit of
@@ -209,11 +209,11 @@ Enter Open  u Resume  j/k Move  s New run  1 Runs  : Jump  q Quit
 == 140 columns, the run reached its limit
 ^[[0;1m  yunta  / Inbox                                                                                           ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
 
-     ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                                                                                      ^[[0m / Filter
+     ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                                                                        / Filter
      ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ^[[0;2mNeeds a decision^[[0m                                            │
-     ^[[0;1;7m▸ 000001  fragua                                   waiting ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
-     ^[[0;1;7m  The run reached its limit.         █████████┃    ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+     ^[[0;2mNeeds you^[[0m                                                   │
+     ^[[0;1;7m▸ ? 000001  fragua                               needs you ^[[0m │  ^[[0;1mfragua  000001 · rev 214^[[0m
+     ^[[0;1;7m    The run reached its limit.       █████████┃    ! $26.45^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                                                  │  ^[[0;2mStopped   ^[[0;1mThe run reached its limit.^[[0m
                                                                  │  ^[[0;2m          ^[[0m$26.45, over the run's limit of $25.
                                                                  │  ^[[0;2mReview    ^[[0m0 notes
@@ -241,11 +241,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 == 140 columns, a step reached its limit
 ^[[0;1m  yunta  / Inbox                                                                                           ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
 
-     ^[[0;1mInbox  ^[[0;2mNeeds you: 1                                                                                                      ^[[0m / Filter
+     ^[[0;1mInbox  ^[[0;2m1 case needs your attention^[[0m                                                                                        / Filter
      ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ^[[0;2mNeeds a decision^[[0m                                            │
-     ^[[0;1;7m▸ 000002  fragua                                   waiting ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
-     ^[[0;1;7m  sort reached its limit.             █████████┃    ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
+     ^[[0;2mNeeds you^[[0m                                                   │
+     ^[[0;1;7m▸ ? 000002  fragua                               needs you ^[[0m │  ^[[0;1mfragua  000002 · rev 214^[[0m
+     ^[[0;1;7m    sort reached its limit.           █████████┃    ! $0.52^[[0m │  ^[[0;2mshop / sort · limit^[[0m
                                                                  │  ^[[0;2mStopped   ^[[0;1msort reached its limit.^[[0m
                                                                  │  ^[[0;2m          ^[[0m$0.52, over its limit of $0.50 for one session.
                                                                  │  ^[[0;2mReview    ^[[0m0 notes
@@ -273,11 +273,11 @@ Enter Review decision  j/k Move  s New run  1 Runs  : Jump  q Quit
 == 140 columns, the project reached its daily limit
 ^[[0;1m  yunta  / Inbox                                                                                           ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
 
-     ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                                                                          ^[[0m / Filter
+     ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                                                                          / Filter
      ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ^[[0;2mPaused or stopped / needs you^[[0m                               │
-     ^[[0;1;7m▸ 000003  fragua                                   stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
-     ^[[0;1;7m  The project reached its daily li… █████████┃    ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
+     ^[[0;2mNeeds you^[[0m                                                   │
+     ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000003  fragua                                ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000003 · rev 214^[[0m
+     ^[[0;1;7m    The project reached its daily … █████████┃    ! $101.20^[[0m │  ^[[0;2mshop · stopped^[[0m
                                                                  │  ^[[0;2mStopped   ^[[0;1mThe project reached its daily limit.^[[0m
                                                                  │  ^[[0;2m          ^[[0m$101.20, over the project's limit of $100 a day.
                                                                  │  ^[[0;2m          ^[[0mIt starts again in 12 h.
@@ -305,11 +305,11 @@ Enter Open  u Resume  j/k Move  s New run  1 Runs  : Jump  q Quit
 == 140 columns, the project has room again
 ^[[0;1m  yunta  / Inbox                                                                                           ^[[0;2mlocal Admin  Connected^[[0m   ? Keys
 
-     ^[[0;1mInbox  ^[[0;2mNeeds you: 1 · 1 stopped                                                                                          ^[[0m / Filter
+     ^[[0;1mInbox  ^[[0;2m1 case needs your attention · ■ 1 stopped^[[0m                                                                          / Filter
      ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ^[[0;2mPaused or stopped / needs you^[[0m                               │
-     ^[[0;1;7m▸ 000004  fragua                                   stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
-     ^[[0;1;7m  The project reached its monthly l… █████████┃    ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
+     ^[[0;2mNeeds you^[[0m                                                   │
+     ^[[0;1;7m▸ ^[[0;1;2;7m■^[[0;1;7m 000004  fragua                                ^[[0;1;2;7m stopped ^[[0m │  ^[[0;1mfragua  000004 · rev 214^[[0m
+     ^[[0;1;7m    The project reached its monthly… █████████┃    ! $1,502^[[0m │  ^[[0;2mshop · stopped^[[0m
                                                                  │  ^[[0;2mStopped   ^[[0;1mThe project reached its monthly limit.^[[0m
                                                                  │  ^[[0;2m          ^[[0m$1,502, over the project's limit of $1,500 a month.
                                                                  │  ^[[0;2m          ^[[0mIt started again, so the run can go on.

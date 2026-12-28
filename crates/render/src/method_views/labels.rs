@@ -1,16 +1,13 @@
 //! Human-readable label helpers for protocol and domain enums rendered by
-//! [`super::render_method_result`].
+//! [`super::render_method_result`]. Not for a state: its word is in the table of its marks.
 
-use surco_tokens::Tone;
-use yunta_domain::cluster::DeploymentOutcome;
 use yunta_domain::config::{AskPolicy, ReadMode};
 use yunta_domain::ingestion::AdoptionLevel;
-use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
-use yunta_domain::learning::{LearningProposalStatus, LearningSignalKind};
+use yunta_domain::learning::LearningSignalKind;
 use yunta_domain::merge_queue::MergeQueueMode;
 use yunta_domain::routing::DiagnosisMode;
-use yunta_domain::workspaces::{Access, WorkStatus};
+use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::{Role, ScheduleCatchup, ScheduleOverlap, TokenPurpose};
 use yunta_protocol::views::WorkflowPlace;
 
@@ -107,58 +104,11 @@ pub(super) fn learning_signal_label(kind: LearningSignalKind) -> &'static str {
     }
 }
 
-pub(super) fn learning_proposal_status_label(status: LearningProposalStatus) -> &'static str {
-    match status {
-        LearningProposalStatus::DraftPrOpen => "draft_pr_open",
-        LearningProposalStatus::Merged => "merged",
-        LearningProposalStatus::Dismissed => "dismissed",
-        LearningProposalStatus::EvaluatedEffective => "effective",
-        LearningProposalStatus::EvaluatedConfounded => "confounded",
-        LearningProposalStatus::Reverted => "reverted",
-    }
-}
-
 pub(super) fn merge_queue_mode_label(mode: MergeQueueMode) -> &'static str {
     match mode {
         MergeQueueMode::PrApiStrict => "pr_api_strict",
         MergeQueueMode::External => "external",
         MergeQueueMode::ManualPrMerge => "manual_pr_merge",
-    }
-}
-
-pub(super) fn initiative_state_label(state: InitiativeState) -> &'static str {
-    match state {
-        InitiativeState::Defined => "defined",
-        InitiativeState::Running => "running",
-        InitiativeState::Paused => "paused",
-        InitiativeState::Completed => "completed",
-        InitiativeState::Aborted => "aborted",
-        InitiativeState::Failed => "failed",
-    }
-}
-
-pub(super) fn initiative_stage_label(status: InitiativeStageStatus) -> &'static str {
-    match status {
-        InitiativeStageStatus::Pending => "pending",
-        InitiativeStageStatus::Running => "running",
-        InitiativeStageStatus::Succeeded => "succeeded",
-        InitiativeStageStatus::NoChanges => "no_changes",
-        InitiativeStageStatus::Skipped => "skipped",
-        InitiativeStageStatus::Failed => "failed",
-        InitiativeStageStatus::MergedNeedsCompensation => "merged_needs_compensation",
-    }
-}
-
-pub(super) fn initiative_stage_tone(status: InitiativeStageStatus) -> Tone {
-    match status {
-        InitiativeStageStatus::Succeeded => Tone::Success,
-        InitiativeStageStatus::Running => Tone::Info,
-        InitiativeStageStatus::Pending
-        | InitiativeStageStatus::NoChanges
-        | InitiativeStageStatus::Skipped => Tone::Muted,
-        InitiativeStageStatus::Failed | InitiativeStageStatus::MergedNeedsCompensation => {
-            Tone::Danger
-        }
     }
 }
 
@@ -170,42 +120,9 @@ pub(super) fn access_label(access: Access) -> &'static str {
     }
 }
 
-pub(super) fn work_status_label(status: WorkStatus) -> &'static str {
-    match status {
-        WorkStatus::NeedsSelection => "needs_selection",
-        WorkStatus::Ready => "ready",
-        WorkStatus::Requested => "requested",
-        WorkStatus::Running => "running",
-        WorkStatus::Finished => "finished",
-        WorkStatus::Declined => "declined",
-        WorkStatus::Stopped => "stopped",
-        WorkStatus::Closed => "closed",
-    }
-}
-
-pub(super) fn work_status_tone(status: WorkStatus) -> Tone {
-    match status {
-        WorkStatus::Finished => Tone::Success,
-        WorkStatus::Running => Tone::Info,
-        WorkStatus::NeedsSelection
-        | WorkStatus::Ready
-        | WorkStatus::Requested
-        | WorkStatus::Stopped => Tone::Warning,
-        WorkStatus::Declined | WorkStatus::Closed => Tone::Danger,
-    }
-}
-
 pub(super) fn diagnosis_mode_label(mode: DiagnosisMode) -> &'static str {
     match mode {
         DiagnosisMode::ModelAssisted => "model_assisted",
         DiagnosisMode::Deterministic => "deterministic",
-    }
-}
-
-pub(super) fn deployment_outcome_label(outcome: DeploymentOutcome) -> &'static str {
-    match outcome {
-        DeploymentOutcome::Deployed => "deployed",
-        DeploymentOutcome::RolledBack => "rolled_back",
-        DeploymentOutcome::Failed => "failed",
     }
 }

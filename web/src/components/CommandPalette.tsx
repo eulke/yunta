@@ -1,14 +1,20 @@
 import { useNavigate } from "@tanstack/react-router";
 import { Command } from "cmdk";
-import { Building2, FileCode2, GitBranch, Inbox, Play, Search, SunMoon } from "lucide-react";
+import { Building2, FileCode2, GitBranch, Play, Search, SunMoon } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
 import { useWorkflowCatalog } from "../features/editor/workflowCatalog";
+import { capital } from "../features/models/words";
 import { shortRunId } from "../lib/format";
+import { type Answerer, answererOf, markOf, markWord } from "../lib/marks";
 import { useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { useRuns } from "../protocol/queries";
+import { Sign } from "./count/Sign";
 import { deliveryTabs, preferences, primary, systemLinks, workspaceLinks } from "./Navigation";
 import { UsageMeter } from "./UsageMeter";
+
+/** Whose answer a decision needs, the reader first. */
+const ANSWERERS: readonly Answerer[] = ["reader", "approver"];
 
 export function CommandPalette({
   open,
@@ -33,6 +39,13 @@ export function CommandPalette({
   ];
   const { cycleTheme, theme } = useTheme();
   const runs = enabled ? (runsData?.items ?? []) : [];
+  const waiting = runs.flatMap((run) =>
+    run.decisions.filter((dec) => dec.open).map((dec) => ({ run, dec })),
+  );
+  const asked = ANSWERERS.map((answerer) => ({
+    answerer,
+    decisions: waiting.filter(({ dec }) => answererOf(dec.can_resolve) === answerer),
+  })).filter(({ decisions }) => decisions.length > 0);
 
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
@@ -168,36 +181,33 @@ export function CommandPalette({
                 </PaletteItem>
               </Command.Group>
 
-              {runs.some((r) => r.decisions.some((d) => d.open)) ? (
+              {asked.map(({ answerer, decisions }) => (
                 <Command.Group
-                  heading="Waiting decisions"
+                  key={answerer}
+                  heading={capital(markWord("needs_you", answerer))}
                   className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
                 >
-                  {runs.flatMap((run) =>
-                    run.decisions
-                      .filter((d) => d.open)
-                      .map((dec) => (
-                        <PaletteItem
-                          key={`${run.id}:${dec.id}`}
-                          value={`decision ${run.id} ${shortRunId(run.id)} ${run.workflow} ${dec.node} ${dec.kind}`}
-                          onSelect={() => {
-                            onOpenChange(false);
-                            void navigate({
-                              to: "/runs/$runId/decisions/$decisionId",
-                              params: { runId: run.id, decisionId: dec.id },
-                            });
-                          }}
-                          icon={<Inbox className="h-4 w-4 text-tone-warning-fg" />}
-                        >
-                          <span className="font-mono text-code">{shortRunId(run.id)}</span>
-                          <span className="text-ink-muted">·</span>
-                          <span>{run.workflow}</span>
-                          <span className="text-ink-muted">({dec.node})</span>
-                        </PaletteItem>
-                      )),
-                  )}
+                  {decisions.map(({ run, dec }) => (
+                    <PaletteItem
+                      key={`${run.id}:${dec.id}`}
+                      value={`decision ${run.id} ${shortRunId(run.id)} ${run.workflow} ${dec.node} ${dec.kind}`}
+                      onSelect={() => {
+                        onOpenChange(false);
+                        void navigate({
+                          to: "/runs/$runId/decisions/$decisionId",
+                          params: { runId: run.id, decisionId: dec.id },
+                        });
+                      }}
+                      icon={<Sign of={markOf("DecisionKind", dec.kind)} />}
+                    >
+                      <span className="font-mono text-code">{shortRunId(run.id)}</span>
+                      <span className="text-ink-muted">·</span>
+                      <span>{run.workflow}</span>
+                      <span className="text-ink-muted">({dec.node})</span>
+                    </PaletteItem>
+                  ))}
                 </Command.Group>
-              ) : null}
+              ))}
 
               {runs.length > 0 ? (
                 <Command.Group

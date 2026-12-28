@@ -5,23 +5,27 @@
 // `crates/testkit/data/run_words.json` holds what that one says of every recorded state of a run,
 // and `runWords.test.ts` proves that this one says the same.
 
+import { type Breakdown, breakdownOf, type Noun, TASKS, totalOf } from "../../lib/breakdown";
 import { microsOf, shortCommit } from "../../lib/format";
+import { answererOf, markedAs, markWord, type SCREEN_MARKS } from "../../lib/marks";
+import { grouped } from "../../lib/words";
 import type {
   AcceptedDeviation,
   DecisionSummaryView,
   Event,
-  NodeFailureView,
   NodeRouteView,
   Receipt,
   RunTarget,
+  RunThread,
   RunView,
   SessionView,
   TaskView,
   ThreadEntry,
+  VisitLine,
 } from "../../protocol/generated";
 import { alone, figureOf, plainFigure } from "../models/relay";
-import { grouped } from "../models/words";
-import { stepState } from "./runView";
+import { capital } from "../models/words";
+import { stepStands, taskStands } from "./runView";
 import type { TonedLine } from "./runWindow";
 import { partsOf, TOKEN_KINDS, type TokenKind, UNCERTAIN, usedBy, usedSays } from "./usageWords";
 
@@ -38,15 +42,24 @@ export const SENTENCES = {
   no_events: "No events match these filters.",
 } as const;
 
-export interface RecordFact {
-  readonly name: string;
-  readonly value: string;
+export type RecordFact = { readonly name: string } & (
+  | { readonly words: string }
   /** A commit, a branch or an id, which reads as code. */
-  readonly code: boolean;
+  | { readonly code: string }
+  /** A total that fills up: `✓ 2/3`. */
+  | { readonly filled: Breakdown; readonly noun: Noun }
+);
+
+function fact(name: string, words: string | null | undefined): RecordFact[] {
+  return words ? [{ name, words }] : [];
 }
 
-function fact(name: string, value: string | null | undefined, code = false): RecordFact[] {
-  return value ? [{ name, value, code }] : [];
+function codeFact(name: string, code: string | null | undefined): RecordFact[] {
+  return code ? [{ name, code }] : [];
+}
+
+function filledFact(name: string, filled: Breakdown, noun: Noun): RecordFact[] {
+  return totalOf(filled) > 0 ? [{ name, filled, noun }] : [];
 }
 
 // ---- Usage.
@@ -157,22 +170,24 @@ function inALine(named: readonly (readonly [string, string])[]): string {
 
 // ---- Steps.
 
-/**
- * How far the run is, over its steps: the tasks that passed, and the reviews of the commit it is at.
- */
-export function stepsFacts({ tasks, route: { nodes } }: RunView): readonly RecordFact[] {
-  const passed = tasks.filter(({ status }) => status === "passed").length;
-  const reports = nodes
+/** How far the run is: its tasks, and the reports that the reviewers owe on the commit it is at. */
+export function stepsFacts(run: RunView): readonly RecordFact[] {
+  return [
+    ...filledFact("Tasks", tasksOf(run), TASKS),
+    ...filledFact("Review reports", reviewReportsOf(run), ["review report", "review reports"]),
+  ];
+}
+
+/** The tasks of the run, by how each stands. */
+export function tasksOf(run: RunView): Breakdown {
+  return breakdownOf(run.tasks.map(({ state }) => taskStands(run, state)));
+}
+
+function reviewReportsOf({ route }: RunView): Breakdown {
+  const reports = route.nodes
     .filter(({ in_walk }) => in_walk)
     .flatMap(({ review_roles }) => Object.values(review_roles ?? {}));
-  const done = reports.filter(Boolean).length;
-  return [
-    ...fact("Tasks", tasks.length > 0 ? `${passed} of ${tasks.length} passed` : null),
-    ...fact(
-      "Review reports",
-      reports.length > 0 ? `${done} of ${reports.length} on this candidate` : null,
-    ),
-  ];
+  return breakdownOf(reports.map((by) => markedAs(by ? "done" : "not_started")));
 }
 
 /** The steps as the rail of the window has them, and after them the ones it leaves out. */
@@ -184,23 +199,31 @@ export function stepsInOrder({ route: { nodes, stops = [] } }: RunView): readonl
   return nodes.toSorted((one, other) => order(one) - order(other));
 }
 
-/** How a step stands, how many times the run came to it, and why the run left it out. */
-export function stepSays(run: RunView, { path, visits, excluded_reason: why }: NodeRouteView) {
-  return [
-    stepState(run, path),
-    ...(visits > 1 ? [`${visits} visits`] : []),
-    ...(why ? [why] : []),
-  ].join(" · ");
+/** How a step stands, and why when the run did not enter it: `done`, `not needed · the plan has no
+ *  docs`. */
+export function stepSays(run: RunView, { path, standing, excluded_reason: why }: NodeRouteView) {
+  const { word } = stepStands(run, path, standing);
+  return why ? `${word} · ${why}` : word;
 }
 
-/** When the run came to the step at `path`, when it came more than once. */
-export function visitsSay(path: string, events: readonly Event[]): string {
-  const began = events.flatMap(({ seq, body }) =>
-    body.kind === "node_started" && body.node === path
-      ? [`Visit ${body.visit} at event ${seq}`]
-      : [],
+/** The visits of a step that tell more than how it stands: all of them once the run came to it
+ *  again, and a single one that failed, which has its exit code. */
+export function visitsOf(
+  { visits }: Pick<RunThread, "visits">,
+  step: string,
+): readonly VisitLine[] {
+  const ofTheStep = visits?.find(
+    ({ target }) => (target.kind === "step" || target.kind === "check") && target.node === step,
   );
-  return began.length > 1 ? began.join(" · ") : "";
+  const [first, ...rest] = ofTheStep?.visits ?? [];
+  if (!first) return [];
+  const isWorthALine = rest.length > 0 || markWord(first.mark) === markWord("failed");
+  return isWorthALine ? [first, ...rest] : [];
+}
+
+/** `at event 91`. */
+export function atEvent(seq: number): string {
+  return `at event ${seq}`;
 }
 
 /** After what a decision came to, where the record of the run has it. */
@@ -208,21 +231,23 @@ export function decidedAt(decision: string, events: readonly Event[]): string {
   const resolved = events.find(
     ({ body }) => body.kind === "decision_resolved" && body.decision === decision,
   );
-  return resolved ? ` at event ${resolved.seq}` : "";
+  return resolved ? ` ${atEvent(resolved.seq)}` : "";
 }
 
 /**
- * What a decision of a step came to, by the name of the option as the thread says it. A thread that
- * is not read yet, or is older than the run, cannot tell.
+ * What a decision of a step came to, by the name of the option as the thread says it, or what one
+ * that is open asks. A thread that is not read yet, or is older than the run, can tell neither.
  */
 export function decisionCame(
-  { id, open }: DecisionSummaryView,
+  { id, open, can_resolve }: DecisionSummaryView,
   entries: readonly ThreadEntry[],
 ): string {
-  if (open) return "Open decision";
-  const [state] = entries.flatMap(({ body }) =>
-    body.kind === "decision" && body.decision === id ? [body.state] : [],
+  const [told] = entries.flatMap(({ body }) =>
+    body.kind === "decision" && body.decision === id ? [body] : [],
   );
+  if (open) return told?.question ?? capital(markWord("needs_you", answererOf(can_resolve)));
+  const { state } = told ?? {};
+  // by hand: what was answered
   switch (state?.kind) {
     case "answered":
       return `Decided: ${state.answer}`;
@@ -233,27 +258,18 @@ export function decisionCame(
   }
 }
 
-/** A task under its title: `overflow · passed · 8b3e2f2`. */
-export function taskSays({ id, status, commit }: TaskView): string {
-  return [id, status, ...(commit ? [shortCommit(commit)] : [])].join(" · ");
-}
-
-/** An attempt that failed, without its time, which each screen tells by its own clock. */
-export function failedAttempt({ node, visit, kind, exit_code: exit }: NodeFailureView): {
-  readonly title: string;
-  readonly says: string;
-} {
-  return {
-    title: `${node} · attempt ${visit}`,
-    says: `${kind.replaceAll("_", " ")}${exit == null ? "" : ` · exit ${exit}`}`,
-  };
+/** A task under its title: `overflow · done · 8b3e2f2`. */
+export function taskSays(run: RunView, { id, state, commit }: TaskView): string {
+  const { word } = taskStands(run, state);
+  return [id, word, ...(commit ? [shortCommit(commit)] : [])].join(" · ");
 }
 
 // ---- The receipt.
 
 /** How a receipt stands on this machine. */
-export type ReceiptStanding = "not_verified" | "checking" | "verified" | "unavailable" | "failed";
+export type ReceiptStanding = keyof typeof SCREEN_MARKS.ReceiptStanding;
 
+// by hand: the title of a card, whose subject is the receipt
 const RECEIPT_SAYS: Readonly<Record<ReceiptStanding, string>> = {
   not_verified: "Not verified on this machine yet",
   checking: "Verifying the receipt…",
@@ -309,10 +325,10 @@ export function detailsFacts(run: RunView, onlyReads: boolean): readonly RecordF
     ...fact("Repository", target?.repository ?? target?.repository_id),
     ...fact("Work item", target?.work_item),
     ...fact("Workflow", run.workflow),
-    ...fact("Branch", run.branch, true),
-    ...fact("Base", run.base_sha, true),
-    ...fact("Commit", run.head_commit, true),
-    ...fact("Run", run.id, true),
+    ...codeFact("Branch", run.branch),
+    ...codeFact("Base", run.base_sha),
+    ...codeFact("Commit", run.head_commit),
+    ...codeFact("Run", run.id),
     ...fact("Revision", String(run.revision)),
     ...fact("Control", onlyReads ? "You can read this run" : "You can control this run"),
     ...fact(
@@ -326,6 +342,7 @@ export function detailsFacts(run: RunView, onlyReads: boolean): readonly RecordF
   ];
 }
 
+// by hand: what a run may read, which is no state of anything
 const READ_MODES = {
   open: "open",
   "private-home": "private home",

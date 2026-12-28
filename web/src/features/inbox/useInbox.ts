@@ -1,6 +1,7 @@
+import { totalOf } from "../../lib/breakdown";
 import { hasMinimumRole } from "../../protocol/client";
 import { useRuns, useWorkItems, useWorkspaceAccess } from "../../protocol/queries";
-import { inboxFor } from "./inbox";
+import { inboxFor, needsYou } from "./inbox";
 
 export function useInbox(ready: boolean, includeHistory: boolean) {
   const access = useWorkspaceAccess(ready);
@@ -26,6 +27,7 @@ export function useInbox(ready: boolean, includeHistory: boolean) {
         })
       : [];
   const cases = inboxFor(data, role, access);
+  const needs = needsYou(cases.actionable, requests);
   return {
     ...cases,
     access,
@@ -35,6 +37,7 @@ export function useInbox(ready: boolean, includeHistory: boolean) {
     mayRun,
     requests,
     requestQuery: checkRequests ? work : null,
-    count: cases.actionable.length + requests.length,
+    needs,
+    count: totalOf(needs),
   };
 }

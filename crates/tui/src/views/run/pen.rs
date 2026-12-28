@@ -11,12 +11,15 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
+use yunta_domain::breakdown::{counted, Breakdown, BreakdownPart};
+use yunta_domain::mark::Mark;
 
 use crate::geometry::{
     display_width, grapheme_cells, hard_wrap_tokens, sanitize_terminal_text, truncate_to_width,
 };
 use crate::state::run::laid::{Look, Row, Spot, Stop};
 use crate::theme::TuiTheme;
+use crate::views::totals::filled;
 
 /// The cells a tab of a source file takes: more would push code out of a narrow pane.
 const TAB: &str = "    ";
@@ -24,6 +27,9 @@ const TAB: &str = "    ";
 /// The widest mark a line of a list can start with for its other rows to line up under its words,
 /// as `12. ` does.
 const LIST_MARK_CELLS: usize = 4;
+
+/// The cells the sign of a state takes, with the space after it.
+pub(super) const SIGN_CELLS: usize = 2;
 
 /// The fewest cells between the two sides of a row, so that they read as two.
 pub(super) const SIDES_GAP: usize = 2;
@@ -109,6 +115,31 @@ impl Pen<'_> {
 
     pub(super) fn bold(self, text: &str) -> Vec<Line<'static>> {
         self.prose(text, self.theme.primary())
+    }
+
+    /// `lines` after the sign of a state, which only the first row has.
+    pub(super) fn with_sign(self, mark: Mark, lines: Vec<Line<'static>>) -> Vec<Row> {
+        let sign = Span::styled(self.theme.glyph(mark), self.theme.sign(mark));
+        let mut sign = Some(sign);
+        // The space is a cell of its own: reversed, it would make the sign two cells wide.
+        let painted = indented(1, lines).into_iter();
+        let painted = painted.map(|row| behind(sign.take().unwrap_or_else(|| Span::raw(" ")), row));
+        painted.collect()
+    }
+
+    /// A total that fills up, as every screen draws it: `✓ 2/3  ✕ 1`.
+    pub(super) fn filled(self, total: &Breakdown) -> RowInk {
+        self.row().all(filled(total, self.theme))
+    }
+
+    /// A total that stays open, of things that are over: `7 tools · ✕ 1 failed`, all of it muted.
+    pub(super) fn total_of_the_past(self, total: &Breakdown, (one, many): (&str, &str)) -> String {
+        let theme = self.theme;
+        let said = |part: &BreakdownPart| format!("{} {}", theme.glyph(part.mark), part.said());
+        let all = counted(total.total() as usize, one, many);
+        let beside = total.exceptions().map(said);
+        let said: Vec<String> = std::iter::once(all).chain(beside).collect();
+        said.join(&format!(" {} ", theme.sep()))
     }
 
     pub(super) fn row(self) -> RowInk {

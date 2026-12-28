@@ -35,7 +35,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::thread::RunChanges;
-use yunta_protocol::views::{Page, RunView, VoiceMessage, WorkflowGraphView};
+use yunta_protocol::views::{Page, RunView, SessionStanding, VoiceMessage, WorkflowGraphView};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
@@ -1142,8 +1142,9 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
             rpc_ok(&disp, &admin, "run.close", json!({ "run_id": run_id })).await;
         assert_eq!(closed_view.status, RunStatus::Closed);
         assert!(
-            closed_view.sessions.iter().all(|s| !s.active && !s.parked),
-            "closed run must project zero active or parked sessions: {:?}",
+            (closed_view.sessions.iter())
+                .all(|s| !s.active && s.standing == SessionStanding::Closed),
+            "every session of a closed run is closed: {:?}",
             closed_view.sessions
         );
         assert!(interrupted.load(Ordering::SeqCst));

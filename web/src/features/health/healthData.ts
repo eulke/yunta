@@ -8,6 +8,7 @@ import type {
   QualityReworkMetrics,
   RunView,
 } from "../../protocol/generated";
+import { totalRepeats } from "./RepeatVisits";
 
 export { decodeUlidTimestampMs };
 
@@ -28,7 +29,6 @@ export interface RepoDeliveryBreakdown {
   stopped: number;
   noChanges: number;
   failed: number;
-  reroutes: number;
 }
 
 export interface OutcomeCounts {
@@ -160,7 +160,6 @@ export function buildHealthData(args: {
         stopped: 0,
         noChanges: 0,
         failed: 0,
-        reroutes: 0,
       };
       repoMap.set(name, entry);
     }
@@ -186,12 +185,6 @@ export function buildHealthData(args: {
       bucket.stopped += 1;
     } else {
       bucket.failed += 1;
-    }
-    if (denied.has("quality_rework")) continue;
-    for (const node of run.route.nodes) {
-      if (node.visits > 1) {
-        bucket.reroutes += node.visits - 1;
-      }
     }
   }
 
@@ -394,9 +387,9 @@ export function comparePeriods(
   }
   if (current.quality_rework && previous.quality_rework)
     add(
-      "Reroutes per run",
-      current.quality_rework.total_reroutes / a.total_runs,
-      previous.quality_rework.total_reroutes / b.total_runs,
+      "Repeat visits per run",
+      totalRepeats(current.quality_rework.repeat_visits) / a.total_runs,
+      totalRepeats(previous.quality_rework.repeat_visits) / b.total_runs,
     );
   const x = current.economics,
     y = previous.economics;

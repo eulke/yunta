@@ -541,6 +541,7 @@ mod tests {
     use yunta_bridge::domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId};
     use yunta_bridge::domain::meter::{Meter, Metered};
     use yunta_bridge::domain::spend::{Measure, SpendLimit, Usd, Used};
+    use yunta_bridge::domain::visits::RepeatVisits;
     use yunta_bridge::protocol::views::{
         DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
         WrittenAmount,
@@ -564,7 +565,7 @@ mod tests {
             json!({
                 "id": SessionId::from_parts(seq, 0), "node": "implement", "visit": 1,
                 "runner": "builder", "provider": "antigravity", "model": "gemini-4-neon",
-                "model_name": "Gemini 4 Neon", "active": true, "parked": false,
+                "model_name": "Gemini 4 Neon", "active": true, "standing": "running",
                 "backend": "seatbelt",
             })
         };
@@ -584,12 +585,13 @@ mod tests {
             "request": "Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow",
             "base_sha": "4f1c2ab", "head_commit": "9be0d31",
             "route": { "nodes": [
-                { "path": "implement", "kind": "tasks", "in_walk": true, "status": "running",
-                  "visits": 1 },
+                { "path": "implement", "kind": "tasks", "in_walk": true,
+                  "standing": { "kind": "running" }, "visits": 1 },
             ] },
             "tasks": [], "decisions": [], "findings": [], "trees": [], "delivery": [],
             "sessions": (0..7).map(agent).collect::<Vec<_>>(),
             "usage": { "meter": meter, "models": [], "steps": [] },
+            "repeat_visits": RepeatVisits::default(),
         }))
         .expect("a run")
     }

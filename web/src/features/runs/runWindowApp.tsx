@@ -380,7 +380,8 @@ function withParts(moment: Moment): Moment {
   const entries = moment.thread.entries.map((entry) => {
     const { body } = entry;
     if (body.kind !== "plan" || body.standing === "replaced") return entry;
-    const state = body.standing === "proposed" ? ("proposed" as const) : ("waiting" as const);
+    const isProposed = body.standing === "proposed";
+    const state = { kind: isProposed ? "proposed" : "pending" } as const;
     const tasks = TASKS.map(({ id, title, path }) => ({
       id,
       title,
@@ -586,6 +587,9 @@ export async function passes(ms: number) {
   });
 }
 
+/** Long enough for the next frame of the page, in milliseconds. */
+export const FRAME = 20;
+
 /** The height every entry of the thread has here, and the pane that shows one of them. */
 export const ROW = 300;
 const PANE_TOP = 100;
@@ -603,26 +607,41 @@ export class Layout {
     const { heights } = this;
     const heightOf = (entry: Element) => heights.get(entry.id) ?? ROW;
     const entriesOf = (scroll: Element) => [...(scroll.firstElementChild?.children ?? [])];
-    const kept = (list: Element | null) =>
-      list instanceof HTMLElement ? Number.parseFloat(list.style.minHeight || "0") : 0;
     const total = (scroll: Element) =>
-      Math.max(
-        entriesOf(scroll).reduce((sum, entry) => sum + heightOf(entry), 0),
-        kept(scroll.firstElementChild),
-      );
+      entriesOf(scroll).reduce((sum, entry) => sum + heightOf(entry), 0);
+    const roomIn = ({ firstElementChild: list }: Element) =>
+      list instanceof HTMLElement
+        ? Number.parseFloat(list.style.getPropertyValue("--run-room") || "0")
+        : 0;
     const isThread = (element: Element) => element.classList.contains("run-scroll");
+    /** The height that an observer hears of. What stands nowhere always has another. */
+    const sizeOf = (element: Element) => {
+      if (isThread(element)) return layout.pane;
+      const { parentElement } = element;
+      return parentElement && isThread(parentElement) ? total(parentElement) : Number.NaN;
+    };
     const layout = this;
     const watched = this.watched;
     vi.stubGlobal(
       "ResizeObserver",
       class {
-        constructor(private readonly changed: () => void) {}
-        observe() {
-          watched.add(this.changed);
+        private readonly sizes = new Map<Element, number>();
+        private readonly tell: () => void;
+        constructor(changed: (sizes: never[]) => void) {
+          const { sizes } = this;
+          this.tell = () => {
+            const other = [...sizes].filter(([element, size]) => sizeOf(element) !== size);
+            for (const [element] of other) sizes.set(element, sizeOf(element));
+            if (other.length > 0) changed([]);
+          };
+        }
+        observe(element: Element) {
+          this.sizes.set(element, Number.NaN);
+          watched.add(this.tell);
         }
         unobserve() {}
         disconnect() {
-          watched.delete(this.changed);
+          watched.delete(this.tell);
         }
       },
     );
@@ -639,7 +658,7 @@ export class Layout {
       return new DOMRect(0, top, ROW, heightOf(entries[at] as Element));
     });
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
-      return isThread(this) ? Math.max(total(this), layout.pane) : 0;
+      return isThread(this) ? Math.max(total(this) + roomIn(this), layout.pane) : 0;
     });
     vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
       return isThread(this) ? layout.pane : 0;
@@ -702,6 +721,9 @@ export function onScreen({ byHand = false }: { byHand?: boolean } = {}) {
 }
 
 export function offScreen() {
+  // jsdom sets its next frame on this clock, and asks for no other while that one waits: left on a
+  // clock that goes away, it takes with it the frames of every test after this one.
+  vi.advanceTimersByTime(FRAME);
   onlineManager.setOnline(true);
   window.sessionStorage.clear();
   window.localStorage.clear();

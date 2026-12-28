@@ -19,7 +19,8 @@
 //!
 //! What moves under a person who reads is a defect here. The thread follows its end until they
 //! go up or put the cursor on something in it, and from then on it stands where they left it: a
-//! step that ends stays open, what arrives is counted under the thread, and `G` goes back.
+//! step that ends stays open, a later visit to it has a row of its own, what arrives is counted
+//! under the thread, and `G` goes back.
 
 pub(crate) mod evidence;
 pub(crate) mod keys;
@@ -37,14 +38,14 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, DecisionMarkOpenedParams, Role, SideChatGetParams};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::{
-    AddresseeKind, PlanStanding, StepState, ThreadEntry, ThreadEntryBody, ThreadTask,
+    AddresseeKind, PlanStanding, RunThread, ThreadEntry, ThreadEntryBody, ThreadTask,
 };
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
-    unread_says, Action, AmountChoice, Call, ChatAct, ChatRow, Confirmation, Focus, KeptNote, Link,
-    MenuAct, ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, UsageCard,
-    WaitingDecision, Writing, WritingBox,
+    held_open, opens_by_itself, rows_kept, unread_says, visits_say, Action, AmountChoice, Call,
+    ChatAct, ChatRow, Confirmation, Focus, KeptNote, Link, MenuAct, ModelAct, NoteGoing, Opens,
+    Press, Quoted, Reaction, RunWindow, TonedLine, UsageCard, WaitingDecision, Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -64,7 +65,10 @@ const SECOND_MS: i64 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Fold {
-    Step(String),
+    /// What a row has inside.
+    Row(String),
+    /// The rows that the visits before a row left.
+    Visits(String),
     Words(String),
     Files(String),
     Choice(String, TaskId),
@@ -72,6 +76,23 @@ pub(crate) enum Fold {
     Call(SessionId, u64),
     /// Why another model came in.
     Relay(RelayAt),
+}
+
+impl Fold {
+    /// Whether it is in `row`, and not in one that `row` has inside.
+    fn is_in(&self, row: &ThreadEntry) -> bool {
+        match self {
+            Self::Row(id)
+            | Self::Visits(id)
+            | Self::Words(id)
+            | Self::Files(id)
+            | Self::Choice(id, _) => *id == row.id,
+            Self::Relay(at) => at.entry() == row.id,
+            Self::Tools(session, _) | Self::Call(session, _) => {
+                matches!(&row.body, ThreadEntryBody::Step { sessions, .. } if sessions.contains(session))
+            }
+        }
+    }
 }
 
 /// Which part of the window takes the keys.
@@ -240,7 +261,7 @@ pub(crate) struct RunScreen {
     /// The painter brings the cursor into view, and clears it.
     pub(crate) keeps_in_view: bool,
     folds: BTreeMap<Fold, bool>,
-    /// The steps that were open by themselves while the person read above the end.
+    /// The rows that are over and stay open, because the person reads them.
     held_open: BTreeSet<String>,
     /// The entry the person was just taken to, and until when it stands out.
     pub(crate) mark: Option<(String, Timestamp)>,
@@ -491,8 +512,11 @@ impl RunScreen {
                 Ok(run) => window.run_read(run, now),
                 Err(error) => window.refused(error),
             },
-            Call::ReadThread(_) => match decoded(answer) {
-                Ok(thread) => window.thread_read(thread),
+            Call::ReadThread(_) => match decoded::<RunThread>(answer) {
+                Ok(thread) => {
+                    let thread = self.with_what_is_read(thread);
+                    self.window.thread_read(thread)
+                }
                 Err(error) => window.thread_unread(error),
             },
             Call::ReadDecision(ticket, _) => match decoded(answer) {
@@ -682,7 +706,6 @@ impl RunScreen {
                 self.keyboard = Keyboard::Run;
             }
         }
-        self.hold_what_is_read_open();
         if !self.on_display {
             return Turn::default();
         }
@@ -814,11 +837,9 @@ impl RunScreen {
 
     fn listen_to_the_open_steps(&mut self) -> Turn {
         let mut open = BTreeSet::new();
-        for entry in self.entries() {
-            if let ThreadEntryBody::Step { sessions, .. } = &entry.body {
-                if self.is_step_open(entry) {
-                    open.extend(sessions.iter().cloned());
-                }
+        for (row, _) in self.rows_shown().filter(|(_, is_open)| *is_open) {
+            if let ThreadEntryBody::Step { sessions, .. } = &row.body {
+                open.extend(sessions.iter().cloned());
             }
         }
         // The evidence of a task ends with what its agent said.
@@ -913,14 +934,46 @@ impl RunScreen {
         (self.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
     }
 
-    pub(crate) fn is_step_open(&self, entry: &ThreadEntry) -> bool {
-        let ThreadEntryBody::Step { state, .. } = &entry.body else {
-            return false;
-        };
-        let fold = Fold::Step(entry.id.clone());
-        let by_itself = matches!(state, StepState::Working | StepState::Failed);
-        let held = self.held_open.contains(&entry.id);
-        self.is_open(&fold, by_itself || held)
+    /// The row called `id`, and the entry that has it inside when one does.
+    fn row(&self, id: &str) -> Option<(&ThreadEntry, Option<&ThreadEntry>)> {
+        self.entries().iter().find_map(|entry| {
+            if entry.id == id {
+                return Some((entry, None));
+            }
+            let row = entry.inside().iter().find(|row| row.id == id)?;
+            Some((row, Some(entry)))
+        })
+    }
+
+    /// The rows of the thread from top to bottom, each with whether it is open. The ones inside
+    /// another are among them while their list is open.
+    fn rows_shown(&self) -> impl DoubleEndedIterator<Item = (&ThreadEntry, bool)> {
+        self.entries().iter().flat_map(|entry| {
+            let is_open = self.is_entry_open(entry);
+            let lists = is_open && self.is_open(&Fold::Visits(entry.id.clone()), false);
+            let inside = if lists { entry.inside() } else { &[] };
+            let inside = inside.iter().map(|row| (row, self.is_inside_open(row)));
+            inside.chain(std::iter::once((entry, is_open)))
+        })
+    }
+
+    /// Whether `entry` shows what it has inside.
+    pub(crate) fn is_entry_open(&self, entry: &ThreadEntry) -> bool {
+        let by_itself = opens_by_itself(entry) || self.held_open.contains(&entry.id);
+        has_something_inside(entry) && self.is_open(&Fold::Row(entry.id.clone()), by_itself)
+    }
+
+    /// The same of a row inside another one, whose line says what came of it. None opens by itself.
+    pub(crate) fn is_inside_open(&self, row: &ThreadEntry) -> bool {
+        has_something_inside(row) && self.is_open(&Fold::Row(row.id.clone()), false)
+    }
+
+    pub(crate) fn is_row_open(&self, id: &str) -> Option<bool> {
+        let (row, holder) = self.row(id)?;
+        Some(match holder {
+            Some(_) => self.is_inside_open(row),
+            None => self.is_entry_open(row),
+        })
     }
 
     pub(crate) fn is_open(&self, fold: &Fold, by_itself: bool) -> bool {
@@ -931,48 +984,62 @@ impl RunScreen {
         self.folds.insert(fold, open);
     }
 
-    /// A step that is open because it works folds when it ends, except under the eyes of somebody
-    /// who reads above the end.
-    fn hold_what_is_read_open(&mut self) {
-        if self.position.follows() {
-            self.held_open.clear();
-            return;
+    /// Which rows of the thread stay as they are, whatever arrives: every one of them for somebody
+    /// who reads above the end, and at the end the one with the cursor and the ones they opened
+    /// something in.
+    fn keeps(&self) -> impl Fn(&ThreadEntry) -> bool + '_ {
+        let on = self.row_with_the_cursor().map(str::to_string);
+        move |entry| {
+            let is_kept = |row: &ThreadEntry| {
+                let mut opened = self.folds.iter().filter(|(_, is_open)| **is_open);
+                on.as_ref() == Some(&row.id) || opened.any(|(fold, _)| fold.is_in(row))
+            };
+            !self.position.follows() || entry.with_inside().any(is_kept)
         }
-        let working = self.entries().iter().filter(|entry| {
-            matches!(&entry.body, ThreadEntryBody::Step { state, .. }
-                if *state == StepState::Working)
-        });
-        let working: Vec<String> = working.map(|entry| entry.id.clone()).collect();
-        self.held_open.extend(working);
+    }
+
+    /// The row of the thread the cursor is in, which can be inside another one.
+    fn row_with_the_cursor(&self) -> Option<&str> {
+        let on = self.on.as_ref()?;
+        let roll = &self.laid.thread.roll;
+        let (piece, _) = roll.shown(roll.row_with(on)?, 1).next()?;
+        piece.id.entry()
+    }
+
+    /// `thread` with the rows that stay as they are, the open ones open.
+    fn with_what_is_read(&mut self, thread: RunThread) -> RunThread {
+        let (before, keeps) = (self.window.thread(), self.keeps());
+        let thread = rows_kept(before, thread, &keeps);
+        let held_open = held_open(before, &self.held_open, &thread, &keeps);
+        drop(keeps);
+        self.held_open = held_open;
+        thread
     }
 
     // Going places.
 
-    pub(crate) fn go_to_entry(&mut self, entry: &str) {
-        if !self.entries().iter().any(|held| held.id == entry) {
-            return;
+    /// Takes the person to a row, and opens the one that has it inside.
+    pub(crate) fn go_to_entry(&mut self, entry: &str) -> Turn {
+        let Some((_, holder)) = self.row(entry) else {
+            return Turn::default();
+        };
+        if let Some(holder) = holder.map(|holder| holder.id.clone()) {
+            self.fold(Fold::Row(holder.clone()), true);
+            self.fold(Fold::Visits(holder), true);
         }
         let piece = PieceId::Entry(entry.to_string());
-        let pane = &self.laid.thread;
-        self.position = match pane.roll.row_of(&piece) {
-            Some(row) => Position::at(pane, row, &self.position),
-            None => Position::At {
-                piece,
-                line: 0,
-                row: 0,
-                seen: std::sync::Arc::default(),
-            },
-        };
+        self.position = Position::on(piece, &self.laid.thread, &self.position);
         self.mark = Some((entry.to_string(), self.now.saturating_add_millis(MARK_MS)));
         self.keyboard = Keyboard::Run;
         if self.laid.covers == Some(Keyboard::Evidence) {
             self.evidence = None;
         }
+        self.settle()
     }
 
     /// The open decision that `entry` is, for somebody who may answer it.
     fn waits_at(&self, entry: &str) -> Option<DecisionId> {
-        let entry = self.entries().iter().find(|held| held.id == entry)?;
+        let (entry, _) = self.row(entry)?;
         let ThreadEntryBody::Decision { decision, .. } = &entry.body else {
             return None;
         };
@@ -1052,11 +1119,11 @@ impl RunScreen {
         let covers = self.laid.covers == Some(Keyboard::Chat);
         match to {
             ReferenceTarget::Entry { id } => {
-                self.go_to_entry(id);
+                let turn = self.go_to_entry(id);
                 if covers {
-                    return self.act(Action::Chat(ChatAct::Close));
+                    return turn.and(self.act(Action::Chat(ChatAct::Close)));
                 }
-                Turn::default()
+                turn
             }
             ReferenceTarget::Task { document, task } => {
                 self.open_evidence(Evidence::new(About::Task {
@@ -1318,7 +1385,6 @@ impl RunScreen {
 
     fn follow(&mut self) {
         self.position = Position::end(self.window.starts_at());
-        self.held_open.clear();
     }
 
     fn scroll(&mut self, by: isize) {
@@ -1406,7 +1472,7 @@ impl RunScreen {
     fn press(&mut self, stop: Stop) -> Turn {
         match stop {
             Stop::Route(step) => {
-                let entry = self.window.entry_of(&step).map(str::to_string);
+                let entry = self.window.row_of(&step).map(str::to_string);
                 let Some(entry) = entry else {
                     return Turn::default();
                 };
@@ -1414,20 +1480,18 @@ impl RunScreen {
                 if let Some(decision) = self.waits_at(&entry) {
                     return self.go_to_decision(decision);
                 }
-                self.go_to_entry(&entry);
-                Turn::default()
+                self.go_to_entry(&entry)
             }
             Stop::Checkpoint => self.act(Action::ResumeFromCheckpoint),
             Stop::OtherRun(run) => Turn::wants(Wants::Run(run)),
             Stop::Words(entry) => self.turn_over(Fold::Words(entry), false),
             Stop::Files(entry) => self.turn_over(Fold::Files(entry), false),
-            Stop::Step(entry) => {
-                let open = (self.entries().iter())
-                    .find(|held| held.id == entry)
-                    .is_some_and(|held| self.is_step_open(held));
-                self.fold(Fold::Step(entry), !open);
+            Stop::Row(row) => {
+                let open = self.is_row_open(&row).unwrap_or(false);
+                self.fold(Fold::Row(row), !open);
                 self.settle()
             }
+            Stop::Visits(row) => self.turn_over(Fold::Visits(row), false),
             Stop::FurtherBack(session) => self.act(Action::ReadFurtherBack(session)),
             Stop::Relay(at) => {
                 // What it says is short, so it comes into view with its line.
@@ -1616,28 +1680,28 @@ impl RunScreen {
 
     /// The groups of tool calls of the step the cursor is in, else of the last open one.
     pub(crate) fn tools_of_the_step(&self) -> Vec<(SessionId, u64)> {
-        let roll = &self.laid.thread.roll;
-        let held = self.on.as_ref().and_then(|on| roll.row_with(on));
-        let at = held.and_then(|row| roll.shown(row, 1).next());
-        let at = at.and_then(|(piece, _)| piece.id.entry().map(str::to_string));
-        let steps = self.entries().iter().rev();
-        let mut steps = steps.filter_map(|entry| match &entry.body {
-            ThreadEntryBody::Step { sessions, .. } => Some((entry, sessions)),
-            _ => None,
+        let at = self.row_with_the_cursor();
+        let mut steps = self.rows_shown().rev().filter_map(|(row, is_open)| {
+            let is_it = at.map_or(is_open, |at| row.id == at);
+            match &row.body {
+                ThreadEntryBody::Step { sessions, .. } if is_it => Some(sessions),
+                _ => None,
+            }
         });
-        let step = match &at {
-            Some(at) => steps.find(|(entry, _)| entry.id == *at),
-            None => steps.find(|(entry, _)| self.is_step_open(entry)),
-        };
-        let Some((_, sessions)) = step else {
+        let Some(sessions) = steps.next() else {
             return Vec::new();
         };
-        let groups = roll.stops().filter_map(|(_, stop)| match stop {
-            Stop::Tools(session, call) if sessions.contains(session) => {
-                Some((session.clone(), *call))
-            }
-            _ => None,
-        });
+        let groups = self
+            .laid
+            .thread
+            .roll
+            .stops()
+            .filter_map(|(_, stop)| match stop {
+                Stop::Tools(session, call) if sessions.contains(session) => {
+                    Some((session.clone(), *call))
+                }
+                _ => None,
+            });
         groups.collect()
     }
 
@@ -1725,10 +1789,7 @@ impl RunScreen {
             ItemAct::Copy { what, words } => Turn::wants(Wants::Copy { what, words }),
             ItemAct::SaveReceipt => Turn::wants(Wants::SaveReceipt),
             ItemAct::Open(evidence) => self.open_evidence(*evidence),
-            ItemAct::Entry(entry) => {
-                self.go_to_entry(&entry);
-                Turn::default()
-            }
+            ItemAct::Entry(entry) => self.go_to_entry(&entry),
             ItemAct::CompareInHealth => Turn::wants(Wants::CompareInHealth),
         }
     }
@@ -2004,6 +2065,17 @@ impl RunScreen {
     fn press_button(&mut self, press: Press) -> Turn {
         self.keyboard = Keyboard::Run;
         self.act(Action::Press(press))
+    }
+}
+
+/// Whether a row of the thread is more than the line that stands for it.
+pub(crate) fn has_something_inside(row: &ThreadEntry) -> bool {
+    match &row.body {
+        ThreadEntryBody::Step { .. } => true,
+        ThreadEntryBody::Checks { failures, .. } => {
+            !failures.is_empty() || visits_say(&row.body).is_some()
+        }
+        _ => false,
     }
 }
 

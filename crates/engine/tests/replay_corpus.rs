@@ -13,6 +13,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::NodePath;
 use yunta_domain::spend::{Cost, Measure, ModelSpend, Spend, SpendLimit, TokenTotals, Usd, Used};
 use yunta_domain::workflow::parse_workflow;
+use yunta_protocol::thread::TaskState;
 use yunta_protocol::views::RunView;
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
@@ -392,9 +393,19 @@ nodes:
         view(&events)
             .tasks
             .iter()
-            .filter(|t| t.status == "pending")
+            .filter(|t| t.state == TaskState::Proposed)
             .count(),
         8
+    );
+    push(
+        &mut events,
+        EventBody::NodeStarted {
+            node: NodePath::parse("build").unwrap(),
+            visit: 1,
+            base_commit: "abc123".into(),
+            reads: Vec::new(),
+            run_changed_digest: None,
+        },
     );
     for id in ids {
         push(
@@ -475,7 +486,7 @@ nodes:
         final_view
             .tasks
             .iter()
-            .filter(|t| t.status == "passed")
+            .filter(|t| t.state == TaskState::Done)
             .count(),
         8
     );

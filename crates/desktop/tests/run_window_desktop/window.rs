@@ -13,10 +13,10 @@ use yunta_domain::config::KnownCli;
 use yunta_domain::document::Receipt;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::launch::SessionLaunch;
-use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::outline::{RouteStop, RouteStopKind, StepStanding};
 use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
 use yunta_protocol::views::{
     NodeRouteView, Page, RunView, SessionAccounting, SessionView, VoiceMessage,
 };
@@ -172,6 +172,163 @@ fn what_comes_shows_at_the_end_and_waits_for_who_reads() -> Outcome {
     Ok(())
 }
 
+/// The step the run comes back to, and the row of its first visit, which failed.
+const CHECK: &str = "step:check:";
+const FAILED: &str = "step:check:1";
+
+/// Longer than the thread is.
+const TO_THE_END: f32 = -10_000.;
+
+/// The recorded run once `check` ended its visit number `visit`, under more lines than fit.
+fn repaired_as_of(daemon: &ScriptDaemon, visit: u32) {
+    let now = RecordedRun::repaired_as_of(visit).expect("the run is recorded");
+    let mut served = daemon.served();
+    (served.at.run, served.at.thread) = (now.run, now.thread);
+    drop(served);
+    many_lines(daemon);
+}
+
+impl Seen {
+    fn comes_back_to_the_step(&mut self, visit: u32) -> Outcome {
+        repaired_as_of(&self.desk.daemon, visit);
+        let run = self.desk.daemon.served().at.run.clone();
+        self.desk.daemon.push_run(&run)?;
+        self.desk.settle()
+    }
+
+    /// The daemon has the step at work as done, and tells nobody yet. Returns the id of its row.
+    fn ends_the_step_at_work(&self) -> String {
+        let mut served = self.desk.daemon.served();
+        let ended = served.at.thread.entries.iter_mut().find_map(|entry| {
+            let ThreadEntryBody::Step {
+                state, ended_at, ..
+            } = &mut entry.body
+            else {
+                return None;
+            };
+            let works = *state == VisitState::Running;
+            works.then(|| (*state, *ended_at) = (VisitState::Done, Some(entry.at)))?;
+            Some(entry.id.clone())
+        });
+        ended.expect("an agent works")
+    }
+
+    /// The connection drops and comes back, with the run as it was.
+    fn reconnects(&mut self) -> Outcome {
+        self.desk.daemon.goes_away();
+        self.desk.settle()?;
+        self.desk.daemon.served().is_there = true;
+        self.desk.daemon.returns();
+        self.desk.passes(1_000)
+    }
+
+    /// The visits of the step that have a row of their own, by their numbers.
+    fn visits_apart(&self) -> Vec<u32> {
+        self.desk.store.read_with(&self.desk.cx, |s, _| {
+            let thread = s.run_screen(&self.run).and_then(|it| it.window.thread());
+            let rows = &thread.expect("the thread is read").entries;
+            let visits = rows.iter().filter_map(|row| row.id.strip_prefix(CHECK));
+            visits.map(|visit| visit.parse().unwrap()).collect()
+        })
+    }
+
+    fn goes_with_the_keyboard_to(&mut self, id: &str) -> Outcome {
+        for _ in 0..MANY {
+            if self.desk.focused().is_ok_and(|at| at.id == id) {
+                return Ok(());
+            }
+            self.desk.press("tab")?;
+        }
+        Err(format!("Tab never comes to `{id}`"))
+    }
+}
+
+/// Somebody reads a failure over the end of the thread, with the keyboard on it or with the wheel
+/// alone, while the run comes back to the step. What they see stays where it is, open as it was,
+/// and each visit comes under the ones before it until they are back at the end.
+///
+/// Reached by: `crates/render/src/run_window/rows_kept.rs`, `crates/engine/src/thread/repeats.rs`
+#[test]
+fn nothing_that_is_read_over_the_end_moves() -> Outcome {
+    for (has_the_keyboard, stands) in [(true, vec![1, 4]), (false, vec![4])] {
+        let mut seen = Seen::after("building", SHORT, |daemon| repaired_as_of(daemon, 1))?;
+        if has_the_keyboard {
+            seen.goes_with_the_keyboard_to(FAILED)?;
+        }
+        seen.desk.turns_the_wheel("run-thread", 40.)?;
+        assert!(seen.desk.at(FAILED)?.open, "a failure opens by itself");
+        let stood = seen.desk.bounds(FAILED);
+        for visit in 2..=4 {
+            seen.comes_back_to_the_step(visit)?;
+            assert_eq!(seen.desk.bounds(FAILED), stood, "visit {visit}");
+            assert!(seen.desk.at(FAILED)?.open, "it is still open");
+            assert_eq!(seen.visits_apart(), Vec::from_iter(1..=visit));
+        }
+        assert_eq!(seen.desk.label("run-fresh"), "3 new");
+
+        seen.desk.turns_the_wheel("run-thread", TO_THE_END)?;
+        assert!(!seen.desk.shows("run-fresh"), "they are at the end again");
+        seen.reconnects()?;
+        assert_eq!(seen.visits_apart(), [1, 2, 3, 4], "nothing came yet");
+        seen.something_happens("later")?;
+        assert_eq!(seen.visits_apart(), stands);
+    }
+    Ok(())
+}
+
+/// At the end of the thread a visit takes in the ones before it, all but the row that somebody has
+/// the keyboard on or opened something in.
+///
+/// Reached by: `crates/render/src/run_window/rows_kept.rs`
+#[test]
+fn at_the_end_a_row_in_use_stays_by_itself() -> Outcome {
+    let cases: [(&str, &[&str], &[u32]); 4] = [
+        ("the keyboard is on it", &["enter", "enter"], &[1, 2]),
+        ("it was opened by hand", &["enter", "enter", "c"], &[1, 2]),
+        ("it was closed by hand", &["enter", "c"], &[2]),
+        ("the keyboard went by", &["c"], &[2]),
+    ];
+    for (case, keys, stands) in cases {
+        let mut seen = Seen::after("building", SHORT, |daemon| repaired_as_of(daemon, 1))?;
+        seen.goes_with_the_keyboard_to(FAILED)?;
+        for key in keys {
+            seen.desk.press(key)?;
+        }
+        seen.desk.turns_the_wheel("run-thread", TO_THE_END)?;
+        seen.comes_back_to_the_step(2)?;
+        assert_eq!(seen.visits_apart(), stands, "{case}");
+        assert!(!seen.desk.shows("run-fresh"), "{case}");
+    }
+    Ok(())
+}
+
+/// A step at work is open, and folds when it ends. For somebody who reads over the end it stays
+/// open until they are back there and something comes.
+///
+/// Reached by: `crates/render/src/run_window/rows_kept.rs`
+#[test]
+fn a_step_that_ends_folds_once_nobody_reads_it() -> Outcome {
+    let ends = |goes_up: f32| -> Outcome<(Seen, String)> {
+        let mut seen = Seen::after("building", SHORT, many_lines)?;
+        seen.desk.turns_the_wheel("run-thread", goes_up)?;
+        let step = seen.ends_the_step_at_work();
+        assert!(seen.desk.at(&step)?.open, "an agent works in it");
+        seen.something_happens("first")?;
+        Ok((seen, step))
+    };
+    let (mut follows, step) = ends(0.)?;
+    assert!(!follows.desk.at(&step)?.open, "nobody reads it");
+
+    let (mut reads, step) = ends(40.)?;
+    assert!(reads.desk.at(&step)?.open, "somebody reads it");
+    reads.desk.turns_the_wheel("run-thread", TO_THE_END)?;
+    reads.reconnects()?;
+    assert!(reads.desk.at(&step)?.open, "nothing came yet");
+    reads.something_happens("second")?;
+    assert!(!reads.desk.at(&step)?.open, "they are at the end again");
+    Ok(())
+}
+
 /// What a person sends shows at the end of the thread, with what comes of it, so they go there also
 /// from what they were reading above it.
 #[test]
@@ -245,10 +402,11 @@ fn the_route_is_one_row_that_shows_where_the_run_is() -> Outcome {
             kind: RouteStopKind::Command,
             node: None,
             label: format!("step-{step}"),
-            mark: match step.cmp(&at) {
-                Ordering::Less => RouteStopMark::Done,
-                Ordering::Equal => RouteStopMark::Running,
-                Ordering::Greater => RouteStopMark::Ahead,
+            sign: None,
+            standing: match step.cmp(&at) {
+                Ordering::Less => StepStanding::Done,
+                Ordering::Equal => StepStanding::Running,
+                Ordering::Greater => StepStanding::Ahead,
             },
             runners: Vec::new(),
         });
@@ -943,7 +1101,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         let nodes = &mut served.at.run.route.nodes;
         nodes.retain(|node| !is_reviewed(node));
         let review = json!({
-            "path": "review", "kind": "agent", "in_walk": true, "status": "pending",
+            "path": "review", "kind": "agent", "in_walk": true, "standing": {"kind": "ahead"},
             "visits": 0, "seats": seats,
         });
         nodes.push(serde_json::from_value(review).expect("a step reads"));
@@ -1239,7 +1397,7 @@ fn long_run((lines, said): (usize, u32)) -> Outcome<(usize, Vec<Duration>)> {
             .find_map(|entry| match &entry.body {
                 ThreadEntryBody::Step {
                     sessions, state, ..
-                } if *state == StepState::Working => sessions.last().cloned(),
+                } if *state == VisitState::Running => sessions.last().cloned(),
                 _ => None,
             });
         let session = works.expect("an agent works");

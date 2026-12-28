@@ -30,7 +30,7 @@
         },
         {
           "const": "visits",
-          "description": "Node visits the run makes.",
+          "description": "The visits the run makes to all its nodes.",
           "type": "string"
         },
         {

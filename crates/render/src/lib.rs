@@ -7,11 +7,13 @@
 //!
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
+//! - `mark`: The tone of each state, for the screens that take their words from here.
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
 //! - `plan`: A decision and a plan as a page, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `provider_probe`: Where the probe of one provider stands, for the screens that ask for one and wait.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
@@ -19,16 +21,18 @@
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
-//! - `words`: Counts, lists, sentences and how long ago something was, written one way.
+//! - `words`: Lists, sentences and how long ago something was, written one way.
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
 pub(crate) mod blocks;
+pub mod mark;
 pub mod method_views;
 pub mod model_picker;
 pub mod new_run;
 pub mod next_model;
 pub mod plan;
 pub mod project_runners;
+pub mod provider_probe;
 pub mod relay;
 pub mod run_window;
 pub mod runner_settings;
@@ -142,7 +146,7 @@ mod tests {
         let (cap, cap_lines) = case("cap");
         let sort = NodePath::parse("sort").unwrap();
         let stop = LimitStop::at(CapKind::WallTime, 1_800_400, 1_800_000);
-        assert_eq!(cap.question, cap_stop(&sort, &stop, Prices::Shown));
+        assert_eq!(cap.question, cap_stop(&sort, &stop, Prices::Shown, None));
         let proposal = GrantProposal::for_cap(&stop, &sort);
         assert_eq!(cap.menu[0].label, proposal.label(Prices::Shown));
         assert_eq!(
@@ -166,6 +170,7 @@ mod tests {
             "base_sha": "abc1234", "head_commit": "abc1234", "route": { "nodes": [] },
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
             "delivery": [], "usage": yunta_protocol::usage::UsageView::default(),
+            "repeat_visits": yunta_protocol::views::RepeatVisits::default(),
         });
         for (result, after) in [
             (
@@ -241,6 +246,7 @@ mod tests {
                 "route": { "nodes": [] }, "tasks": [], "decisions": [], "findings": [],
                 "sessions": [], "trees": [], "delivery": [], "follows": follows,
                 "usage": yunta_protocol::usage::UsageView::default(),
+                "repeat_visits": yunta_protocol::views::RepeatVisits::default(),
             });
             let report = serde_json::json!({
                 "mode": "launch", "ok": true, "workflow": "ship", "base_sha": "abc1234",

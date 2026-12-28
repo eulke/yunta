@@ -132,7 +132,7 @@ const CAPS: [(CapKind, &str); 9] = [
     (CapKind::SessionCost, "Cost of one session"),
     (CapKind::SessionTokens, "Tokens in one session"),
     (CapKind::WallTime, "Wall time"),
-    (CapKind::Visits, "Step visits"),
+    (CapKind::Visits, "Visits of the run"),
     (CapKind::Memory, "Memory"),
     (CapKind::Processes, "Processes"),
     (CapKind::Disk, "Disk space"),
@@ -1557,8 +1557,9 @@ impl<'a> Driver<'a> {
     ) -> Outcome {
         self.uncovers()?;
         let entry = self.entry_of_decision(decision)?;
-        let title = self.desk.at(&format!("{entry}/title"))?;
-        same(&title.description.as_str(), &answered)?;
+        let count = self.desk.at(&format!("{entry}/title/filled"))?;
+        let painted = count.label.split(' ').next().unwrap_or_default();
+        same(&painted, &answered)?;
         let of_card = format!("{entry}/question:");
         let painted = self.desk.painted();
         let mut shown = Vec::new();
@@ -1965,7 +1966,7 @@ fn is_a_draft(label: &str) -> bool {
 
 /// `crates/a, failed, 3 s` in its parts.
 fn shown_call(call: &Painted) -> Outcome<ShownCall> {
-    const STATUSES: [&str; 4] = ["running", "failed", "finished", "incomplete"];
+    const STATUSES: [&str; 4] = ["running", "failed", "done", "incomplete"];
     let parts: Vec<&str> = call.description.split(", ").collect();
     let at = parts.iter().rposition(|part| STATUSES.contains(part));
     let at = at.ok_or_else(|| format!("`{}` has no status", call.description))?;

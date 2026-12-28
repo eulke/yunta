@@ -1144,7 +1144,6 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
             failure: Failure::LaunchRefused {
                 issues: issues.clone(),
             },
-            retry_at: None,
         },
         EventBody::DecisionOpened {
             decision: decision.clone(),

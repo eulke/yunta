@@ -22,7 +22,7 @@ const LIMIT_NAMES: Record<CapKind, string> = {
   session_cost: "Cost of one session",
   session_tokens: "Tokens of one session",
   wall_time: "Wall time",
-  visits: "Visits of a step",
+  visits: "Visits of the run",
   memory: "Memory",
   processes: "Processes",
   disk: "Disk space",

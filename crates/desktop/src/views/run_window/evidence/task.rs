@@ -2,14 +2,14 @@
 
 use yunta_domain::document::{Part, TaskItem};
 use yunta_domain::id::{Digest, TaskId};
-use yunta_protocol::thread::{RunPlan, ThreadTask, ThreadTaskState};
+use yunta_protocol::thread::{RunPlan, TaskState, ThreadTask};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::evidence::{
     finding_is_about, findings_of, proof_files_of, proof_says, proves_of, waits_for, NO_TASK,
 };
 use yunta_render::run_window::{LineTone, Quoted};
 
-use super::{entries, planned_code, read, Desk};
+use super::{planned_code, read, Desk};
 use crate::views::run_window::piece::{Aside, Piece, Telling, Voice, SECTION};
 
 pub(super) fn task(tell: &mut Telling, desk: &mut Desk, document: &Digest, task: &ThreadTask) {
@@ -42,7 +42,7 @@ pub(super) fn task(tell: &mut Telling, desk: &mut Desk, document: &Digest, task:
         return;
     }
     tell.heading("said", SECTION, "What its agent said");
-    let works = task.state == ThreadTaskState::Working;
+    let works = task.state == TaskState::Running;
     desk.talks.tell(tell, &task.sessions, works, 8.);
 }
 
@@ -71,7 +71,8 @@ fn whole(tell: &mut Telling, desk: &mut Desk, document: &Digest, plan: &RunPlan,
         let name = format!("{name}/code");
         planned_code(tell, desk, &name, document, code, part, &change.at);
     }
-    let about: Vec<FindingView> = (findings_of(entries(tell.screen)).into_iter())
+    let found = tell.screen.window.thread().map(findings_of);
+    let about: Vec<FindingView> = (found.into_iter().flatten())
         .filter(|finding| !finding.settled && finding_is_about(finding, task))
         .cloned()
         .collect();

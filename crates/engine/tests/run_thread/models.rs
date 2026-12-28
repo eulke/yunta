@@ -77,7 +77,10 @@ async fn an_answer_with_another_model_says_which_one_the_run_goes_on_with() {
         lines(&at.thread(&run))[2..4],
         [
             format!("{ASKED} | Goes on with Sonnet 5.6 · High for builder, you chose it"),
-            format!("answer (builder · Sonnet 5.6 · High) done: {DONE}"),
+            format!(
+                "answer (builder · Sonnet 5.6 · High) [Visited 2 times: failed once, then done] \
+                 done: {DONE}"
+            ),
         ]
     );
 }
@@ -121,7 +124,7 @@ async fn a_run_that_a_person_resumes_says_the_model_it_goes_on_with() {
         at.goes_on(&run);
         at.settles().await;
         let told = lines(&at.thread(&run));
-        let resumed = format!("good: You resumed the run {how}");
+        let resumed = format!("done: You resumed the run {how}");
         assert_eq!(told[3], resumed.trim_end(), "{told:#?}");
         assert!(
             told[4].starts_with(&format!("answer ({by} · ")),
@@ -179,7 +182,7 @@ async fn a_row_does_not_name_who_answered_in_an_earlier_visit() {
     assert_eq!(
         [&told[1], &told[3]],
         [
-            "answer (builder · Opus 5.6 → Sonnet 5.6) done: Asked 1 question",
+            "answer (builder · Opus 5.6 → Sonnet 5.6) (over) asked: Asked 1 question",
             &format!("answer (builder · Opus 5.6 · High) done: {DONE}"),
         ],
         "{told:#?}"
@@ -239,7 +242,7 @@ fn reviews_without_opus(scene: &Scene<'_>) -> Vec<Act> {
 
 /// What each row of a step says last when it is open: why its work is not done.
 fn whys(thread: &RunThread) -> Vec<(String, Option<String>)> {
-    let rows = thread.entries.iter();
+    let rows = thread.every_row();
     let rows = rows.filter_map(|entry| match &entry.body {
         ThreadEntryBody::Step { label, why, .. } => Some((label.clone(), why.clone())),
         _ => None,
@@ -292,10 +295,12 @@ async fn each_reviewer_says_what_stopped_it() {
     assert_eq!(
         told[1..3],
         [
-            "review · reviewer (reviewer · Opus 5.6 · High) failed: The provider account's quota \
-             is exhausted"
+            "review · reviewer (reviewer · Opus 5.6 · High) failed and asks: The provider \
+             account's quota is exhausted"
                 .to_owned(),
-            format!("review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) failed: {flagged}"),
+            format!(
+                "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) failed and asks: {flagged}"
+            ),
         ],
         "{told:#?}"
     );
@@ -343,8 +348,8 @@ async fn a_reviewer_that_stopped_says_that_it_waits_for_the_answer_to_another() 
     assert_eq!(
         rows(&at),
         [
-            format!("{flagged} waiting: {waits}"),
-            format!("{asked} waiting: "),
+            format!("{flagged} stopped: {waits}"),
+            format!("{asked} needs you: "),
         ]
     );
     assert_eq!(last(&at), [Some(waits), None]);
@@ -357,8 +362,8 @@ async fn a_reviewer_that_stopped_says_that_it_waits_for_the_answer_to_another() 
     assert_eq!(
         rows(&at),
         [
-            format!("{flagged} failed: {why}"),
-            format!("{asked} done: Asked 1 question"),
+            format!("{flagged} (over) failed: {why}"),
+            format!("{asked} (over) asked: Asked 1 question"),
             format!("{flagged} done: No findings"),
             format!("{asked} done: No findings"),
         ]
@@ -384,10 +389,11 @@ async fn a_review_that_stays_has_no_row_in_the_visit_after() {
     assert_eq!(
         rows.collect::<Vec<_>>(),
         [
-            "review · reviewer (reviewer · Opus 5.6 · High) failed: The provider account's quota \
-             is exhausted",
+            "review · reviewer (reviewer · Opus 5.6 · High) (over) failed: The provider \
+             account's quota is exhausted",
             "review · reviewer-alt (reviewer-alt · Sonnet 5.6 · High) done: No findings",
-            "review · reviewer (reviewer · Haiku 5.5) done: No findings",
+            "review · reviewer (reviewer · Haiku 5.5) [Visited 2 times: failed once, then done] \
+             done: No findings",
         ],
         "{told:#?}"
     );
@@ -414,7 +420,7 @@ async fn a_step_that_wants_different_models_says_why_its_reviews_do_not_count() 
         (
             nobody_knows,
             unknown,
-            format!("Opus 5.6 · High) failed: {unknown}"),
+            format!("Opus 5.6 · High) failed and asks: {unknown}"),
         ),
     ] {
         let mut at = Project::with(&[("review", REVIEWED)], script);

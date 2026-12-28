@@ -23,6 +23,7 @@ use yunta_domain::id::{
     WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
+use yunta_domain::visits::RepeatVisits;
 
 use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
@@ -1457,7 +1458,7 @@ impl SqliteStore {
             waiting_runs: i64,
             finished_runs: i64,
             delivered_runs: i64,
-            total_reroutes: i64,
+            repeat_visits: RepeatVisits,
             open_findings: i64,
             confined_runs: i64,
             untrusted_gated_runs: i64,
@@ -1476,13 +1477,16 @@ impl SqliteStore {
                 waiting_runs: r.get(2)?,
                 finished_runs: r.get(3)?,
                 delivered_runs: r.get(4)?,
-                total_reroutes: r.get(5)?,
-                open_findings: r.get(6)?,
-                confined_runs: r.get(7)?,
-                untrusted_gated_runs: r.get(8)?,
-                engine_faults: r.get(9)?,
-                spent: [r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?],
-                priced_runs: r.get(15)?,
+                repeat_visits: RepeatVisits {
+                    after_failure: r.get(5)?,
+                    sent_back: r.get(6)?,
+                },
+                open_findings: r.get(7)?,
+                confined_runs: r.get(8)?,
+                untrusted_gated_runs: r.get(9)?,
+                engine_faults: r.get(10)?,
+                spent: [r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?],
+                priced_runs: r.get(16)?,
             })
         };
         let RunMetricsAgg {
@@ -1491,7 +1495,7 @@ impl SqliteStore {
             waiting_runs,
             finished_runs,
             delivered_runs,
-            total_reroutes,
+            repeat_visits,
             open_findings,
             confined_runs,
             untrusted_gated_runs,
@@ -1506,7 +1510,8 @@ impl SqliteStore {
                 COUNT(*) FILTER (WHERE r.status = 'waiting'),
                 COUNT(*) FILTER (WHERE r.status = 'finished'),
                 COUNT(*) FILTER (WHERE r.outcome = 'delivered'),
-                COALESCE(SUM(r.reroutes), 0),
+                COALESCE(SUM(r.repeat_visits_after_failure), 0),
+                COALESCE(SUM(r.repeat_visits_sent_back), 0),
                 COALESCE(SUM(r.open_findings), 0),
                 COUNT(*) FILTER (WHERE r.confined != 0),
                 COUNT(*) FILTER (WHERE r.untrusted_gated != 0),
@@ -1531,7 +1536,8 @@ impl SqliteStore {
                 COUNT(*) FILTER (WHERE status = 'waiting'),
                 COUNT(*) FILTER (WHERE status = 'finished'),
                 COUNT(*) FILTER (WHERE outcome = 'delivered'),
-                COALESCE(SUM(reroutes), 0),
+                COALESCE(SUM(repeat_visits_after_failure), 0),
+                COALESCE(SUM(repeat_visits_sent_back), 0),
                 COALESCE(SUM(open_findings), 0),
                 COUNT(*) FILTER (WHERE confined != 0),
                 COUNT(*) FILTER (WHERE untrusted_gated != 0),
@@ -1637,7 +1643,7 @@ impl SqliteStore {
                 median_duration_ms: median_dur_ms,
             }),
             quality_rework: Some(yunta_domain::metrics::QualityReworkMetrics {
-                total_reroutes: u64::try_from(total_reroutes).unwrap_or(0),
+                repeat_visits,
                 open_findings: u64::try_from(open_findings).unwrap_or(0),
                 quarantined_flaky_tests: u64::try_from(quarantined_flaky).unwrap_or(0),
                 clean_delivery_rate_bps: clean_bps,
@@ -4302,6 +4308,7 @@ pub fn rebuild_projections_on_conn(
                 snap_ver,
             ],
         )?;
+        write_repeat_visits(&tx, &run_id, &state)?;
     }
 
     write_projection_version(&tx, PROJECTION_VERSION)?;
@@ -4580,7 +4587,28 @@ fn append_preserialized_in_tx(
         )?;
     }
 
-    apply_event_to_projections(tx, event, || turns_with(tx, event))
+    apply_event_to_projections(tx, event, || turns_with(tx, event))?;
+    if RepeatVisits::may_rise_with(&event.body) {
+        let state = crate::server_state::run_state(tx, &event.run)?;
+        write_repeat_visits(tx, &event.run, &state)?;
+    }
+    Ok(())
+}
+
+/// Only the visits before one say whether it repeats, so the count comes from the state of the run
+/// and never from one event.
+fn write_repeat_visits(tx: &Connection, run: &RunId, state: &RunState) -> Result<(), StoreError> {
+    let repeats = state.visits.repeats();
+    tx.prepare_cached(
+        "UPDATE runs SET repeat_visits_after_failure = ?2, repeat_visits_sent_back = ?3
+         WHERE run_id = ?1",
+    )?
+    .execute(params![
+        run.as_str(),
+        repeats.after_failure,
+        repeats.sent_back
+    ])?;
+    Ok(())
 }
 
 /// What the turns of the run of `event` say once it is in the log.
@@ -4772,12 +4800,6 @@ fn apply_event_to_projections(
             tx.prepare_cached(
                 "UPDATE runs SET status = 'stopped', engine_faults = engine_faults + 1,
                  last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, seq, at_ms])?;
-        }
-        EventBody::NodeRouted { .. } => {
-            tx.prepare_cached(
-                "UPDATE runs SET reroutes = reroutes + 1, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
         }
@@ -5661,7 +5683,6 @@ mod tests {
                             visit: 1,
                             base_commit: "abc".to_string(),
                             reads: Vec::new(),
-                            owed_by_route: None,
                             run_changed_digest: None,
                         },
                     ),
@@ -6007,7 +6028,6 @@ mod tests {
                     visit: 1,
                     base_commit: "abc".to_string(),
                     reads: Vec::new(),
-                    owed_by_route: None,
                     run_changed_digest: None,
                 },
             ]

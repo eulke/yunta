@@ -151,7 +151,7 @@ fn practice_repeats_accepts_and_verifies_without_provider_credentials() {
     assert_eq!(home.json(&["verify", id], 0)["ok"], true);
 }
 
-/// A failed command keeps its attempts. A committed fix starts a separate, linked run.
+/// A command that failed keeps each failure. A committed fix starts a separate, linked run.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/commands/practice.rs`
 #[test]
 fn practice_stops_then_verifies_a_correction_without_rewriting_the_failure() {
@@ -161,11 +161,11 @@ fn practice_stops_then_verifies_a_correction_without_rewriting_the_failure() {
         3,
     );
     let id = run["id"].as_str().unwrap();
-    let attempts = run["failures"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert!(attempts.iter().all(|attempt| attempt["exit_code"] == 7));
+    let failures = run["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(|failure| failure["exit_code"] == 7));
     let prompt = String::from_utf8(home.run(&["decide", id, "--no-tui"], 0).stdout).unwrap();
-    for detail in ["Attempt 2", "exit 7", "same commit", "stop"] {
+    for detail in ["It has failed twice.", "exit 7", "same commit", "stop"] {
         assert!(prompt.contains(detail), "{prompt}");
     }
     let stopped = &home.json(&["decide", id, "stop"], 0)["run"];

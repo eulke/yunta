@@ -18,6 +18,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 mod text_box;
+mod totals;
 pub(crate) mod usage;
 
 use ratatui::backend::TestBackend;
@@ -278,11 +279,11 @@ pub(crate) fn render_cockpit_header(
         theme.words(notice)
     } else if let Some(daemon) = &app.daemon_status {
         format!(
-            "{} {} {} live {} waiting",
+            "{} {sep} {} live {sep} {} waiting for an answer",
             app.target_label,
-            theme.sep(),
             daemon.live_runs,
-            daemon.waiting_runs
+            daemon.waiting_runs,
+            sep = theme.sep(),
         )
     } else {
         format!("{} {} cockpit", app.target_label, theme.sep())

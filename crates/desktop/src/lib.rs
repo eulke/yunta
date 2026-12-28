@@ -314,7 +314,7 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                             let live = s.online() && !s.active_daemon.is_preview;
                             let targets = s.attention();
                             if let Some(ref mut tray) = tray_opt {
-                                tray.update_pending(targets.len());
+                                tray.show(&s.needs_you());
                             }
                             if live {
                                 let fresh = tracker.reconcile(&daemon, &targets);

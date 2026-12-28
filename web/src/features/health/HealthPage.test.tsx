@@ -90,12 +90,21 @@ function renderHistory(denied: string[] = [], retained = true) {
         project: "api",
         usage: { meter: meterOf("no_limit"), models: [], steps: [] },
         route: { nodes: [] },
+        decisions: [],
         findings: [],
+        repeat_visits: { after_failure: 0, sent_back: 0 },
       };
+      const cameBack = { repeat_visits: { after_failure: 2, sent_back: 1 } };
       return {
         items: [
           { ...shared, id, workflow: "fragua", status: "finished", outcome: "delivered" },
-          { ...shared, id: `${id.slice(0, -1)}A`, workflow: "checks", status: "waiting" },
+          {
+            ...shared,
+            ...cameBack,
+            id: `${id.slice(0, -1)}A`,
+            workflow: "checks",
+            status: "waiting",
+          },
         ],
       } as never;
     }
@@ -122,7 +131,7 @@ function renderHistory(denied: string[] = [], retained = true) {
         },
         quality_rework: {
           clean_delivery_rate_bps: 10000,
-          total_reroutes: 0,
+          repeat_visits: { after_failure: 0, sent_back: 0 },
           open_findings: 0,
           quarantined_flaky_tests: 0,
         },
@@ -151,7 +160,19 @@ describe("HealthPage", () => {
     const dialog = within(await screen.findByRole("dialog"));
     expect(dialog.getByText("1 matching run")).toBeTruthy();
     expect(dialog.getByRole("link").textContent).toContain("checks");
+    expect(dialog.getByRole("link").textContent).toContain("3 repeat visits");
     expect(dialog.queryByText(/fragua/)).toBeNull();
+  });
+
+  it("counts the visits a run repeated once, with what brought it back", async () => {
+    renderHistory();
+    fireEvent.click(await screen.findByRole("button", { name: "Quality" }));
+    const rework = within(
+      (await screen.findByRole("heading", { name: "Rework" })).parentElement as HTMLElement,
+    );
+    const said = (term: string) => rework.getByText(term).nextElementSibling?.textContent?.trim();
+    expect(said("Repeat visits")).toBe("3 · 2 after a failure · 1 sent back");
+    expect(said("Runs with rework")).toBe("1");
   });
 
   it("omits denied groups even if the summary and the run list include them", async () => {
@@ -200,7 +221,7 @@ describe("HealthPage", () => {
         return {
           quality_rework: {
             clean_delivery_rate_bps: 9250,
-            total_reroutes: 3,
+            repeat_visits: { after_failure: 25, sent_back: 5 },
             open_findings: 1,
             quarantined_flaky_tests: 0,
           },
@@ -225,6 +246,8 @@ describe("HealthPage", () => {
     });
     expect(screen.getByText("Flow telemetry unavailable")).toBeTruthy();
     expect(screen.getByText(/92\.5%/)).toBeTruthy();
+    const repeats = screen.getByText("Repeat visits").parentElement;
+    expect(repeats?.textContent).toBe("Repeat visits30 · 25 after a failure · 5 sent back");
     expect(screen.queryByText(/finished runs:\s*0/i)).toBeNull();
     expect(screen.queryByLabelText("Flow chart of runs and deliveries over time")).toBeNull();
 

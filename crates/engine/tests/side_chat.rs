@@ -1257,24 +1257,35 @@ async fn a_page_for_somebody_away_names_no_gateway_of_the_machine() {
         .unwrap()
         .pop()
         .unwrap();
+    let node = NodePath::parse("edit").unwrap();
+    let again = EventBody::NodeStarted {
+        node: node.clone(),
+        visit: 2,
+        base_commit: "abc1234".to_string(),
+        reads: Vec::new(),
+        run_changed_digest: None,
+    };
     let failure = EventBody::NodeFailed {
-        node: NodePath::parse("edit").unwrap(),
-        visit: 1,
+        node,
+        visit: 2,
         failure: Failure::Session {
             cause: yunta_domain::event::SessionFailureCause::UntrustedCertificate {
                 host: gateway.to_string(),
                 gateway: Some(GatewaySource::Dynamic),
             },
         },
-        retry_at: None,
     };
-    let failed = Event {
-        seq: last_event.seq.next(),
-        actor: Actor::engine(),
-        body: failure,
-        ..last_event
-    };
-    world.driver.store_arc().append(&failed).unwrap();
+    let mut seq = last_event.seq;
+    for body in [again, failure] {
+        seq = seq.next();
+        let event = Event {
+            seq,
+            actor: Actor::engine(),
+            body,
+            ..last_event.clone()
+        };
+        world.driver.store_arc().append(&event).unwrap();
+    }
     for (who, names_it) in [(local(), true), (named("bob"), false)] {
         world.asks(&who, "Why did it fail?").await;
         let mut cli = world.cli().await;
@@ -1797,9 +1808,10 @@ async fn a_step_the_run_left_halfway_is_told_as_cut() {
     world.passes(Duration::from_secs(600));
     let page = world.page().await;
     for words in [
-        "`plan` (agent): left halfway, because the run stopped there.",
-        "It had been going for 2m 20s when the run stopped. This was visit 2.",
-        "on `plan`: its session ended.",
+        "`plan` (agent): stopped.",
+        "It had been going for 2m 20s when the run stopped. Visited 2 times: sent back once, then \
+         stopped.",
+        "on `plan`: closed.",
     ] {
         assert!(page.contains(words), "`{words}` is not in:\n{page}");
     }
@@ -1809,7 +1821,10 @@ async fn a_step_the_run_left_halfway_is_told_as_cut() {
 
     world.resumes().await;
     let page = world.page().await;
-    for words in ["`plan` (agent): done.", "This was visit 3."] {
+    for words in [
+        "`plan` (agent): done.",
+        "Visited 3 times: sent back once, stopped once, then done.",
+    ] {
         assert!(page.contains(words), "`{words}` is not in:\n{page}");
     }
     assert!(!page.contains("when the run stopped"), "{page}");

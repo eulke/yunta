@@ -10,20 +10,26 @@
 use std::cmp::Reverse;
 
 use serde_json::Value;
+use yunta_domain::breakdown::Breakdown;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{AcceptedDeviation, Receipt};
-use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::grant::grouped;
+use yunta_domain::id::NodePath;
+use yunta_domain::mark::{Answerer, Mark};
 use yunta_domain::relay::{Conversation, Figure};
-use yunta_protocol::thread::{DecisionState, ThreadEntry, ThreadEntryBody};
+use yunta_domain::visits::VisitTarget;
+use yunta_protocol::thread::{DecisionState, RunThread, ThreadEntry, ThreadEntryBody, VisitLine};
 use yunta_protocol::views::{
-    DecisionSummaryView, NodeFailureView, NodeRouteView, RunTargetView, RunView, SessionAccounting,
-    SessionView, TaskView,
+    DecisionSummaryView, NodeRouteView, RunTargetView, RunView, SessionAccounting, SessionView,
+    TaskView,
 };
 
 use super::evidence::short_commit;
 use super::TonedLine;
+use crate::mark::{step_word, task_word};
 use crate::usage::{parts, used_by, used_says, TokenKind};
+use crate::views::{review_reports_of, tasks_of};
+use crate::words::capital;
 
 /// What the record opens with, whatever its section.
 pub const RECORD: &str = "The run’s own record, in order. The thread is drawn from it. Side chat \
@@ -36,6 +42,8 @@ pub const VERIFYING: &str =
 pub const NO_RECEIPT: &str = "No receipt yet";
 pub const RECEIPT_COMES: &str = "The run issues one when it delivers.";
 pub const NO_EVENTS: &str = "No events match these filters.";
+/// Over the tasks of the run, before how many of them are done.
+pub const TASKS: &str = "Tasks";
 
 /// In place of the usage of a run that has none yet.
 pub const NOTHING_USED: &str = "This run used nothing yet.";
@@ -47,22 +55,31 @@ pub const SESSIONS_SHOWN: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
     pub name: &'static str,
-    pub value: String,
+    pub value: FactValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactValue {
+    Words(String),
     /// A commit, a branch or an id, which reads as code.
-    pub code: bool,
+    Code(String),
+    /// A total that fills up, which a screen draws: `✓ 2/3`.
+    Filled(Breakdown),
 }
 
 fn fact(name: &'static str, value: Option<String>) -> Option<Fact> {
-    let value = value.filter(|value| !value.is_empty())?;
-    Some(Fact {
-        name,
-        value,
-        code: false,
-    })
+    let value = FactValue::Words(value.filter(|value| !value.is_empty())?);
+    Some(Fact { name, value })
 }
 
 fn code(name: &'static str, value: Option<String>) -> Option<Fact> {
-    fact(name, value).map(|fact| Fact { code: true, ..fact })
+    let value = FactValue::Code(value.filter(|value| !value.is_empty())?);
+    Some(Fact { name, value })
+}
+
+fn filled(name: &'static str, total: Breakdown) -> Option<Fact> {
+    let value = (total.total() > 0).then_some(FactValue::Filled(total))?;
+    Some(Fact { name, value })
 }
 
 // Usage.
@@ -211,15 +228,9 @@ fn in_a_line(named: &[(&'static str, Option<String>)]) -> String {
 /// at.
 #[must_use]
 pub fn steps_facts(run: &RunView) -> Vec<Fact> {
-    let passed = run.tasks.iter().filter(|task| task.status == "passed");
-    let tasks = format!("{} of {} passed", passed.count(), run.tasks.len());
-    let (done, reports) = run.review_progress();
     let facts = [
-        fact("Tasks", (!run.tasks.is_empty()).then_some(tasks)),
-        fact(
-            "Review reports",
-            (reports > 0).then(|| format!("{done} of {reports} on this candidate")),
-        ),
+        filled(TASKS, tasks_of(run)),
+        filled("Review reports", review_reports_of(run)),
     ];
     facts.into_iter().flatten().collect()
 }
@@ -239,54 +250,30 @@ pub fn steps_in_order(run: &RunView) -> Vec<&NodeRouteView> {
     nodes
 }
 
-/// How a step stands, how many times the run came to it, and why the run left it out:
-/// `finished · 2 visits`.
+/// How a step stands, and why when the run did not enter it: `done`, `not needed · the plan has no
+/// docs`.
 #[must_use]
 pub fn step_says(run: &RunView, node: &NodeRouteView) -> String {
-    let visits = (node.visits > 1).then(|| format!("{} visits", node.visits));
-    let says = [
-        Some(how_it_stands(run, node)),
-        visits,
-        node.excluded_reason.clone(),
-    ];
-    says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let word = step_word(run, &node.path, node.standing);
+    match &node.excluded_reason {
+        Some(why) => format!("{word} · {why}"),
+        None => word.to_string(),
+    }
 }
 
-fn how_it_stands(run: &RunView, node: &NodeRouteView) -> String {
-    let decision = run.decisions.iter().find(|held| {
-        held.open && (held.node == node.path || node.parked_by.as_ref() == Some(&held.id))
-    });
-    if decision.is_some_and(|held| held.kind == DecisionKind::Failure) {
-        return "Failed · review".to_string();
-    }
-    if decision.is_some() || node.parked_by.is_some() {
-        return "Awaiting review".to_string();
-    }
-    let mut failures = run.failures.iter();
-    let failed = failures.any(|it| it.node == node.path && it.visit == node.visits);
-    let ended = matches!(run.status, RunStatus::Finished | RunStatus::Closed);
-    let says = if failed && node.status != "finished" {
-        "Last attempt failed"
-    } else if !node.in_walk && node.visits == 0 {
-        "Optional"
-    } else if node.visits == 0 && ended {
-        "Not visited"
-    } else if node.status == "stopped" {
-        "Stopped"
-    } else {
-        return node.status.replace('_', " ");
-    };
-    says.to_string()
-}
-
-/// When the run came to a step, by the number of each event, once it came more than once:
-/// `Visit 1 at event 4 · Visit 2 at event 31`.
+/// The visits of a step that tell more than how it stands, each in a line of its own: all of them
+/// once the run came to it again, and a single one that failed, which has its exit code.
 #[must_use]
-pub fn visits_say(began: &[(u64, u64)]) -> Option<String> {
-    let says = began
-        .iter()
-        .map(|(visit, event)| format!("Visit {visit} {}", at_event(*event)));
-    (began.len() > 1).then(|| says.collect::<Vec<_>>().join(" · "))
+pub fn visits_of<'a>(thread: &'a RunThread, step: &NodePath) -> &'a [VisitLine] {
+    let of_the_step = thread.visits.iter().find(|visited| match &visited.target {
+        VisitTarget::Step { node } | VisitTarget::Check { node } => node == step,
+        VisitTarget::Task { .. } | VisitTarget::Checks { .. } => false,
+    });
+    match of_the_step.map(|visited| visited.visits.as_slice()) {
+        None | Some([]) => &[],
+        Some([alone]) if !matches!(alone.mark, Mark::Failed | Mark::FailedNeedsYou) => &[],
+        Some(visits) => visits,
+    }
 }
 
 #[must_use]
@@ -294,62 +281,36 @@ pub fn at_event(seq: u64) -> String {
     format!("at event {seq}")
 }
 
-/// What a decision of a step came to, by the name of the option as the thread says it. A thread
-/// that is not read yet cannot tell.
+/// What a decision of a step came to, by the name of the option as the thread says it, or what one
+/// that is open asks. A thread that is not read yet can tell neither.
 #[must_use]
 pub fn decision_came(decision: &DecisionSummaryView, entries: &[ThreadEntry]) -> String {
-    if decision.open {
-        return "Open decision".to_string();
-    }
-    let state = entries.iter().find_map(|entry| match &entry.body {
+    let told = entries.iter().find_map(|entry| match &entry.body {
         ThreadEntryBody::Decision {
             decision: id,
+            question,
             state,
             ..
-        } if *id == decision.id => Some(state),
+        } if *id == decision.id => Some((question, state)),
         _ => None,
     });
-    match state {
-        Some(DecisionState::Answered { answer, .. }) => format!("Decided: {answer}"),
-        Some(DecisionState::Closed) => "Decided: closed".to_string(),
-        Some(DecisionState::Open { .. }) | None => "Decided".to_string(),
+    // by hand: what was answered
+    match (decision.open, told) {
+        (true, Some((question, _))) => question.clone(),
+        (true, None) => capital(Answerer::of(decision.can_resolve).word(Mark::NeedsYou)),
+        (false, Some((_, DecisionState::Answered { answer, .. }))) => format!("Decided: {answer}"),
+        (false, Some((_, DecisionState::Closed))) => "Decided: closed".to_string(),
+        (false, _) => "Decided".to_string(),
     }
 }
 
-/// Over the tasks of the run, when it has some: `Tasks 3`.
+/// A task under its title: `overflow · done · 8b3e2f2`.
 #[must_use]
-pub fn tasks_title(run: &RunView) -> Option<String> {
-    let count = run.tasks.len();
-    (count > 0).then(|| format!("Tasks {count}"))
-}
-
-/// Over the attempts that failed, when some did: `Failed attempts 2`.
-#[must_use]
-pub fn failed_attempts_title(run: &RunView) -> Option<String> {
-    let count = run.failures.len();
-    (count > 0).then(|| format!("Failed attempts {count}"))
-}
-
-/// A task under its title: `overflow · passed · 8b3e2f2`.
-#[must_use]
-pub fn task_says(task: &TaskView) -> String {
+pub fn task_says(run: &RunView, task: &TaskView) -> String {
     let commit = task.commit.as_deref().map(short_commit);
-    let says = [Some(task.id.clone()), Some(task.status.clone()), commit];
+    let word = task_word(run, task.state).to_string();
+    let says = [Some(task.id.clone()), Some(word), commit];
     says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
-}
-
-/// The title of an attempt that failed.
-#[must_use]
-pub fn failed_attempt(failure: &NodeFailureView) -> String {
-    format!("{} · attempt {}", failure.node, failure.visit)
-}
-
-/// How an attempt failed, which stands after its time: `exit nonzero · exit 3`.
-#[must_use]
-pub fn how_it_failed(failure: &NodeFailureView) -> String {
-    let kind = failure.kind.as_str().replace('_', " ");
-    let exit = failure.exit_code.map(|code| format!(" · exit {code}"));
-    format!("{kind}{}", exit.unwrap_or_default())
 }
 
 // Its receipt.
@@ -377,6 +338,7 @@ impl ReceiptStanding {
 
     #[must_use]
     pub const fn says(self) -> &'static str {
+        // by hand: the title of a card, whose subject is the receipt
         match self {
             Self::NotVerified => "Not verified on this machine yet",
             Self::Checking => "Verifying the receipt…",
@@ -405,6 +367,7 @@ impl ReceiptStanding {
     /// The button that verifies it. `None` when there is nothing to do.
     #[must_use]
     pub const fn button(self) -> Option<&'static str> {
+        // by hand: what a person can do next
         match self {
             Self::NotVerified => Some("Verify"),
             Self::Unavailable | Self::Failed => Some("Verify again"),
@@ -546,9 +509,11 @@ pub fn event_says(body: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
     use yunta_domain::meter::{Meter, Metered};
     use yunta_domain::spend::{Measure, SpendLimit, TokenTotals, Usd, Used};
+    use yunta_protocol::thread::TaskState;
     use yunta_testkit::run_thread::RecordedRun;
 
     use super::*;
@@ -573,12 +538,102 @@ mod tests {
     }
 
     #[test]
-    fn a_step_says_when_it_was_visited_only_after_the_second_time() {
-        assert_eq!(visits_say(&[]), None);
-        assert_eq!(visits_say(&[(1, 4)]), None);
+    fn a_step_lists_its_visits_once_the_run_came_again_or_the_only_one_failed() {
+        let repaired = RecordedRun::in_state("repaired").unwrap().thread;
+        let says = |thread: &RunThread, step: &str| -> Vec<String> {
+            let step = NodePath::parse(step).unwrap();
+            let visits = visits_of(thread, &step).iter();
+            visits.map(VisitLine::line).collect()
+        };
         assert_eq!(
-            visits_say(&[(1, 4), (2, 31)]).as_deref(),
-            Some("Visit 1 at event 4 · Visit 2 at event 31")
+            says(&repaired, "check"),
+            [
+                "1st · failed · exit 1",
+                "2nd · failed · exit 1 · after fix",
+                "3rd · failed · exit 1 · after fix",
+                "4th · done · after fix",
+            ]
+        );
+        assert_eq!(says(&repaired, "write"), [""; 0]);
+        let mut failed_once = repaired.clone();
+        for visited in &mut failed_once.visits {
+            visited.visits.truncate(1);
+        }
+        assert_eq!(says(&failed_once, "check"), ["1st · failed · exit 1"]);
+        assert_eq!(says(&failed_once, "nowhere"), [""; 0]);
+    }
+
+    #[test]
+    fn a_decision_that_only_an_approver_answers_does_not_call_who_reads() {
+        let run = recorded("repaired");
+        let publish = NodePath::parse("publish").unwrap();
+        let step = |run: &RunView| {
+            let mut steps = run.route.nodes.iter();
+            let step = steps.find(|node| node.path == publish).unwrap();
+            step_says(run, step)
+        };
+        let decision = |run: &RunView| decision_came(&run.decisions[0], &[]);
+        assert_eq!(
+            (step(&run).as_str(), decision(&run).as_str()),
+            ("needs you", "Needs you")
+        );
+        let thread = RecordedRun::in_state("repaired").unwrap().thread;
+        assert_eq!(
+            decision_came(&run.decisions[0], &thread.entries),
+            "Publish the guide?",
+            "the step says already that it needs somebody"
+        );
+        let mut read_only = run;
+        read_only.decisions[0].can_resolve = Some(false);
+        assert_eq!(
+            (step(&read_only).as_str(), decision(&read_only).as_str()),
+            ("waiting for an approver", "Waiting for an approver")
+        );
+        // A step whose agent asks to answer a gate again waits for a decision that is at the gate.
+        for (asks, word) in [(true, "needs you"), (false, "waiting for an approver")] {
+            let mut elsewhere = read_only.clone();
+            elsewhere.decisions[0].node = NodePath::parse("write").unwrap();
+            elsewhere.decisions[0].can_resolve = Some(asks);
+            assert_eq!(step(&elsewhere), word);
+        }
+
+        let asked = |on: DecisionKind, may_answer: bool| DecisionSummaryView {
+            kind: on,
+            can_resolve: Some(may_answer),
+            ..read_only.decisions[0].clone()
+        };
+        let mut building = recorded("building");
+        let mut tasks = |decisions: &[DecisionSummaryView]| {
+            building.decisions = decisions.to_vec();
+            for (task, asked) in building.tasks[1..].iter_mut().zip(decisions) {
+                task.state = TaskState::Waiting { on: asked.kind };
+            }
+            let each = building.tasks[1..].iter();
+            let each: Vec<String> = each.map(|task| task_says(&building, task)).collect();
+            (tasks_of(&building).done_says(None), each.join(", "))
+        };
+        let says = |all: &str, each: &str| (all.to_string(), each.to_string());
+        assert_eq!(
+            tasks(&[asked(DecisionKind::Questions, true)]),
+            says(
+                "1 of 3 done, 1 needs you",
+                "docs · needs you, overflow · running"
+            )
+        );
+        assert_eq!(
+            tasks(&[asked(DecisionKind::Questions, false)]).0,
+            "1 of 3 done, 1 waiting for an approver"
+        );
+        let two = [
+            asked(DecisionKind::Questions, true),
+            asked(DecisionKind::Reopen, false),
+        ];
+        assert_eq!(
+            tasks(&two),
+            says(
+                "1 of 3 done, 2 waiting for an answer",
+                "docs · needs you, overflow · waiting for an approver"
+            )
         );
     }
 

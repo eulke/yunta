@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{div, prelude::*, Context, Div, Entity, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
-use yunta_domain::event::RunOutcome;
 use yunta_domain::ingestion::WorkItemSource;
 use yunta_domain::initiative::{InitiativeState, InitiativeView};
+use yunta_domain::mark::{Answerer, Marked};
 use yunta_domain::routing::{WorkDiagnosisSuggestion, WorkspaceWorkflowEntry};
 use yunta_domain::workspaces::{WorkAction, WorkItem, WorkStatus, Workspace};
 
@@ -26,12 +26,13 @@ use super::{
 };
 use crate::theme::mono_font_family;
 use crate::views::render_operation_inputs_card;
+use crate::views::signs::{said, state};
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::workspace::{format_run_status, WorkSubtab};
+use crate::workspace::WorkSubtab;
 use crate::workspaces_model::{
-    available_operation_names, format_access, format_work_status, operation_contract,
-    runnable_projects, source_title, work_item_can_continue_in_initiative, KnownBridge, PlacePick,
-    SubmitRefusal, WorkInboxState, WorkSubmitDraft,
+    available_operation_names, format_access, operation_contract, runnable_projects, source_title,
+    work_item_can_continue_in_initiative, KnownBridge, PlacePick, SubmitRefusal, WorkInboxState,
+    WorkSubmitDraft,
 };
 
 /// Maximum scrollable height in logical pixels for read-only operation inputs in Work detail and review (`220px`).
@@ -969,14 +970,6 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let id_select = item.id.clone();
-        let status_label = format_work_status(item.status);
-        let status_color = match item.status {
-            WorkStatus::NeedsSelection | WorkStatus::Requested => theme.tone_warning_fg(),
-            WorkStatus::Ready | WorkStatus::Running => theme.tone_info_fg(),
-            WorkStatus::Finished => theme.tone_success_fg(),
-            WorkStatus::Declined | WorkStatus::Stopped | WorkStatus::Closed => theme.ink_muted(),
-        };
-
         let mut meta = div()
             .flex()
             .flex_row()
@@ -984,16 +977,7 @@ impl FactoryWorkspaceView {
             .items_center()
             .gap(theme.space(Space::Xs))
             .child(
-                div()
-                    .px(theme.space(Space::Xs))
-                    .py(theme.space(Space::Xxs))
-                    .rounded(theme.radius(RadiusStep::Xs))
-                    .bg(theme.surface_base())
-                    .border_1()
-                    .border_color(status_color)
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(status_color)
-                    .child(status_label),
+                stands(item.status, can_respond, theme).text_size(theme.type_px(TypeRole::Caption)),
             )
             .child(caption(
                 match &item.project {
@@ -1107,6 +1091,7 @@ impl FactoryWorkspaceView {
 
         if can_respond && matches!(item.status, WorkStatus::Ready | WorkStatus::Requested) {
             let id_review = item.id.clone();
+            // by hand: what a person can do next
             let label = if item.status == WorkStatus::Requested {
                 "Review request"
             } else {
@@ -1215,14 +1200,11 @@ impl FactoryWorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap(theme.space(Space::Xs))
-                    .child(section_label(
-                        &format!(
-                            "WORK ITEM {} · {}",
-                            item.id,
-                            format_work_status(item.status)
-                        ),
-                        theme,
-                    )),
+                    .child(section_label(&format!("WORK ITEM {}", item.id), theme))
+                    .child(
+                        stands(item.status, can_respond, theme)
+                            .text_size(theme.type_px(TypeRole::Caption)),
+                    ),
             );
 
         if let Some(ref init_id) = item.initiative_id {
@@ -1625,7 +1607,7 @@ impl FactoryWorkspaceView {
             for entry in &item.history {
                 let mut parts = vec![
                     format!("rev {}", entry.revision),
-                    format_work_status(entry.status).to_string(),
+                    entry.status.word().to_string(),
                 ];
                 if !entry.kind.is_empty() {
                     parts.push(entry.kind.clone());
@@ -1691,10 +1673,7 @@ impl FactoryWorkspaceView {
         if item.runs.is_empty() {
             if let Some(ref rid) = item.run_id {
                 let rid_open = rid.as_str().to_string();
-                let mut meta = vec![
-                    rid.as_str().to_string(),
-                    format_work_status(item.status).to_string(),
-                ];
+                let mut meta = vec![rid.as_str().to_string()];
                 if let Some(ref proj) = item.project {
                     meta.push(proj.clone());
                 }
@@ -1718,6 +1697,10 @@ impl FactoryWorkspaceView {
                                 .font_family(mono_font_family())
                                 .text_size(theme.type_px(TypeRole::Caption))
                                 .text_color(theme.ink_primary())
+                                .flex()
+                                .items_center()
+                                .gap(theme.scaled(10.))
+                                .child(stands(item.status, can_respond, theme))
                                 .child(SharedString::from(meta.join("  ·  "))),
                         )
                         .child(small_btn(
@@ -1742,7 +1725,6 @@ impl FactoryWorkspaceView {
                 let rid_open = run.run_id.as_str().to_string();
                 let mut meta = vec![
                     run.run_id.as_str().to_string(),
-                    format_run_status(run.status).to_string(),
                     run.project.clone(),
                     run.workflow.clone(),
                 ];
@@ -1757,9 +1739,6 @@ impl FactoryWorkspaceView {
                 }
                 if run.verified == Some(true) {
                     meta.push("verified".to_string());
-                }
-                if let Some(outcome) = run.outcome {
-                    meta.push(format_run_outcome(outcome).to_string());
                 }
                 if let Some(ref sha) = run.merge_sha {
                     let short = &sha[..sha.len().min(8)];
@@ -1785,9 +1764,21 @@ impl FactoryWorkspaceView {
                                 .gap(theme.space(Space::Xxs))
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x(theme.scaled(10.))
                                         .font_family(mono_font_family())
                                         .text_size(theme.type_px(TypeRole::Caption))
                                         .text_color(theme.ink_primary())
+                                        .child(match run.outcome {
+                                            Some(outcome) => state(&outcome, theme),
+                                            None => said(
+                                                run.status.mark(),
+                                                Answerer::Unknown.word_of(&run.status),
+                                                theme,
+                                            ),
+                                        })
                                         .child(SharedString::from(meta.join("  ·  "))),
                                 )
                                 .when_some(run.pr_url.clone(), |col, url| {
@@ -1821,11 +1812,10 @@ impl FactoryWorkspaceView {
     }
 }
 
-const fn format_run_outcome(outcome: RunOutcome) -> &'static str {
-    match outcome {
-        RunOutcome::Delivered => "delivered",
-        RunOutcome::NoChanges => "no changes",
-    }
+/// How an item stands, for a reader who may answer it or not.
+fn stands(status: WorkStatus, can_respond: bool, theme: &DesktopTheme) -> Div {
+    let word = Answerer::of(Some(can_respond)).word_of(&status);
+    said(status.mark(), word, theme)
 }
 
 fn caption(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {

@@ -7,6 +7,9 @@
 //! Its map:
 //!
 //! - `graph`: Workflow links for editor canvases.
+//! - `mark`: The one sign of each state (`Mark`), and the tables that give it to every closed set of states (`marks!`).
+//! - `breakdown`: What a total is made of (`Breakdown`), and a count with its noun (`counted`).
+//! - `visits`: Each time the run entered a step, a task or a delivery check, why and how it ended (`Visits`), and what a screen says once it had to come back (`VisitsSign`).
 //! - `code_folds`: What rests folded of a proof and of a change, and what each line of a plan's code is.
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
@@ -55,6 +58,7 @@
 //! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
+pub mod breakdown;
 pub mod bridges;
 pub mod check;
 #[cfg(feature = "full")]
@@ -79,6 +83,7 @@ pub mod knowledge;
 pub mod launch;
 pub mod learning;
 pub mod limit_keys;
+pub mod mark;
 pub mod merge_queue;
 pub mod meter;
 pub mod metrics;
@@ -103,6 +108,7 @@ pub mod settings;
 #[cfg(feature = "full")]
 pub mod shell;
 pub mod spend;
+pub mod visits;
 pub mod workflow;
 pub mod workspaces;
 pub mod yaml;

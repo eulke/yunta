@@ -612,7 +612,7 @@ async fn signed_slack_operation_inputs_execute_contract_and_redact_rejections() 
         .mentions(ALICE.thread(thread), "1700000101.000100", "status")
         .await;
     for told in [typed, mentioned] {
-        assert!(told.contains("Finished."), "{told}");
+        assert!(told.contains("Done."), "{told}");
         hides(&told, &values);
         hides(&told, &of_finance);
     }

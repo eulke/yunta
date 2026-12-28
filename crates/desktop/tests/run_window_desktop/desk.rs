@@ -41,6 +41,10 @@ pub const SHORT: f32 = 620.;
 /// The screen ticks once a second.
 const TICK_MS: i64 = 1_000;
 
+/// The longest wait that somebody sits through: over a minute they go and do something else, and
+/// the machine sleeps.
+const WATCHED_MS: i64 = 60_000;
+
 /// How long the window and the daemon have to say they are connected.
 const CONNECTS: Duration = Duration::from_secs(5);
 
@@ -241,8 +245,12 @@ impl Desk {
         Err("the window and the daemon never settled".to_string())
     }
 
+    /// Of a wait that nobody sits through, only the last minute runs. Before it the machine slept,
+    /// so its clock went on and nothing else did.
     pub fn passes(&mut self, ms: i64) -> Outcome {
-        let mut left = ms;
+        let slept = (ms - WATCHED_MS).max(0);
+        self.now.fetch_add(slept, Ordering::SeqCst);
+        let mut left = ms - slept;
         while left > 0 {
             let tick = left.min(TICK_MS);
             left -= tick;

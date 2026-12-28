@@ -15,4 +15,5 @@ mod desk;
 mod relay;
 mod script;
 mod usage;
+mod visits;
 mod window;

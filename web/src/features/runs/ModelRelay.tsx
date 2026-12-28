@@ -29,8 +29,13 @@ export function ModelRelay({
   const [isFresh] = useState(() => isNews && !isMotionReduced());
   const why = useId();
   return (
-    <div className="run-said" data-along={along} data-fresh={isFresh}>
-      <div id={relayId(id)} data-row className="run-relay">
+    <div
+      className="run-said"
+      data-along={along}
+      data-fresh={isFresh}
+      data-news={isNews || undefined}
+    >
+      <div id={relayId(id)} data-row={id} className="run-relay">
         <button
           type="button"
           aria-expanded={open}

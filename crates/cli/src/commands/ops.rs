@@ -465,12 +465,7 @@ pub(super) async fn handle_doctor(
                 out.push_str(&super::tsv_line(&[
                     "provider".to_string(),
                     provider.id.clone(),
-                    if provider.available {
-                        "ready"
-                    } else {
-                        "unavailable"
-                    }
-                    .to_string(),
+                    yunta_render::model_picker::words_of_provider(provider).to_owned(),
                     provider.binary.clone(),
                 ]));
                 if let Some(ref gw) = provider.gateway {

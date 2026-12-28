@@ -5,6 +5,8 @@
 // Reached by: `crates/testkit/data/run_window_script.json`, `crates/protocol/src/thread.rs`, `crates/protocol/src/side_chat.rs`.
 
 import { describe, expect, it } from "vitest";
+import { doneOf, totalOf, totalSays } from "../../lib/breakdown";
+import { wordOf } from "../../lib/marks";
 import type {
   DecisionGetParams,
   ErrorCode,
@@ -22,6 +24,7 @@ import {
   type ChatCost,
   type ChatRow,
   type Confirmation,
+  callsOf,
   changesSay,
   checksSay,
   decisionSays,
@@ -40,10 +43,11 @@ import {
   type Reaction,
   RunWindow,
   restsFolded,
+  standingSays,
   type TalkLine,
   type Ticket,
+  TOOLS,
   type TonedLine,
-  toolsSummary,
   type UsageCard,
   type Writing,
   type Written,
@@ -634,7 +638,7 @@ class Screen {
         const seen = model.header(this.now);
         return states(step, {
           title: seen?.title,
-          standing: seen?.standing,
+          standing: seen && standingSays(seen.standing),
           calm: seen?.calm,
           menu: seen?.menu.map(({ label }) => label),
           lines: texts(seen?.lines ?? []),
@@ -705,7 +709,8 @@ class Screen {
         return;
       case "questions_show": {
         const card = model.questions(step.decision);
-        expect(card?.answered).toBe(step.answered);
+        const answered = card?.answered ?? [];
+        expect(`${doneOf(answered)}/${totalOf(answered)}`).toBe(step.answered);
         const rows = card?.rows.map(({ text, answer, says }) => ({ text, answer, says }));
         expect(rows).toEqual(step.rows);
         return;
@@ -900,8 +905,8 @@ function entryLines(entry: ThreadEntryBody): string[] {
       return [changesSay(entry.files)];
     case "checks":
       return [
-        checksSay(entry.label, entry.state, entry.passed),
-        ...entry.failures.map((it) => `${it.name} ${failureSays(it, entry.attempt)}`),
+        checksSay(entry.label, entry.state, entry.passed, entry.failed),
+        ...entry.failures.map((it) => `${it.name} ${failureSays(it)}`),
       ];
     case "message":
       return [messageSays(entry.to, entry.interrupts)];
@@ -1111,13 +1116,14 @@ function shownSaid(line: TalkLine): ShownSaid {
     const by = line.by === null ? {} : { by: line.by };
     return { kind: said.kind, text: said.text, ...by, ...along };
   }
+  const all = callsOf(said.calls);
   return {
     kind: "tools",
-    summary: toolsSummary(said.calls) ?? "",
+    summary: all ? totalSays(all, TOOLS) : "",
     folded: restsFolded(said.calls),
     calls: said.calls.map(({ about, status, took }) => ({
       about,
-      status,
+      status: wordOf("CallStatus", status),
       ...(took === null ? {} : { took }),
     })),
     ...along,
@@ -1199,7 +1205,7 @@ const RELOADS: readonly Reload[] = [
       {
         step: "questions_show",
         decision: ASKS,
-        answered: "2 of 3 answered",
+        answered: "2/3",
         rows: [
           { text: "What is the limit?", answer: "one minute", says: "Assumed" },
           { text: "Keep the jitter?", answer: "Yes", says: "" },

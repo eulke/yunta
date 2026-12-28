@@ -170,11 +170,11 @@ The builder step was using Opus 5.6, and builder has no fallback. Wait and retry
 
 ### Raise another limit
 
-A step can also stop at a limit of time, visits, memory, processes or disk. The run then waits on a decision that proposes an amount:
+A step can also stop at a limit of time, memory, processes or disk, and the whole run at its limit of visits. The run then waits on a decision that proposes an amount:
 
 ```text
-sort stopped: 3 visits, at its limit of 3
-  1. Grant 1 more visit (grant)
+The run reached its limit of visits. 4 visits, at the run's limit of 4: 1 to fetch and 3 to clean
+  1. Grant the run 1 more visit (grant)
   2. Stop run (stop)
 ```
 
@@ -186,10 +186,10 @@ yunta grant <run-id> '$2' --cap session_cost --node sort
 yunta grant <run-id> 2 --cap visits --preview
 ```
 
-- **Limits you can name:** `cost` and `tokens` of the run, and `session_cost`, `session_tokens`, `wall_time`, `visits`, `memory`, `processes` and `disk` of a step. `--node` names the step. Without it, the grant raises the limit at every step.
+- **Limits you can name:** `cost`, `tokens` and `visits` of the run, and `session_cost`, `session_tokens`, `wall_time`, `memory`, `processes` and `disk` of a step. `--node` names the step. Without it, the grant raises the limit at every step.
 - **Amounts:** Write what your configuration takes for the same limit: `$2`, `600K`, a whole number of visits or processes, a time such as `10m` or `'1h 30m'`, or a size such as `512MiB`. A time or a size needs its unit, except that a bare number of memory or disk is bytes.
 - **What is proposed:** A quarter of the limit, and at least what lets the step go on.
-- **What the answer says:** The grant that was recorded, such as `Granted sort 2 more visits`.
+- **What the answer says:** The grant that was recorded, such as `Granted the run 2 more visits`.
 - **Only limits that exist:** A grant adds to a limit and never sets one. Where there is none, it is refused with `grant_no_limit`.
 - **The organization's limit holds:** A run with a limit of $20 under one of $25 is offered at most `$5` more. A larger amount is refused, and at the organization's limit nothing can be granted.
 

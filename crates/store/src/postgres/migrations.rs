@@ -11,7 +11,7 @@ use crate::migrations::{
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 11;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 12;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -596,6 +596,14 @@ const UNLESS_REAL_SPEND_IS_KEPT_SQL: &str = "DO $$ BEGIN IF EXISTS (
 ) THEN
 ";
 
+/// The columns start at zero. The log has the visits of each run, and the rebuild of the
+/// projections writes them.
+const REPEAT_VISITS_SQL: &str = r#"
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repeat_visits_after_failure BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repeat_visits_sent_back BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs DROP COLUMN IF EXISTS reroutes;
+"#;
+
 /// Every schema change by its version, in the order they apply. The parts of each one run as one
 /// batch.
 pub const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
@@ -627,6 +635,7 @@ pub const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
             "\nEND IF; END $$;",
         ],
     ),
+    (12, &[REPEAT_VISITS_SQL]),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -1097,6 +1106,10 @@ mod tests {
             (
                 11u32,
                 "1a188c8d58ec4ed9cbed9f7f95275186953db7561f5e9e82a9b2274dfe73c1fc",
+            ),
+            (
+                12u32,
+                "e2d041ad27366a0b73246872fc51b65c169218d6e9f36ceb3ab2043909d41c26",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

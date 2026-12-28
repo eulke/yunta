@@ -4,13 +4,14 @@
 //! a person's act takes [`Reads`], so the same act reads `you` to its author and a name to
 //! everybody else.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{FindingSeverity, Part, Passage, TasksDocument};
 use yunta_domain::event::{
     Actor, ActorKind, CriterionJudgment, DecisionKind, DecisionResolutionHow, Failure,
     SessionFailureCause,
 };
 use yunta_domain::grant::at_cap;
-use yunta_domain::model::{ExactModel, ModelPick};
+use yunta_domain::model::{capital, ExactModel, ModelPick};
 use yunta_domain::outline::{self, step_name};
 use yunta_domain::spend::Prices;
 
@@ -49,7 +50,7 @@ impl Reads<'_> {
         let name = self.name(actor);
         match actor.kind {
             ActorKind::Person if !self.is(&actor.id) => name,
-            _ => capitalized(&name),
+            _ => capital(&name),
         }
     }
 
@@ -62,15 +63,8 @@ impl Reads<'_> {
     }
 }
 
-pub(super) fn capitalized(words: &str) -> String {
-    let mut chars = words.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 pub(super) fn sentence(words: &str) -> String {
-    let words = capitalized(words.trim());
+    let words = capital(words.trim());
     if words.is_empty() || words.ends_with(['.', '?', '!']) {
         words
     } else {
@@ -100,13 +94,6 @@ fn option_label(kind: DecisionKind, label: &str) -> (&str, Option<&str>) {
     match label.split_once(ends) {
         Some((name, more)) => (name, Some(more)),
         None => (label, None),
-    }
-}
-
-pub(crate) fn count(n: usize, one: &str) -> String {
-    match n {
-        1 => format!("1 {one}"),
-        _ => format!("{n} {one}s"),
     }
 }
 
@@ -179,11 +166,8 @@ pub(super) fn findings(severities: impl IntoIterator<Item = FindingSeverity>) ->
     let mut counts = by_severity.iter().rev();
     let mut words = if grave {
         counts.next().map_or_else(String::new, |(severity, n)| {
-            format!(
-                "{n} {} finding{}",
-                severity_name(*severity),
-                if *n == 1 { "" } else { "s" }
-            )
+            let of = severity_name(*severity);
+            counted(*n, &format!("{of} finding"), &format!("{of} findings"))
         })
     } else if by_severity.is_empty() {
         return "No findings".to_owned();
@@ -209,16 +193,23 @@ pub(super) fn open_findings(severities: &[FindingSeverity]) -> String {
         return String::new();
     };
     let of_the_worst = open.iter().filter(|severity| **severity == worst).count();
-    match open.len() {
-        1 => format!("1 {} finding is still open.", severity_name(worst)),
-        n if n == of_the_worst => {
-            format!("{n} {} findings are still open.", severity_name(worst))
-        }
-        n => format!(
-            "{n} findings are still open, {of_the_worst} of them {}.",
-            severity_name(worst)
-        ),
+    if of_the_worst == open.len() {
+        return format!("{}.", still_open(of_the_worst, worst));
     }
+    let all = counted(open.len(), "finding", "findings");
+    let worst = severity_name(worst);
+    format!("{all} are still open, {of_the_worst} of them {worst}.")
+}
+
+/// `1 major finding is still open`, `2 major findings are still open`.
+fn still_open(count: usize, severity: FindingSeverity) -> String {
+    let of = severity_name(severity);
+    let findings = counted(
+        count,
+        &format!("{of} finding is"),
+        &format!("{of} findings are"),
+    );
+    format!("{findings} still open")
 }
 
 const fn severity_name(severity: FindingSeverity) -> &'static str {
@@ -232,21 +223,25 @@ const fn severity_name(severity: FindingSeverity) -> &'static str {
 
 /// A remote reader is not told what only this machine may see, and one who may not see `prices`
 /// reads no dollars.
-pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool, prices: Prices) -> String {
+pub(super) fn failure(failure: &Failure, remote: bool, prices: Prices) -> String {
     match failure {
         Failure::Command {
             exit_code: Some(code),
             ..
-        } => format!("exit {code} · attempt {attempt}"),
+        } => format!("exit {code}"),
         Failure::Command {
             exit_code: None, ..
-        } => format!("ended by a signal · attempt {attempt}"),
+        } => "ended by a signal".to_owned(),
         Failure::Criteria { red } => {
-            format!("{} failed: {}", count(red.len(), "check"), some_of(red))
+            format!(
+                "{} failed: {}",
+                counted(red.len(), "check", "checks"),
+                some_of(red)
+            )
         }
         Failure::Guards { red } => format!(
             "{} that passed before failed: {}",
-            count(red.len(), "check"),
+            counted(red.len(), "check", "checks"),
             some_of(red)
         ),
         Failure::Scope { paths } => format!("Changed files out of its reach: {}", some_of(paths)),
@@ -262,18 +257,21 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool, prices: Pri
         Failure::Findings {
             severity,
             open_count,
-        } => format!(
-            "{open_count} {} findings are still open",
-            severity_name(*severity)
-        ),
+        } => still_open(*open_count as usize, *severity),
         Failure::Notes { unanswered } => {
-            format!("Left {} without an answer", count(unanswered.len(), "note"))
+            format!(
+                "Left {} without an answer",
+                counted(unanswered.len(), "note", "notes")
+            )
         }
         Failure::Merge {
             conflicts,
             broken_criteria,
         } => match (conflicts.as_slice(), broken_criteria.as_slice()) {
-            ([], broken) => format!("Joined, {} failed", count(broken.len(), "check")),
+            ([], broken) => format!(
+                "Joined, {} failed",
+                counted(broken.len(), "check", "checks")
+            ),
             (conflicts, _) => format!("Does not join the rest: {}", some_of(conflicts)),
         },
         Failure::Forge {
@@ -298,7 +296,7 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool, prices: Pri
 }
 
 pub(super) fn session_failure(cause: &SessionFailureCause) -> String {
-    capitalized(&cause.message())
+    capital(&cause.message())
 }
 
 /// What a person does about it, when the cause knows, after [`failure`] said the first one. A
@@ -377,6 +375,7 @@ pub(super) fn answered_by(
 ) -> String {
     match how {
         DecisionResolutionHow::Person => {
+            // by hand: what the person did, by the decision they took
             let did = match kind {
                 DecisionKind::Questions => "answered",
                 DecisionKind::Gate if !sends_back => "signed",
@@ -561,8 +560,8 @@ mod tests {
                 },
             }],
         };
-        assert!(failure(&refused, 1, false, Prices::Shown).contains("models.internal"));
-        assert!(!failure(&refused, 1, true, Prices::Shown).contains("models.internal"));
+        assert!(failure(&refused, false, Prices::Shown).contains("models.internal"));
+        assert!(!failure(&refused, true, Prices::Shown).contains("models.internal"));
     }
 
     #[test]
@@ -578,7 +577,7 @@ mod tests {
             issues: vec![one.clone(), other.clone()],
         };
         assert_eq!(
-            failure(&refused, 1, false, Prices::Shown),
+            failure(&refused, false, Prices::Shown),
             format!("Could not start: {}", one.message(false))
         );
         let said = [one.fix(false), other.message(false), other.fix(false)];

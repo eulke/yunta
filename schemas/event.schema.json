@@ -138,7 +138,7 @@
         },
         {
           "const": "visits",
-          "description": "Node visits the run makes.",
+          "description": "The visits the run makes to all its nodes.",
           "type": "string"
         },
         {
@@ -473,7 +473,6 @@
       "enum": [
         "decision_expiry",
         "come_back",
-        "retry_wait",
         "park_affinity",
         "preempt_grace"
       ],
@@ -1082,17 +1081,6 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
-            "owed_by_route": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Seq"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
             "reads": {
               "default": [],
               "items": {
@@ -1164,17 +1152,6 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
-            "retry_at": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Timestamp"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
             "visit": {
               "format": "uint32",
               "minimum": 0,
@@ -1204,7 +1181,7 @@
               "type": "integer"
             },
             "rule": {
-              "type": "string"
+              "$ref": "#/$defs/RouteRule"
             },
             "to": {
               "$ref": "#/$defs/NodePath"
@@ -1785,11 +1762,6 @@
         },
         {
           "properties": {
-            "attempt": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
             "base_commit": {
               "type": "string"
             },
@@ -1825,13 +1797,19 @@
             },
             "task": {
               "$ref": "#/$defs/TaskId"
+            },
+            "visit": {
+              "description": "The visit its step is in.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             }
           },
           "required": [
             "kind",
             "node",
             "task",
-            "attempt",
+            "visit",
             "base_commit"
           ],
           "type": "object"
@@ -5961,6 +5939,10 @@
           "type": "string"
         }
       ]
+    },
+    "RouteRule": {
+      "description": "What took the run from one step to another. The log has it as text: `command` for a step that\nfailed that way and whose `on_failure` names the other, `gate:adjust` for the option of a\ndecision that leads to it.",
+      "type": "string"
     },
     "RunConfig": {
       "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",

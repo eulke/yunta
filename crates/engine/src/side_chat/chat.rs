@@ -387,7 +387,7 @@ impl Engine {
             }
             // What a screen calls a row is its own, and only its person reads it back.
             ReferenceTarget::Entry { id } => {
-                let known = place.thread.entries.iter().any(|entry| entry.id == *id);
+                let known = place.thread.every_row().any(|entry| entry.id == *id);
                 let words: Vec<&str> = about.label.split_whitespace().collect();
                 known.then(|| words.join(" ").chars().take(LONGEST_LABEL).collect())
             }

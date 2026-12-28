@@ -1,19 +1,31 @@
 //! Deterministic TypeScript 7 protocol SDK generator (`cargo xtask sdk [--check]`).
 //!
 //! Reads `crates/protocol/schemas/methods.json`, [`yunta_protocol::error::ErrorCode`],
-//! [`yunta_domain::event::CapKind`] and [`PreflightReport::REFUSAL_RULE`] to emit
-//! `web/src/protocol/generated.ts` strictly compatible with TypeScript 7 (`strict`,
-//! `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
+//! [`yunta_domain::event::CapKind`], the [`Mark`] of every state that travels ([`marked`]) and
+//! [`PreflightReport::REFUSAL_RULE`] to emit `web/src/protocol/generated.ts` strictly compatible
+//! with TypeScript 7 (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) and Biome.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use yunta_domain::event::CapKind;
+use yunta_domain::breakdown::counted;
+use yunta_domain::cluster::DeploymentOutcome;
+use yunta_domain::event::{
+    CapKind, CriterionVerdict, DecisionKind, HookResult, KnowledgeStatus, RunOutcome, RunStatus,
+};
+use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
+use yunta_domain::learning::LearningProposalStatus;
+use yunta_domain::mark::{Answerer, Mark, Marked};
+use yunta_domain::merge_queue::MergeQueueItemState;
+use yunta_domain::outline::{SessionStanding, StepStanding};
+use yunta_domain::workspaces::WorkStatus;
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::MethodsDocument;
-use yunta_protocol::views::PreflightReport;
+use yunta_protocol::methods::{MethodsDocument, ProbeStepState};
+use yunta_protocol::side_chat::ExchangeState;
+use yunta_protocol::thread::{ChecksState, DecisionState, PlanStanding, TaskState, VisitState};
+use yunta_protocol::views::{NoteState, PreflightReport};
 
 use crate::{workspace_root, Mode};
 
@@ -67,10 +79,10 @@ fn run_in(root: &Path, mode: Mode) -> Result<(), String> {
                 ));
             }
             println!(
-                "sdk: {} matches {} ({} methods)",
+                "sdk: {} matches {} ({})",
                 GENERATED_SDK_PATH,
                 METHODS_JSON_PATH,
-                doc.methods.len()
+                counted(doc.methods.len(), "method", "methods")
             );
             Ok(())
         }
@@ -218,6 +230,14 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
         out.push_str(&format!("  \"{cap}\",\n"));
     }
     out.push_str("] as const satisfies readonly CapKind[];\n\n");
+    out.push_str("/** What each cap limits, as a sentence names it. */\n");
+    out.push_str("export const CAP_NOUNS = {\n");
+    for cap in CapKind::ALL {
+        out.push_str(&format!("  {cap}: \"{}\",\n", cap.noun()));
+    }
+    out.push_str("} as const satisfies Record<CapKind, string>;\n\n");
+
+    out.push_str(&marks(&named_defs)?);
 
     // Emit the rule a refused start carries from the report's own constant, so the web
     // recognizes the refusal the daemon builds.
@@ -274,6 +294,152 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     out.push_str("export type MethodResult<M extends MethodName> = MethodMap[M][\"result\"];\n");
 
     Ok(out)
+}
+
+/// A closed set of states that travels.
+struct StateSet {
+    /// The one of its type.
+    name: &'static str,
+    marks: &'static [(&'static str, Mark)],
+    /// The word of each value that says more than its mark.
+    words: &'static [(&'static str, &'static str)],
+}
+
+fn marked() -> Vec<StateSet> {
+    fn set<S: Marked>() -> StateSet {
+        let path = std::any::type_name::<S>();
+        StateSet {
+            name: path.rsplit("::").next().unwrap_or(path),
+            marks: S::MARKS,
+            words: S::WORDS,
+        }
+    }
+    vec![
+        set::<ChecksState>(),
+        set::<CriterionVerdict>(),
+        set::<DecisionKind>(),
+        set::<DecisionState>(),
+        set::<DeploymentOutcome>(),
+        set::<ExchangeState>(),
+        set::<HookResult>(),
+        set::<InitiativeStageStatus>(),
+        set::<InitiativeState>(),
+        set::<KnowledgeStatus>(),
+        set::<LearningProposalStatus>(),
+        set::<MergeQueueItemState>(),
+        set::<NoteState>(),
+        set::<PlanStanding>(),
+        set::<ProbeStepState>(),
+        set::<RunOutcome>(),
+        set::<RunStatus>(),
+        set::<SessionStanding>(),
+        set::<StepStanding>(),
+        set::<TaskState>(),
+        set::<VisitState>(),
+        set::<WorkStatus>(),
+    ]
+}
+
+/// The word of each mark and the mark and the word of each state, so the web paints a state as every
+/// other screen does. A state is spelled as its type is in `defs`, and one that is not there fails.
+fn marks(defs: &BTreeMap<String, Value>) -> Result<String, String> {
+    let mut out =
+        String::from("/** What a screen says of a mark where nothing more exact applies. */\n");
+    out.push_str("export const MARK_WORDS = {\n");
+    for mark in Mark::ALL {
+        let word = mark.word();
+        out.push_str(&format!("  {}: \"{word}\",\n", spelled(mark)?));
+    }
+    out.push_str("} as const satisfies Record<Mark, string>;\n\n");
+    out.push_str(
+        "/**\n * What it says of one that needs a person, by who must answer: the reader, somebody else because the\n * reader may not, or whoever it is where nobody knows who reads.\n */\nexport const WAITING_WORDS = {\n",
+    );
+    for answerer in Answerer::ALL {
+        let who = match answerer {
+            Answerer::Reader => "reader",
+            Answerer::Approver => "approver",
+            Answerer::Unknown => "unknown",
+        };
+        let word = answerer.word(Mark::NeedsYou);
+        out.push_str(&format!("  {who}: \"{word}\",\n"));
+    }
+    out.push_str("} as const;\n\n");
+    out.push_str(
+        "/**\n * The mark of each state, by the type it is of. A state that waits for a decision is not here: it\n * has the mark of the kind of that decision.\n */\n",
+    );
+    out.push_str("export const MARKS = {\n");
+    let sets = marked();
+    for StateSet { name, marks, .. } in &sets {
+        let mut values = BTreeSet::new();
+        if let Some(schema) = defs.get(*name) {
+            values_of(schema, &mut values);
+        }
+        out.push_str(&format!("  {name}: {{\n"));
+        for (value, mark) in *marks {
+            let value = snake_case(value);
+            if !values.contains(value.as_str()) {
+                return Err(format!(
+                    "`{name}` has no value `{value}` in {METHODS_JSON_PATH}: run `cargo xtask schema`, or take the set out of the marked ones if it does not travel"
+                ));
+            }
+            out.push_str(&format!("    {value}: \"{}\",\n", spelled(*mark)?));
+        }
+        out.push_str("  },\n");
+    }
+    out.push_str("} as const satisfies Record<string, Record<string, Mark>>;\n\n");
+    out.push_str(
+        "/** The word of each state that says more than its mark, by the type it is of. */\nexport const OWN_WORDS = {\n",
+    );
+    for StateSet { name, words, .. } in &sets {
+        let words = words
+            .iter()
+            .map(|(value, word)| format!(" {}: \"{word}\",", snake_case(value)));
+        let words: String = words.collect();
+        let words = words.strip_suffix(',').map(|words| format!("{words} "));
+        out.push_str(&format!("  {name}: {{{}}},\n", words.unwrap_or_default()));
+    }
+    out.push_str(
+        "} as const satisfies {\n  [Set in keyof typeof MARKS]: Partial<Record<keyof (typeof MARKS)[Set], string>>;\n};\n\n",
+    );
+    Ok(out)
+}
+
+fn spelled(mark: Mark) -> Result<String, String> {
+    let word = mark.word();
+    match serde_json::to_value(mark) {
+        Ok(Value::String(name)) => Ok(name),
+        Ok(other) => Err(format!("`{word}` is spelled as one name, not as `{other}`")),
+        Err(error) => Err(format!("cannot spell `{word}`: {error}")),
+    }
+}
+
+fn snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (at, ch) in name.char_indices() {
+        if ch.is_ascii_uppercase() && at > 0 {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The values of a closed set: each word it can be, or the one that tells an object of a union from
+/// the others.
+fn values_of<'a>(schema: &'a Value, found: &mut BTreeSet<&'a str>) {
+    found.extend(schema.get("const").and_then(Value::as_str));
+    let words = schema.get("enum").and_then(Value::as_array);
+    found.extend(words.into_iter().flatten().filter_map(Value::as_str));
+    for union in ["oneOf", "anyOf"] {
+        let variants = schema.get(union).and_then(Value::as_array);
+        for variant in variants.into_iter().flatten() {
+            values_of(variant, found);
+        }
+    }
+    let fields = schema.get("properties").and_then(Value::as_object);
+    for field in fields.into_iter().flat_map(Map::values) {
+        found.extend(field.get("const").and_then(Value::as_str));
+    }
 }
 
 fn collect_defs(schema: &Value, out: &mut BTreeMap<String, Value>) {
@@ -653,6 +819,10 @@ mod tests {
             run_only,
             "a node's field is absent only for the caps that are the run's alone"
         );
+        for cap in CapKind::ALL {
+            let named = format!("  {cap}: \"{}\",\n", cap.noun());
+            assert!(a.contains(&named), "the web names {cap} as every screen");
+        }
         assert!(
             a.contains(&format!(
                 "export const PREFLIGHT_REFUSAL_RULE = \"{}\";",
@@ -660,6 +830,20 @@ mod tests {
             )),
             "the web recognizes a refused start by the rule the report gives"
         );
+        for line in [
+            "  failed_needs_you: \"failed\",",
+            "    reached_no_session: \"failed\",",
+            "    asking: \"failed_needs_you\",",
+            "    left_out: \"not_needed\",",
+            "  approver: \"waiting for an approver\",",
+            "  RunStatus: { finished: \"finished\", closed: \"closed\" },",
+            "  VisitState: {},",
+        ] {
+            assert!(
+                a.contains(line),
+                "the web paints a state by its mark: {line}"
+            );
+        }
         assert!(a.contains("export type ConfigGetResult ="));
         assert!(a.contains("export type SubscriptionEvent ="));
         for kind in [

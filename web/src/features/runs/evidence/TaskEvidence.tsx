@@ -59,7 +59,7 @@ export const TaskEvidence = memo(function TaskEvidence({
       {task.sessions.length > 0 ? (
         <section className="run-inside">
           <h3>What its agent said</h3>
-          <Talk of="evidence" sessions={task.sessions} working={task.state === "working"} />
+          <Talk of="evidence" sessions={task.sessions} working={task.state.kind === "running"} />
         </section>
       ) : null}
     </>

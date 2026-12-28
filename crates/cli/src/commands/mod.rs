@@ -31,6 +31,7 @@ use surco_cli::{ColorWhen, EnvNames, Terminal, TerminalEnv};
 use surco_core::Document;
 use tokio::sync::broadcast;
 use yunta_domain::event::CapKind;
+use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
 use yunta_domain::spend::{Rate, Usd};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -1255,7 +1256,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
         | Method::RunSync
         | Method::DecisionResolve => {
             let run = runs::run_from_result(method, val)?;
-            let status = yunta_render::views::run_status_label(run.status).to_string();
+            let status = yunta_render::views::run_word(&run).to_string();
             let req = run.request.as_deref().unwrap_or("");
             Some(tsv_line(&[
                 run.id.as_str().to_string(),
@@ -1272,7 +1273,7 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             .ok()?;
             let mut out = String::new();
             for run in yunta_render::views::ordered_runs(&page.items) {
-                let status = yunta_render::views::run_status_label(run.status).to_string();
+                let status = yunta_render::views::run_word(run).to_string();
                 let req = run.request.as_deref().unwrap_or("");
                 out.push_str(&tsv_line(&[
                     run.id.as_str().to_string(),
@@ -1315,7 +1316,9 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                     "node".to_string(),
                     n.id,
                     n.kind,
-                    n.status.unwrap_or_default(),
+                    n.standing
+                        .map(|standing| standing.mark().word().to_string())
+                        .unwrap_or_default(),
                     n.standby.to_string(),
                 ]));
             }
@@ -1547,10 +1550,11 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
                 .ok()?;
             let mut out = String::new();
             for p in providers {
+                let said = yunta_render::model_picker::words_of_provider(&p);
                 out.push_str(&tsv_line(&[
                     p.id,
                     p.binary,
-                    if p.available { "available" } else { "missing" }.to_string(),
+                    said.to_owned(),
                     p.hosts.join(","),
                 ]));
             }
@@ -1616,9 +1620,21 @@ fn tsv_scalar(val: &Value) -> String {
             .join(","),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| format!("{k}={}", tsv_scalar(v)))
+            .flat_map(|(key, value)| tsv_pairs(key, value))
             .collect::<Vec<_>>()
             .join(";"),
+    }
+}
+
+/// `key=value`. What an object holds inside another is `key.inner=value`, so a script that splits a
+/// field on `;` and `=` finds each value with its place.
+fn tsv_pairs(key: &str, value: &Value) -> Vec<String> {
+    match value {
+        Value::Object(inner) if !inner.is_empty() => inner
+            .iter()
+            .flat_map(|(name, value)| tsv_pairs(&format!("{key}.{name}"), value))
+            .collect(),
+        _ => vec![format!("{key}={}", tsv_scalar(value))],
     }
 }
 

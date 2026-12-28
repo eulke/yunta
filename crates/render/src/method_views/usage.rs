@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use surco_core::{Bars, BarsPart, BarsRow, Block, Document, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::Timestamp;
 use yunta_domain::meter::Meter;
@@ -29,7 +30,6 @@ use crate::blocks::{
     problem_callout, prose, section, table_block, titled_doc,
 };
 use crate::usage::{self, used_in, used_says, TokenKind, NO_PRICES, PRICES_HIDDEN};
-use crate::words::counted;
 
 /// The amount of `meter` with what stands beside it: `$22.31 of $25`, `$16.75 + 2.10M tokens`,
 /// `4.10M tokens · no price`.
@@ -280,7 +280,7 @@ fn what_it_limits(proposal: &GrantProposalView) -> String {
         CapKind::SessionCost => "cost of each session",
         CapKind::SessionTokens => "tokens of each session",
         CapKind::WallTime => "time of a session",
-        CapKind::Visits => "visits to a step",
+        CapKind::Visits => "visits of the run",
         CapKind::Memory => "memory of a session",
         CapKind::Processes => "processes of a session",
         CapKind::Disk => "size of the working tree",
@@ -556,4 +556,24 @@ fn past_step(step: &PastStepUsage) -> Option<Compared> {
 
 fn used_by(meter: &Meter) -> Used {
     meter.spent.plus(meter.in_progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::limit_to_raise;
+    use crate::stories::sample_limit_decision;
+
+    /// The preview of a grant says the run only of a limit that all its steps share.
+    ///
+    /// Reached by: `crates/domain/src/event.rs`
+    #[test]
+    fn a_limit_is_named_as_the_runs_when_it_is_the_runs_alone() {
+        let mut proposal = limit_to_raise(&sample_limit_decision()).unwrap().clone();
+        for cap in CapKind::ALL {
+            proposal.cap = cap;
+            let what = what_it_limits(&proposal);
+            assert_eq!(what.ends_with("of the run"), cap.belongs_to_run(), "{what}");
+        }
+    }
 }

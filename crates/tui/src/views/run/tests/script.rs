@@ -37,8 +37,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use surco_term::GlyphSet;
 use yunta_domain::document::{Part, TasksDocument};
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::meter::Meter;
 use yunta_domain::outline::TaskProof;
 use yunta_domain::spend::MeterLevel;
@@ -48,8 +50,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
-    ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, ThreadEntry,
-    ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, TaskState,
+    ThreadEntry, ThreadEntryBody, ThreadTask,
 };
 use yunta_protocol::views::RunView;
 use yunta_render::plan::format_operation_input_entry;
@@ -58,7 +60,7 @@ use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
     plan_says, AmountChoice, AmountField, Asks, Call, ChatRow, Confirmation, ExchangeView, Granted,
     OutgoingMessage, QuestionControl, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageCard,
-    Writing, WritingBox, OPEN_USAGE, RAISE_THE_LIMIT,
+    Writing, WritingBox, OPEN_USAGE, RAISE_THE_LIMIT, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
@@ -68,6 +70,7 @@ use yunta_testkit::run_window::{
     ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
 };
 
+use super::states::checks_words;
 use super::*;
 use crate::intent::{Effect, NewRunId, News};
 use crate::run_calls::RunCall;
@@ -934,15 +937,13 @@ impl<'a> Driver<'a> {
             _ => None,
         });
         let (row, label) = steps.next().ok_or("no step has the session")?;
-        self.walk(&label, &|stop| *stop == Stop::Step(row.clone()))?;
+        self.walk(&label, &|stop| *stop == Stop::Row(row.clone()))?;
         Ok(row)
     }
 
     fn is_open(&self, row: &str) -> Result<bool, String> {
         let screen = self.at.screen()?;
-        let mut entries = screen.entries().iter();
-        let entry = entries.find(|entry| entry.id == row);
-        Ok(screen.is_step_open(entry.ok_or("the row is gone")?))
+        screen.is_row_open(row).ok_or("the row is gone".to_string())
     }
 
     fn open_place(&mut self, part: &Part) -> Outcome {
@@ -1738,7 +1739,8 @@ impl<'a> Driver<'a> {
             } => {
                 let card = self.at.screen()?.window.questions(decision);
                 let card = card.ok_or("it asks nothing")?;
-                same(&card.answered, answered)?;
+                let fraction = format!("{}/{}", card.answered.done(), card.answered.total());
+                same(&fraction, answered)?;
                 let shown = card.rows.into_iter().map(|row| ShownQuestion {
                     text: row.text,
                     answer: row.answer,
@@ -1746,7 +1748,13 @@ impl<'a> Driver<'a> {
                 });
                 same(&shown.collect(), rows)?;
                 let (_, whole) = self.at.the_run();
-                whole.says(&whole.thread(), &format!("Questions {answered}"))?;
+                let title = match whole.theme.glyphs {
+                    GlyphSet::Unicode => {
+                        format!("Questions {} {answered}", whole.theme.glyph(Mark::Done))
+                    }
+                    GlyphSet::Ascii => format!("Questions {answered} done"),
+                };
+                whole.says(&whole.thread(), &title)?;
                 let words = rows
                     .iter()
                     .flat_map(|row| [row.text.as_str(), row.says.as_str()]);
@@ -1796,7 +1804,9 @@ impl<'a> Driver<'a> {
                 same(&entry_lines(&entry.body), lines)?;
                 let (_, whole) = self.at.the_run();
                 let thread = whole.thread();
-                lines.iter().try_for_each(|line| whole.says(&thread, line))
+                let title = checks_words(&entry.body);
+                let rest = lines.iter().skip(usize::from(!title.is_empty()));
+                whole.says_each(&thread, title.into_iter().chain(rest.cloned()))
             }
             Step::SessionSays {
                 session,
@@ -2541,7 +2551,7 @@ fn proposed(task: &yunta_domain::document::TaskItem) -> ThreadTask {
         id: task.id.clone(),
         title: task.title.clone(),
         paths: task.scope.clone(),
-        state: ThreadTaskState::Proposed,
+        state: TaskState::Proposed,
         proof,
         commit: None,
         by: None,
@@ -2598,14 +2608,12 @@ pub(super) fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             label,
             state,
             passed,
-            attempt,
+            failed,
             failures,
             ..
         } => {
-            let failed = failures.iter();
-            let failed = failed.map(|it| format!("{} {}", it.name, failure_says(it, *attempt)));
-            let mut lines = vec![checks_say(label, *state, *passed)];
-            lines.extend(failed);
+            let mut lines = vec![checks_say(label, *state, *passed, *failed)];
+            lines.extend((failures.iter()).map(|it| format!("{} {}", it.name, failure_says(it))));
             lines
         }
         ThreadEntryBody::Message { to, interrupts, .. } => vec![message_says(to, *interrupts)],
@@ -2646,12 +2654,14 @@ fn shown_said(line: TalkLine) -> ShownSaid {
         Said::Output { text, .. } => ShownSaid::Output { text, along },
         Said::Tools(group) => ShownSaid::Tools {
             along,
-            summary: group.summary().unwrap_or_default(),
+            summary: (group.count())
+                .map(|calls| calls.total_says(TOOLS))
+                .unwrap_or_default(),
             folded: group.rests_folded(),
             calls: (group.calls.into_iter())
                 .map(|call| ShownCall {
                     about: call.about,
-                    status: call.status.words().to_string(),
+                    status: call.status.word().to_string(),
                     took: call.took,
                 })
                 .collect(),

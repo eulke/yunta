@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::{Deserialize, Serialize};
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{Actor, Event};
-use yunta_domain::fold::RunState;
+use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
 use yunta_domain::project_limit::LimitPeriod;
 use yunta_domain::spend::Used;
@@ -468,29 +468,7 @@ impl SqliteStore {
     /// so callers fall back cleanly to full replay from `events`.
     pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
         let conn = self.lock()?;
-        let row: Option<(String, i64)> = conn
-            .prepare_cached(
-                "SELECT state_json, snapshot_version FROM run_snapshots WHERE run_id = ?1",
-            )?
-            .query_row([run_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        let Some((json, snap_ver)) = row else {
-            return Ok(None);
-        };
-        if snap_ver != i64::from(PROJECTION_VERSION) {
-            return Ok(None);
-        }
-        match serde_json::from_str::<RunState>(&json) {
-            Ok(state) => Ok(Some(state)),
-            Err(err) => {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %err,
-                    "ignoring unparseable run_snapshots row; falling back to full event replay"
-                );
-                Ok(None)
-            }
-        }
+        run_snapshot(&conn, run_id)
     }
 
     /// Reads events for `run` strictly after `after_seq`, ordered by `seq ASC`.
@@ -500,36 +478,7 @@ impl SqliteStore {
         after_seq: u64,
     ) -> Result<Vec<Event>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, at_ms, actor_json, body_json
-             FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(
-            params![run.as_str(), i64::try_from(after_seq).unwrap_or(i64::MAX)],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq_i, at_ms, actor_json, body_json) = row?;
-            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
-            let actor: Actor = serde_json::from_str(&actor_json)?;
-            let body = deserialize_event_body(&body_json)?;
-            out.push(Event {
-                run: run.clone(),
-                seq,
-                at: Timestamp::from_millis(at_ms),
-                actor,
-                body,
-            });
-        }
-        Ok(out)
+        events_after(&conn, run, after_seq)
     }
 
     /// Reads one paginated slice of events for `run` strictly after `after_seq`, ordered by
@@ -2603,6 +2552,70 @@ pub fn mirror_decision_id_field(val: &mut serde_json::Value) {
             }
         }
     }
+}
+
+/// The state of `run` with every event `conn` sees, those of its open transaction included.
+pub(crate) fn run_state(conn: &Connection, run: &RunId) -> Result<RunState, StoreError> {
+    let state = run_snapshot(conn, run)?.unwrap_or_default();
+    let events = events_after(conn, run, state.last_seq)?;
+    Ok(events.iter().fold(state, fold))
+}
+
+fn run_snapshot(conn: &Connection, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
+    let row: Option<(String, i64)> = conn
+        .prepare_cached("SELECT state_json, snapshot_version FROM run_snapshots WHERE run_id = ?1")?
+        .query_row([run_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((json, snap_ver)) = row else {
+        return Ok(None);
+    };
+    if snap_ver != i64::from(PROJECTION_VERSION) {
+        return Ok(None);
+    }
+    match serde_json::from_str::<RunState>(&json) {
+        Ok(state) => Ok(Some(state)),
+        Err(err) => {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %err,
+                "ignoring unparseable run_snapshots row; falling back to full event replay"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn events_after(conn: &Connection, run: &RunId, after_seq: u64) -> Result<Vec<Event>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, at_ms, actor_json, body_json
+         FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![run.as_str(), i64::try_from(after_seq).unwrap_or(i64::MAX)],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq_i, at_ms, actor_json, body_json) = row?;
+        let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
+        let actor: Actor = serde_json::from_str(&actor_json)?;
+        let body = deserialize_event_body(&body_json)?;
+        out.push(Event {
+            run: run.clone(),
+            seq,
+            at: Timestamp::from_millis(at_ms),
+            actor,
+            body,
+        });
+    }
+    Ok(out)
 }
 
 fn map_token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedTokenRow> {

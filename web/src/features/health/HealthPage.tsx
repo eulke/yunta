@@ -11,6 +11,7 @@ import {
 import { ModalDialog } from "../../components/ui";
 
 import { parseProjectEntry, useActiveProject } from "../../lib/project";
+import { counted } from "../../lib/words";
 
 import { isFeatureDisabledError } from "../../protocol/client";
 import {
@@ -431,14 +432,17 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           )}
           {historical && !complete(data) && (
             <p role="status">
-              Trends cover {data.contributors.length} visible runs. The system snapshot covers{" "}
-              {data.flow?.total_runs} starts. Changes require matching totals.
+              Trends cover {counted(data.contributors.length, "visible run", "visible runs")}. The
+              system snapshot covers {counted(data.flow?.total_runs ?? 0, "start", "starts")}.
+              Changes require matching totals.
             </p>
           )}
           {page === "System snapshot" ? (
             <>
               <HealthSnapshot data={data} inspect={inspect} flakyAvailable={flakyQuery.isSuccess} />
-              {data.flow && <p>n = {data.flow.total_runs} runs · All workflows</p>}
+              {data.flow && (
+                <p>n = {counted(data.flow.total_runs, "run", "runs")} · All workflows</p>
+              )}
               {flakyQuery.isError && !data.denied.has("quality_rework") && (
                 <ErrorBanner error={flakyQuery.error} onRetry={() => void flakyQuery.refetch()} />
               )}
@@ -529,8 +533,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           </p>
           <p>
             Delivery rate divides deliveries by finished runs. A successful run can finish without
-            changes. Changes in rates use percentage points (pp). Rework counts runs that visit a
-            step more than once.
+            changes. Changes in rates use percentage points (pp).
+          </p>
+          <p>
+            Repeat visits count the times that a run came back to a step or to a delivery check,
+            after a failure or because the work was sent back. Runs with rework have one or more.
           </p>
           <p>
             Cost is what the tokens of a run are worth at API prices. It leaves out the tokens of a

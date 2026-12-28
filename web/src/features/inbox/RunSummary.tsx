@@ -3,9 +3,11 @@ import { ArrowRight, ChevronRight, FileDiff, Flag, FolderGit2, MessageSquare } f
 import { primaryAction } from "../../components/RunAction";
 import { RunStages } from "../../components/RunStages";
 import { formatRelativeExpiry, shortRunId } from "../../lib/format";
+import { counted } from "../../lib/words";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
 import { useDecision } from "../../protocol/queries";
-import { caseTitle } from "./inbox";
+import { capital } from "../models/words";
+import { caseStands, caseTitle } from "./inbox";
 
 export function destinationOf(run: RunView) {
   return [run.target?.workspace, run.target?.project_id ?? run.project].filter(Boolean).join(" / ");
@@ -46,12 +48,13 @@ export function RunSummary({ run, decision }: { run: RunView; decision: Decision
   const finding = (review?.findings ?? run.findings).find(
     (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),
   );
-  const title = caseTitle({ run, decision, key: decision.id });
+  const item = { run, decision, key: decision.id };
+  const title = caseTitle(item);
   const summary = review?.plan?.summary || review?.question;
   const params = { runId: run.id, decisionId: decision.id };
   const changeText = [
-    changed.length ? `${changed.length} updated ${changed.length === 1 ? "item" : "items"}` : null,
-    files.length ? `${files.length} changed ${files.length === 1 ? "file" : "files"}` : null,
+    changed.length ? counted(changed.length, "updated item", "updated items") : null,
+    files.length ? counted(files.length, "changed file", "changed files") : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -70,7 +73,9 @@ export function RunSummary({ run, decision }: { run: RunView; decision: Decision
           </span>
         </Link>
         <span className="rounded-sm bg-tone-warning-bg px-2 py-1 text-caption font-semibold text-tone-warning-fg">
-          {decision.expires_at ? formatRelativeExpiry(decision.expires_at) : "Waiting"}
+          {decision.expires_at
+            ? formatRelativeExpiry(decision.expires_at)
+            : capital(caseStands(item).word)}
         </span>
       </div>
       <h3 className="text-[1.2rem] leading-snug font-semibold tracking-tight text-ink-primary">
@@ -127,7 +132,7 @@ export function RunSummary({ run, decision }: { run: RunView; decision: Decision
             className="inline-flex items-center gap-1.5 py-2 text-caption text-ink-muted hover:text-tone-accent-fg"
           >
             <MessageSquare className="size-4" />
-            {notes} {notes === 1 ? "note" : "notes"}
+            {counted(notes, "note", "notes")}
           </Link>
         ) : (
           <span className="text-caption text-ink-muted">

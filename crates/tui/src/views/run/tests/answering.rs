@@ -7,7 +7,6 @@ use super::recorded::Watched;
 use super::*;
 use yunta_testkit::run_thread::RecordedRun;
 
-use crate::intent::News;
 use crate::run_calls::RunCall;
 
 fn plain() -> TuiTheme {
@@ -127,13 +126,7 @@ fn a_place_opened_on_another_screen_is_open_here() {
     let marks = |call: &Call| matches!(call, Call::MarkOpened(_));
     let told = watched.takes("to mark a place", marks);
     watched.tell_answer(told, Err(refusal(ErrorCode::Unavailable, "It is away.")));
-    for connected in [false, true] {
-        watched.tell(News::ConnectionChanged {
-            connected,
-            resyncing: false,
-            detail: None,
-        });
-    }
+    watched.reconnects();
     let told = watched.takes("to mark the place again", marks);
     let opened = json!({ "ok": true, "detail": left.join(",") });
     watched.tell_answer(told, Ok(opened));

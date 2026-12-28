@@ -114,6 +114,7 @@ export class DaemonStub {
       moment: "",
       outlook: { text: "" },
       entries: [],
+      visits: [],
       addressees: [
         { to: { kind: "next_agent", node: "build" }, label: "builder", prompt: "Write to builder" },
       ],

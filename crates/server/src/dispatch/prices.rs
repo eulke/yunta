@@ -320,6 +320,7 @@ mod tests {
 
     use serde::de::DeserializeOwned;
     use serde_json::{json, Map};
+    use yunta_domain::event::{FailureKind, RouteRule};
     use yunta_domain::id::{Digest, ProjectId, RunId};
     use yunta_domain::meter::{Meter, Metered};
     use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
@@ -470,6 +471,7 @@ mod tests {
             "ProjectId" => json!(ProjectId::example()),
             "SecretName" => json!("WORDS"),
             "Fallback" => json!("codex/words:high"),
+            "RouteRule" => json!(RouteRule::Failure(FailureKind::Command)),
             // One the person wrote stays for them.
             "LimitOrigin" => json!(LimitOrigin::Organization),
             _ => return None,

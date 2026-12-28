@@ -10,13 +10,14 @@ mod usage;
 use gpui::SharedString;
 use jiff::tz::TimeZone;
 use yunta_domain::id::Timestamp;
-use yunta_render::run_window::record::{Fact, RECORD};
+use yunta_render::run_window::record::{Fact, FactValue, RECORD, TASKS};
 
 pub(super) use events::{filters, Lines, Narrowed};
 
 use super::evidence::Desk;
 use super::piece::{NamedValue, Telling, Voice};
 use crate::run_window::RecordSection;
+use crate::views::signs::{self, Things};
 use crate::views::when::in_zone;
 
 pub(super) fn record(tell: &mut Telling, desk: &mut Desk, section: RecordSection) {
@@ -49,14 +50,20 @@ fn said_in(at: Timestamp, zone: TimeZone) -> String {
     }
 }
 
+/// What the total of a fact counts.
+fn counted_in(name: &str) -> Things {
+    if name == TASKS {
+        signs::TASKS
+    } else {
+        signs::REVIEW_REPORTS
+    }
+}
+
 fn named(facts: Vec<Fact>) -> Vec<NamedValue> {
-    let named = facts.into_iter().map(|fact| {
-        let value = NamedValue::new(fact.name, fact.value);
-        if fact.code {
-            value.mono()
-        } else {
-            value
-        }
+    let named = facts.into_iter().map(|fact| match fact.value {
+        FactValue::Words(words) => NamedValue::new(fact.name, words),
+        FactValue::Code(code) => NamedValue::new(fact.name, code).mono(),
+        FactValue::Filled(of) => NamedValue::filled(fact.name, of, counted_in(fact.name)),
     });
     named.collect()
 }

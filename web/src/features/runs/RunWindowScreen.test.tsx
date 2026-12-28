@@ -13,6 +13,7 @@ import type { RouteStop, SubscriptionEvent, ThreadEntry } from "../../protocol/g
 import { queryKeys } from "../../protocol/queries";
 import {
   type Asked,
+  FRAME,
   Layout,
   offScreen,
   onScreen,
@@ -23,20 +24,44 @@ import {
   renderRunApp,
   settle,
 } from "./runWindowApp";
-import { named, SCRIPT } from "./runWindowScript";
+import { named, SCRIPT, type VoicePage } from "./runWindowScript";
 
 const CAP_AGENT = "01J000000000000000000S0CAP";
 const SCOPE = "01J000000000000000000SC0PE";
 /** How much of the pane stays over an entry the thread goes to. */
 const GAP = 14;
-/** Long enough for the next frame of the page, in milliseconds. */
-const FRAME = 20;
+
+type Said = VoicePage["items"][number];
 
 /** A daemon that lost the workflow of the run, so that it knows the run and cannot tell it. */
 class ForgetfulDaemon extends RunDaemon {
   protected override answerRead(asked: Asked): void {
     if (asked.method !== "run.thread") super.answerRead(asked);
     else asked.refuse({ code: "refused", fix: "Its workflow is gone. `yunta status` shows it." });
+  }
+}
+
+/** A daemon that takes its time to read what the agents said. */
+class SlowToReadDaemon extends RunDaemon {
+  private kept: Asked[] | null = [];
+  /** What the agent of `cap` said, where a test says it by hand. */
+  said: Said[] | null = null;
+
+  protected override voice(asked: { session_id: string; before?: string }) {
+    const { said } = this;
+    const isByHand = said && asked.session_id === CAP_AGENT;
+    return isByHand ? { items: said, next_cursor: null } : super.voice(asked);
+  }
+
+  protected override answerRead(asked: Asked): void {
+    if (this.kept && asked.method === "run.voice") this.kept.push(asked);
+    else super.answerRead(asked);
+  }
+
+  hasRead(): void {
+    const kept = this.kept ?? [];
+    this.kept = null;
+    for (const asked of kept) this.answerRead(asked);
   }
 }
 
@@ -151,6 +176,16 @@ describe("the thread under the person who reads", () => {
     expect(underTheFold()).toBe(0);
   });
 
+  it("has the keyboard once they go to what came with it", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    await arrive(app);
+    act(() => button("1 new").focus());
+    await app.user.keyboard("{Enter}");
+    expect(underTheFold()).toBe(0);
+    expect(document.activeElement).toBe(thread());
+  });
+
   it("goes to its end with what they send, and follows what comes of it", async () => {
     const app = await open("building", { pane: ROW * 1.5 });
     await scrollTo(ROW * 1.5);
@@ -204,6 +239,19 @@ describe("the thread under the person who reads", () => {
     expect(Layout.under("step:plan:1")).toBe(before);
   });
 
+  it("counts as new only what comes under the room that a shorter thread leaves", async () => {
+    const app = await open("building");
+    await scrollTo(ROW * 1.5);
+    let { nextElementSibling: after } = document.getElementById("entry-step:plan:1") as Element;
+    for (; after; after = after.nextElementSibling) layout.heights.set(after.id, 0);
+    await layout.changed();
+    layout.heights.set(`entry-arrived:${app.daemon.at.run.revision + 1}`, ROW / 4);
+    await arrive(app);
+    expect(screen.queryByRole("button", { name: /new$/ })).toBeNull();
+    await arrive(app);
+    expect(button("1 new")).toBeTruthy();
+  });
+
   it("keeps open the step they read when it ends, until they go back to the end", async () => {
     const app = await open("planning");
     const step = () =>
@@ -218,8 +266,27 @@ describe("the thread under the person who reads", () => {
     await layout.changed();
     expect(step()).toBe("true");
     await app.user.click(button(/new$/));
+    await act(async () => app.daemon.loses());
+    await passes(5_000);
+    await settle();
+    expect(step()).toBe("true");
     await arrive(app);
     expect(step()).toBe("false");
+  });
+
+  it("keeps the plan they read when another round replaces it, until they follow the end", async () => {
+    const app = await open("plan_gate");
+    const { thread: told } = app.daemon.at;
+    const card = () => document.querySelector("#entry-plan\\:plan\\:1 .run-card");
+    await scrollTo(ROW);
+    told.entries = told.entries.map((row) =>
+      row.body.kind === "plan" ? { ...row, body: { ...row.body, standing: "replaced" } } : row,
+    );
+    await arrive(app);
+    expect(card()).toBeTruthy();
+    await app.user.click(button("1 new"));
+    await arrive(app);
+    expect(card()).toBeNull();
   });
 
   it("closes the step that ends while they follow it", async () => {
@@ -272,6 +339,142 @@ describe("the thread under the person who reads", () => {
     expect(button("1 new")).toBeTruthy();
   });
 
+  describe("with a daemon that is slow to read what an agent said", () => {
+    const daemonAt = (moment: string) => {
+      const daemon = new SlowToReadDaemon(moment);
+      for (const { body } of daemon.at.thread.entries) {
+        const [session] = body.kind === "step" ? body.sessions : [];
+        if (session) daemon.voices.set(session, "tests_and_tells");
+      }
+      return daemon;
+    };
+    const said = (step: string) =>
+      document.querySelectorAll(`[id="entry-${step}"] [data-row]`).length;
+    const isRead = async (daemon: SlowToReadDaemon) => {
+      await act(async () => daemon.hasRead());
+      await settle();
+      await layout.changed();
+    };
+    const isNew = () => screen.queryByRole("button", { name: /new$/ })?.textContent ?? "";
+    const CAPPING = "step:build:cap";
+    const [prose, call] = named(SCRIPT.voices, "reads_then_tests").items as [Said, Said];
+    const command = call.tool_call as NonNullable<Said["tool_call"]>;
+    const says = (seq: number, text: string): Said => ({ ...prose, seq, first_seq: seq, text });
+    const runs = (seq: number, id: number, kind: string): Said => ({
+      ...call,
+      ...{ seq, first_seq: seq, kind },
+      tool_call: { ...command, id },
+    });
+    const grows = async () => {
+      const row = `entry-${CAPPING}`;
+      layout.heights.set(row, (layout.heights.get(row) ?? ROW) + ROW);
+      await layout.changed();
+    };
+    /** The agent of `cap` says `message` now. */
+    const hears = async (daemon: SlowToReadDaemon, message: Said) => {
+      const { id } = daemon.at.run;
+      const heard = { kind: "run_voice", topic: `run:${id}/voice`, run_id: id, message };
+      await act(async () => daemon.push(heard as SubscriptionEvent));
+      await grows();
+    };
+    const turnsOver = async ({ user }: Opened, name: RegExp) => {
+      const row = document.getElementById(`entry-${CAPPING}`) as HTMLElement;
+      await user.click(within(row).getByRole("button", { name }));
+      await passes(FRAME);
+      await settle();
+    };
+    const opensThePlan = async ({ user }: Opened) => {
+      const line = document.querySelector("#entry-step\\:plan\\:1 [aria-expanded]");
+      await user.click(line as Element);
+      await passes(FRAME);
+    };
+
+    it("counts nothing of a row that they opened", async () => {
+      const daemon = daemonAt("building");
+      const app = await open("building", { pane: ROW * 1.5, daemon });
+      await scrollTo(0);
+      await opensThePlan(app);
+      expect(said("step:plan:1")).toBe(0);
+      await isRead(daemon);
+      expect([said("step:plan:1"), isNew()]).toEqual([3, ""]);
+    });
+
+    it("counts what an agent at work says next, and nothing of what it had said", async () => {
+      const daemon = daemonAt("building");
+      const app = await open("building", { pane: ROW * 1.5, daemon });
+      await scrollTo(0);
+      expect(said(CAPPING)).toBe(0);
+      await isRead(daemon);
+      expect([said(CAPPING), isNew()]).toEqual([3, ""]);
+
+      await turnsOver(app, /^Show what it said before/);
+      await grows();
+      expect([said(CAPPING), isNew()]).toEqual([4, ""]);
+
+      await hears(daemon, says(40, "The cap holds."));
+      expect([said(CAPPING), isNew()]).toEqual([5, "1 new"]);
+    });
+
+    it("counts each thing once that an agent says which had said nothing", async () => {
+      const daemon = new SlowToReadDaemon("building");
+      const app = await open("building", { pane: ROW * 1.5, daemon });
+      await isRead(daemon);
+      await scrollTo(0);
+      for (const [message, isSaid] of [
+        [says(1, "I read "), "1 new"],
+        [says(2, "the policy."), "1 new"],
+        [runs(3, 1, "tool_started"), "2 new"],
+        [runs(4, 1, "tool_finished"), "2 new"],
+        [says(5, "The cap holds."), "3 new"],
+      ] as const) {
+        await hears(daemon, message);
+        expect([message.seq, isNew()]).toEqual([message.seq, isSaid]);
+      }
+      await moves(app, "capping_on_opus_4_8");
+      await grows();
+      expect(isNew()).toBe("4 new");
+    });
+
+    it("counts nothing of what an agent said while its row was closed", async () => {
+      const daemon = new SlowToReadDaemon("building");
+      daemon.said = [says(1, "I read the policy.")];
+      const app = await open("building", { pane: ROW * 1.5, daemon });
+      await isRead(daemon);
+      await scrollTo(0);
+      await turnsOver(app, /cap/);
+      expect(said(CAPPING)).toBe(0);
+      daemon.said = [...daemon.said, runs(2, 1, "tool_finished"), says(3, "The cap")];
+      await turnsOver(app, /cap/);
+      await grows();
+      expect([said(CAPPING), isNew()]).toEqual([3, ""]);
+    });
+
+    it("leaves tools as they had them once the first one ends, which is no news", async () => {
+      const daemon = new SlowToReadDaemon("building");
+      daemon.said = [1, 2].map((id) => runs(id, id, "tool_started"));
+      daemon.said.push(runs(3, 2, "tool_finished"));
+      const app = await open("building", { pane: ROW * 1.5, daemon });
+      await isRead(daemon);
+      await scrollTo(0);
+      const tools = () => [button(/^2 tools/).getAttribute("aria-expanded"), isNew()];
+      expect(tools()).toEqual(["true", ""]);
+      await turnsOver(app, /^2 tools/);
+      expect(tools()).toEqual(["false", ""]);
+      await hears(daemon, runs(4, 1, "tool_finished"));
+      expect(tools()).toEqual(["false", ""]);
+    });
+
+    it("keeps in sight the line of what they open at the end", async () => {
+      const daemon = daemonAt("plan_gate");
+      const app = await open("plan_gate", { pane: ROW * 3.5, daemon });
+      expect([underTheFold(), Layout.under("step:plan:1")]).toEqual([0, ROW / 2]);
+      await opensThePlan(app);
+      layout.heights.set("entry-step:plan:1", ROW * 5);
+      await isRead(daemon);
+      expect(Layout.under("step:plan:1")).toBe(GAP);
+    });
+  });
+
   it("stays while they answer: neither the confirmation nor an answer to it moves it", async () => {
     const app = await open("plan_gate");
     const before = Layout.under("plan:plan:1");
@@ -286,8 +489,8 @@ describe("the thread under the person who reads", () => {
   it("goes to the step a stop of the rail names, opens it and gives it the focus", async () => {
     const app = await open("building");
     const stops: RouteStop[] = [
-      { node: "plan", label: "plan", kind: "agent", mark: "done" },
-      { node: "ship", label: "ship", kind: "gate", mark: "ahead" },
+      { node: "plan", label: "plan", kind: "agent", standing: { kind: "done" } },
+      { node: "ship", label: "ship", kind: "gate", standing: { kind: "ahead" } },
     ];
     app.daemon.at.run.route.stops = stops;
     await arrive(app);
@@ -306,6 +509,16 @@ describe("what an address opens", () => {
     await open("failed_and_scope_asked", { at: `${RUN_ADDRESS}/decisions/${SCOPE}` });
     expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
     expect(Layout.under("decision:scope")).toBeLessThanOrEqual(GAP);
+  });
+
+  it("counts nothing as new when it starts over the end of the thread", async () => {
+    await open("failed_and_scope_asked", {
+      at: `${RUN_ADDRESS}/decisions/${SCOPE}`,
+      pane: ROW / 2,
+    });
+    await layout.changed();
+    expect(underTheFold()).toBeGreaterThan(ROW / 4);
+    expect(screen.queryByRole("button", { name: /new$/ })).toBeNull();
   });
 
   it("is another decision when another address comes, on the same page", async () => {

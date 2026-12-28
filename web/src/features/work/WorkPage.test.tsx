@@ -20,6 +20,7 @@ import {
   type GrantProposalView,
   type InitializeResult,
   PROTOCOL_VERSION,
+  RUN_ONLY_CAP_KINDS,
   type RunGrantParams,
   type RunGrantPreviewParams,
   type RunGrantResult,
@@ -37,13 +38,14 @@ const STOPPED_RUN: RunView = {
   status: "stopped",
   route: {
     nodes: [
-      { path: "sort", kind: "command", status: "failed", in_walk: true, visits: 1 },
-      { path: "ship", kind: "gate", status: "pending", in_walk: true, visits: 0 },
+      { path: "sort", kind: "command", standing: { kind: "failed" }, in_walk: true, visits: 1 },
+      { path: "ship", kind: "gate", standing: { kind: "ahead" }, in_walk: true, visits: 0 },
     ],
   },
   decisions: [],
   delivery: [],
   findings: [],
+  repeat_visits: { after_failure: 0, sent_back: 0 },
   sessions: [],
   tasks: [],
   trees: [],
@@ -177,7 +179,9 @@ describe("Work decisions", () => {
   it("links to a read-only review without asking the reader to act", async () => {
     renderPending([restricted]);
     expect(await screen.findByRole("link", { name: "View decision" })).toBeTruthy();
-    expect(screen.queryByText("Needs you")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
+    const group = screen.getByRole("region", { name: "Waiting for an approver" });
+    expect(within(group).getAllByText("Waiting for an approver")).toHaveLength(2);
     expect(screen.queryByText("Decide")).toBeNull();
   });
 
@@ -185,10 +189,45 @@ describe("Work decisions", () => {
     renderPending([restricted, { ...restricted, id: "allowed", can_resolve: true }]);
     const link = await screen.findByRole("link", { name: /Review changes|Review decision/ });
     expect(link.getAttribute("href")).toContain("/decisions/allowed");
-    expect(screen.getByText("Needs you")).toBeTruthy();
+    const group = screen.getByRole("region", { name: "Needs you" });
+    expect(within(group).getByText("Needs you", { selector: "p > span" })).toBeTruthy();
   });
 
-  it("says that checks failed before a step that never started, and gives it no attempt", async () => {
+  it("names the step that failed with its visits, and counts what failed in its group", async () => {
+    const parts = [{ count: 4, mark: "failed" as const, said: "failed every time" }];
+    const sign = { title: "Visited 4 times", total: 4, parts };
+    const failure = { ...restricted, node: "sort", kind: "failure" as const, can_resolve: true };
+    const task = { id: "one", title: "One" };
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [
+      {
+        ...STOPPED_RUN,
+        status: "waiting",
+        decisions: [failure],
+        failures: [{ kind: "command", node: "sort", visit: 4, at: 9, exit_code: 7, sign }],
+        route: { nodes: STOPPED_RUN.route.nodes.map((node) => ({ ...node, sign })) },
+        tasks: [
+          { ...task, state: { kind: "done" } },
+          { ...task, id: "two", state: { kind: "failed" } },
+        ] as RunView["tasks"],
+      },
+      {
+        ...STOPPED_RUN,
+        id: "01JRUN0000000000000000GATE",
+        status: "waiting",
+        decisions: [{ ...restricted, can_resolve: true }],
+      },
+    ]);
+    const group = await screen.findByRole("region", { name: "Needs you" });
+    expect(within(group).getByRole("heading").textContent).toBe("Needs you21 failed");
+    const says = within(group).getByText("Step failed").parentElement as HTMLElement;
+    expect(says.textContent).toBe("Step failed · sort 4 · Exit 7 · Needs you");
+    within(says).getByRole("button", { name: "Visited 4 times: failed every time" });
+    within(group).getByRole("button", { name: "1/2 tasks done, 1 failed" });
+  });
+
+  it("says that checks failed before a step that never started, and gives it no visits", async () => {
     const checks = { ...restricted, id: "checks", node: "ship", about_the_checks: true };
     renderPending([{ ...checks, kind: "failure" }]);
     const says = await screen.findByText("Checks failed before ship");
@@ -250,6 +289,13 @@ describe("raising a limit from the work page", () => {
       { run_id: STOPPED_RUN.id, cap: "wall_time", amount: "10m", node: "sort" },
     ]);
     expect(screen.getByText("granted sort 10m more of wall time")).toBeTruthy();
+  });
+
+  it("says that a limit is the run's when all its steps share it", async () => {
+    renderWork(() => ({ granted: "", run: STOPPED_RUN }));
+    const limit = within(await openRaise()).getByLabelText<HTMLSelectElement>("Limit");
+    const ofTheRun = [...limit.options].filter(({ text }) => text.endsWith("of the run"));
+    expect(ofTheRun.map(({ value }) => value)).toEqual([...RUN_ONLY_CAP_KINDS]);
   });
 
   it("starts at the amount the daemon proposes and says what each one leaves", async () => {
@@ -441,8 +487,8 @@ describe("what each run used, on the work page", () => {
         usage: { ...STOPPED_RUN.usage, meter: meterOf("passed") },
       },
     ]);
-    const says = await screen.findByText("Needs you");
-    expect(says.parentElement?.textContent).toBe("Needs you · The run reached its limit");
+    const says = await screen.findByText(/The run reached its limit/);
+    expect(says.textContent).toBe("Needs you · The run reached its limit");
     expect(screen.getByRole("link", { name: "Review limit" })).toBeTruthy();
     expect(screen.queryByText("Step failed")).toBeNull();
   });

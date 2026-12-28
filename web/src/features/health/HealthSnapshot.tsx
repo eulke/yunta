@@ -11,7 +11,8 @@ import {
   isDeliveredRun,
   isFinishedRun,
 } from "./healthData";
-import { cacheSays, extraVisits, unpricedNote } from "./healthHistory";
+import { cacheSays, unpricedNote } from "./healthHistory";
+import { RepeatVisits } from "./RepeatVisits";
 
 export function HealthSnapshot({
   data,
@@ -45,7 +46,11 @@ export function HealthSnapshot({
     Flow: {
       "Total runs": count("Total runs", flow?.total_runs, () => true),
       Running: count("Running", flow?.running_runs, (r) => r.status === "running"),
-      Waiting: count("Waiting", flow?.waiting_runs, (r) => r.status === "waiting"),
+      "Waiting for an answer": count(
+        "Waiting for an answer",
+        flow?.waiting_runs,
+        (r) => r.status === "waiting",
+      ),
       Finished: count("Finished", flow?.finished_runs, isFinishedRun),
       Delivered: count("Delivered", flow?.delivered_runs, isDeliveredRun),
       "Median duration": flow?.finished_runs ? formatDurationMs(flow.median_duration_ms) : null,
@@ -55,7 +60,7 @@ export function HealthSnapshot({
         quality && flow?.finished_runs !== 0
           ? `${(quality.clean_delivery_rate_bps / 100).toFixed(1)}%`
           : null,
-      Reroutes: count("Reroutes", quality?.total_reroutes, (r) => extraVisits(r) > 0),
+      "Repeat visits": quality && <RepeatVisits of={quality.repeat_visits} />,
       "Open findings": count("Open findings", quality?.open_findings, (r) =>
         r.findings.some((f) => !f.settled),
       ),

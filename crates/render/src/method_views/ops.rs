@@ -3,10 +3,11 @@
 
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow, WrapMode};
 use surco_tokens::{Tone, TypeRole};
+use yunta_domain::mark::Marked;
 use yunta_protocol::methods::{
     AuditExportPage, BoxRunResult, DiagnoseBundle, EventsSincePage, PolicyStatusView, ProbeStep,
-    ProbeStepState, ProjectUsageView, ProviderProbeResult, ScheduleEntry, ScheduleFireResult,
-    TokenCreatedView, TokenView, WebhookEntry,
+    ProjectUsageView, ProviderProbeResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView,
+    TokenView, WebhookEntry,
 };
 
 use super::labels::{
@@ -17,7 +18,9 @@ use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, note, prose, section, section_toned, table_block, titled_doc,
 };
+use crate::mark::tone_of;
 use crate::usage;
+use crate::views::icon_of;
 
 /// Maximum log lines displayed inline in a diagnostic bundle view.
 const DIAGNOSE_LOG_PREVIEW_LINES: usize = 20;
@@ -178,18 +181,15 @@ pub fn render_provider_probe(res: &ProviderProbeResult) -> Document {
 
 /// One proof step: passed, failed with what was seen and its fix, or not run with why.
 fn probe_step_block(step: &ProbeStep) -> Block {
-    let (tone, icon) = match step.state {
-        ProbeStepState::Passed => (Tone::Success, IconKind::Check),
-        ProbeStepState::Failed => (Tone::Danger, IconKind::Danger),
-        ProbeStepState::NotRun => (Tone::Muted, IconKind::Minus),
-    };
+    let mark = step.state.mark();
+    let tone = tone_of(mark);
     let mut body: Vec<Block> = step.seen.iter().map(prose).collect();
     if let Some(fix) = &step.fix {
         body.push(prose(format!("fix: {fix}")));
     }
     Block::Callout {
         tone,
-        icon: Some(icon),
+        icon: icon_of(mark),
         title: Some(RichText::toned(tone, &step.text)),
         body,
     }

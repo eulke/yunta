@@ -57,9 +57,9 @@ An initiative can include a published operation directly as a DAG stage without 
 
 - On an operation stage, `project_id` names the consumer project in the starter's workspace; omit `workflow`.
 - `yunta initiative check` and `yunta initiative define` validate declared operation `inputs`, `outputs`, and downstream `${stages.<id>.outputs.<name>}` references, while rejecting private `${stages.<id>.merge_sha|pr_url|head_sha}` references on operation stages.
-- When an operation stage starts, the server creates one handoff work item per stage attempt. A different user with approval access in the owning workspace inspects the quoted operation inputs with `yunta work show <handoff-id>` (and on `yunta decide <run-id>` or in the TUI before approving the untrusted input gate), then accepts or declines with `yunta work respond <handoff-id> accept` or `yunta work respond <handoff-id> decline`.
+- When an operation stage starts, the server creates one handoff work item for each visit to the stage. A different user with approval access in the owning workspace inspects the quoted operation inputs with `yunta work show <handoff-id>` (and on `yunta decide <run-id>` or in the TUI before approving the untrusted input gate), then accepts or declines with `yunta work respond <handoff-id> accept` or `yunta work respond <handoff-id> decline`.
 - On owner success, the server re-checks that the operation is still published, exports only declared scalar `outputs`, renders downstream `${stages.<id>.outputs.<name>}` inputs, re-checks the starter's live grants, and launches downstream stages automatically.
-- On decline, owner run close, missing declared outputs, or live revocation, the stage fails without launching downstream stages. Run `yunta initiative resume <id>` to retry failed stages on a new attempt without duplicating completed stages.
+- On decline, owner run close, missing declared outputs, or live revocation, the stage fails without launching downstream stages. Run `yunta initiative resume <id>` to run the failed stages again in a new visit, without repeating the ones that are done.
 
 ## Active-Passive Control Plane and WFQ scheduling
 

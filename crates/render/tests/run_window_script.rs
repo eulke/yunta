@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 
 use yunta_domain::id::{SessionId, Timestamp};
+use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -26,7 +27,7 @@ use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
     plan_says, Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView,
     Focus, Granted, KeptNote, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
-    RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox,
+    RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
@@ -834,7 +835,8 @@ impl<'a> Screen<'a> {
                 rows,
             } => {
                 let card = self.model.questions(decision).ok_or("it asks nothing")?;
-                same(&card.answered, answered)?;
+                let fraction = format!("{}/{}", card.answered.done(), card.answered.total());
+                same(&fraction, answered)?;
                 let shown = card.rows.into_iter().map(|row| ShownQuestion {
                     text: row.text,
                     answer: row.answer,
@@ -1286,14 +1288,13 @@ fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             label,
             state,
             passed,
-            attempt,
+            failed,
             failures,
             ..
         } => {
-            let failed = failures.iter();
-            let failed = failed.map(|it| format!("{} {}", it.name, failure_says(it, *attempt)));
-            let mut lines = vec![checks_say(label, *state, *passed)];
-            lines.extend(failed);
+            let mut lines = vec![checks_say(label, *state, *passed, *failed)];
+            let failures = failures.iter();
+            lines.extend(failures.map(|it| format!("{} {}", it.name, failure_says(it))));
             lines
         }
         ThreadEntryBody::Message { to, interrupts, .. } => vec![message_says(to, *interrupts)],
@@ -1344,12 +1345,14 @@ fn shown_said(line: TalkLine) -> ShownSaid {
         Said::Output { text, .. } => ShownSaid::Output { text, along },
         Said::Tools(group) => ShownSaid::Tools {
             along,
-            summary: group.summary().unwrap_or_default(),
+            summary: (group.count())
+                .map(|calls| calls.total_says(TOOLS))
+                .unwrap_or_default(),
             folded: group.rests_folded(),
             calls: (group.calls.into_iter())
                 .map(|call| ShownCall {
                     about: call.about,
-                    status: call.status.words().to_string(),
+                    status: call.status.word().to_string(),
                     took: call.took,
                 })
                 .collect(),

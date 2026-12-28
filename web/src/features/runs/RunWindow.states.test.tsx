@@ -4,63 +4,13 @@
 //
 // Reached by: `crates/testkit/data/run_thread.json`, `crates/engine/src/thread/`.
 
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { cleanup, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { shortRunId } from "../../lib/format";
-import type { DecisionView, RunThread, RunView, ThreadEntryBody } from "../../protocol/generated";
-import {
-  Layout,
-  offScreen,
-  onScreen,
-  passes,
-  RunDaemon,
-  renderRunApp,
-  settle,
-} from "./runWindowApp";
-import type { VoicePage } from "./runWindowScript";
-import { entryId } from "./thread/Thread";
-
-/** What a daemon answers about a run in one state. */
-interface RecordedState {
-  state: string;
-  run: RunView;
-  thread: RunThread;
-  decision: DecisionView | null;
-  plan: unknown;
-  changes: { files: { path: string }[] } | null;
-  voice: Record<string, VoicePage["items"]> | null;
-}
-
-const STATES: RecordedState[] = JSON.parse(
-  readFileSync(
-    join(
-      dirname(fileURLToPath(import.meta.url)),
-      "../../../../crates/testkit/data/run_thread.json",
-    ),
-    "utf8",
-  ),
-);
-
-class RecordedDaemon extends RunDaemon {
-  constructor(private readonly recorded: RecordedState) {
-    super("planning");
-    const { run, thread, decision, plan, changes } = recorded;
-    this.at = { run, thread, decisions: decision ? [decision] : [], models: [] };
-    if (plan) this.answers["run.plan"] = () => plan;
-    if (changes) this.answers["run.changes"] = () => changes;
-  }
-
-  protected override thread(): RunThread {
-    return this.at.thread;
-  }
-
-  protected override voice({ session_id }: { session_id: string }): VoicePage {
-    return { items: this.recorded.voice?.[session_id] ?? [], next_cursor: null } as VoicePage;
-  }
-}
+import type { ThreadEntryBody } from "../../protocol/generated";
+import { RECORDED_STATES, RecordedDaemon } from "./recordedRuns";
+import { entryId } from "./rowIds";
+import { Layout, offScreen, onScreen, passes, renderRunApp, settle } from "./runWindowApp";
 
 /** The words of an entry that its row shows without being opened. */
 function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
@@ -70,18 +20,19 @@ function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
     case "fact":
       return [body.text];
     case "step":
-      return [body.label, body.state === "working" ? body.by : body.summary || body.by];
+      return [body.label, body.state.kind === "running" ? body.by : body.summary || body.by];
     case "plan":
       return body.standing === "replaced"
         ? [body.headline]
         : [
-            body.headline,
+            // Once it is built, the title counts its tasks and the headline would say it twice.
+            ...(body.standing === "proposed" ? [body.headline] : []),
             body.summary,
             ...body.tasks.flatMap(({ title, paths, proof }) => [title, ...paths, proof]),
             ...body.choices.flatMap(({ question, choice }) => [question, choice]),
           ];
     case "checks":
-      return [body.label, ...body.failures.map(({ output }) => output)];
+      return [body.label, ...(body.over ? [] : body.failures.map(({ output }) => output))];
     case "changes":
       return body.files.map(({ path }) => path);
     case "outcome":
@@ -105,7 +56,7 @@ describe("a state the daemon records", () => {
     offScreen();
   });
 
-  it.each(STATES)("is painted in the daemon's words: $state", async (recorded) => {
+  it.each(RECORDED_STATES)("is painted in the daemon's words: $state", async (recorded) => {
     const { run, thread } = recorded;
     onScreen();
     new Layout();
@@ -132,7 +83,7 @@ describe("a state the daemon records", () => {
   });
 
   it("tells what came of each note of the round before, and of the part it is about", async () => {
-    const recorded = STATES.find(({ state }) => state === "plan_gate_round_2");
+    const recorded = RECORDED_STATES.find(({ state }) => state === "plan_gate_round_2");
     if (!recorded?.decision) throw new Error("No second round is recorded");
     onScreen();
     new Layout();

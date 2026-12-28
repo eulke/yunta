@@ -217,8 +217,8 @@
  ^[[0;1m+----------------------------------------------------------------------------+^[[0m
    Edits in its own worktree, runs tests and asks you before opening a PR to
    main. Details
-   ^[[0;2mplan --^[[0m ^[[0;2mdepth --^[[0m ^[[0;2m( steps depend on depth ) --^[[0m ^[[0;2mimplement --^[[0m ^[[0;2mreview --^[[0m
-   ^[[0;2mtests --^[[0m ^[[0;1m? ship^[[0;2m --^[[0m ^[[0;2mpr^[[0m
+   ^[[0;2mplan --^[[0m ^[[0;2m<>^[[0m ^[[0;2mdepth --^[[0m ^[[0;2m( steps depend on depth ) --^[[0m ^[[0;2mimplement --^[[0m ^[[0;2mreview --^[[0m
+   ^[[0;2mtests --^[[0m <> ship^[[0;2m --^[[0m ^[[0;2mpr^[[0m
 
    ^[[0;2mStart from a recent run^[[0m
      Round refunds to the cent                                     ^[[0;2macme/build^[[0m

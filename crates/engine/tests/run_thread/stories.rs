@@ -280,6 +280,7 @@ pub const SMALL: &[(&str, &str)] = &[
     ("notes", NOTES),
     ("release", RELEASE),
     ("look", LOOK),
+    ("waits", WAITS),
     ("fix", FIX),
 ];
 
@@ -365,6 +366,31 @@ nodes:
   look: { kind: command, script: "echo nothing to change" }
 "#;
 
+/// A check sends the run to an agent until the table has its four rows, and nobody has a part in it.
+const WAITS: &str = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  write: { kind: agent, permissions: edit, scope: ["docs/**"], prompt: Write a table of waits. }
+  check:
+    kind: command
+    after: [write]
+    script: "rows=$(grep -c '^| ' docs/webhooks.md); echo \"$rows of 4 waits are in the table\"; test $rows -ge 4"
+    on_failure: { command: { to: fix, max: 5 }, "*": ask }
+  fix: { kind: agent, standby: true, permissions: edit, scope: ["docs/**"], prompt: Fix what the check found. }
+  publish:
+    kind: gate
+    after: [check]
+    ask: always
+    message: Publish the guide?
+    options: [{ id: publish, label: Publish }, { id: leave, label: Leave it }]
+"#;
+
+/// The guide with the waits of the first `attempts`.
+fn guide_with_waits(attempts: u32) -> String {
+    let rows = (0..attempts).map(|attempt| format!("| {attempt} | {} s |\n", 1 << attempt));
+    format!("{GUIDE}\n{}", rows.collect::<String>())
+}
+
 /// One agent plans and builds in the same step.
 const FIX: &str = r#"version: 1
 defaults: { runner: builder, on_failure: { "*": ask } }
@@ -374,7 +400,7 @@ nodes:
 "#;
 
 /// How a session starts when somebody answered what the one before it asked.
-const ANSWERED: &str = "resolved as `";
+pub const ANSWERED: &str = "resolved as `";
 
 pub fn small(scene: &Scene<'_>) -> Vec<Act> {
     let asks = |questions: Value| Act::Calls("ask", json!({ "questions": questions }));
@@ -439,6 +465,18 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
             writes("src/retry.rs", CAPPED),
             stays_in("change", "grep -rn 'delay' src"),
             says("One constant covers every wait."),
+        ]
+    } else if scene.is_told("Write a table of waits") {
+        vec![
+            writes("docs/webhooks.md", &guide_with_waits(1)),
+            says("The table starts with the first attempt."),
+        ]
+    } else if scene.is_told("Fix what the check found") {
+        let is_visit = |visit: &u32| scene.is_told(&format!("Visit `fix` (visit #{visit})"));
+        let attempt = (1..).find(is_visit).unwrap_or_default();
+        vec![
+            writes("docs/webhooks.md", &guide_with_waits(attempt + 1)),
+            says(&format!("The wait of attempt {attempt} is in the table.")),
         ]
     } else if scene.is_told("Read the release notes") {
         vec![

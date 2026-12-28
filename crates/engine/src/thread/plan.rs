@@ -6,21 +6,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use yunta_domain::breakdown::{counted, Breakdown};
 use yunta_domain::document::{
     Part, PlanChoice, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
 };
-use yunta_domain::event::{CriterionJudgment, CriterionPhase, CriterionVerdict};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
+use yunta_domain::mark::Answerer;
 use yunta_domain::outline::PlansWritten;
-use yunta_protocol::thread::{
-    PlanStanding, TaskProof, ThreadEntryBody, ThreadTask, ThreadTaskState,
-};
+use yunta_protocol::thread::{PlanStanding, TaskProof, TaskState, ThreadEntryBody, ThreadTask};
 
-use super::words::{self, Reads};
+use super::words::Reads;
 use super::{Place, Sources};
 use crate::model_views::Worker;
 use crate::notes::task_of_part;
+use crate::tasks_at_work::{TaskWork, TasksAtWork};
 
 /// A plan an agent wrote.
 pub(super) struct Written {
@@ -48,57 +48,8 @@ pub(super) struct Building {
     pub(super) visit: u32,
     pub(super) place: Place,
     pub(super) at: Timestamp,
-    pub(super) tasks: BTreeMap<TaskId, TaskWork>,
+    pub(super) tasks: TasksAtWork,
     pub(super) built: bool,
-}
-
-#[derive(Default)]
-pub(super) struct TaskWork {
-    pub(super) stage: Stage,
-    pub(super) commit: Option<String>,
-    pub(super) by: Option<Worker>,
-    pub(super) sessions: Vec<SessionId>,
-    /// The checks that failed on the commit the work starts from.
-    red_on_base: BTreeSet<String>,
-    /// What each of its checks said of the finished work.
-    judged: BTreeMap<String, bool>,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stage {
-    #[default]
-    Waiting,
-    Working,
-    Done,
-    Failed,
-}
-
-impl TaskWork {
-    pub(super) fn starts(&mut self) {
-        self.stage = Stage::Working;
-        self.judged.clear();
-    }
-
-    pub(super) fn passes(&self) -> bool {
-        !self.judged.is_empty() && self.judged.values().all(|green| *green)
-    }
-
-    pub(super) fn hear<'a>(&mut self, results: impl IntoIterator<Item = &'a CriterionJudgment>) {
-        for result in results {
-            match result.phase {
-                CriterionPhase::Base | CriterionPhase::Proof => {
-                    if matches!(result.verdict, CriterionVerdict::Red { .. }) {
-                        self.red_on_base.insert(result.name.clone());
-                    }
-                }
-                CriterionPhase::Head => {
-                    let green = matches!(result.verdict, CriterionVerdict::Green);
-                    self.judged.insert(result.name.clone(), green);
-                }
-                CriterionPhase::Delivered => {}
-            }
-        }
-    }
 }
 
 impl Written {
@@ -155,11 +106,16 @@ impl Written {
     pub(super) fn entry(
         &self,
         building: Option<&Building>,
+        workers: &BTreeMap<SessionId, Worker>,
         run: &RunState,
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
         let standing = self.standing(building);
+        let tasks = self.document.tasks.iter();
+        let tasks: Vec<ThreadTask> = tasks
+            .map(|task| self.task(task, building, workers, run, from, reads))
+            .collect();
         ThreadEntryBody::Plan {
             node: building
                 .map_or(&self.node, |building| &building.node)
@@ -168,14 +124,9 @@ impl Written {
             round: self.round,
             standing,
             decision: self.shown.as_ref().map(|(_, _, decision)| decision.clone()),
-            headline: self.headline(standing, building),
+            headline: self.headline(standing, &tasks),
             summary: from.clean(&self.document.summary),
-            tasks: self
-                .document
-                .tasks
-                .iter()
-                .map(|task| self.task(task, building, run, from, reads))
-                .collect(),
+            tasks,
             choices: self
                 .document
                 .choices
@@ -189,44 +140,31 @@ impl Written {
         self.notes.iter().map(|(author, _)| author.as_str())
     }
 
-    fn headline(&self, standing: PlanStanding, building: Option<&Building>) -> String {
-        let total = self.document.tasks.len();
-        match (standing, building, &self.changed) {
-            (PlanStanding::Replaced, _, _) => {
+    fn headline(&self, standing: PlanStanding, tasks: &[ThreadTask]) -> String {
+        let total = counted(tasks.len(), "task", "tasks");
+        // by hand: what is worth saying of the plan, which each of its states has more of
+        match (standing, &self.changed) {
+            (PlanStanding::Replaced, _) => {
                 let by = self.replaced_by.unwrap_or(self.round);
                 format!("replaced by round {by}")
             }
-            (_, Some(building), _) => {
-                let of = |stage| {
-                    let at = self.document.tasks.iter().filter(|task| {
-                        building
-                            .tasks
-                            .get(&task.id)
-                            .is_some_and(|w| w.stage == stage)
-                    });
-                    at.count()
-                };
-                let done = format!("{} of {total} done", of(Stage::Done));
-                match of(Stage::Failed) {
-                    0 => done,
-                    failed => format!("{done} · {failed} failed"),
-                }
+            (PlanStanding::Building | PlanStanding::Built, _) => {
+                let states = tasks.iter().map(|task| &task.state);
+                // The row is the same for everybody, so it does not say who must answer.
+                let goes = Breakdown::read_by(|_| Answerer::Unknown, states);
+                goes.done_says(Some(("task", "tasks")))
             }
-            (_, None, Some(changed)) => format!(
+            (PlanStanding::Proposed, Some(changed)) => format!(
                 "round {} · {}",
                 self.round,
                 match changed.len() {
                     0 => "no task changed".to_owned(),
-                    n => format!("{} changed", words::count(n, "task")),
+                    n => format!("{} changed", counted(n, "task", "tasks")),
                 }
             ),
-            (_, None, None) => match self.document.choices.len() {
-                0 => words::count(total, "task"),
-                n => format!(
-                    "{} · {}",
-                    words::count(total, "task"),
-                    words::count(n, "choice")
-                ),
+            (PlanStanding::Proposed, None) => match self.document.choices.len() {
+                0 => total,
+                n => format!("{total} · {}", counted(n, "choice", "choices")),
             },
         }
     }
@@ -235,26 +173,32 @@ impl Written {
     /// `Round 2. One task changed with your note.`
     pub(super) fn at_the_gate(&self, reads: Reads<'_>) -> String {
         let Some(changed) = &self.changed else {
-            let tasks = words::count(self.document.tasks.len(), "task");
+            let tasks = counted(self.document.tasks.len(), "task", "tasks");
             return match self.document.choices.len() {
                 0 => format!("{tasks}."),
-                n => format!(
-                    "{tasks}, and {} it made for you.",
-                    words::count(n, "choice")
-                ),
+                n => {
+                    let choices = counted(n, "choice", "choices");
+                    format!("{tasks}, and {choices} it made for you.")
+                }
             };
         };
         let what = match changed.len() {
             0 => "No task changed".to_owned(),
             1 => "One task changed".to_owned(),
-            n => format!("{n} tasks changed"),
+            n => format!("{} changed", counted(n, "task", "tasks")),
         };
         let authors: BTreeSet<&str> = self.people().collect();
         let with = match authors.into_iter().collect::<Vec<_>>().as_slice() {
             _ if changed.is_empty() => String::new(),
             [] => String::new(),
-            [one] if self.notes.len() == 1 => format!(" with {} note", reads.whose(one)),
-            [one] => format!(" with {} notes", reads.whose(one)),
+            [one] => {
+                let notes = if self.notes.len() == 1 {
+                    "note"
+                } else {
+                    "notes"
+                };
+                format!(" with {} {notes}", reads.whose(one))
+            }
             _ => " with the notes".to_owned(),
         };
         format!("Round {}. {what}{with}.", self.round)
@@ -265,7 +209,7 @@ impl Written {
         match bare(&self.document, self.proofs.as_ref()) {
             0 => None,
             1 => Some("1 task has no proof.".to_owned()),
-            n => Some(format!("{n} tasks have no proof.")),
+            n => Some(format!("{} have no proof.", counted(n, "task", "tasks"))),
         }
     }
 
@@ -273,11 +217,13 @@ impl Written {
         &self,
         task: &TaskItem,
         building: Option<&Building>,
+        workers: &BTreeMap<SessionId, Worker>,
         run: &RunState,
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadTask {
         let work = building.and_then(|building| building.tasks.get(&task.id));
+        let sessions = work.map_or_else(Vec::new, |work| work.sessions.clone());
         let tests = self
             .proofs
             .as_ref()
@@ -295,16 +241,17 @@ impl Written {
             } else {
                 changes
             },
-            state: match (building, work) {
-                (None, _) => ThreadTaskState::Proposed,
-                (Some(_), None) => ThreadTaskState::Waiting,
-                (Some(_), Some(work)) => work.state(run),
-            },
+            state: building.map_or(TaskState::Proposed, |building| {
+                building.tasks.state(&task.id, &building.node, run)
+            }),
             proof: proof(&proofs, work),
             commit: work.and_then(|work| work.commit.clone()),
-            by: work.and_then(|work| work.by.as_ref().map(Worker::to_string)),
+            by: sessions
+                .last()
+                .and_then(|last| workers.get(last))
+                .map(Worker::to_string),
             change: self.change(&task.id, reads),
-            sessions: work.map_or_else(Vec::new, |work| work.sessions.clone()),
+            sessions,
         }
     }
 
@@ -327,26 +274,6 @@ impl Written {
             [one] => format!("covers {} note", reads.whose(one)),
             _ => "covers the notes".to_owned(),
         })
-    }
-}
-
-impl TaskWork {
-    fn state(&self, run: &RunState) -> ThreadTaskState {
-        let live = |session: &SessionId| {
-            run.active_sessions.contains_key(session) && !run.parked_sessions.contains_key(session)
-        };
-        match self.stage {
-            Stage::Done => ThreadTaskState::Done,
-            Stage::Failed => ThreadTaskState::Failed,
-            Stage::Waiting => ThreadTaskState::Waiting,
-            Stage::Working
-                if run.status == yunta_domain::event::RunStatus::Running
-                    || self.sessions.iter().any(live) =>
-            {
-                ThreadTaskState::Working
-            }
-            Stage::Working => ThreadTaskState::Waiting,
-        }
     }
 }
 
@@ -374,7 +301,7 @@ fn bare(plan: &TasksDocument, spec: Option<&SpecDocument>) -> usize {
 
 /// `3 tasks, each with a proof`, `3 tasks, 1 without a proof`.
 pub(super) fn proofs(plan: &TasksDocument, spec: Option<&SpecDocument>) -> String {
-    let tasks = words::count(plan.tasks.len(), "task");
+    let tasks = counted(plan.tasks.len(), "task", "tasks");
     match (bare(plan, spec), plan.tasks.len()) {
         (0, 1) => format!("{tasks}, with a proof"),
         (0, _) => format!("{tasks}, each with a proof"),
@@ -392,22 +319,10 @@ fn proof(proofs: &BTreeSet<String>, work: Option<&TaskWork>) -> TaskProof {
     let Some(work) = work else {
         return TaskProof::Unjudged;
     };
-    let mut judged = work
-        .judged
-        .iter()
-        .filter(|(name, _)| proofs.contains(*name))
-        .peekable();
-    match work.stage {
-        Stage::Done | Stage::Failed if judged.peek().is_some() => {
-            if judged.all(|(_, green)| *green) {
-                TaskProof::Passes
-            } else {
-                TaskProof::Fails
-            }
-        }
-        Stage::Waiting | Stage::Working if !work.red_on_base.is_disjoint(proofs) => {
-            TaskProof::FailsToday
-        }
+    match (work.is_over(), work.passes_all(proofs)) {
+        (true, Some(true)) => TaskProof::Passes,
+        (true, Some(false)) => TaskProof::Fails,
+        (false, _) if work.failed_on_base(proofs) => TaskProof::FailsToday,
         _ => TaskProof::Unjudged,
     }
 }

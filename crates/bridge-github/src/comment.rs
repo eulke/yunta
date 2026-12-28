@@ -10,7 +10,7 @@ use yunta_bridge::domain::grant::who_reached;
 use yunta_bridge::protocol::views::{DecisionView, RunView};
 use yunta_bridge::render::plan::{limit_to_raise, review_brief};
 use yunta_bridge::render::views::{
-    checks_failed, failure_summary, render_receipt_comment, what_it_does,
+    checks_came_to, checks_failed, failure_with_visits, render_receipt_comment, what_it_does,
 };
 use yunta_bridge::written_command::{code_items, run_name};
 
@@ -79,13 +79,11 @@ fn verification(run: &RunView) -> String {
         return "No candidate commit recorded.".into();
     }
     match run.current_delivery() {
-        Some(d) if d.failed_checks > 0 || !d.passed => format!(
-            "failed on `{head}` ({} passed, {} failed)",
-            d.passed_checks, d.failed_checks
-        ),
-        Some(d) if d.passed_checks > 0 => {
-            format!("passed on `{head}` ({} passed)", d.passed_checks)
+        Some(d) if d.failed_checks > 0 || (d.passed && d.passed_checks > 0) => {
+            let came_to = checks_came_to(d.passed_checks, d.failed_checks);
+            format!("{came_to} on `{head}`")
         }
+        Some(d) if !d.passed => format!("failed on `{head}`"),
         Some(_) => format!("no checks recorded for `{head}`"),
         None => format!("pending for `{head}`"),
     }
@@ -106,7 +104,7 @@ pub(crate) fn stopped(run: &RunView) -> Option<String> {
         run_name(run),
         what_it_does(run)
     );
-    if let Some(failure) = failure_summary(run, None) {
+    if let Some(failure) = failure_with_visits(run, None) {
         text.push_str(&format!("\n\nLast failed step · {failure}"));
     }
     text.push_str(
@@ -148,7 +146,7 @@ pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     } else if failed {
         format!("### Yunta check failed at `{node}`\n\n")
     } else {
-        format!("### Yunta gate waiting: `{node}`\n\n")
+        format!("### Yunta waits for an answer: `{node}`\n\n")
     };
     if let Some(pr) = &run.pull_request {
         let address = pr.url.trim_end_matches('/');
@@ -164,7 +162,7 @@ pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     ));
     if failed {
         let checks = checks_failed(node, decision.about_the_checks);
-        if let Some(failure) = checks.or_else(|| failure_summary(run, Some(node))) {
+        if let Some(failure) = checks.or_else(|| failure_with_visits(run, Some(node))) {
             text.push_str(&format!("- {failure}\n"));
         }
     }
@@ -204,9 +202,12 @@ pub(crate) mod tests {
     use serde_json::json;
     use yunta_bridge::domain::document::QuestionsDocument;
     use yunta_bridge::domain::id::{DecisionId, RunId};
+    use yunta_bridge::domain::visits::RepeatVisits;
     use yunta_bridge::protocol::usage::UsageView;
     use yunta_bridge::protocol::views::DeliveryView;
-    use yunta_bridge::render::stories::{sample_limit_decision, sample_plan_review_decision};
+    use yunta_bridge::render::stories::{
+        sample_limit_decision, sample_plan_review_decision, sample_second_failure,
+    };
 
     /// A run of issue `number` of `acme/app`.
     pub(crate) fn run_of(number: u64, id: &RunId, status: RunStatus) -> RunView {
@@ -214,7 +215,7 @@ pub(crate) mod tests {
             "id": id, "revision": 1, "workflow": "fix", "status": status,
             "base_sha": "abc1234", "head_commit": "def5678", "route": {"nodes": []},
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
-            "usage": UsageView::default(),
+            "usage": UsageView::default(), "repeat_visits": RepeatVisits::default(),
             "delivery": [], "external_refs": [format!("github:acme/app#{number}")],
         }))
         .unwrap()
@@ -328,12 +329,13 @@ pub(crate) mod tests {
             command_ms: 0,
         };
         run.delivery.push(of_head(&run, 2, 0));
-        let failure = json!({
-            "node": "check", "visit": 2, "kind": "command", "at": 0, "exit_code": 7,
-        });
-        run.failures.push(serde_json::from_value(failure).unwrap());
+        run.failures.push(sample_second_failure(&decision.node));
         let same = asked(&decision, &run);
-        for said in ["passed on `def5678` (2 passed)", "7", "command", "reviewer"] {
+        for said in [
+            "2 checks passed on `def5678`",
+            "- check · command · exit 7 · visited 2 times: failed both times\n",
+            "reviewer",
+        ] {
             assert!(same.contains(said), "{said}: {same}");
         }
         assert!(!same.contains("private command output"), "{same}");
@@ -344,7 +346,7 @@ pub(crate) mod tests {
         run.delivery.push(of_head(&run, 1, 1));
         let failed = asked(&decision, &run);
         assert!(
-            failed.contains("failed on `dec9876` (1 passed, 1 failed)"),
+            failed.contains("1 of 2 checks failed on `dec9876`"),
             "{failed}"
         );
     }

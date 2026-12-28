@@ -75,6 +75,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     unavailable,
     runs: activeRunsQuery,
     actionable,
+    needs,
     count: waitingDecisionCount,
   } = useInbox(workspaceReady, false);
   const { workspace, canStart } = access;
@@ -244,7 +245,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </Link>
 
           <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
-            <SectionLinks count={waitingDecisionCount} />
+            <SectionLinks needs={needs} />
           </nav>
         </div>
 
@@ -425,7 +426,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           aria-label="Mobile navigation"
           className={`print:hidden fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${fillsWindow ? "max-[560px]:hidden" : ""}`}
         >
-          <SectionLinks mobile count={waitingDecisionCount} />
+          <SectionLinks mobile needs={needs} />
           <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />
         </nav>
       ) : null}

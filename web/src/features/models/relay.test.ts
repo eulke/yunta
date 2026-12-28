@@ -7,6 +7,7 @@ import type {
   SeatView,
   SessionView,
   StandInView,
+  StepStanding,
 } from "../../protocol/generated";
 import { modelWords } from "./model";
 import {
@@ -64,7 +65,7 @@ interface Cases {
   steps: {
     case: string;
     visits: number;
-    status?: string;
+    standing?: StepStanding | null;
     review_roles?: Record<string, number | null>;
     seats: Pick<SeatView, "role" | "cli" | "model">[];
     sessions: SaidOfSession[];
@@ -174,7 +175,7 @@ describe("who answers in a run", () => {
       path: "build",
       visits: step.visits,
       seats: step.seats as SeatView[],
-      status: step.status ?? "running",
+      standing: step.standing ?? ({ kind: "running" } as const),
       review_roles: Object.fromEntries(
         reviews.map(([role, session]) => [role, session === null ? null : String(session)]),
       ),

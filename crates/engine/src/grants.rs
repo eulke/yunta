@@ -153,7 +153,7 @@ fn limit_in_force(
             let own = step.map_or(SpendLimit::NONE, Node::session_limit);
             limits.session.tighter(own).of(cap.measure()?).map(raised)
         }
-        CapKind::Visits => Some(state.effective_visits_cap(node).into()),
+        CapKind::Visits => Some(state.effective_visits_cap().into()),
         CapKind::WallTime => {
             let own = step.and_then(|step| step.common.timeout);
             let limit = own.into_iter().chain(limits.session_wall).min()?;
@@ -288,12 +288,15 @@ impl Engine {
         node: Option<&NodePath>,
     ) -> Result<Vec<Node>, ProtocolError> {
         if let Some(node) = node.filter(|_| cap.belongs_to_run()) {
-            let sessions = cap.measure().map_or(cap, CapKind::of_session);
+            let instead = match cap.measure().map(CapKind::of_session) {
+                Some(sessions) => format!(
+                    "grant `{sessions}` to `{node}` to raise what each of its sessions may use, or grant `{cap}` with no step"
+                ),
+                None => "grant it with no step".to_owned(),
+            };
             return Err(ProtocolError::refused(
                 "grant_scope",
-                format!(
-                    "`{cap}` limits the whole run and no step of it; grant `{sessions}` to `{node}` to raise what each of its sessions may use, or grant `{cap}` with no step"
-                ),
+                format!("`{cap}` limits the whole run and no step of it; {instead}"),
             ));
         }
         let workflow = match node {
@@ -498,13 +501,10 @@ impl Engine {
                 let sessions = self.metered_sessions(run_id, state, events, live, node);
                 sessions.first().copied().and_then(used)
             }
-            (CapKind::Visits, Some(node)) => {
-                state.nodes.get(node).map(|visited| visited.visits.into())
-            }
+            (CapKind::Visits, _) => Some(state.total_node_visits.into()),
             (
                 CapKind::SessionCost
                 | CapKind::SessionTokens
-                | CapKind::Visits
                 | CapKind::WallTime
                 | CapKind::Memory
                 | CapKind::Processes

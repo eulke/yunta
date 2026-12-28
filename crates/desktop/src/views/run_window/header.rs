@@ -6,10 +6,11 @@ use gpui::{
     App, Background, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, ScrollHandle,
     SharedString, Stateful, Window,
 };
+use yunta_domain::mark::Marked;
 use yunta_domain::outline::current_stop;
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::{
-    Action, ChatAct, Header, MenuAct, MenuItem, Standing, TonedLine, RESUME_FROM_CHECKPOINT,
+    Action, ChatAct, Header, MenuAct, MenuItem, TonedLine, RESUME_FROM_CHECKPOINT,
 };
 
 use super::choose::Value;
@@ -23,6 +24,7 @@ use crate::views::components::{icon_button, run_identity, Icon};
 use crate::views::factory_views::run_destination;
 use crate::views::picker::focus_ring;
 use crate::views::route_rail::pressable_rail;
+use crate::views::signs::ink_of as sign_ink;
 use crate::views::writing_box::COLUMN_WIDTH;
 
 /// The air around the rail that the ring of a stop with the focus paints on.
@@ -102,18 +104,6 @@ fn fade(angle: f32, over: Hsla) -> Background {
     linear_gradient(angle, from, linear_color_stop(over, 1.))
 }
 
-fn ink_of_standing(standing: Standing, t: &DesktopTheme) -> Hsla {
-    match standing {
-        Standing::Running => t.tone_accent_fg(),
-        Standing::NeedsYou => t.tone_warning_fg(),
-        Standing::Stopped => t.tone_danger_fg(),
-        Standing::Delivered => t.tone_success_fg(),
-        Standing::WaitingForApprover | Standing::FinishedWithoutChanges | Standing::Closed => {
-            t.ink_muted()
-        }
-    }
-}
-
 /// What a screen reader says of `parts`, without a pause for the empty ones.
 pub(super) fn sentences(parts: &[&str]) -> SharedString {
     let said = parts.iter().filter(|part| !part.is_empty());
@@ -124,7 +114,7 @@ pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ink_of_standing(header.standing, t))
+        .text_color(sign_ink(header.standing.mark(), t))
         .child(header.standing.words())
 }
 
@@ -286,8 +276,8 @@ impl RunWindowView {
         let mut entries = Vec::new();
         let mut focused = None;
         for (at, stop) in stops.iter().enumerate() {
-            let held = self.screen(cx).map(|screen| &screen.window);
-            let entry = (stop.node.as_ref()).and_then(|node| held?.entry_of(node));
+            let held = self.screen(cx);
+            let entry = (stop.node.as_ref()).and_then(|node| held?.window.row_of(node));
             let entry = entry.map(|entry| SharedString::from(entry.to_string()));
             let id = SharedString::from(format!("run-stop-{at}"));
             let handle = entry.is_some().then(|| self.handle(&id, cx));
@@ -304,18 +294,20 @@ impl RunWindowView {
         let mut entries = entries.into_iter();
         let rail = pressable_rail(
             "run",
-            stops,
+            run,
             |item, _| {
                 let Some((entry, handle)) = entries.next().flatten() else {
-                    return item;
+                    return (item, None);
                 };
-                item.role(Role::Link)
+                let item = item
+                    .role(Role::Link)
                     .track_focus(&handle)
                     .cursor_pointer()
                     .rounded(t.scaled(4.))
                     .hover(|item| item.text_decoration_1().underline())
                     .focus_visible(|item| item.shadow(focus_ring(t)))
-                    .on_click(cx.listener(move |view, _, _, cx| view.go_to(entry.clone(), cx)))
+                    .on_click(cx.listener(move |view, _, _, cx| view.go_to(entry.clone(), cx)));
+                (item, Some(handle))
             },
             t,
         )

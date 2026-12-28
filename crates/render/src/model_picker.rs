@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
@@ -34,7 +35,7 @@ use yunta_domain::model::{
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{Distinct, LaunchIssueView, ProviderModelsView, ProviderStatusView};
 
-use crate::words::{counted, sentence, time_ago, HOUR_MS};
+use crate::words::{sentence, time_ago, HOUR_MS};
 
 /// What the search of a picker reads while it is empty.
 pub const SEARCH_MODELS: &str = "Search models";
@@ -541,13 +542,27 @@ pub(crate) struct Offer<'a> {
 
 /// What a launch issue says in two or three words, or its own message.
 pub(crate) fn words_of_stop(issue: &LaunchIssueView) -> String {
-    match issue.code.as_str() {
-        "provider_binary_not_found" => "Not installed".to_owned(),
-        "provider_login_missing" => "Not signed in".to_owned(),
-        "policy_provider_denied" => NOT_ALLOWED.to_owned(),
-        FALLBACK_CANNOT_LAUNCH => "Fallback not available".to_owned(),
-        _ => sentence(&issue.message),
-    }
+    name_of_stop(issue).map_or_else(|| sentence(&issue.message), str::to_owned)
+}
+
+/// The name of a launch issue that has one.
+fn name_of_stop(issue: &LaunchIssueView) -> Option<&'static str> {
+    Some(match issue.code.as_str() {
+        "provider_binary_not_found" => "Not installed",
+        "provider_login_missing" => "Not signed in",
+        "policy_provider_denied" => NOT_ALLOWED,
+        FALLBACK_CANNOT_LAUNCH => "Fallback not available",
+        _ => return None,
+    })
+}
+
+/// Whether a provider can be used, beside its name in a list of them. An issue with no name of its
+/// own is `Not ready`, because whoever lists the provider tells its issues in full.
+#[must_use]
+pub fn words_of_provider(provider: &ProviderStatusView) -> &'static str {
+    provider.issues.first().map_or("Available", |issue| {
+        name_of_stop(issue).unwrap_or("Not ready")
+    })
 }
 
 /// Why no session starts on each provider `provider.status` says has something to fix.

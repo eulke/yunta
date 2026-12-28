@@ -1,11 +1,13 @@
 //! The entry of a decision: what it asks, and what came of it.
 
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{FindingSeverity, GateRecommendation, QuestionsDocument};
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionOption, DecisionResolutionHow, Failure, RunStatus,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, Timestamp};
+use yunta_domain::model::capital;
 use yunta_domain::outline::step_name;
 use yunta_protocol::thread::{DecisionDeadline, DecisionState, ThreadEntryBody, ThreadNote};
 
@@ -53,7 +55,8 @@ pub(super) enum About {
     /// A step that failed.
     Failure {
         cause: Option<Failure>,
-        attempt: u32,
+        /// `It has failed 4 times.`, when it is not the first time.
+        again: Option<String>,
         nobody_left: Option<NobodyLeft>,
     },
     /// The run's own checks, by what they go by, which failed before the step started.
@@ -105,6 +108,7 @@ impl Asked {
         let state = match (&self.answer, run.open_decisions.get(&self.decision)) {
             (Some(answer), _) => self.answered(answer, notes, from, reads),
             (None, Some(open)) if !run.status.is_final() => DecisionState::Open {
+                on: self.kind,
                 deadline: open.expires_at.map(|at| DecisionDeadline {
                     at,
                     takes: takes.map(str::to_owned),
@@ -141,7 +145,10 @@ impl Asked {
             About::Questions(asked) => {
                 match asked.as_ref().map(|asked| asked.questions.as_slice()) {
                     Some([one]) => one.text.clone(),
-                    Some(many) => format!("{whom} asks {}", words::count(many.len(), "question")),
+                    Some(many) => format!(
+                        "{whom} asks {}",
+                        counted(many.len(), "question", "questions")
+                    ),
                     None => format!("{whom} has a question"),
                 }
             }
@@ -195,7 +202,7 @@ impl Asked {
             About::RedChecks(_) => self.way_on(run, waits, "the checks").unwrap_or_default(),
             About::Failure {
                 cause,
-                attempt,
+                again,
                 nobody_left,
             } => {
                 let mut said = Vec::new();
@@ -204,10 +211,10 @@ impl Asked {
                 } else if let Some(cause) = cause {
                     said.push(words::sentence(&words::failure(
                         cause,
-                        *attempt,
                         from.remote,
                         from.prices,
                     )));
+                    said.extend(again.clone());
                     said.extend(words::fix(cause, from.remote));
                 }
                 said.extend(self.way_on(run, waits, "the same step"));
@@ -279,7 +286,7 @@ impl Asked {
         let label = label
             .or_else(|| answer.applied.clone())
             .or_else(|| option.map(|option| words::option_name(self.kind, &option.label)))
-            .unwrap_or_else(|| words::capitalized(answer.option.as_str()));
+            .unwrap_or_else(|| capital(answer.option.as_str()));
         // A cap's text is the amount granted, which the answer already says.
         let text = text.filter(|_| self.kind != DecisionKind::Cap);
         DecisionState::Answered {

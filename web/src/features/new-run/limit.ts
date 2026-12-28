@@ -20,6 +20,7 @@ import {
   writeDollars,
   writeTokens,
 } from "../../lib/format";
+import { counted } from "../../lib/words";
 import type {
   ExecutionPlan,
   LimitOrigin,
@@ -273,7 +274,7 @@ function limitedTo({ cost, tokens }: SpendLimit, measure: Measure): number {
 }
 
 function whatTheyAre(workflow: string, measure: Measure, count: number): string {
-  const which = count === 1 ? "last run" : `last ${count} runs`;
+  const which = count === 1 ? "last run" : `last ${counted(count, "run", "runs")}`;
   return `What the ${which} of ${workflow} ${measure === "cost" ? "cost" : "used"}`;
 }
 

@@ -489,7 +489,7 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     assert_eq!(status, 200, "{answer}");
     let short = server.runs("PAY-1")[0].id.short_id().to_owned();
     let joined = format!(
-        "Run {short} (shop, fix) already has this work and is waiting, so nothing new started. \
+        "Run {short} (shop, fix) already has this work and is waiting for an answer, so nothing new started. \
          To start again, close that run with /yunta --run {short} close and send your command again."
     );
     assert_eq!(answers(), [joined.as_str()]);
@@ -866,7 +866,10 @@ async fn an_issue_is_done_when_its_last_run_is_over() {
         end_of(&shop).is_some()
     })
     .await;
-    let open = format!("more work open: run {} is waiting.", name(&mobile));
+    let open = format!(
+        "more work open: run {} is waiting for an answer.",
+        name(&mobile)
+    );
     let end = end_of(&shop).unwrap();
     assert!(end.contains(&open), "{end}");
 
@@ -915,7 +918,10 @@ async fn two_runs_that_finish_together_leave_the_issue_done() {
 
     let bridge = server.connect().await;
     until("the event after both ends", || {
-        server.comments_that_say("PAY-2", "gate waiting").len() == 1
+        server
+            .comments_that_say("PAY-2", "waits for an answer")
+            .len()
+            == 1
     })
     .await;
     assert!(server.is_done("PAY-1"));
@@ -1024,7 +1030,10 @@ async fn an_issue_opened_again_stays_open_when_its_new_run_is_closed() {
     // The bridge reads events in order, so this one comes after the end of the closed run.
     server.run_for("PAY-2", "shop").await;
     until("an event after the closed run", || {
-        server.comments_that_say("PAY-2", "gate waiting").len() == 1
+        server
+            .comments_that_say("PAY-2", "waits for an answer")
+            .len()
+            == 1
     })
     .await;
     assert!(!server.is_done("PAY-1"));
@@ -1069,7 +1078,10 @@ async fn an_issue_is_not_done_while_a_request_of_it_waits_for_an_answer() {
             let another = format!("{issue}0");
             server.run_for(&another, "shop").await;
             until("the next event on its issue", || {
-                server.comments_that_say(&another, "gate waiting").len() == 1
+                server
+                    .comments_that_say(&another, "waits for an answer")
+                    .len()
+                    == 1
             })
             .await;
             assert!(!server.is_done(issue));
@@ -1191,14 +1203,14 @@ async fn two_sites_with_one_token_keep_to_their_own_issues() {
     let last = server.run_for("PAY-2", "mobile").await;
     until("the question about the last run of each site", || {
         let told = |jira: &Jira, issue: &str, run: &RunView| {
-            let asked = jira.comments_that_say(issue, "gate waiting");
+            let asked = jira.comments_that_say(issue, "waits for an answer");
             asked.iter().any(|asked| asked.contains(&name(run)))
         };
         told(&server.jira, "PAY-2", &last) && told(&other, "PAY-1", &runs[1])
     })
     .await;
     for ((site, jira, bridge), run) in sites.iter().zip(&runs) {
-        let asked = jira.comments_that_say("PAY-1", "gate waiting");
+        let asked = jira.comments_that_say("PAY-1", "waits for an answer");
         assert_eq!(asked.len(), 1, "{site}: {asked:?}");
         assert!(asked[0].contains(&name(run)), "{site}: {asked:?}");
         let close = comment_created(ALICE, "PAY-1", 2, "/yunta close");

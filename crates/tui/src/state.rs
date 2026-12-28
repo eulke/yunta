@@ -16,12 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
+use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::initiative::InitiativeView;
+use yunta_domain::mark::{Answerer, Mark};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    MergeQueueStatusView, Method, PolicyStatusView, ProviderProbeResult, Role, RunPruneResult,
+    MergeQueueStatusView, Method, PolicyStatusView, Role, RunPruneResult,
 };
 use yunta_protocol::usage::{ProviderPricesView, ProviderQuotasView};
 use yunta_protocol::views::{
@@ -31,7 +33,8 @@ use yunta_protocol::views::{
 use yunta_render::model_picker::ModelLists;
 use yunta_render::next_model::same_model_button;
 use yunta_render::plan::goes_on_lines;
-use yunta_render::views::ordered_runs;
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::views::{ordered_runs, RunGroup};
 
 use crate::editor::{
     enrich_config_daemon_diagnostics, enrich_workflow_daemon_diagnostics, EditorOutcome,
@@ -180,16 +183,6 @@ pub enum Foreground {
         contents: String,
     },
     StartPractice,
-}
-
-/// Where the probe of one provider stands on the Providers screen.
-///
-/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
-#[derive(Debug, Clone)]
-pub enum ProviderProbe {
-    Running,
-    Answered(Box<ProviderProbeResult>),
-    Failed(String),
 }
 
 /// Output produced by handling one input event or daemon [`News`] message.
@@ -587,10 +580,10 @@ impl TuiApp {
         let ranked = fuzzy_rank_fields(query, &base, |run| {
             run_search_fields(run, self.run_row(run).decision)
         });
+        let ranked = ranked.into_iter().filter_map(|idx| base.get(idx).copied());
+        let mut ranked: Vec<&RunView> = ranked.collect();
+        ranked.sort_by_key(|run| RunGroup::of(run));
         ranked
-            .into_iter()
-            .filter_map(|idx| base.get(idx).copied())
-            .collect()
     }
 
     /// Returns the currently highlighted run in `Runs`, falling back to the first visible run.
@@ -2050,9 +2043,10 @@ impl TuiApp {
                         self.notice = Some("Prune preview: 0 eligible runs.".to_string());
                     } else {
                         self.lifecycle_confirm = Some(LifecycleConfirm {
-                            title: format!("Prune {count} closed runs"),
+                            title: format!("Prune {}", counted(count, "closed run", "closed runs")),
                             consequence: format!(
-                                "Prune preview found {count} eligible runs. Press Enter to apply prune, Esc to cancel."
+                                "Prune preview found {}. Press Enter to apply prune, Esc to cancel.",
+                                counted(count, "eligible run", "eligible runs")
                             ),
                             effect: Effect::PruneRuns {
                                 include_finished: false,
@@ -2062,7 +2056,10 @@ impl TuiApp {
                     }
                 } else {
                     self.last_prune_preview = None;
-                    self.notice = Some(format!("Pruned {} runs.", res.deleted_runs.len()));
+                    self.notice = Some(format!(
+                        "Pruned {}.",
+                        counted(res.deleted_runs.len(), "run", "runs")
+                    ));
                     effects.push(Effect::ListRuns { all: true });
                 }
             }
@@ -3039,10 +3036,11 @@ impl TuiApp {
     }
 
     fn confirm_run_control(&mut self, run: RunView, stop: bool) -> UpdateOutcome {
+        // by hand: what a person can do next
         let (action, detail, effect) = match (stop, run.status) {
             (true, RunStatus::Running | RunStatus::Waiting) => (
                 "Stop",
-                "End this attempt and keep its history.",
+                "Stop the run and keep its history.",
                 Effect::StopRun {
                     run_id: run.id.clone(),
                 },
@@ -3349,10 +3347,11 @@ impl TuiApp {
         ];
         for run in &self.runs {
             if run.status == RunStatus::Waiting {
+                let held = run.named_decision().and_then(|held| held.can_resolve);
                 all.push(PaletteItem {
                     category: "decide",
                     label: format!("Review {} ({})", run.id.short_id(), run.workflow),
-                    hint: "waiting".to_string(),
+                    hint: Answerer::of(held).word(Mark::NeedsYou).to_string(),
                     action: PaletteAction::OpenWaitingDecision(run.id.clone()),
                 });
             }
@@ -3362,7 +3361,7 @@ impl TuiApp {
                     "{} {} ({})",
                     run.id.short_id(),
                     run.workflow,
-                    yunta_render::views::run_status_label(run.status)
+                    yunta_render::views::run_word(run)
                 ),
                 hint: run.id.short_id().to_string(),
                 action: PaletteAction::OpenRun(run.id.clone()),
@@ -4455,8 +4454,8 @@ pub fn seeded_app() -> TuiApp {
     use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
     use yunta_protocol::usage::UsageView;
     use yunta_protocol::views::{
-        DecisionSummaryView, GraphEdgeView, GraphNodeView, NodeRouteView, RouteView,
-        WorkflowInputKind, WorkflowInputView, WorkflowPlace,
+        DecisionSummaryView, GraphEdgeView, GraphNodeView, NodeRouteView, RepeatVisits, RouteView,
+        StepStanding, WorkflowInputKind, WorkflowInputView, WorkflowPlace,
     };
 
     let dec = yunta_render::stories::sample_plan_review_decision();
@@ -4491,8 +4490,9 @@ pub fn seeded_app() -> TuiApp {
                     kind: "agent".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "done".into(),
+                    standing: StepStanding::Done,
                     visits: 1,
+                    sign: None,
                     parked_by: None,
                 },
                 NodeRouteView {
@@ -4502,8 +4502,11 @@ pub fn seeded_app() -> TuiApp {
                     kind: "gate".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "waiting".into(),
+                    standing: StepStanding::Waiting {
+                        on: DecisionKind::Gate,
+                    },
                     visits: 1,
+                    sign: None,
                     parked_by: Some(dec_seeded.id.clone()),
                 },
                 NodeRouteView {
@@ -4513,8 +4516,9 @@ pub fn seeded_app() -> TuiApp {
                     kind: "tasks".into(),
                     in_walk: true,
                     excluded_reason: None,
-                    status: "pending".into(),
+                    standing: StepStanding::Ahead,
                     visits: 0,
+                    sign: None,
                     parked_by: None,
                 },
             ],
@@ -4546,6 +4550,7 @@ pub fn seeded_app() -> TuiApp {
             }),
             ..UsageView::default()
         },
+        repeat_visits: RepeatVisits::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,
@@ -4580,8 +4585,9 @@ pub fn seeded_app() -> TuiApp {
                 kind: "agent".into(),
                 in_walk: true,
                 excluded_reason: None,
-                status: "running".into(),
+                standing: StepStanding::Running,
                 visits: 1,
+                sign: None,
                 parked_by: None,
             }],
         },
@@ -4590,6 +4596,7 @@ pub fn seeded_app() -> TuiApp {
         findings: Vec::new(),
         sessions: Vec::new(),
         usage: UsageView::default(),
+        repeat_visits: RepeatVisits::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,
@@ -4621,6 +4628,7 @@ pub fn seeded_app() -> TuiApp {
         findings: Vec::new(),
         sessions: Vec::new(),
         usage: UsageView::default(),
+        repeat_visits: RepeatVisits::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,
@@ -4638,19 +4646,24 @@ pub fn seeded_app() -> TuiApp {
                 id: "plan".into(),
                 kind: "agent".into(),
                 standby: false,
-                status: Some("done".into()),
+                standing: Some(StepStanding::Done),
+                sign: None,
             },
             GraphNodeView {
                 id: "approve-plan".into(),
                 kind: "gate".into(),
                 standby: false,
-                status: Some("waiting".into()),
+                standing: Some(StepStanding::Waiting {
+                    on: DecisionKind::Gate,
+                }),
+                sign: None,
             },
             GraphNodeView {
                 id: "implement".into(),
                 kind: "tasks".into(),
                 standby: false,
-                status: Some("pending".into()),
+                standing: Some(StepStanding::Ahead),
+                sign: None,
             },
         ],
         edges: vec![

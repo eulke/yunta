@@ -8,19 +8,25 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use surco_cli::{LiveRegion, TerminalEnv};
 use surco_tokens::Tone;
+use yunta_domain::breakdown::counted;
 use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
 use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, RunStatus, StopReason};
+use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::model::ModelPick;
 use yunta_domain::spend::{MeterLevel, WrittenLimit};
+use yunta_domain::visits::VisitsSign;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionResolveResult, GrantAmount, Method, PartNote, ProviderModelsParams, RunGrantResult,
     RunResumeResult,
 };
 use yunta_protocol::side_chat::{ExchangeState, SideChat};
+use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{
-    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, SessionView, VoiceMessage,
+    DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
+    VoiceMessage,
 };
+use yunta_render::mark::{step_word, tone_of};
 use yunta_render::plan::{applied_lines, goes_on_lines, limit_to_raise};
 use yunta_render::relay::step_agents;
 use yunta_render::run_window;
@@ -80,8 +86,8 @@ pub(super) fn terminal_summary(
     value: &Value,
 ) -> Option<String> {
     use yunta_render::views::{
-        checks_failed, failure_summary, node_status_tone, render_run_usage, run_outcome_label,
-        run_scope_label, run_status_tone, run_target_label, what_it_cost, what_it_does,
+        checks_failed, failure_summary, render_run_usage, run_mark, run_scope_label,
+        run_target_label, run_word, what_it_cost, what_it_does,
     };
     use yunta_tui::geometry::sanitize_terminal_text as clean;
 
@@ -107,7 +113,7 @@ pub(super) fn terminal_summary(
             Tone::Success,
             format!(
                 "{}  Receipt verified {sep} through event {}",
-                theme.node_glyph("done"),
+                theme.glyph(Mark::Done),
                 receipt.through
             ),
         );
@@ -131,11 +137,11 @@ pub(super) fn terminal_summary(
     let run = run_from_result(method, value)?;
     let id = &run.id;
     line(
-        run_status_tone(run.status),
+        tone_of(run_mark(&run)),
         format!(
             "{}  {id}  {} {sep} rev {}",
             run.workflow,
-            run.status.as_str(),
+            run_word(&run),
             run.revision
         ),
     );
@@ -180,26 +186,20 @@ pub(super) fn terminal_summary(
     if let Some(req) = &run.request {
         line(Tone::Default, req.clone());
     }
-    for node in run.route.nodes.iter().filter(|n| {
-        n.in_walk && (n.visits > 0 || matches!(n.status.as_str(), "waiting" | "running" | "failed"))
-    }) {
-        let visit = if node.visits > 1 {
-            format!(" {sep} visit {}", node.visits)
-        } else {
-            String::new()
+    // The table that a pipe gets lists the rest of the route, and why a step is not needed.
+    let entered = |step: &&NodeRouteView| {
+        let mark = step.standing.mark();
+        !matches!(mark, Mark::NotStarted | Mark::NotNeeded)
+    };
+    for node in run.route.steps().filter(entered) {
+        let mark = node.standing.mark();
+        // The columns hold whether the sign is solid or not.
+        let glyph = match mark.asks() {
+            true => format!(" [{}] ", theme.glyph(mark)),
+            false => format!("  {}  ", theme.glyph(mark)),
         };
-        let waiting =
-            node.status != "failed" && run.decisions.iter().any(|d| d.open && d.node == node.path);
-        let state = if waiting {
-            "waiting"
-        } else {
-            node.status.as_str()
-        };
-        let glyph = if waiting {
-            "?"
-        } else {
-            theme.node_glyph(state)
-        };
+        let visits = node.sign.as_ref();
+        let visits = visits.map(|sign| format!(" {sep} {}", sign.clause()));
         let mut models: Vec<String> = Vec::new();
         for agent in step_agents(&run.sessions, node) {
             let model = theme.words(&agent.figure.to_string());
@@ -214,16 +214,18 @@ pub(super) fn terminal_summary(
             format!(" {sep} {models}")
         };
         line(
-            node_status_tone(state),
+            tone_of(mark),
             format!(
-                "  {glyph}  {:<14}  {state}{visit}{models}",
-                node.path.as_str()
+                "{glyph}{:<14}  {}{}{models}",
+                node.path.as_str(),
+                step_word(&run, &node.path, node.standing),
+                visits.unwrap_or_default()
             ),
         );
     }
     if run.stop_reason.is_some() {
         line(
-            Tone::Warning,
+            tone_of(Mark::Stopped),
             format!("{} {sep} base {}", what_it_does(&run), run.base_sha),
         );
     }
@@ -235,10 +237,7 @@ pub(super) fn terminal_summary(
         line(Tone::Danger, format!("Last failure  {summary}"));
     }
     if let Some(outcome) = run.outcome {
-        line(
-            Tone::Default,
-            format!("Outcome  {}", run_outcome_label(outcome)),
-        );
+        line(Tone::Default, format!("Outcome  {}", outcome.word()));
     }
     if let Some(pr) = &run.pull_request {
         line(
@@ -257,17 +256,17 @@ pub(super) fn terminal_summary(
         if open.iter().all(|d| d.can_resolve == Some(false)) || !ctx.can(Method::DecisionResolve) {
             line(
                 Tone::Warning,
-                "Read only. Ask an authorized approver to review.".into(),
+                "Waiting for an approver. Ask one to review it.".into(),
             );
         } else if open.iter().any(|d| d.kind == DecisionKind::Failure) {
             line(
                 Tone::Warning,
-                "Review the failed attempt before retrying on the same commit.".into(),
+                "Review the failure before retrying on the same commit.".into(),
             );
         } else {
             line(
                 Tone::Warning,
-                "Waiting for a decision. Inspect the options before choosing.".into(),
+                "Needs you. Inspect the options before choosing.".into(),
             );
         }
         for d in &open {
@@ -620,7 +619,7 @@ pub(super) async fn handle_status(
             view.id.as_str().to_string(),
             matched.path.as_str().to_string(),
             matched.kind.clone(),
-            matched.status.clone(),
+            matched.standing.mark().word().to_string(),
             matched.visits.to_string(),
             view.revision.to_string(),
         ]));
@@ -907,7 +906,7 @@ pub(super) async fn handle_read(
 }
 
 /// A `visit` of `step`, the last one by itself. It has more than one session when a fallback took
-/// over or its tasks ran at the same time.
+/// over or its tasks ran at the same time, and none when the step is a command.
 async fn read_step(
     ctx: &CommandCtx<'_>,
     run: &str,
@@ -948,7 +947,16 @@ async fn read_step(
         let page = json!({ "items": said });
         return Ok(ctx.format_output(Method::RunVoice, &page, None));
     }
-    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions, opened);
+    let doc = if view.sessions.iter().any(opened) {
+        yunta_render::method_views::render_run_voice(&said, &view.sessions, opened)
+    } else if node.visits == 0 {
+        yunta_render::method_views::render_step_with_no_visit(&view, node)
+    } else {
+        let thread = ctx.invoke(Method::RunThread, json!({ "run_id": view.id }));
+        let thread: RunThread = decoded(thread.await?)?;
+        let visit = visit.unwrap_or(node.visits);
+        yunta_render::method_views::render_run_visit(&thread, &node.path, visit)
+    };
     Ok(CliOutput::ok(ctx.draw(&doc, false)))
 }
 
@@ -1384,9 +1392,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 let err = ProtocolError::invalid(
                     "ambiguous_decision",
                     format!(
-                        "run `{}` has {} open decisions; pass `--decision <id>` with one of: {}",
+                        "run `{}` has {}; pass `--decision <id>` with one of: {}",
                         args.run,
-                        page.items.len(),
+                        counted(page.items.len(), "open decision", "open decisions"),
                         ids.join(", ")
                     ),
                 );
@@ -1622,12 +1630,13 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         && limit_to_raise(&decision).is_none()
     {
         use yunta_render::plan::format_menu_entry;
-        let visit = snapshot
+        let visits = snapshot
             .as_ref()
             .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
-            .map_or_else(String::new, |n| format!("  visit {}", n.visits));
+            .and_then(|step| step.sign.as_ref())
+            .map_or_else(String::new, |sign| format!("  {}", sign.clause()));
         let paint = ctx.stream.stream_paints(ctx.flags.color).0;
-        let heading = format!("{}{visit}  {}", decision.node, decision.id);
+        let heading = format!("{}{visits}  {}", decision.node, decision.id);
         out.stdout = format!(
             "{}\n{}\n",
             paint.word(Tone::Strong, &heading),
@@ -1675,19 +1684,18 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 "The checks failed before {} started.\n",
                 decision.node
             ));
-        } else if let Some(attempt) = snapshot
+        } else if let Some(failure) = snapshot
             .as_ref()
             .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
         {
-            let exit = attempt
+            let exit = failure
                 .exit_code
                 .map_or_else(String::new, |code| format!(", exit {code}"));
-            out.stdout.push_str(&format!(
-                "Attempt {} failed in {} ({}{exit}).\n",
-                attempt.visit,
-                attempt.node,
-                attempt.kind.as_str()
-            ));
+            let (node, kind) = (&failure.node, failure.kind.as_str());
+            let again = failure.sign.as_ref().and_then(VisitsSign::failed_again);
+            let again = again.map(|times| format!(" {times}")).unwrap_or_default();
+            out.stdout
+                .push_str(&format!("{node} failed ({kind}{exit}).{again}\n"));
         } else {
             out.stdout
                 .push_str("Details unavailable. Inspect the step before choosing.\n");
@@ -1707,7 +1715,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         }
         if may_answer && offered("stop") {
             out.stdout
-                .push_str("Stop ends this attempt and keeps its history.\n");
+                .push_str("Stop ends the run and keeps its history.\n");
             if ctx.can(Method::RunStart) {
                 if let Some(run) = snapshot.as_ref().filter(|r| {
                     !r.workflow.starts_with('-')
@@ -1731,7 +1739,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
     } else {
         if decision.open && summary.is_some_and(|d| d.open) {
             out.stdout
-                .push_str("Read only. Ask an authorized approver to review this decision.\n");
+                .push_str("Waiting for an approver. Ask one to review it.\n");
         }
         out.stdout
             .push_str(&format!("Inspect the run with yunta status {id}\n"));
@@ -1974,7 +1982,10 @@ fn validate_note_anchor_on_view(
         if end > total {
             return Err(ProtocolError::invalid(
                 "passage_out_of_bounds",
-                format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+                format!(
+                    "passage `{pass}` exceeds `{part}`, which holds {}",
+                    counted(total, "line", "lines")
+                ),
             ));
         }
     }
@@ -2185,6 +2196,7 @@ mod tests {
     use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
     use yunta_domain::meter::{Meter, Metered};
     use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
+    use yunta_protocol::views::StepStanding;
 
     /// Where nothing can be rewritten, a line is printed when the run comes to another step, when
     /// what it used settles and when it comes near its limit, and not for each thing its agents
@@ -2204,8 +2216,11 @@ mod tests {
                 ..Metered::default()
             });
             for node in &mut run.route.nodes {
-                let at = node.path.as_str() == step;
-                node.status = if at { "running" } else { "done" }.into();
+                node.standing = if node.path.as_str() == step {
+                    StepStanding::Running
+                } else {
+                    StepStanding::Done
+                };
             }
             Moment::of(&run)
         };

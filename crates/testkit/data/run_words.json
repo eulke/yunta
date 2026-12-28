@@ -49,14 +49,55 @@
       "progress": [
         {
           "name": "Review reports",
-          "value": "0 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 2,
+              "word": "not started"
+            }
+          ]
         }
       ],
+      "stops": {
+        "plan": {
+          "row": "step:plan:1",
+          "in": "step:plan:1"
+        },
+        "spec": {
+          "row": null,
+          "in": null
+        },
+        "approve-plan": {
+          "row": null,
+          "in": null
+        },
+        "implement": {
+          "row": null,
+          "in": null
+        },
+        "review": {
+          "row": null,
+          "in": null
+        },
+        "tests": {
+          "row": null,
+          "in": null
+        },
+        "ship": {
+          "row": null,
+          "in": null
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "plan",
           "says": "running",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -67,7 +108,8 @@
         },
         {
           "step": "spec",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -78,13 +120,15 @@
         },
         {
           "step": "approve-plan",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "implement",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -95,7 +139,8 @@
         },
         {
           "step": "review",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -110,147 +155,132 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "not started · checked at delivery",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Running",
+        "mark": "running",
+        "word": "running",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "6",
-            "code": false
+            "words": "6"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "6",
-            "code": false
+            "words": "6"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -408,19 +438,65 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "0 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 3,
+              "word": "not started"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "0 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 2,
+              "word": "not started"
+            }
+          ]
         }
       ],
+      "stops": {
+        "plan": {
+          "row": "plan:plan:1",
+          "in": "plan:plan:1"
+        },
+        "spec": {
+          "row": "step:spec:1",
+          "in": "step:spec:1"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80SHH3NY3R6DAF2XXM",
+          "in": "decision:01KZDTMM80SHH3NY3R6DAF2XXM"
+        },
+        "implement": {
+          "row": null,
+          "in": null
+        },
+        "review": {
+          "row": null,
+          "in": null
+        },
+        "tests": {
+          "row": null,
+          "in": null
+        },
+        "ship": {
+          "row": null,
+          "in": null
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "plan",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -431,7 +507,8 @@
         },
         {
           "step": "spec",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -442,18 +519,20 @@
         },
         {
           "step": "approve-plan",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
               "decision": "01KZDTMM80SHH3NY3R6DAF2XXM",
-              "says": "Open decision"
+              "says": "Approve the plan and its proofs before anyone writes code?"
             }
           ]
         },
         {
           "step": "implement",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -464,7 +543,8 @@
         },
         {
           "step": "review",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -479,147 +559,136 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "not started · checked at delivery",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · not started",
+        "docs · not started",
+        "overflow · not started"
+      ],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80SHH3NY3R6DAF2XXM"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "19",
-            "code": false
+            "words": "19"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "19",
-            "code": false
+            "words": "19"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -895,19 +964,74 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "0 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 3,
+              "word": "not started"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "0 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 2,
+              "word": "not started"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "plan": {
+          "row": "plan:plan:2",
+          "in": "plan:plan:2"
+        },
+        "spec": {
+          "row": "step:spec:2",
+          "in": "step:spec:2"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80DACV9CFQFQ8GETTG",
+          "in": "decision:01KZDTMM80DACV9CFQFQ8GETTG"
+        },
+        "implement": {
+          "row": null,
+          "in": null
+        },
+        "review": {
+          "row": null,
+          "in": null
+        },
+        "tests": {
+          "row": null,
+          "in": null
+        },
+        "ship": {
+          "row": null,
+          "in": null
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [
+        {
+          "row": "step:plan:2",
+          "says": "Visited 2 times: sent back once, then done",
+          "inside": []
         }
       ],
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · sent back from approve-plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -918,7 +1042,11 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · done",
+            "2nd · done · after plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -929,7 +1057,11 @@
         },
         {
           "step": "approve-plan",
-          "says": "Awaiting review · 2 visits",
+          "says": "needs you",
+          "visits": [
+            "1st · sent back",
+            "2nd · waiting for an answer · after spec"
+          ],
           "agents": [],
           "decisions": [
             {
@@ -938,13 +1070,14 @@
             },
             {
               "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-              "says": "Open decision"
+              "says": "Approve the plan and its proofs before anyone writes code?"
             }
           ]
         },
         {
           "step": "implement",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -955,7 +1088,8 @@
         },
         {
           "step": "review",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -970,147 +1104,136 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "not started · checked at delivery",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · not started",
+        "docs · not started",
+        "overflow · not started"
+      ],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80DACV9CFQFQ8GETTG"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "41",
-            "code": false
+            "words": "41"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "41",
-            "code": false
+            "words": "41"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -1157,7 +1280,7 @@
       ],
       "plan": {
         "rest": "How it works · 1 risk · 1 left out",
-        "proofs": "3 of 3 tasks have a proof. Of their checks, 1 fail before the work, 5 wait for somebody to judge them.",
+        "proofs": "3 of 3 tasks have a proof. Of their checks, 1 fails before the work, 5 wait for somebody to judge them.",
         "tasks": [
           {
             "task": "cap",
@@ -1453,19 +1576,79 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "1 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "running",
+              "count": 2,
+              "word": "running"
+            },
+            {
+              "mark": "done",
+              "count": 1,
+              "word": "done"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "0 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 2,
+              "word": "not started"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "plan": {
+          "row": "step:plan:2",
+          "in": "step:plan:2"
+        },
+        "spec": {
+          "row": "step:spec:2",
+          "in": "step:spec:2"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80DACV9CFQFQ8GETTG",
+          "in": "decision:01KZDTMM80DACV9CFQFQ8GETTG"
+        },
+        "implement": {
+          "row": "step:implement:1:docs",
+          "in": "step:implement:1:docs"
+        },
+        "review": {
+          "row": null,
+          "in": null
+        },
+        "tests": {
+          "row": null,
+          "in": null
+        },
+        "ship": {
+          "row": null,
+          "in": null
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [
+        {
+          "row": "step:plan:2",
+          "says": "Visited 2 times: sent back once, then done",
+          "inside": []
         }
       ],
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · sent back from approve-plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -1476,7 +1659,11 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · done",
+            "2nd · done · after plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -1487,7 +1674,11 @@
         },
         {
           "step": "approve-plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · after spec"
+          ],
           "agents": [],
           "decisions": [
             {
@@ -1503,6 +1694,7 @@
         {
           "step": "implement",
           "says": "running",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -1513,7 +1705,8 @@
         },
         {
           "step": "review",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -1528,147 +1721,136 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "not started · checked at delivery",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · done · 8b3e2f2",
+        "docs · running",
+        "overflow · running"
+      ],
+      "listed": {
+        "group": "Running",
+        "mark": "running",
+        "word": "running",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "63",
-            "code": false
+            "words": "63"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "63",
-            "code": false
+            "words": "63"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -1715,7 +1897,7 @@
       ],
       "plan": {
         "rest": "How it works · 1 risk · 1 left out",
-        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 wait for somebody to judge them.",
+        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 waits for somebody to judge it.",
         "tasks": [
           {
             "task": "cap",
@@ -2094,19 +2276,74 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "3 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 3,
+              "word": "done"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "2 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 2,
+              "word": "done"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "plan": {
+          "row": "step:plan:2",
+          "in": "step:plan:2"
+        },
+        "spec": {
+          "row": "step:spec:2",
+          "in": "step:spec:2"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80DACV9CFQFQ8GETTG",
+          "in": "decision:01KZDTMM80DACV9CFQFQ8GETTG"
+        },
+        "implement": {
+          "row": "plan:plan:2",
+          "in": "plan:plan:2"
+        },
+        "review": {
+          "row": "step:review:1:reviewer-alt",
+          "in": "step:review:1:reviewer-alt"
+        },
+        "tests": {
+          "row": "checks:ship:1",
+          "in": "checks:ship:1"
+        },
+        "ship": {
+          "row": "decision:01KZDTMM808N023QKNBN2MJHH4",
+          "in": "decision:01KZDTMM808N023QKNBN2MJHH4"
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [
+        {
+          "row": "step:plan:2",
+          "says": "Visited 2 times: sent back once, then done",
+          "inside": []
         }
       ],
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · sent back from approve-plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -2117,7 +2354,11 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · done",
+            "2nd · done · after plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -2128,7 +2369,11 @@
         },
         {
           "step": "approve-plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · after spec"
+          ],
           "agents": [],
           "decisions": [
             {
@@ -2143,7 +2388,8 @@
         },
         {
           "step": "implement",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -2154,7 +2400,8 @@
         },
         {
           "step": "review",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -2169,152 +2416,143 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "failed",
+          "visits": [
+            "1st · failed · exit 101"
+          ],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "Failed · review",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
               "decision": "01KZDTMM808N023QKNBN2MJHH4",
-              "says": "Open decision"
+              "says": "tests failed. How should the run go on?"
             }
           ]
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · done · 8b3e2f2",
+        "docs · done · fb7334a",
+        "overflow · done · 60d4c8b"
+      ],
+      "listed": {
+        "group": "Needs you",
+        "mark": "failed_needs_you",
+        "word": "failed",
+        "named_by": "01KZDTMM808N023QKNBN2MJHH4"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "96",
-            "code": false
+            "words": "96"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "96",
-            "code": false
+            "words": "96"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -2361,7 +2599,7 @@
       ],
       "plan": {
         "rest": "How it works · 1 risk · 1 left out",
-        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 wait for somebody to judge them.",
+        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 waits for somebody to judge it.",
         "tasks": [
           {
             "task": "cap",
@@ -2735,19 +2973,79 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "3 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 3,
+              "word": "done"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "2 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 2,
+              "word": "done"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "plan": {
+          "row": "step:plan:2",
+          "in": "step:plan:2"
+        },
+        "spec": {
+          "row": "step:spec:2",
+          "in": "step:spec:2"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80DACV9CFQFQ8GETTG",
+          "in": "decision:01KZDTMM80DACV9CFQFQ8GETTG"
+        },
+        "implement": {
+          "row": "plan:plan:2",
+          "in": "plan:plan:2"
+        },
+        "review": {
+          "row": "step:review:1:reviewer-alt",
+          "in": "step:review:1:reviewer-alt"
+        },
+        "tests": {
+          "row": "checks:ship:2",
+          "in": "checks:ship:2"
+        },
+        "ship": {
+          "row": "decision:01KZDTMM80G6QHAMBKY8YQABAW",
+          "in": "decision:01KZDTMM80G6QHAMBKY8YQABAW"
+        },
+        "pr": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [
+        {
+          "row": "step:plan:2",
+          "says": "Visited 2 times: sent back once, then done",
+          "inside": []
+        },
+        {
+          "row": "checks:ship:2",
+          "says": "Visited 2 times: failed once, then passed",
+          "inside": []
         }
       ],
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · sent back from approve-plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -2758,7 +3056,11 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · done",
+            "2nd · done · after plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -2769,7 +3071,11 @@
         },
         {
           "step": "approve-plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · after spec"
+          ],
           "agents": [],
           "decisions": [
             {
@@ -2784,7 +3090,8 @@
         },
         {
           "step": "implement",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -2795,7 +3102,8 @@
         },
         {
           "step": "review",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -2810,13 +3118,18 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "done",
+          "visits": [
+            "1st · failed · exit 101",
+            "2nd · passed · tried again by a person"
+          ],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
@@ -2825,141 +3138,128 @@
             },
             {
               "decision": "01KZDTMM80G6QHAMBKY8YQABAW",
-              "says": "Open decision"
+              "says": "Ship the change as a pull request?"
             }
           ]
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · done · 8b3e2f2",
+        "docs · done · fb7334a",
+        "overflow · done · 60d4c8b"
+      ],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80G6QHAMBKY8YQABAW"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "100",
-            "code": false
+            "words": "100"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "100",
-            "code": false
+            "words": "100"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -3006,7 +3306,7 @@
       ],
       "plan": {
         "rest": "How it works · 1 risk · 1 left out",
-        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 wait for somebody to judge them.",
+        "proofs": "3 of 3 tasks have a proof. Of their checks, 3 fail before the work, 1 waits for somebody to judge it.",
         "tasks": [
           {
             "task": "cap",
@@ -3378,19 +3678,79 @@
       "progress": [
         {
           "name": "Tasks",
-          "value": "3 of 3 passed",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 3,
+              "word": "done"
+            }
+          ]
         },
         {
           "name": "Review reports",
-          "value": "2 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "done",
+              "count": 2,
+              "word": "done"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "plan": {
+          "row": "step:plan:2",
+          "in": "step:plan:2"
+        },
+        "spec": {
+          "row": "step:spec:2",
+          "in": "step:spec:2"
+        },
+        "approve-plan": {
+          "row": "decision:01KZDTMM80DACV9CFQFQ8GETTG",
+          "in": "decision:01KZDTMM80DACV9CFQFQ8GETTG"
+        },
+        "implement": {
+          "row": "plan:plan:2",
+          "in": "plan:plan:2"
+        },
+        "review": {
+          "row": "step:review:1:reviewer-alt",
+          "in": "step:review:1:reviewer-alt"
+        },
+        "tests": {
+          "row": "checks:pr:1",
+          "in": "checks:pr:1"
+        },
+        "ship": {
+          "row": "decision:01KZDTMM80G6QHAMBKY8YQABAW",
+          "in": "decision:01KZDTMM80G6QHAMBKY8YQABAW"
+        },
+        "pr": {
+          "row": "step:pr:1",
+          "in": "step:pr:1"
+        }
+      },
+      "visits": [
+        {
+          "row": "step:plan:2",
+          "says": "Visited 2 times: sent back once, then done",
+          "inside": []
+        },
+        {
+          "row": "checks:ship:2",
+          "says": "Visited 2 times: failed once, then passed",
+          "inside": []
         }
       ],
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · sent back from approve-plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -3401,7 +3761,11 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · done",
+            "2nd · done · after plan"
+          ],
           "agents": [
             {
               "role": null,
@@ -3412,7 +3776,11 @@
         },
         {
           "step": "approve-plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [
+            "1st · sent back",
+            "2nd · done · after spec"
+          ],
           "agents": [],
           "decisions": [
             {
@@ -3427,7 +3795,8 @@
         },
         {
           "step": "implement",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -3438,7 +3807,8 @@
         },
         {
           "step": "review",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -3453,13 +3823,18 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "done",
+          "visits": [
+            "1st · failed · exit 101",
+            "2nd · passed · tried again by a person"
+          ],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
@@ -3474,135 +3849,122 @@
         },
         {
           "step": "pr",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "cap · done · 8b3e2f2",
+        "docs · done · fb7334a",
+        "overflow · done · 60d4c8b"
+      ],
+      "listed": {
+        "group": "Finished and closed",
+        "mark": "done",
+        "word": "delivered",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "109",
-            "code": false
+            "words": "109"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "webhooks",
-            "code": false
+            "words": "webhooks"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80HZSMF1BSKSECB43W",
-            "code": true
+            "code": "01KZDTMM80HZSMF1BSKSECB43W"
           },
           {
             "name": "Revision",
-            "value": "109",
-            "code": false
+            "words": "109"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Chosen as it runs",
-            "code": false
+            "words": "Chosen as it runs"
           }
         ]
       }
@@ -3653,10 +4015,18 @@
         ]
       },
       "progress": [],
+      "stops": {
+        "brief": {
+          "row": "decision:01KZDTMM80138JWTVPS16HTQQC",
+          "in": "decision:01KZDTMM80138JWTVPS16HTQQC"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "brief",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -3665,136 +4035,118 @@
           ],
           "decisions": [
             {
-              "decision": "01KZDTMM80HZSMF1BSKSECB43W",
-              "says": "Open decision"
+              "decision": "01KZDTMM80138JWTVPS16HTQQC",
+              "says": "brief asks 3 questions"
             }
           ]
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80138JWTVPS16HTQQC"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "brief",
-            "code": false
+            "words": "brief"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80Y6XWVJZTAFGAZ770",
-            "code": true
+            "code": "01KZDTMM80DACV9CFQFQ8GETTG"
           },
           {
             "name": "Revision",
-            "value": "10",
-            "code": false
+            "words": "10"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "brief",
-            "code": false
+            "words": "brief"
           },
           {
             "name": "Branch",
-            "value": "00000020",
-            "code": true
+            "code": "00000020"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80Y6XWVJZTAFGAZ770",
-            "code": true
+            "code": "01KZDTMM80DACV9CFQFQ8GETTG"
           },
           {
             "name": "Revision",
-            "value": "10",
-            "code": false
+            "words": "10"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -3845,10 +4197,18 @@
         ]
       },
       "progress": [],
+      "stops": {
+        "change": {
+          "row": "decision:01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+          "in": "decision:01KZDTMM80WDVSQ5ZMMZ0NYEE0"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "change",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -3857,136 +4217,486 @@
           ],
           "decisions": [
             {
-              "decision": "01KZDTMM80DACV9CFQFQ8GETTG",
-              "says": "Open decision"
+              "decision": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+              "says": "Allow change to edit docs/webhooks.md?"
             }
           ]
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80WDVSQ5ZMMZ0NYEE0"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "guide",
-            "code": false
+            "words": "guide"
           },
           {
             "name": "Branch",
-            "value": "00000024",
-            "code": true
+            "code": "00000024"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "code": true
+            "code": "01KZDTMM808N023QKNBN2MJHH4"
           },
           {
             "name": "Revision",
-            "value": "10",
-            "code": false
+            "words": "10"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "src/**",
-            "code": false
+            "words": "src/**"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "guide",
-            "code": false
+            "words": "guide"
           },
           {
             "name": "Branch",
-            "value": "00000024",
-            "code": true
+            "code": "00000024"
           },
           {
             "name": "Base",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Commit",
-            "value": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
-            "code": true
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80SHH3NY3R6DAF2XXM",
-            "code": true
+            "code": "01KZDTMM808N023QKNBN2MJHH4"
           },
           {
             "name": "Revision",
-            "value": "10",
-            "code": false
+            "words": "10"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "src/**",
-            "code": false
+            "words": "src/**"
+          }
+        ]
+      }
+    },
+    {
+      "state": "repaired",
+      "plans": [],
+      "plan": null,
+      "findings": [],
+      "round": null,
+      "recovery": [],
+      "failures": [],
+      "usage": {
+        "show_all": null,
+        "sessions": [
+          {
+            "session": "01KZDTMM80VAK6TB3XVXT43PPM",
+            "about": "write",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 21000
+              },
+              {
+                "name": "New input",
+                "tokens": 3200
+              },
+              {
+                "name": "Cache write",
+                "tokens": 0
+              },
+              {
+                "name": "Output",
+                "tokens": 700
+              }
+            ],
+            "title": "write · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 206 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM80F3EYDSFX57R5FKKG",
+            "about": "fix",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 21000
+              },
+              {
+                "name": "New input",
+                "tokens": 3200
+              },
+              {
+                "name": "Cache write",
+                "tokens": 0
+              },
+              {
+                "name": "Output",
+                "tokens": 700
+              }
+            ],
+            "title": "fix · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 206 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM802WAP17VWEHP6VGGC",
+            "about": "fix",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 21000
+              },
+              {
+                "name": "New input",
+                "tokens": 3200
+              },
+              {
+                "name": "Cache write",
+                "tokens": 0
+              },
+              {
+                "name": "Output",
+                "tokens": 700
+              }
+            ],
+            "title": "fix · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 206 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "about": "fix",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 21000
+              },
+              {
+                "name": "New input",
+                "tokens": 3200
+              },
+              {
+                "name": "Cache write",
+                "tokens": 0
+              },
+              {
+                "name": "Output",
+                "tokens": 700
+              }
+            ],
+            "title": "fix · Opus 5.6 · High · visit 3",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 206 bytes"
+            ]
+          }
+        ]
+      },
+      "progress": [],
+      "stops": {
+        "write": {
+          "row": "step:write:1",
+          "in": "step:write:1"
+        },
+        "check": {
+          "row": "step:check:4",
+          "in": "step:check:4"
+        },
+        "fix": {
+          "row": "step:fix:3",
+          "in": "step:check:4"
+        },
+        "publish": {
+          "row": "decision:01KZDTMM80QRF0HH3JGWTT254M",
+          "in": "decision:01KZDTMM80QRF0HH3JGWTT254M"
+        }
+      },
+      "visits": [
+        {
+          "row": "step:check:4",
+          "says": "Visited 4 times: failed 3 times, then done",
+          "inside": [
+            {
+              "row": "step:check:1",
+              "nth": "1st",
+              "says": "failed",
+              "came": "1 of 4 waits are in the table"
+            },
+            {
+              "row": "step:fix:1",
+              "nth": "",
+              "says": "fix",
+              "came": "The wait of attempt 1 is in the table."
+            },
+            {
+              "row": "step:check:2",
+              "nth": "2nd",
+              "says": "failed",
+              "came": "2 of 4 waits are in the table"
+            },
+            {
+              "row": "step:fix:2",
+              "nth": "",
+              "says": "fix",
+              "came": "The wait of attempt 2 is in the table."
+            },
+            {
+              "row": "step:check:3",
+              "nth": "3rd",
+              "says": "failed",
+              "came": "3 of 4 waits are in the table"
+            },
+            {
+              "row": "step:fix:3",
+              "nth": "",
+              "says": "fix",
+              "came": "The wait of attempt 3 is in the table."
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "step": "write",
+          "says": "done",
+          "visits": [],
+          "agents": [
+            {
+              "role": null,
+              "figure": "Opus 5.6 · High"
+            }
+          ],
+          "decisions": []
+        },
+        {
+          "step": "check",
+          "says": "done",
+          "visits": [
+            "1st · failed · exit 1",
+            "2nd · failed · exit 1 · after fix",
+            "3rd · failed · exit 1 · after fix",
+            "4th · done · after fix"
+          ],
+          "agents": [],
+          "decisions": []
+        },
+        {
+          "step": "fix",
+          "says": "done",
+          "visits": [
+            "1st · done · after check failed",
+            "2nd · done · after check failed",
+            "3rd · done · after check failed"
+          ],
+          "agents": [
+            {
+              "role": null,
+              "figure": "Opus 5.6 · High"
+            }
+          ],
+          "decisions": []
+        },
+        {
+          "step": "publish",
+          "says": "needs you",
+          "visits": [],
+          "agents": [],
+          "decisions": [
+            {
+              "decision": "01KZDTMM80QRF0HH3JGWTT254M",
+              "says": "Publish the guide?"
+            }
+          ]
+        }
+      ],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80QRF0HH3JGWTT254M"
+      },
+      "details": {
+        "writes": [
+          {
+            "name": "Project",
+            "words": "payments-api"
+          },
+          {
+            "name": "Repository",
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
+          },
+          {
+            "name": "Workflow",
+            "words": "waits"
+          },
+          {
+            "name": "Branch",
+            "code": "00000028"
+          },
+          {
+            "name": "Base",
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
+          },
+          {
+            "name": "Commit",
+            "code": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
+          },
+          {
+            "name": "Run",
+            "code": "01KZDTMM803ZK8Y2QK7JWRP87R"
+          },
+          {
+            "name": "Revision",
+            "words": "48"
+          },
+          {
+            "name": "Control",
+            "words": "You can control this run"
+          },
+          {
+            "name": "Decisions",
+            "words": "You can answer the ones that wait"
+          },
+          {
+            "name": "Reads",
+            "words": "The repository (private home)"
+          },
+          {
+            "name": "Writes",
+            "words": "docs/**"
+          }
+        ],
+        "reads": [
+          {
+            "name": "Project",
+            "words": "payments-api"
+          },
+          {
+            "name": "Repository",
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
+          },
+          {
+            "name": "Workflow",
+            "words": "waits"
+          },
+          {
+            "name": "Branch",
+            "code": "00000028"
+          },
+          {
+            "name": "Base",
+            "code": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839"
+          },
+          {
+            "name": "Commit",
+            "code": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
+          },
+          {
+            "name": "Run",
+            "code": "01KZDTMM803ZK8Y2QK7JWRP87R"
+          },
+          {
+            "name": "Revision",
+            "words": "48"
+          },
+          {
+            "name": "Control",
+            "words": "You can read this run"
+          },
+          {
+            "name": "Decisions",
+            "words": "An approver of the project signs them"
+          },
+          {
+            "name": "Reads",
+            "words": "The repository (private home)"
+          },
+          {
+            "name": "Writes",
+            "words": "docs/**"
           }
         ]
       }
@@ -4004,172 +4714,155 @@
         "sessions": []
       },
       "progress": [],
+      "stops": {
+        "report": {
+          "row": "decision:01KZDTMM80EDNE67BE8RF29JHW",
+          "in": "decision:01KZDTMM80EDNE67BE8RF29JHW"
+        }
+      },
+      "visits": [
+        {
+          "row": "step:report:3",
+          "says": "Visited 3 times: failed every time",
+          "inside": []
+        }
+      ],
       "steps": [
         {
           "step": "report",
-          "says": "Awaiting review · 3 visits",
+          "says": "needs you",
+          "visits": [
+            "1st · failed · exit 3",
+            "2nd · failed · exit 3 · tried again by a person",
+            "3rd · failed · exit 3 · tried again by a person"
+          ],
           "agents": [],
           "decisions": [
             {
-              "decision": "01KZDTMM808N023QKNBN2MJHH4",
+              "decision": "01KZDTMM80K327BW7GCTMY5VV8",
               "says": "Decided: Retry step"
             },
             {
-              "decision": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+              "decision": "01KZDTMM806VXYZAKFP4JZHRR4",
               "says": "Decided: Retry step"
             },
             {
-              "decision": "01KZDTMM80G6QHAMBKY8YQABAW",
+              "decision": "01KZDTMM80TMSPJRZEZEH0XNN0",
               "says": "Decided: Retry step"
             },
             {
-              "decision": "01KZDTMM803ZK8Y2QK7JWRP87R",
-              "says": "Open decision"
+              "decision": "01KZDTMM80EDNE67BE8RF29JHW",
+              "says": "The run reached its limit of visits. How should it go on?"
             }
           ]
         }
       ],
-      "failed_attempts": [
-        {
-          "title": "report · attempt 1",
-          "says": "command · exit 3"
-        },
-        {
-          "title": "report · attempt 2",
-          "says": "command · exit 3"
-        },
-        {
-          "title": "report · attempt 3",
-          "says": "command · exit 3"
-        },
-        {
-          "title": "report · attempt 3",
-          "says": "cap"
-        }
-      ],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM80EDNE67BE8RF29JHW"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "report",
-            "code": false
+            "words": "report"
           },
           {
             "name": "Branch",
-            "value": "00000028",
-            "code": true
+            "code": "0000002f"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80MW4AG97P2B4K6MM8",
-            "code": true
+            "code": "01KZDTMM80ZA6FRDVH3GPWSYYC"
           },
           {
             "name": "Revision",
-            "value": "17",
-            "code": false
+            "words": "17"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "report",
-            "code": false
+            "words": "report"
           },
           {
             "name": "Branch",
-            "value": "00000028",
-            "code": true
+            "code": "0000002f"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80MW4AG97P2B4K6MM8",
-            "code": true
+            "code": "01KZDTMM80ZA6FRDVH3GPWSYYC"
           },
           {
             "name": "Revision",
-            "value": "17",
-            "code": false
+            "words": "17"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -4186,7 +4879,7 @@
         "show_all": null,
         "sessions": [
           {
-            "session": "01KZDTMM80VAK6TB3XVXT43PPM",
+            "session": "01KZDTMM80AE2584KV15J9KAA4",
             "about": "reviewer",
             "marks": [],
             "figure": "Opus 5.6 · High",
@@ -4218,7 +4911,7 @@
             ]
           },
           {
-            "session": "01KZDTMM80F3EYDSFX57R5FKKG",
+            "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
             "about": "reviewer-alt",
             "marks": [],
             "figure": "Sonnet 5.6 · High",
@@ -4254,14 +4947,27 @@
       "progress": [
         {
           "name": "Review reports",
-          "value": "0 of 2 on this candidate",
-          "code": false
+          "filled": [
+            {
+              "mark": "not_started",
+              "count": 2,
+              "word": "not started"
+            }
+          ]
         }
       ],
+      "stops": {
+        "check": {
+          "row": "decision:01KZDTMM80XH4CM0VBE077S65C",
+          "in": "decision:01KZDTMM80XH4CM0VBE077S65C"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "check",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -4274,140 +4980,122 @@
           ],
           "decisions": [
             {
-              "decision": "01KZDTMM80ZA6FRDVH3GPWSYYC",
-              "says": "Open decision"
+              "decision": "01KZDTMM809R8N0JFC4P96D98G",
+              "says": "Who reads this table?"
             },
             {
-              "decision": "01KZDTMM80K327BW7GCTMY5VV8",
-              "says": "Open decision"
+              "decision": "01KZDTMM80XH4CM0VBE077S65C",
+              "says": "How many attempts does the queue make?"
             }
           ]
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM809R8N0JFC4P96D98G"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "table",
-            "code": false
+            "words": "table"
           },
           {
             "name": "Branch",
-            "value": "0000002e",
-            "code": true
+            "code": "0000002n"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80BHAR4ZFHT6RVE21G",
-            "code": true
+            "code": "01KZDTMM80NZCXD43CVCB51CBM"
           },
           {
             "name": "Revision",
-            "value": "16",
-            "code": false
+            "words": "16"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "table",
-            "code": false
+            "words": "table"
           },
           {
             "name": "Branch",
-            "value": "0000002e",
-            "code": true
+            "code": "0000002n"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80BHAR4ZFHT6RVE21G",
-            "code": true
+            "code": "01KZDTMM80NZCXD43CVCB51CBM"
           },
           {
             "name": "Revision",
-            "value": "16",
-            "code": false
+            "words": "16"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -4424,7 +5112,7 @@
         "show_all": null,
         "sessions": [
           {
-            "session": "01KZDTMM802WAP17VWEHP6VGGC",
+            "session": "01KZDTMM80HZSMF1BSKSECB43W",
             "about": "change",
             "marks": [],
             "figure": "Opus 5.6 · High",
@@ -4458,10 +5146,18 @@
         ]
       },
       "progress": [],
+      "stops": {
+        "change": {
+          "row": "step:change:1",
+          "in": "step:change:1"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "change",
-          "says": "Stopped",
+          "says": "stopped",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -4471,130 +5167,112 @@
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Stopped",
+        "mark": "stopped",
+        "word": "stopped",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "retry",
-            "code": false
+            "words": "retry"
           },
           {
             "name": "Branch",
-            "value": "0000002m",
-            "code": true
+            "code": "0000002v"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80TMSPJRZEZEH0XNN0",
-            "code": true
+            "code": "01KZDTMM8052VVTXKA0M3AGZZ4"
           },
           {
             "name": "Revision",
-            "value": "9",
-            "code": false
+            "words": "9"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "src/**",
-            "code": false
+            "words": "src/**"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "retry",
-            "code": false
+            "words": "retry"
           },
           {
             "name": "Branch",
-            "value": "0000002m",
-            "code": true
+            "code": "0000002v"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80TMSPJRZEZEH0XNN0",
-            "code": true
+            "code": "01KZDTMM8052VVTXKA0M3AGZZ4"
           },
           {
             "name": "Revision",
-            "value": "9",
-            "code": false
+            "words": "9"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "src/**",
-            "code": false
+            "words": "src/**"
           }
         ]
       }
@@ -4612,133 +5290,125 @@
         "sessions": []
       },
       "progress": [],
+      "stops": {
+        "copy": {
+          "row": "decision:01KZDTMM800DF2N8Q7WHXEMPNR",
+          "in": "decision:01KZDTMM800DF2N8Q7WHXEMPNR"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "copy",
-          "says": "Stopped",
+          "says": "stopped",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
-              "decision": "01KZDTMM80NZCXD43CVCB51CBM",
+              "decision": "01KZDTMM800DF2N8Q7WHXEMPNR",
               "says": "Decided: closed"
             }
           ]
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Finished and closed",
+        "mark": "not_needed",
+        "word": "closed",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "wording",
-            "code": false
+            "words": "wording"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM8026H5SNQDJ2D3NFER",
-            "code": true
+            "code": "01KZDTMM80CMKB1TB8K7ZD8SRW"
           },
           {
             "name": "Revision",
-            "value": "4",
-            "code": false
+            "words": "4"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "wording",
-            "code": false
+            "words": "wording"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM8026H5SNQDJ2D3NFER",
-            "code": true
+            "code": "01KZDTMM80CMKB1TB8K7ZD8SRW"
           },
           {
             "name": "Revision",
-            "value": "4",
-            "code": false
+            "words": "4"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -4755,7 +5425,7 @@
         "show_all": null,
         "sessions": [
           {
-            "session": "01KZDTMM80PN6DMP7VQVM87DD8",
+            "session": "01KZDTMM805RNC2FQRX3CDQ10R",
             "about": "notes/read",
             "marks": [],
             "figure": "Opus 5.6 · High",
@@ -4789,150 +5459,150 @@
         ]
       },
       "progress": [],
+      "stops": {
+        "build": {
+          "row": "step:build:1",
+          "in": "step:build:1"
+        },
+        "notes": {
+          "row": null,
+          "in": null
+        },
+        "release": {
+          "row": null,
+          "in": null
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "build",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "notes",
-          "says": "running",
+          "says": "needs you",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "release",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Needs you",
+        "mark": "needs_you",
+        "word": "needs you",
+        "named_by": "01KZDTMM807Z6HW5F6F5SHCGFG"
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "release",
-            "code": false
+            "words": "release"
           },
           {
             "name": "Branch",
-            "value": "0000002s",
-            "code": true
+            "code": "00000030"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM809R8N0JFC4P96D98G",
-            "code": true
+            "code": "01KZDTMM80M6AT8Q375VVG0KJM"
           },
           {
             "name": "Revision",
-            "value": "15",
-            "code": false
+            "words": "15"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "You can answer the ones that wait",
-            "code": false
+            "words": "You can answer the ones that wait"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "release",
-            "code": false
+            "words": "release"
           },
           {
             "name": "Branch",
-            "value": "0000002s",
-            "code": true
+            "code": "00000030"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM809R8N0JFC4P96D98G",
-            "code": true
+            "code": "01KZDTMM80M6AT8Q375VVG0KJM"
           },
           {
             "name": "Revision",
-            "value": "15",
-            "code": false
+            "words": "15"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -4950,138 +5620,128 @@
         "sessions": []
       },
       "progress": [],
+      "stops": {
+        "look": {
+          "row": "step:look:1",
+          "in": "step:look:1"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "look",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [],
+      "listed": {
+        "group": "Finished and closed",
+        "mark": "not_needed",
+        "word": "finished without changes",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "look",
-            "code": false
+            "words": "look"
           },
           {
             "name": "Branch",
-            "value": "0000002x",
-            "code": true
+            "code": "00000034"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM8052VVTXKA0M3AGZZ4",
-            "code": true
+            "code": "01KZDTMM80FGY132751SNM4A98"
           },
           {
             "name": "Revision",
-            "value": "7",
-            "code": false
+            "words": "7"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "look",
-            "code": false
+            "words": "look"
           },
           {
             "name": "Branch",
-            "value": "0000002x",
-            "code": true
+            "code": "00000034"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM8052VVTXKA0M3AGZZ4",
-            "code": true
+            "code": "01KZDTMM80FGY132751SNM4A98"
           },
           {
             "name": "Revision",
-            "value": "7",
-            "code": false
+            "words": "7"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "Nothing",
-            "code": false
+            "words": "Nothing"
           }
         ]
       }
@@ -5102,7 +5762,7 @@
       ],
       "plan": {
         "rest": "How it works",
-        "proofs": "1 of 1 task has a proof. Of their checks, 1 wait for somebody to judge them.",
+        "proofs": "1 of 1 task has a proof. Of their checks, 1 waits for somebody to judge it.",
         "tasks": [
           {
             "task": "docs",
@@ -5127,7 +5787,7 @@
         "show_all": null,
         "sessions": [
           {
-            "session": "01KZDTMM80AE2584KV15J9KAA4",
+            "session": "01KZDTMM80SHH3NY3R6DAF2XXM",
             "about": "fix",
             "marks": [
               "uncertain"
@@ -5161,11 +5821,30 @@
           }
         ]
       },
-      "progress": [],
+      "progress": [
+        {
+          "name": "Tasks",
+          "filled": [
+            {
+              "mark": "running",
+              "count": 1,
+              "word": "running"
+            }
+          ]
+        }
+      ],
+      "stops": {
+        "fix": {
+          "row": "plan:fix:1",
+          "in": "plan:fix:1"
+        }
+      },
+      "visits": [],
       "steps": [
         {
           "step": "fix",
           "says": "running",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -5175,130 +5854,114 @@
           "decisions": []
         }
       ],
-      "failed_attempts": [],
+      "tasks": [
+        "docs · running"
+      ],
+      "listed": {
+        "group": "Running",
+        "mark": "running",
+        "word": "running",
+        "named_by": null
+      },
       "details": {
         "writes": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "fix",
-            "code": false
+            "words": "fix"
           },
           {
             "name": "Branch",
-            "value": "0000002z",
-            "code": true
+            "code": "00000036"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80RVQKEBZ99Y1BWWW0",
-            "code": true
+            "code": "01KZDTMM8039SRPGK4B3KNG764"
           },
           {
             "name": "Revision",
-            "value": "7",
-            "code": false
+            "words": "7"
           },
           {
             "name": "Control",
-            "value": "You can control this run",
-            "code": false
+            "words": "You can control this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "**, and paths chosen as it runs",
-            "code": false
+            "words": "**, and paths chosen as it runs"
           }
         ],
         "reads": [
           {
             "name": "Project",
-            "value": "payments-api",
-            "code": false
+            "words": "payments-api"
           },
           {
             "name": "Repository",
-            "value": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
-            "code": false
+            "words": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87"
           },
           {
             "name": "Workflow",
-            "value": "fix",
-            "code": false
+            "words": "fix"
           },
           {
             "name": "Branch",
-            "value": "0000002z",
-            "code": true
+            "code": "00000036"
           },
           {
             "name": "Base",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Commit",
-            "value": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-            "code": true
+            "code": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           },
           {
             "name": "Run",
-            "value": "01KZDTMM80RVQKEBZ99Y1BWWW0",
-            "code": true
+            "code": "01KZDTMM8039SRPGK4B3KNG764"
           },
           {
             "name": "Revision",
-            "value": "7",
-            "code": false
+            "words": "7"
           },
           {
             "name": "Control",
-            "value": "You can read this run",
-            "code": false
+            "words": "You can read this run"
           },
           {
             "name": "Decisions",
-            "value": "An approver of the project signs them",
-            "code": false
+            "words": "An approver of the project signs them"
           },
           {
             "name": "Reads",
-            "value": "The repository (private home)",
-            "code": false
+            "words": "The repository (private home)"
           },
           {
             "name": "Writes",
-            "value": "**, and paths chosen as it runs",
-            "code": false
+            "words": "**, and paths chosen as it runs"
           }
         ]
       }
@@ -5312,7 +5975,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "no proof",
         "commit": "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a",
         "sessions": []
@@ -5326,7 +5991,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "no proof",
         "sessions": []
       },
@@ -5339,7 +6006,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "with a proof",
         "commit": "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a",
         "sessions": []
@@ -5353,7 +6022,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "with a proof",
         "sessions": []
       },
@@ -5366,7 +6037,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof fails today",
         "commit": "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a",
         "sessions": []
@@ -5380,7 +6053,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof fails today",
         "sessions": []
       },
@@ -5393,7 +6068,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof passes",
         "commit": "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a",
         "sessions": []
@@ -5407,7 +6084,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof passes",
         "sessions": []
       },
@@ -5420,7 +6099,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof fails",
         "commit": "8b3e2f29c4d1a7f0e5b6c3d2a1908f7e6d5c4b3a",
         "sessions": []
@@ -5434,7 +6115,9 @@
         "paths": [
           "src/retry.rs"
         ],
-        "state": "proposed",
+        "state": {
+          "kind": "proposed"
+        },
         "proof": "proof fails",
         "sessions": []
       },
@@ -5929,7 +6612,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -5939,7 +6624,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -5949,7 +6636,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -5999,7 +6688,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "change": "covers your note",
                 "sessions": []
@@ -6010,7 +6701,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6020,7 +6713,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -6354,7 +7049,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6364,7 +7061,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6374,7 +7073,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -6424,7 +7125,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "change": "covers your note",
                 "sessions": []
@@ -6435,7 +7138,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6445,7 +7150,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -6818,7 +7525,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6828,7 +7537,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6838,7 +7549,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -6888,7 +7601,9 @@
                 "paths": [
                   "src/retry.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "change": "covers your note",
                 "sessions": []
@@ -6899,7 +7614,9 @@
                 "paths": [
                   "src/attempt.rs"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               },
@@ -6909,7 +7626,9 @@
                 "paths": [
                   "docs/webhooks.md"
                 ],
-                "state": "proposed",
+                "state": {
+                  "kind": "proposed"
+                },
                 "proof": "with a proof",
                 "sessions": []
               }
@@ -7232,8 +7951,26 @@
               "path": "plan",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
-              "visits": 2
+              "standing": {
+                "kind": "done"
+              },
+              "visits": 2,
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "sent_back",
+                    "count": 1,
+                    "said": "sent back once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then done"
+                  }
+                ]
+              }
             },
             {
               "seats": [
@@ -7248,14 +7985,18 @@
               "path": "spec",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 2
             },
             {
               "path": "approve-plan",
               "kind": "gate",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 2
             },
             {
@@ -7271,7 +8012,9 @@
               "path": "implement",
               "kind": "tasks",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 1
             },
             {
@@ -7298,29 +8041,53 @@
               "path": "review",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 1
             },
             {
               "path": "tests",
               "kind": "command",
               "in_walk": false,
-              "excluded_reason": "checked at delivery",
-              "status": "pending",
-              "visits": 0
+              "standing": {
+                "kind": "done"
+              },
+              "visits": 2,
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 1,
+                    "said": "failed once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then passed"
+                  }
+                ]
+              }
             },
             {
               "path": "ship",
               "kind": "gate",
               "in_walk": true,
-              "status": "running",
+              "standing": {
+                "kind": "waiting",
+                "on": "gate"
+              },
               "visits": 1
             },
             {
               "path": "pr",
               "kind": "pull_request",
               "in_walk": true,
-              "status": "pending",
+              "standing": {
+                "kind": "ahead"
+              },
               "visits": 0
             }
           ],
@@ -7329,7 +8096,25 @@
               "kind": "agent",
               "node": "plan",
               "label": "plan",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "sent_back",
+                    "count": 1,
+                    "said": "sent back once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then done"
+                  }
+                ]
+              },
               "runners": [
                 "builder"
               ]
@@ -7338,7 +8123,9 @@
               "kind": "agent",
               "node": "spec",
               "label": "spec",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "builder"
               ]
@@ -7347,13 +8134,17 @@
               "kind": "gate",
               "node": "approve-plan",
               "label": "approve-plan",
-              "mark": "done"
+              "standing": {
+                "kind": "done"
+              }
             },
             {
               "kind": "agent",
               "node": "implement",
               "label": "implement",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "builder"
               ]
@@ -7362,7 +8153,9 @@
               "kind": "agent",
               "node": "review",
               "label": "review",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "reviewer",
                 "reviewer-alt"
@@ -7372,21 +8165,48 @@
               "kind": "command",
               "node": "tests",
               "label": "tests",
-              "mark": "done"
+              "standing": {
+                "kind": "done"
+              },
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 1,
+                    "said": "failed once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then passed"
+                  }
+                ]
+              }
             },
             {
               "kind": "gate",
               "node": "ship",
               "label": "ship",
-              "mark": "waiting"
+              "standing": {
+                "kind": "waiting",
+                "on": "gate"
+              }
             },
             {
               "kind": "pull_request",
               "node": "pr",
               "label": "pr",
-              "mark": "ahead"
+              "standing": {
+                "kind": "ahead"
+              }
             }
           ]
+        },
+        "repeat_visits": {
+          "after_failure": 1,
+          "sent_back": 1
         },
         "tasks": [],
         "decisions": [],
@@ -7424,7 +8244,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -7486,7 +8306,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -7542,7 +8362,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -7588,7 +8408,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -7636,7 +8456,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -7684,7 +8504,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           }
         ],
@@ -7726,7 +8546,8 @@
       "steps": [
         {
           "step": "plan",
-          "says": "finished · 3 visits",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -7737,7 +8558,8 @@
         },
         {
           "step": "spec",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": null,
@@ -7748,7 +8570,8 @@
         },
         {
           "step": "approve-plan",
-          "says": "finished · 2 visits",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
@@ -7763,7 +8586,8 @@
         },
         {
           "step": "implement",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": "cap",
@@ -7782,7 +8606,8 @@
         },
         {
           "step": "review",
-          "says": "finished",
+          "says": "done",
+          "visits": [],
           "agents": [
             {
               "role": "reviewer",
@@ -7797,13 +8622,15 @@
         },
         {
           "step": "tests",
-          "says": "Optional · checked at delivery",
+          "says": "done",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "ship",
-          "says": "Awaiting review",
+          "says": "needs you",
+          "visits": [],
           "agents": [],
           "decisions": [
             {
@@ -7812,13 +8639,14 @@
             },
             {
               "decision": "01KZDTMM80G6QHAMBKY8YQABAW",
-              "says": "Open decision"
+              "says": "Needs you"
             }
           ]
         },
         {
           "step": "pr",
-          "says": "pending",
+          "says": "not started",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
@@ -7874,8 +8702,26 @@
               "path": "plan",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
-              "visits": 3
+              "standing": {
+                "kind": "done"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "sent_back",
+                    "count": 1,
+                    "said": "sent back once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then done"
+                  }
+                ]
+              }
             },
             {
               "seats": [
@@ -7890,14 +8736,18 @@
               "path": "spec",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 2
             },
             {
               "path": "approve-plan",
               "kind": "gate",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 2
             },
             {
@@ -7913,7 +8763,9 @@
               "path": "implement",
               "kind": "tasks",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 1
             },
             {
@@ -7940,29 +8792,53 @@
               "path": "review",
               "kind": "agent",
               "in_walk": true,
-              "status": "finished",
+              "standing": {
+                "kind": "done"
+              },
               "visits": 1
             },
             {
               "path": "tests",
               "kind": "command",
               "in_walk": false,
-              "excluded_reason": "checked at delivery",
-              "status": "pending",
-              "visits": 0
+              "standing": {
+                "kind": "done"
+              },
+              "visits": 2,
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 1,
+                    "said": "failed once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then passed"
+                  }
+                ]
+              }
             },
             {
               "path": "ship",
               "kind": "gate",
               "in_walk": true,
-              "status": "running",
+              "standing": {
+                "kind": "waiting",
+                "on": "gate"
+              },
               "visits": 1
             },
             {
               "path": "pr",
               "kind": "pull_request",
               "in_walk": true,
-              "status": "pending",
+              "standing": {
+                "kind": "ahead"
+              },
               "visits": 0
             }
           ],
@@ -7971,7 +8847,25 @@
               "kind": "agent",
               "node": "plan",
               "label": "plan",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "sent_back",
+                    "count": 1,
+                    "said": "sent back once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then done"
+                  }
+                ]
+              },
               "runners": [
                 "builder"
               ]
@@ -7980,7 +8874,9 @@
               "kind": "agent",
               "node": "spec",
               "label": "spec",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "builder"
               ]
@@ -7989,13 +8885,17 @@
               "kind": "gate",
               "node": "approve-plan",
               "label": "approve-plan",
-              "mark": "done"
+              "standing": {
+                "kind": "done"
+              }
             },
             {
               "kind": "agent",
               "node": "implement",
               "label": "implement",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "builder"
               ]
@@ -8004,7 +8904,9 @@
               "kind": "agent",
               "node": "review",
               "label": "review",
-              "mark": "done",
+              "standing": {
+                "kind": "done"
+              },
               "runners": [
                 "reviewer",
                 "reviewer-alt"
@@ -8014,39 +8916,72 @@
               "kind": "command",
               "node": "tests",
               "label": "tests",
-              "mark": "done"
+              "standing": {
+                "kind": "done"
+              },
+              "sign": {
+                "total": 2,
+                "title": "Visited 2 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 1,
+                    "said": "failed once"
+                  },
+                  {
+                    "mark": "done",
+                    "count": 1,
+                    "said": "then passed"
+                  }
+                ]
+              }
             },
             {
               "kind": "gate",
               "node": "ship",
               "label": "ship",
-              "mark": "waiting"
+              "standing": {
+                "kind": "waiting",
+                "on": "gate"
+              }
             },
             {
               "kind": "pull_request",
               "node": "pr",
               "label": "pr",
-              "mark": "ahead"
+              "standing": {
+                "kind": "ahead"
+              }
             }
           ]
+        },
+        "repeat_visits": {
+          "after_failure": 1,
+          "sent_back": 1
         },
         "tasks": [
           {
             "id": "cap",
             "title": "Cap the delay at 30 seconds",
-            "status": "passed",
+            "state": {
+              "kind": "done"
+            },
             "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
           },
           {
             "id": "docs",
             "title": "State the cap in the webhook guide",
-            "status": "passed",
+            "state": {
+              "kind": "done"
+            },
             "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1"
           },
           {
             "id": "overflow",
             "title": "Stop attempt 64 from overflowing",
-            "status": "passed",
+            "state": {
+              "kind": "done"
+            },
             "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
           }
         ],
@@ -8139,7 +9074,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8190,7 +9125,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8240,7 +9175,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8291,7 +9226,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8343,7 +9278,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8395,7 +9330,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8447,7 +9382,7 @@
             "model_name": "Haiku 5.5",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8500,7 +9435,7 @@
             "model_name": "Opus 5.6",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           },
           {
@@ -8553,7 +9488,7 @@
             "model_name": "GPT 6.3 Astra",
             "effort": "high",
             "active": false,
-            "parked": false,
+            "standing": "closed",
             "backend": "external"
           }
         ],
@@ -8719,49 +9654,36 @@
     {
       "steps": [
         {
-          "step": "report",
-          "says": "Last attempt failed · 3 visits",
-          "agents": [],
-          "decisions": [
-            {
-              "decision": "01KZDTMM808N023QKNBN2MJHH4",
-              "says": "Decided"
-            },
-            {
-              "decision": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
-              "says": "Decided"
-            },
-            {
-              "decision": "01KZDTMM80G6QHAMBKY8YQABAW",
-              "says": "Decided"
-            },
-            {
-              "decision": "01KZDTMM803ZK8Y2QK7JWRP87R",
-              "says": "Decided"
-            }
-          ]
-        },
-        {
           "step": "aside",
-          "says": "Optional · the plan has no docs",
+          "says": "not needed · the plan has no docs",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "later",
-          "says": "Not visited",
+          "says": "not needed",
+          "visits": [],
           "agents": [],
           "decisions": []
         },
         {
           "step": "halted",
-          "says": "Stopped",
+          "says": "stopped",
+          "visits": [],
+          "agents": [],
+          "decisions": []
+        },
+        {
+          "step": "failed",
+          "says": "failed",
+          "visits": [],
           "agents": [],
           "decisions": []
         }
       ],
       "run": {
-        "id": "01KZDTMM80MW4AG97P2B4K6MM8",
+        "id": "01KZDTMM80ZA6FRDVH3GPWSYYC",
         "target": {
           "project_id": "payments-api",
           "repository_id": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
@@ -8779,9 +9701,9 @@
         "revision": 17,
         "workflow": "report",
         "status": "closed",
-        "base_sha": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-        "head_commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-        "branch": "00000028",
+        "base_sha": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+        "head_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+        "branch": "0000002f",
         "route": {
           "nodes": [
             {
@@ -8789,29 +9711,81 @@
               "kind": "command",
               "in_walk": false,
               "excluded_reason": "the plan has no docs",
-              "status": "failed",
-              "visits": 0
+              "standing": {
+                "kind": "left_out"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             },
             {
               "path": "later",
               "kind": "command",
               "in_walk": true,
-              "status": "failed",
-              "visits": 0
+              "standing": {
+                "kind": "left_out"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             },
             {
               "path": "halted",
               "kind": "command",
               "in_walk": true,
-              "status": "stopped",
-              "visits": 1
+              "standing": {
+                "kind": "stopped"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             },
             {
-              "path": "report",
+              "path": "failed",
               "kind": "command",
               "in_walk": true,
-              "status": "failed",
-              "visits": 3
+              "standing": {
+                "kind": "failed"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             }
           ],
           "stops": [
@@ -8819,14 +9793,32 @@
               "kind": "command",
               "node": "report",
               "label": "report",
-              "mark": "waiting"
+              "standing": {
+                "kind": "waiting",
+                "on": "cap"
+              },
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             }
           ]
+        },
+        "repeat_visits": {
+          "after_failure": 2,
+          "sent_back": 0
         },
         "tasks": [],
         "decisions": [
           {
-            "id": "01KZDTMM808N023QKNBN2MJHH4",
+            "id": "01KZDTMM80K327BW7GCTMY5VV8",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -8834,7 +9826,7 @@
             "resolved_option": "retry"
           },
           {
-            "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+            "id": "01KZDTMM806VXYZAKFP4JZHRR4",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -8842,7 +9834,7 @@
             "resolved_option": "retry"
           },
           {
-            "id": "01KZDTMM80G6QHAMBKY8YQABAW",
+            "id": "01KZDTMM80TMSPJRZEZEH0XNN0",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -8851,17 +9843,16 @@
           },
           {
             "can_resolve": true,
-            "id": "01KZDTMM803ZK8Y2QK7JWRP87R",
+            "id": "01KZDTMM80EDNE67BE8RF29JHW",
             "kind": "cap",
             "node": "report",
             "open": false,
             "limit_reached": {
-              "title": "report reached its limit",
-              "says": "3 visits, at its limit of 3",
+              "title": "The run reached its limit of visits",
+              "says": "3 visits, at the run's limit of 3",
               "room": {
                 "kind": "grant",
                 "cap": "visits",
-                "node": "report",
                 "given": false
               }
             },
@@ -8872,29 +9863,45 @@
           {
             "node": "report",
             "visit": 1,
-            "at": 1786096812000,
+            "at": 1786096852000,
             "kind": "command",
             "exit_code": 3
           },
           {
             "node": "report",
             "visit": 2,
-            "at": 1786096872000,
+            "sign": {
+              "total": 2,
+              "title": "Visited 2 times",
+              "parts": [
+                {
+                  "mark": "failed",
+                  "count": 2,
+                  "said": "failed both times"
+                }
+              ]
+            },
+            "at": 1786096912000,
             "kind": "command",
             "exit_code": 3
           },
           {
             "node": "report",
             "visit": 3,
-            "at": 1786096932000,
+            "sign": {
+              "total": 3,
+              "title": "Visited 3 times",
+              "parts": [
+                {
+                  "mark": "failed",
+                  "count": 3,
+                  "said": "failed every time"
+                }
+              ]
+            },
+            "at": 1786096972000,
             "kind": "command",
             "exit_code": 3
-          },
-          {
-            "node": "report",
-            "visit": 3,
-            "at": 1786096992000,
-            "kind": "cap"
           }
         ],
         "findings": [],
@@ -8905,8 +9912,8 @@
         },
         "trees": [
           {
-            "path": "/home/ana/data/worktrees/payments-api/00000028",
-            "holder": "01KZDTMM80QRF0HH3JGWTT254M",
+            "path": "/home/ana/data/worktrees/payments-api/0000002f",
+            "holder": "01KZDTMM8026H5SNQDJ2D3NFER",
             "mode": "shared"
           }
         ],
@@ -9183,7 +10190,7 @@
   "failures": [
     {
       "run": {
-        "id": "01KZDTMM80MW4AG97P2B4K6MM8",
+        "id": "01KZDTMM80ZA6FRDVH3GPWSYYC",
         "target": {
           "project_id": "payments-api",
           "repository_id": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
@@ -9201,17 +10208,31 @@
         "revision": 17,
         "workflow": "report",
         "status": "waiting",
-        "base_sha": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-        "head_commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-        "branch": "00000028",
+        "base_sha": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+        "head_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+        "branch": "0000002f",
         "route": {
           "nodes": [
             {
               "path": "report",
               "kind": "command",
               "in_walk": true,
-              "status": "failed",
-              "visits": 3
+              "standing": {
+                "kind": "waiting",
+                "on": "cap"
+              },
+              "visits": 3,
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             }
           ],
           "stops": [
@@ -9219,14 +10240,32 @@
               "kind": "command",
               "node": "report",
               "label": "report",
-              "mark": "waiting"
+              "standing": {
+                "kind": "waiting",
+                "on": "cap"
+              },
+              "sign": {
+                "total": 3,
+                "title": "Visited 3 times",
+                "parts": [
+                  {
+                    "mark": "failed",
+                    "count": 3,
+                    "said": "failed every time"
+                  }
+                ]
+              }
             }
           ]
+        },
+        "repeat_visits": {
+          "after_failure": 2,
+          "sent_back": 0
         },
         "tasks": [],
         "decisions": [
           {
-            "id": "01KZDTMM808N023QKNBN2MJHH4",
+            "id": "01KZDTMM80K327BW7GCTMY5VV8",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -9235,7 +10274,7 @@
             "resolved_option": "retry"
           },
           {
-            "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+            "id": "01KZDTMM806VXYZAKFP4JZHRR4",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -9244,7 +10283,7 @@
             "resolved_option": "retry"
           },
           {
-            "id": "01KZDTMM80G6QHAMBKY8YQABAW",
+            "id": "01KZDTMM80TMSPJRZEZEH0XNN0",
             "kind": "failure",
             "node": "report",
             "open": false,
@@ -9254,7 +10293,7 @@
           },
           {
             "can_resolve": true,
-            "id": "01KZDTMM803ZK8Y2QK7JWRP87R",
+            "id": "01KZDTMM80EDNE67BE8RF29JHW",
             "kind": "failure",
             "node": "report",
             "open": true,
@@ -9270,8 +10309,8 @@
         },
         "trees": [
           {
-            "path": "/home/ana/data/worktrees/payments-api/00000028",
-            "holder": "01KZDTMM80QRF0HH3JGWTT254M",
+            "path": "/home/ana/data/worktrees/payments-api/0000002f",
+            "holder": "01KZDTMM8026H5SNQDJ2D3NFER",
             "mode": "shared"
           }
         ],
@@ -10017,5 +11056,179 @@
         }
       ]
     }
-  ]
+  ],
+  "marks": [
+    {
+      "mark": "failed_needs_you",
+      "word": "failed",
+      "tone": "danger"
+    },
+    {
+      "mark": "failed",
+      "word": "failed",
+      "tone": "danger"
+    },
+    {
+      "mark": "needs_you",
+      "word": "needs you",
+      "tone": "warning"
+    },
+    {
+      "mark": "running",
+      "word": "running",
+      "tone": "accent"
+    },
+    {
+      "mark": "stopped",
+      "word": "stopped",
+      "tone": "muted"
+    },
+    {
+      "mark": "not_started",
+      "word": "not started",
+      "tone": "muted"
+    },
+    {
+      "mark": "not_needed",
+      "word": "not needed",
+      "tone": "muted"
+    },
+    {
+      "mark": "done",
+      "word": "done",
+      "tone": "success"
+    },
+    {
+      "mark": "sent_back",
+      "word": "sent back",
+      "tone": "muted"
+    },
+    {
+      "mark": "asked",
+      "word": "asked",
+      "tone": "muted"
+    }
+  ],
+  "states": {
+    "Asks": {
+      "nothing": {
+        "mark": "stopped",
+        "word": "stopped"
+      },
+      "decision": {
+        "mark": "needs_you",
+        "word": "needs you"
+      },
+      "questions": {
+        "mark": "needs_you",
+        "word": "needs you"
+      },
+      "failure": {
+        "mark": "failed_needs_you",
+        "word": "failed"
+      }
+    },
+    "CallStatus": {
+      "running": {
+        "mark": "running",
+        "word": "running"
+      },
+      "finished": {
+        "mark": "done",
+        "word": "done"
+      },
+      "failed": {
+        "mark": "failed",
+        "word": "failed"
+      },
+      "incomplete": {
+        "mark": "stopped",
+        "word": "incomplete"
+      }
+    },
+    "MessageState": {
+      "sending": {
+        "mark": "running",
+        "word": "sending"
+      },
+      "accepted": {
+        "mark": "done",
+        "word": "accepted by Yunta"
+      },
+      "not_sent": {
+        "mark": "failed",
+        "word": "not sent"
+      }
+    },
+    "NoteStanding": {
+      "kept": {
+        "mark": "done",
+        "word": "done"
+      },
+      "keeping": {
+        "mark": "running",
+        "word": "running"
+      },
+      "not_kept": {
+        "mark": "failed",
+        "word": "failed"
+      },
+      "private": {
+        "mark": "not_needed",
+        "word": "not needed"
+      }
+    },
+    "ReceiptStanding": {
+      "not_verified": {
+        "mark": "not_started",
+        "word": "not started"
+      },
+      "checking": {
+        "mark": "running",
+        "word": "running"
+      },
+      "verified": {
+        "mark": "done",
+        "word": "done"
+      },
+      "unavailable": {
+        "mark": "not_needed",
+        "word": "not needed"
+      },
+      "failed": {
+        "mark": "failed",
+        "word": "failed"
+      }
+    },
+    "Standing": {
+      "running": {
+        "mark": "running",
+        "word": "running"
+      },
+      "needs_you": {
+        "mark": "needs_you",
+        "word": "needs you"
+      },
+      "waiting_for_approver": {
+        "mark": "needs_you",
+        "word": "waiting for an approver"
+      },
+      "stopped": {
+        "mark": "stopped",
+        "word": "stopped"
+      },
+      "delivered": {
+        "mark": "done",
+        "word": "delivered"
+      },
+      "finished_without_changes": {
+        "mark": "not_needed",
+        "word": "finished without changes"
+      },
+      "closed": {
+        "mark": "not_needed",
+        "word": "closed"
+      }
+    }
+  }
 }

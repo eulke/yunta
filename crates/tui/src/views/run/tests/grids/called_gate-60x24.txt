@@ -1,7 +1,7 @@
- yunta / Runs / 96D98G                            Connected
+ yunta / Runs / VG0KJM                            Connected
  release
  Needs you  Nothing is written until you answer       $0.03
- ✓ build ── ◆ notes ── release
+ ✓ build ── ? notes ── release
 ────────────────────────────────────────────────────────────
  › Run release
 
@@ -17,7 +17,7 @@
 
 
 
-┌ ◆ Publish the release notes? ────────────────────────────┐
+┌ ? Publish the release notes? ────────────────────────────┐
 │ Add a note to your answer…                               │
 │          2 [Leave them → release]  1 [Publish → release] │
 └──────────────────────────────────────────────────────────┘

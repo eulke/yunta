@@ -9,7 +9,7 @@ use yunta_domain::id::SessionId;
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_domain::settings::{form, ConfigEdit};
 use yunta_protocol::methods::Role;
-use yunta_protocol::thread::{StepState, ThreadEntryBody};
+use yunta_protocol::thread::{ThreadEntryBody, VisitState};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
 use yunta_testkit::run_thread::RecordedRun;
 
@@ -253,7 +253,7 @@ fn a_folded_step_says_that_its_model_changed() {
             panic!("the last entry is a step");
         };
         *by = Some("builder · Opus 5.6 → Opus 4.8".to_owned());
-        *state = StepState::Done;
+        *state = VisitState::Done;
         *summary = says.to_owned();
         *model_changed = changed;
         let mut watched = Watched::open_run(run, WIDE, &theme);

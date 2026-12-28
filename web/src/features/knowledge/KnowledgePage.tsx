@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { Stands } from "../../components/count/Sign";
 import {
   EmptyState,
   ErrorBanner,
@@ -19,7 +20,9 @@ import {
 } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { formatRelativeAge } from "../../lib/format";
+import { marked } from "../../lib/marks";
 import { useActiveProject } from "../../lib/project";
+import { counted } from "../../lib/words";
 import { hasMinimumRole, isFeatureDisabledError } from "../../protocol/client";
 import type { KnowledgeSearchHit, LearningProposal } from "../../protocol/generated";
 import {
@@ -47,24 +50,6 @@ function isSafeHttpUrl(raw: string | null | undefined): raw is string {
     return u.protocol === "https:" || u.protocol === "http:";
   } catch {
     return false;
-  }
-}
-
-function proposalTone(
-  status: LearningProposal["status"],
-): "info" | "success" | "warning" | "danger" | "neutral" {
-  switch (status) {
-    case "draft_pr_open":
-      return "info";
-    case "merged":
-    case "evaluated_effective":
-      return "success";
-    case "evaluated_confounded":
-      return "warning";
-    case "reverted":
-      return "danger";
-    default:
-      return "neutral";
   }
 }
 
@@ -494,9 +479,7 @@ function ProjectKnowledge({
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-title3 text-ink-primary">{prop.title}</span>
-                      <TonePill tone={proposalTone(prop.status)}>
-                        {prop.status.replaceAll("_", " ")}
-                      </TonePill>
+                      <Stands of={marked("LearningProposalStatus", prop.status)} />
                       {prop.requires_human_judge_review ? (
                         <TonePill tone="warning">judge review required</TonePill>
                       ) : null}
@@ -556,7 +539,8 @@ function ProjectKnowledge({
                       <TonePill tone="neutral">{c.failure_kind}</TonePill>
                     </div>
                     <span className="font-mono text-caption text-ink-muted tabular-nums">
-                      {c.signal_count} signals · {c.sample_runs.length} runs
+                      {counted(c.signal_count, "signal", "signals")} ·{" "}
+                      {counted(c.sample_runs.length, "run", "runs")}
                     </span>
                   </li>
                 ))}
@@ -608,7 +592,7 @@ function ProjectKnowledge({
                   size="sm"
                   onClick={() => setDocLineLimit(docQuery.data.total_lines)}
                 >
-                  Load all ({docQuery.data.total_lines} lines)
+                  Load all ({counted(docQuery.data.total_lines, "line", "lines")})
                 </Button>
               </div>
             ) : null}

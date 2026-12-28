@@ -1,7 +1,7 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
       Needs you  Nothing is written until you answer                                    $0.06   r Record
-      ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr
+      ✓ plan ── ✓ spec ── ? approve-plan ── implement ── review ── tests ── ◆ ship ── pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Side chat                                                                                Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────

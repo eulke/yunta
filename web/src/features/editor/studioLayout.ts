@@ -6,7 +6,9 @@ import type {
   WasmGraphNode,
   WasmWorkflowGraph,
 } from "../../lib/domainWasm";
-import type { RunView } from "../../protocol/generated";
+import type { Marked } from "../../lib/marks";
+import type { RunView, VisitsSign } from "../../protocol/generated";
+import { stepStands } from "../runs/runView";
 
 export const NODE_WIDTH = 236;
 export const NODE_BASE_HEIGHT = 86;
@@ -20,8 +22,9 @@ const STANDBY_OFFSET_Y = 72;
 export interface WorkflowNodeData extends Record<string, unknown> {
   node: WasmGraphNode;
   faults: WasmDiagnostic[];
-  runStatus: string | undefined;
-  runVisits: number | undefined;
+  /** How the step stands in the run laid over the graph, and its visits. */
+  stands: Marked | undefined;
+  visits: VisitsSign | null | undefined;
   selected: boolean;
 }
 
@@ -75,15 +78,15 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     }
   }
 
-  const runNodeMap = new Map<string, { status: string; visits: number }>();
-  if (overlayRun) {
-    for (const rn of overlayRun.route.nodes) {
-      runNodeMap.set(rn.path, { status: rn.status, visits: rn.visits });
-    }
-  }
+  const ofTheRun = new Map(
+    overlayRun?.route.nodes.map(({ path, standing, sign, visits }) => [
+      path,
+      { stands: stepStands(overlayRun, path, standing), visits: sign, entered: visits > 0 },
+    ]),
+  );
 
   const heightOf = (node: WasmGraphNode) =>
-    estimateNodeHeight(node) + (runNodeMap.has(node.id) ? 28 : 0);
+    estimateNodeHeight(node) + (ofTheRun.has(node.id) ? 28 : 0);
   const primaryNodes = graph.nodes.filter((n) => !n.standby);
   const standbyNodes = graph.nodes.filter((n) => n.standby);
   const primarySet = new Set(primaryNodes.map((n) => n.id));
@@ -113,7 +116,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     const x = pos ? Math.round(pos.x - NODE_WIDTH / 2) : 24;
     const y = pos ? Math.round(pos.y - height / 2) : 24;
     maxBottomY = Math.max(maxBottomY, y + height);
-    const runInfo = runNodeMap.get(n.id);
+    const inRun = ofTheRun.get(n.id);
     flowNodes.push({
       id: n.id,
       ariaLabel: `${n.id}, ${n.kind}`,
@@ -125,8 +128,8 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
       data: {
         node: n,
         faults: faultsByNode.get(n.id) ?? [],
-        runStatus: runInfo?.status,
-        runVisits: runInfo?.visits,
+        stands: inRun?.stands,
+        visits: inRun?.visits,
         selected: n.id === selectedNodeId,
       },
     });
@@ -153,7 +156,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     });
 
     standbyNodes.forEach((n, idx) => {
-      const runInfo = runNodeMap.get(n.id);
+      const inRun = ofTheRun.get(n.id);
       flowNodes.push({
         id: n.id,
         ariaLabel: `${n.id}, ${n.kind}`,
@@ -170,8 +173,8 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
         data: {
           node: n,
           faults: faultsByNode.get(n.id) ?? [],
-          runStatus: runInfo?.status,
-          runVisits: runInfo?.visits,
+          stands: inRun?.stands,
+          visits: inRun?.visits,
           selected: n.id === selectedNodeId,
         },
       });
@@ -182,9 +185,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
   const flowEdges: StudioFlowEdge[] = graph.edges
     .filter((e) => nodeIdSet.has(e.from) && nodeIdSet.has(e.to))
     .map((e) => {
-      const fromInfo = runNodeMap.get(e.from);
-      const toInfo = runNodeMap.get(e.to);
-      const visited = Boolean(fromInfo && toInfo && fromInfo.visits > 0 && toInfo.visits > 0);
+      const visited = [e.from, e.to].every((id) => ofTheRun.get(id)?.entered === true);
       const isGateOpt = e.kind === "gate" && e.label.length > 0;
       return {
         id: e.id,
@@ -192,7 +193,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
         target: e.to,
         ...(isGateOpt ? { sourceHandle: `opt:${e.label}` } : {}),
         type: "workflowEdge",
-        animated: visited && toInfo?.status === "running",
+        animated: visited && ofTheRun.get(e.to)?.stands.mark === "running",
         data: {
           edge: e,
           visited,

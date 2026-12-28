@@ -16,18 +16,19 @@ use std::time::{Duration, Instant};
 use gpui::AnyWindowHandle;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use yunta_domain::breakdown::counted;
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
+use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::spend::Prices;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
-    KnowledgeSearchHit, MergeQueueStatusView, Method, PolicyStatusView, ProjectUsageView,
-    ProviderProbeResult, Role,
+    KnowledgeSearchHit, MergeQueueStatusView, Method, PolicyStatusView, ProjectUsageView, Role,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
@@ -37,6 +38,8 @@ use yunta_protocol::views::{
 };
 use yunta_render::model_picker::ModelLists;
 use yunta_render::project_runners::ProjectRunners;
+use yunta_render::provider_probe::ProviderProbe;
+use yunta_render::views::{run_mark, run_word};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
@@ -1184,6 +1187,8 @@ pub struct PaletteItem {
     pub group: PaletteGroup,
     pub title: String,
     pub subtitle: String,
+    /// How the run or the decision stands. Nothing else has a state.
+    pub mark: Option<Mark>,
     pub accessory: String,
     pub match_indices: Vec<u32>,
     pub preview_title: String,
@@ -1312,16 +1317,6 @@ pub(crate) enum SettingsAt {
     Runners,
     /// The list of who takes over from this runner, open.
     FallbacksOf(String),
-}
-
-/// Where the probe of one provider stands in the Providers view.
-///
-/// Not the provider's status: the status lists what stops a launch; the probe also proves each step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderProbe {
-    Running,
-    Answered(Box<ProviderProbeResult>),
-    Failed(String),
 }
 
 impl DesktopStore {
@@ -3232,7 +3227,7 @@ impl DesktopStore {
                 .request
                 .clone()
                 .unwrap_or_else(|| format!("{} run r/{short}", run.workflow));
-            let state_text = format_run_status(run.status);
+            let state_text = run_word(run);
             let mut preview_lines = Vec::new();
             preview_lines.push(format!("Workflow: {} | State: {state_text}", run.workflow));
             if let Some(ref br) = run.branch {
@@ -3253,6 +3248,7 @@ impl DesktopStore {
                 group: PaletteGroup::Sessions,
                 title,
                 subtitle: format!("r/{short} - {}", run.workflow),
+                mark: Some(run_mark(run)),
                 accessory: state_text.to_string(),
                 match_indices: Vec::new(),
                 preview_title: format!("Run r/{short}"),
@@ -3279,7 +3275,8 @@ impl DesktopStore {
                 group: PaletteGroup::Decisions,
                 title: question,
                 subtitle: format!("r/{} - {}", run_id.short_id(), dec.node),
-                accessory: "Waiting".to_string(),
+                mark: Some(dec.kind.mark()),
+                accessory: Answerer::of(dec.can_resolve).word_of(&dec.kind).to_string(),
                 match_indices: Vec::new(),
                 preview_title: format!("Decision {}", dec.node),
                 preview_lines,
@@ -3309,9 +3306,8 @@ impl DesktopStore {
                     preview_lines.push(format!("Maintenance: {reason}"));
                 }
                 if let Some(ref plan) = self.migration_plan {
-                    let count = plan.items.len();
-                    let noun = if count == 1 { "item" } else { "items" };
-                    preview_lines.push(format!("Pending migrations: {count} {noun}"));
+                    let items = counted(plan.items.len(), "item", "items");
+                    preview_lines.push(format!("Pending migrations: {items}"));
                 }
             } else {
                 preview_lines.push(
@@ -3325,6 +3321,7 @@ impl DesktopStore {
                 group: PaletteGroup::Views,
                 title: section.label().to_string(),
                 subtitle: section.subtitle().to_string(),
+                mark: None,
                 accessory: shortcut,
                 match_indices: Vec::new(),
                 preview_title: format!("{} View", section.label()),
@@ -3361,6 +3358,7 @@ impl DesktopStore {
                     group: PaletteGroup::Files,
                     title: f.path.clone(),
                     subtitle: format!("+{} -{}", f.additions, f.deletions),
+                    mark: None,
                     accessory: f.status.letter().to_string(),
                     match_indices: Vec::new(),
                     preview_title: f.path.clone(),
@@ -3376,7 +3374,8 @@ impl DesktopStore {
                 group: PaletteGroup::Workflows,
                 title: format!("{}.yaml", wf.name),
                 subtitle: wf.description.clone(),
-                accessory: format!("{} nodes", wf.node_count),
+                mark: None,
+                accessory: counted(wf.node_count, "node", "nodes"),
                 match_indices: Vec::new(),
                 preview_title: format!("Workflow {}", wf.name),
                 preview_lines: vec![wf.description.clone(), format!("Nodes: {}", wf.node_count)],
@@ -3475,6 +3474,7 @@ impl DesktopStore {
                     group: PaletteGroup::Commands,
                     title: title.clone(),
                     subtitle: "Open a run in this state".to_string(),
+                    mark: None,
                     accessory: "preview".to_string(),
                     match_indices: Vec::new(),
                     preview_title: title,
@@ -3493,6 +3493,7 @@ impl DesktopStore {
                 group: PaletteGroup::Commands,
                 title: title.to_string(),
                 subtitle: subtitle.to_string(),
+                mark: None,
                 accessory: shortcut.clone(),
                 match_indices: Vec::new(),
                 preview_title: title.to_string(),
@@ -3534,30 +3535,6 @@ pub fn short_decision_id(id: &DecisionId) -> &str {
     let s = id.as_str();
     let skip = s.len().saturating_sub(6);
     s.get(skip..).unwrap_or(s)
-}
-
-/// Returns a concise English status string for a protocol [`RunStatus`].
-#[must_use]
-pub const fn format_run_status(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Running => "Running",
-        RunStatus::Waiting => "Waiting",
-        RunStatus::Stopped => "Stopped",
-        RunStatus::Finished => "Finished",
-        RunStatus::Closed => "Closed",
-    }
-}
-
-/// Semantic state glyph shared across sessions, titlebar tabs, and popovers.
-#[must_use]
-pub const fn run_status_glyph(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Waiting => "◆",
-        RunStatus::Running => "●",
-        RunStatus::Stopped => "■",
-        RunStatus::Finished => "✓",
-        RunStatus::Closed => "×",
-    }
 }
 
 fn read_worktree_file_preview(worktree: Option<&Path>, rel_path: &str) -> Option<String> {

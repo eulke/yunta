@@ -2,12 +2,21 @@
 //! box holds another one or the reader cannot answer, and shows its questions, answered here.
 
 use yunta_domain::id::DecisionId;
+use yunta_domain::mark::Marked;
 use yunta_protocol::thread::{DecisionState, ThreadEntryBody};
 use yunta_render::run_window::evidence::recovery_says;
 use yunta_render::run_window::{decision_says, QuestionControl, QuestionsCard};
 
 use super::{fact, person, put_title, title, ENTRY};
-use crate::views::run_window::piece::{Mark, Piece, Telling, Voice};
+use crate::views::run_window::piece::{Piece, Stands, Telling, Title, Voice};
+use crate::views::signs::Things;
+
+/// What is counted of the card.
+const QUESTIONS: Things = Things {
+    one: "question",
+    many: "questions",
+    done: "answered",
+};
 
 pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
     let ThreadEntryBody::Decision {
@@ -22,17 +31,20 @@ pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
         }
         DecisionState::Answered { answer, .. } => {
             let says = decision_says(state).unwrap_or_default();
-            fact(tell, Mark::Done, answer, &says);
+            fact(tell, Some(state.mark()), answer, &says);
         }
         DecisionState::Closed => {
             let says = decision_says(state).unwrap_or_default();
-            fact(tell, Mark::Quiet, "", &says);
+            fact(tell, Some(state.mark()), "", &says);
         }
         DecisionState::Open { .. } => {
             let mut waiting = tell.screen.window.waiting().into_iter();
             if let Some(waits) = waiting.find(|waits| waits.decision == *decision) {
                 let answerable = waits.answerable;
-                let waits = Piece::Waits(Box::new(waits));
+                let waits = Piece::Waits {
+                    waits: Box::new(waits),
+                    mark: state.mark(),
+                };
                 tell.card(ENTRY, |tell| {
                     if answerable {
                         tell.press("waits", 0., waits);
@@ -68,7 +80,17 @@ fn how_to_recover(tell: &mut Telling, ways: &[&'static str]) {
 
 fn questions(tell: &mut Telling, decision: &DecisionId, card: QuestionsCard) {
     tell.card(ENTRY, |tell| {
-        put_title(tell, title("Questions", card.answered));
+        let stands = Stands::Filled {
+            of: card.answered,
+            things: QUESTIONS,
+        };
+        put_title(
+            tell,
+            Title {
+                stands: Some(stands),
+                ..title("Questions", "")
+            },
+        );
         for question in card.rows {
             let name = format!("question:{}", question.id);
             let controls = match &question.control {
