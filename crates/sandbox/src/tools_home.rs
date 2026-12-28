@@ -155,6 +155,12 @@ impl ToolsHome {
             .map(|place| self.person.join(place))
     }
 
+    /// The place of the person's that `path` stands for, when it is in this home.
+    pub(crate) fn place_of_the_person(&self, path: &Path) -> Option<PathBuf> {
+        let place = path.strip_prefix(&self.path).ok()?;
+        Some(self.person.join(place))
+    }
+
     /// Whether it is a folder of its own, which the tools have to be told of, and not one that
     /// covers the person's.
     #[must_use]

@@ -79,6 +79,19 @@ All notable product releases of Yunta are documented here.
 - Codex takes the effort level `persistent`.
 - Studio offers the runners of the project for a step, with what each one uses. The Providers page lists the models of each provider by family.
 
+### What the sandbox closes and opens
+- On macOS a sandbox starts closed and opens what common tools need. Before, it closed what a list named and opened the rest, so a command could end any program of yours, read the variables of the ones you run, where their keys are, and ask macOS to act for it from outside.
+- On Linux a sandbox sees no Unix socket of another program, and makes no `AF_VSOCK` socket. Before, it reached every program whose socket it saw, whatever its `network` said.
+- What your editor, your coding agents, your shell and Git run later as you, such as `.vscode/`, `.claude/`, `.envrc` or `.gitmodules`, is closed to a step until its `scope` names it, in any letter case. An agent that needs one asks for it. The audit of a step looks again after its checks, whose files its commit takes too.
+- `network: [localhost]` on a step or a command lets it start servers on macOS and reach them, and `localhost` in `network.hosts` does it for the whole project. The ports of the programs you have running stay closed. Before, a test that started a server failed on macOS.
+- The commands of a sandbox have a home of their own, new for each launch, with the tools and the caches that `permissions.read.allow` opens where each tool looks for them. A package manager, a shell or a test runner writes there, and nothing of it reaches yours. Before, they stopped at your home, which is closed. On macOS an agent connected with `acp` does not get one.
+- A command that fails says what its sandbox refused and what opens it, below its output and in `yunta doctor --box`, and `box.run` returns it in `refused`. An agent reads the rules of its sandbox when its session starts.
+- `permissions.system.allow` opens Unix sockets, devices, and services and drivers of macOS to every sandbox: Docker, the Nix daemon, a serial port, the GPU of a Mac. You, the machine and the organization set it, and a project cannot. A receipt says which sessions had something open.
+- A pattern of `permissions.read.deny` that matches a folder hides what is in it on macOS too, and a hidden file cannot be renamed to read it. Before, a command that knew the name of such a file read it.
+- What is hidden in your home answers that it does not exist, so a tool that looks for an optional file goes on without it.
+- On Linux a command that runs for a long time no longer ends with `signal: 9` when the daemon drops an idle thread.
+- `yunta init` proposes the caches of pip and pnpm where macOS keeps them.
+
 ### On macOS
 - `git`, `make` and the other developer tools of macOS print no error inside Yunta's sandbox. They note where their programs are in a list, and printed `couldn't create cache file` when they had something to note and could not. Each session and each command has a list of its own, and nothing it writes there reaches the one you use.
 
@@ -95,6 +108,11 @@ All notable product releases of Yunta are documented here.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
 - **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
+- **The GPU and other programs:** a sandbox of macOS no longer uses the GPU, nor a service that common tools do without, and one of Linux no longer reaches a program through its socket, such as the Nix daemon. Name what the work needs in `permissions.system.allow` of your own configuration. The output of a command that stops there says the name to write.
+- **Settings of your tools:** a wide `scope`, such as `**` or `tree`, no longer includes them. Name the ones a step edits: `scope: ["src/**", ".vscode/**"]`.
+- **`pkill` and `pgrep` on macOS:** they stop in a sandbox, because they ask for the arguments of every program of yours. `killall NAME` ends what the command started.
+- **`bubblewrap`:** a sandbox of Linux that would see a Unix socket needs version 0.5 or later, and an older one is refused with that reason.
+- **Network of a command:** in the protocol, `network` of a command is absent when the command says nothing about it, where it was an empty list. `network: []` closes everything, also the `localhost` of the configuration.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
 - **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK. On a Unix socket or a WebSocket, answers can come in another order than their requests, so match each one by its `id`.
 

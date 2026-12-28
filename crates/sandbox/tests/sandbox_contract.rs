@@ -26,7 +26,7 @@ mod unix_contract {
     use yunta_sandbox::ca_bundle::{CaBundle, CaBundleSite};
     use yunta_sandbox::confinement::{
         wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ReplaceableFile,
-        ResourceLimits, SandboxError, SystemPart,
+        ResourceLimits, SandboxError, SystemPart, WITHOUT_THE_PROXY,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
@@ -1720,11 +1720,14 @@ else grep -q canary-key /proc/{pid}/environ; fi"#
     }
 
     /// A tool that looks for an optional file of the person goes on when it does not exist, and
-    /// stops at `Operation not permitted`. Equal answers also keep from a box which files exist.
+    /// stops at `Operation not permitted`. Equal answers also keep from a box which files exist. A
+    /// credential is hidden by its own name too, inside the home that is hidden whole.
     #[tokio::test]
     async fn a_hidden_file_answers_as_one_that_does_not_exist() {
-        let plain = PlainBox::new("contract-absent");
+        let mut plain = PlainBox::new("contract-absent");
         std::fs::write(plain.home.join("hidden"), "SECRET").unwrap();
+        let of_one = ["hidden", "absent"].map(|name| plain.home.join(name));
+        plain.conf.unreadable.extend(of_one);
         let home = plain.home.display();
         plain.sh(&format!("ln -s '{home}' link")).await;
         for ask in ["cat", "ls -d", "stat", "test -e", "readlink", "cp -p"] {
@@ -1740,6 +1743,31 @@ else grep -q canary-key /proc/{pid}/environ; fi"#
                 assert_eq!(answers[0], answers[1], "{ask} tells them apart");
             }
         }
+    }
+
+    /// A pattern of `permissions.read.deny` that matches a folder hides what is inside it, from
+    /// whoever knows its name too, but for what is opened there by a name of its own.
+    #[tokio::test]
+    async fn a_pattern_that_matches_a_folder_hides_all_that_is_in_it() {
+        let mut plain = PlainBox::new("contract-pattern");
+        for file in ["secret-a/deep/key", "secret-a/open/note", "public/note"] {
+            let file = plain.tree.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "text").unwrap();
+        }
+        plain.conf.unreadable.push(plain.tree.join("secret-*"));
+        plain.conf.readable.push(plain.tree.join("secret-a/open"));
+        for (reads, expected) in [
+            ("cat secret-a/deep/key", false),
+            ("cat secret-a/open/note", true),
+            ("cat public/note", true),
+        ] {
+            let (did, out, err) = plain.sh(reads).await;
+            assert_eq!((did, out == "text"), (expected, expected), "{reads}: {err}");
+        }
+        plain.sh("echo changed > secret-a/deep/key").await;
+        let key = std::fs::read_to_string(plain.tree.join("secret-a/deep/key"));
+        assert_eq!(key.unwrap(), "text");
     }
 
     /// A hidden file inside a folder of the box keeps its place, with the folders above it:
@@ -1860,8 +1888,8 @@ E"#)
     }
 
     /// The program that listens on a socket acts from outside the box, so seeing its path is not
-    /// enough to reach it, and one that opened it aside and moved it is no different. A socket in
-    /// the folders of the box is its own.
+    /// enough to reach it. One that was opened aside and then moved is no different, nor one with a
+    /// second name. A socket in the folders of the box is its own.
     #[tokio::test]
     async fn a_box_does_not_reach_a_program_through_a_socket_that_it_sees() {
         let plain = PlainBox::new("contract-seen");
@@ -1873,8 +1901,10 @@ E"#)
         std::fs::create_dir(&aside).unwrap();
         let _listening =
             [&theirs, &own, &aside.join("s")].map(|socket| UnixListener::bind(socket).unwrap());
+        let second = seen.join("second.sock");
+        std::fs::hard_link(&theirs, &second).unwrap();
         std::fs::rename(aside.join("s"), &moved).unwrap();
-        std::fs::remove_dir(&aside).unwrap();
+        std::fs::write(aside.join("s"), "of the next one").unwrap();
         let mut conf = plain.conf.clone();
         conf.readable.push(seen.clone());
 
@@ -1885,7 +1915,7 @@ E"#)
                 socket.display()
             )
         };
-        for socket in [&theirs, &moved] {
+        for socket in [&theirs, &second, &moved] {
             assert!(outside(&connect(socket)).status.success());
             let (reached, read, _) = run_sh(&conf, &connect(socket), "contract-seen").await;
             assert_eq!(read, "read", "the box has to see the folder");
@@ -1917,6 +1947,18 @@ E"#)
         };
         let (reached, _, err) = run_sh(&conf, &connect(&named), "contract-named").await;
         assert!(reached, "{err}");
+        // A tool can look for it in its home, which is not the person's on macOS.
+        let of_the_person = plain.home.join("run.sock");
+        let _listening = UnixListener::bind(&of_the_person).unwrap();
+        conf.system.push(SystemPart::Path(of_the_person.clone()));
+        conf.tools_home = Some(ToolsHome::new(&plain.sess, &plain.home, &[of_the_person]));
+        let home = plain.home.to_str().unwrap().to_string();
+        conf.env.insert("HOME".into(), home);
+        conf.env.extend(conf.variables_of_commands());
+        let in_its_home = r#"python3 -c 'import os, socket
+socket.socket(socket.AF_UNIX).connect(os.path.expanduser("~/run.sock"))'"#;
+        let (reached, _, err) = run_sh(&conf, in_its_home, "contract-named").await;
+        assert!(reached, "{err}");
         for closed in [connect(&beside), format!("cat {}/note", hidden.display())] {
             assert!(outside(&closed).status.success(), "{closed}");
             let (did, _, _) = run_sh(&conf, &closed, "contract-named").await;
@@ -1941,6 +1983,8 @@ E"#)
             ("../way/real.sock", "run/docker.sock"),
             ("way/tool", "tool"),
             ("disk/note", "note"),
+            ("disk/note", "named-note"),
+            ("disk/tool/conf", "conf"),
         ] {
             std::os::unix::fs::symlink(leads_to, hidden.join(link)).unwrap();
         }
@@ -1949,19 +1993,35 @@ E"#)
         conf.readable.push(hidden.join("tool"));
         conf.system
             .push(SystemPart::Path(hidden.join("run/docker.sock")));
-
+        // What a person names and hides besides stays hidden, with the link that leads to it.
+        conf.readable.push(hidden.join("named-note"));
+        conf.unreadable.push(hidden.join("disk/note"));
         let at = |place: &str| hidden.join(place).display().to_string();
+        // The disk of a Mac takes any letter case for a name, and for each folder on the way.
+        let in_another_case = PathBuf::from(at("conf").to_uppercase());
+        let is_the_same = in_another_case.exists();
+        conf.readable.push(in_another_case);
+
         let connects = format!(
             "python3 -c 'import os, socket; assert os.path.exists(\"{0}\"); \
              socket.socket(socket.AF_UNIX).connect(\"{0}\")'",
             at("run/docker.sock")
         );
-        for open in [connects, format!("cat {}/conf", at("tool"))] {
+        let by_its_link = format!("cat {}", at("conf"));
+        for open in [connects, format!("cat {}/conf", at("tool"))]
+            .into_iter()
+            .chain(is_the_same.then_some(by_its_link))
+        {
             let (did, _, err) = run_sh(&conf, &open, "contract-links").await;
             assert!(did, "{open}: {err}");
         }
-        for place in ["note", "way/note", "disk/note"] {
-            let closed = format!("cat {}", at(place));
+        let closed = ["note", "way/note", "disk/note", "named-note"]
+            .map(|place| format!("cat {}", at(place)));
+        let tells_of_it = [
+            format!("readlink {}", at("named-note")),
+            format!("ls {} | grep note", at("disk")),
+        ];
+        for closed in closed.into_iter().chain(tells_of_it) {
             assert!(outside(&closed).status.success(), "{closed}");
             let (did, _, _) = run_sh(&conf, &closed, "contract-links").await;
             assert!(!did, "{closed}");
@@ -2237,6 +2297,16 @@ E"#,
             || String::from_utf8_lossy(&outside("bwrap --help").stdout).contains("--tmp-overlay");
         assert_eq!(out, if sees_them { "theirstheirs" } else { "" }, "{err}");
         assert_eq!(plain.files_of_the_person(), before);
+    }
+
+    /// Python looks for the host as its URL has it, and others without the brackets.
+    #[test]
+    fn an_http_client_does_not_ask_the_proxy_for_this_machine() {
+        let asks = r#"python3 -c 'from urllib.request import proxy_bypass_environment as skips
+assert all(map(skips, ("localhost:1", "127.0.0.1:1", "[::1]:1")))
+assert not skips("a.example:1")'"#;
+        let output = outside(&format!("NO_PROXY='{WITHOUT_THE_PROXY}' {asks}"));
+        assert!(output.status.success(), "{output:?}");
     }
 
     /// A box that may use `localhost` starts servers and reaches them, on both systems.

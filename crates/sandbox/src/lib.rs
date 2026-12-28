@@ -18,6 +18,7 @@
 //! - `helper`: Linux `--unshare-net` loopback-to-Unix-socket proxy bridge (`yunta sandbox-helper`).
 //! - `loopback_bridge`: Host-side Unix-socket-to-loopback TCP bridge for pinned Linux gateways.
 //! - `refusal`: What a rule of a box holds back ([`refusal::Limit`]), the word each refusal carries.
+//! - `sight`: What a box sees of the disk, for the text of a refusal and for the home of its tools.
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;

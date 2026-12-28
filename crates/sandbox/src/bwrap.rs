@@ -276,7 +276,7 @@ pub fn wrap_with_bin(
             .collect();
     }
     for r in &canon_readable {
-        if !r.exists() || emptied.contains(r) {
+        if !r.exists() || emptied.contains(r) || canon_unreadable.contains(r) {
             continue;
         }
         // Skip redundant deeper read-only binds inside an enclosing writable root (unless an
@@ -503,35 +503,44 @@ pub fn wrap_with_bin(
         ops.push(MountOp::PinnedAncestor(anc));
     }
 
-    for u in &canon_unreadable {
-        if u.is_dir() {
-            ops.push(MountOp::UnreadableDir(u.clone()));
-        } else if u.exists() {
-            ops.push(MountOp::UnreadableFile(u.clone()));
-        }
-    }
-
-    let named = confinement.named_places();
-    let innermost = |path: &Path| {
+    fn innermost<'a>(ops: &'a [MountOp], path: &Path) -> Option<&'a MountOp> {
         ops.iter()
             .filter(|op| path.starts_with(op.target()))
             .max_by_key(|op| (op.target().components().count(), op.priority()))
-    };
+    }
     let in_an_emptied_folder = |path: &Path| {
         FOLDERS_OF_SOCKETS
             .iter()
             .any(|folder| path.starts_with(folder))
     };
+    let is_out_of_sight = |ops: &[MountOp], path: &Path| match innermost(ops, path) {
+        Some(MountOp::UnreadableDir(_) | MountOp::Emptied(_)) => true,
+        Some(_) => false,
+        None => in_an_emptied_folder(path),
+    };
+
+    // A cover says that something is there, and its answer stops a tool that goes on when a file
+    // does not exist. So what is in an empty folder already gets none.
+    let mut to_cover: Vec<&PathBuf> = canon_unreadable.iter().filter(|u| u.exists()).collect();
+    to_cover.sort_by_key(|path| path.components().count());
+    for path in to_cover {
+        if is_out_of_sight(&ops, path) {
+            continue;
+        }
+        ops.push(if path.is_dir() {
+            MountOp::UnreadableDir(path.clone())
+        } else {
+            MountOp::UnreadableFile(path.clone())
+        });
+    }
+
+    let named = confinement.named_places();
     let hidden_links: Vec<PathBuf> = confinement
         .links_to_what_it_shows()
         .into_iter()
-        .filter(|link| match innermost(link) {
-            Some(MountOp::UnreadableDir(_) | MountOp::Emptied(_)) => true,
-            Some(_) => false,
-            None => in_an_emptied_folder(link),
-        })
+        .filter(|link| is_out_of_sight(&ops, link))
         .collect();
-    let in_sight = |socket: &Path| match innermost(socket) {
+    let in_sight = |socket: &Path| match innermost(&ops, socket) {
         Some(MountOp::Readable(_) | MountOp::Layered(_) | MountOp::ProtectedExisting(_)) => true,
         Some(_) => false,
         None => !in_an_emptied_folder(socket),
@@ -539,10 +548,7 @@ pub fn wrap_with_bin(
     let of_others: BTreeSet<PathBuf> = sockets::open_on_this_machine()?
         .iter()
         .map(|socket| canonicalize_best_effort(socket))
-        .filter(|socket| {
-            let is_one = socket.exists() && !socket.is_file() && !socket.is_dir();
-            is_one && !named.contains(socket) && in_sight(socket)
-        })
+        .filter(|socket| socket.exists() && !named.contains(socket) && in_sight(socket))
         .collect();
     if let Some(socket) = of_others.first() {
         crate::probe::hides_a_socket(&bwrap_bin, socket)?;
@@ -2514,13 +2520,9 @@ mod tests {
             tree: tree.clone(),
             writable: vec![tree.clone(), session.clone()],
             protected: Vec::new(),
-            unreadable: vec![
-                home.clone(),
-                yunta_dir.clone(),
-                data_dir.clone(),
-                cargo_creds.clone(),
-            ],
+            unreadable: vec![yunta_dir.clone(), data_dir.clone(), cargo_creds.clone()],
             readable: vec![
+                home.clone(),
                 tree.clone(),
                 session.clone(),
                 knowledge_ro.clone(),
@@ -2580,11 +2582,10 @@ mod tests {
             .windows(2)
             .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_yunta))
             .expect("yunta tmpfs");
-        let data_tmpfs_pos = wrapped
-            .args
-            .windows(2)
-            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_data))
-            .expect("data tmpfs");
+        assert!(
+            !wrapped.args.contains(&path_str(&canon_data)),
+            "a cover in a folder that is empty already tells what is there"
+        );
         let tree_bind_pos = wrapped
             .args
             .windows(3)
@@ -2600,9 +2601,9 @@ mod tests {
             .windows(3)
             .rposition(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_ro))
             .expect("knowledge ro-bind");
-        assert!(tree_bind_pos > yunta_tmpfs_pos && tree_bind_pos > data_tmpfs_pos);
-        assert!(session_bind_pos > yunta_tmpfs_pos && session_bind_pos > data_tmpfs_pos);
-        assert!(ro_bind_pos > yunta_tmpfs_pos && ro_bind_pos > data_tmpfs_pos);
+        for bind_pos in [tree_bind_pos, session_bind_pos, ro_bind_pos] {
+            assert!(bind_pos > yunta_tmpfs_pos);
+        }
 
         let cargo_bind_pos = wrapped
             .args

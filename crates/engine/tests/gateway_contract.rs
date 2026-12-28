@@ -853,9 +853,10 @@ async fn a_boxed_command_asks_the_proxy_for_no_server_of_its_own() {
         yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
     )
     .unwrap();
-    for (gateway_of_yunta, without_the_proxy) in
-        [(None, "localhost,127.0.0.1,::1"), (Some(43210), "")]
-    {
+    for (gateway_of_yunta, without_the_proxy) in [
+        (None, yunta_sandbox::confinement::WITHOUT_THE_PROXY),
+        (Some(43210), ""),
+    ] {
         engine.set_builtin_gateway_info_hook(Arc::new(move || {
             gateway_of_yunta.map(|port: u16| yunta_providers::launch::BuiltinGateway {
                 url: format!("http://127.0.0.1:{port}"),

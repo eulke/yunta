@@ -63,13 +63,15 @@ Apple marks `sandbox-exec` deprecated in its manual page; it remains functional 
 
 Yunta launches one bubblewrap instance per session with `--ro-bind / /`, explicit `--bind` for writable paths, `--ro-bind` overlays (with pinned parent directories) for protected paths, `--tmpfs` covers over `$HOME`, `/run`, `/tmp`, `/var/tmp`, and `/dev/shm` with `--ro-bind` for listed `readable` paths (or an overlay that takes what tools write in the folders of `$HOME`, from `bwrap` 0.11 on), `--unshare-net` with an authenticated proxy bridge socket, and `--unshare-pid` with `--die-with-parent`. A writable path that exists at launch is a mount point inside the namespace, which the session can neither rename nor remove, and one that does not exist is not mounted and stays under the read-only root, so neither can become a link the next launch would bind.
 
-- **Unix sockets:** `--unshare-net` closes the network and not the sockets that have a path: whoever sees the path connects, also through a read-only mount, and the program that listens acts from outside the box. The directories where programs keep theirs are empty (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`), so what opens there later is out of reach too. Every other one that is open when the box starts is hidden by its path, except those the launch declares and those in the directories the box writes. The kernel tells the path where a program opened its socket, so one that moved is looked for beside that path and one directory up. A `bwrap` older than 0.5 cannot hide a socket, and the box is refused when it would see one.
+What the box hides answers that it does not exist. Inside a directory that it sees, a cover stands in the place of each hidden path: a file that cannot be opened, or an empty directory.
+
+- **Unix sockets:** `--unshare-net` closes the network and not the sockets that have a path: whoever sees the path connects, also through a read-only mount, and the program that listens acts from outside the box. The directories where programs keep theirs are empty (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`), so what opens there later is out of reach too. Every other one that is open when the box starts is hidden by its path, except those the launch declares and those in the directories the box writes. The kernel tells only the path where a program opened its socket, so each one beside that path or one directory up is hidden with it: it can be the same socket, moved there or by a second name. A `bwrap` older than 0.5 cannot hide a socket, and the box is refused when it would see one.
 - **Calls to the kernel:** A seccomp filter leaves the socket families Unix, IPv4, IPv6 and netlink. `AF_VSOCK`, which reaches past the box to a virtual machine or its host, is not one of them. It also refuses `io_uring`, which makes sockets that no filter sees. Both answer as a kernel without them, so a program falls back to its other way.
 
 The kernel gives no way to close these, which stay in reach where the box sees their directory:
 
 - A socket that a program opens after the box starts, outside the four directories above.
-- One that its program named by a relative path or moved farther, or that belongs to a program with another network, such as a container that shares its files.
+- One that its program named by a relative path, that is farther from the path where it was opened, or that belongs to a program with another network, such as a container that shares its files.
 
 ## Honest credential reachability
 

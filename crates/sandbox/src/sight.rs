@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::confinement::{canonicalize_best_effort, is_leaf_glob, leaf_glob_matches, Confinement};
+use crate::confinement::{
+    canonicalize_best_effort, in_its_folder, is_leaf_glob, leaf_glob_matches, Confinement,
+};
 
 /// The rules of a box about what it sees.
 pub(crate) struct Sight {
@@ -33,11 +35,12 @@ impl Sight {
 
     /// The sight of a box that shows `shown` and hides `hidden`, a path or a leaf glob each.
     pub(crate) fn with(shown: Vec<PathBuf>, hidden: &[PathBuf]) -> Self {
-        let in_place = |rule: &PathBuf| match (rule.parent(), rule.file_name()) {
-            (Some(folder), Some(glob)) if is_leaf_glob(rule) => {
-                canonicalize_best_effort(folder).join(glob)
+        let in_place = |rule: &PathBuf| {
+            if is_leaf_glob(rule) {
+                in_its_folder(rule)
+            } else {
+                canonicalize_best_effort(rule)
             }
-            _ => canonicalize_best_effort(rule),
         };
         Self {
             shown,
@@ -136,10 +139,10 @@ mod tests {
         std::fs::create_dir_all(root.join("store/pip")).unwrap();
         std::fs::write(root.join("store/pip/token"), "").unwrap();
         std::os::unix::fs::symlink(root.join("store/pip"), root.join("pip")).unwrap();
-        let mut spellings = vec![root.join("store/pip/token")];
+        let mut spellings = vec![root.join("store/pip/token"), root.join("pip/tok*")];
         let in_another_case = root.join("STORE/pip/token");
         if in_another_case.exists() {
-            spellings.push(in_another_case);
+            spellings.extend([in_another_case, root.join("pip/TOK*")]);
         }
         for hidden in spellings {
             let sight = Sight::with(vec![root.clone()], std::slice::from_ref(&hidden));

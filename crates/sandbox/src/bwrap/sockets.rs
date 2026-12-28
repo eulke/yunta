@@ -10,12 +10,12 @@
 //! of those that are open.
 //!
 //! The table keeps the path where a program opened its socket, and many open it aside and then move
-//! it to its place, so that nobody finds it before it is ready. So where the table names nothing,
-//! the sockets around that path are taken for the one that moved.
+//! it to its place, so that nobody finds it before it is ready. Nor does it say that a socket has
+//! two names. So every socket around a path of the table is hidden with it.
 //!
-//! What the table does not say stays in sight: a socket opened after the box starts, one that was
-//! moved farther, one that was named by a path relative to its program, and one of a program with
-//! another network that shares its files.
+//! What the table does not say stays in sight: a socket opened after the box starts, one that is
+//! farther from the path where it was opened, one that was named by a path relative to its program,
+//! and one of a program with another network that shares its files.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::FileTypeExt as _;
@@ -33,17 +33,22 @@ pub(super) fn open_on_this_machine() -> std::io::Result<BTreeSet<PathBuf>> {
     let table = std::fs::read(TABLE).map_err(|error| {
         std::io::Error::new(error.kind(), format!("cannot read `{TABLE}`: {error}"))
     })?;
-    let (mut sockets, moved): (BTreeSet<_>, BTreeSet<_>) =
-        paths_in(&String::from_utf8_lossy(&table))
-            .into_iter()
-            .partition(|path| path.exists());
-    let folders: BTreeSet<&Path> = moved.iter().flat_map(|path| folders_around(path)).collect();
-    sockets.extend(folders.into_iter().flat_map(sockets_of));
-    Ok(sockets)
+    Ok(around(&paths_in(&String::from_utf8_lossy(&table))))
 }
 
-/// Where a socket that is no longer at `path` can be: beside it, or one folder up when it had a
-/// folder of its own. That folder can be gone too, and then the first that is there stands for it.
+/// The sockets at `paths`, and those around them.
+fn around(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let folders: BTreeSet<&Path> = paths.iter().flat_map(|path| folders_around(path)).collect();
+    // Whoever knows the path of a socket reaches it also in a folder that cannot be listed.
+    let itself = paths.iter().filter(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    });
+    let beside = folders.into_iter().flat_map(sockets_of);
+    beside.chain(itself.cloned()).collect()
+}
+
+/// Where a socket that was opened at `path` can be: there or beside it, or one folder up when it had
+/// a folder of its own. That folder can be gone, and then the first that is there stands for it.
 fn folders_around(path: &Path) -> impl Iterator<Item = &Path> {
     path.ancestors()
         .skip(1)
@@ -97,25 +102,31 @@ Num       RefCount Protocol Flags    Type St Inode Path
     }
 
     /// A program opens its socket under another name, or in a folder of its own that it then
-    /// removes or keeps. The table names the path that it had.
+    /// removes or keeps. The table names the path that it had, where something else can be now.
     #[test]
-    fn a_socket_that_moved_is_found_near_the_path_that_it_had() {
+    fn a_socket_that_moved_or_has_two_names_is_found_near_the_path_where_it_was_opened() {
+        // One folder down, because the folder above it is looked at too.
         let root = tempfile::tempdir().unwrap();
-        let root = root.path();
+        let root = root.path().join("run");
+        std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("beside.txt"), "").unwrap();
         for (opened, own_folder_stays) in [("s.new", true), (".new/s", false), (".new/s", true)] {
             let (opened, placed) = (root.join(opened), root.join("s"));
-            let own_folder = opened.parent().unwrap();
+            let (other_name, own_folder) = (root.join("s.too"), opened.parent().unwrap());
             std::fs::create_dir_all(own_folder).unwrap();
             let _listener = std::os::unix::net::UnixListener::bind(&opened).unwrap();
+            std::fs::hard_link(&opened, &other_name).unwrap();
             std::fs::rename(&opened, &placed).unwrap();
-            if !own_folder_stays {
+            if own_folder_stays {
+                std::fs::write(&opened, "of the next one").unwrap();
+            } else {
                 std::fs::remove_dir(own_folder).unwrap();
             }
-            let found: Vec<PathBuf> = folders_around(&opened).flat_map(sockets_of).collect();
-            assert!(found.contains(&placed), "{opened:?}: {found:?}");
-            assert!(!found.contains(&root.join("beside.txt")), "{found:?}");
-            std::fs::remove_file(&placed).unwrap();
+            let names = [placed, other_name];
+            assert_eq!(around(&[opened].into()), names.clone().into());
+            for name in names {
+                std::fs::remove_file(name).unwrap();
+            }
         }
     }
 }

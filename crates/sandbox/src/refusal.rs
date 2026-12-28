@@ -105,9 +105,11 @@ enum Refusal {
 
 /// Words of a program that ran into a limit of its box on macOS, in lower case. A program can also
 /// print them for reasons of its own, so they only say that asking is worth the time.
-const WORDS_OF_A_REFUSAL: [&str; 11] = [
+const WORDS_OF_A_REFUSAL: [&str; 13] = [
     "not permitted",
     "permission",
+    "eperm",
+    "eacces",
     "resolve host",
     "servname",
     "enotfound",
@@ -119,25 +121,29 @@ const WORDS_OF_A_REFUSAL: [&str; 11] = [
     "sandbox",
 ];
 
-/// Words beside a path where a program found nothing, or nobody to connect to.
-const WORDS_OF_NOTHING_THERE: [&str; 17] = [
+/// Words beside a path that a program did not get to.
+const WORDS_OF_A_PATH_OUT_OF_REACH: [&str; 9] = [
     "no such",
     "nosuchfile",
     "enoent",
     "notfound",
     "not found",
-    "not find",
-    "n't find",
     "not exist",
     "n't exist",
-    "not open",
-    "n't open",
-    "not read",
-    "n't read",
-    "not load",
-    "failed to",
-    "unable to",
-    "connect",
+    "permission denied",
+    "eacces",
+];
+
+/// How a program says that it did not do something, and what it does with a file.
+const WORDS_OF_NOT_DONE: [&str; 4] = ["not ", "n't ", "failed to ", "unable to "];
+const DONE_WITH_A_FILE: [&str; 6] = ["access", "find", "load", "open", "read", "stat"];
+
+/// What the system says of a path, which many programs print beside it as it is.
+const WORDS_OF_THE_SYSTEM: [&str; 4] = [
+    "no such file or directory",
+    "permission denied",
+    "operation not permitted",
+    "read-only file system",
 ];
 
 /// Words of macOS beside a program that it does not start.
@@ -295,13 +301,18 @@ fn of_the_output(confinement: &Confinement, output: &str) -> BTreeSet<Refusal> {
     let mut refused = BTreeSet::new();
     for line in output.lines() {
         let low = line.to_ascii_lowercase();
-        if has_any(&low, &WORDS_OF_NOTHING_THERE) {
-            for word in words(line) {
-                let Some(path) = path_in(word) else { continue };
-                let is_new = named.len() < PATHS_LOOKED_UP && named.insert(path);
-                if is_new && sight.hides(path) {
-                    refused.insert(of_a_hidden(path, word));
-                }
+        for (path, is_socket) in out_of_reach(line, &low) {
+            let home = confinement.tools_home.as_ref();
+            let path = home
+                .and_then(|home| home.place_of_the_person(path))
+                .unwrap_or_else(|| path.into());
+            let is_new = named.len() < PATHS_LOOKED_UP && named.insert(path.clone());
+            if is_new && sight.hides(&path) {
+                refused.insert(if is_socket {
+                    Refusal::Socket(path)
+                } else {
+                    Refusal::Hidden(path)
+                });
             }
         }
         if cfg!(target_os = "macos") {
@@ -320,12 +331,74 @@ fn of_the_output(confinement: &Confinement, output: &str) -> BTreeSet<Refusal> {
     refused
 }
 
-/// The words of a line, without the marks that a program puts around what it names.
-fn words(line: &str) -> impl Iterator<Item = &str> {
-    let between = |c: char| c.is_whitespace() || "\"'`‘’“”<>|;,()[]{}=".contains(c);
-    line.split(between)
-        .map(|word| word.trim_end_matches([':', '.']))
-        .filter(|word| !word.is_empty())
+/// The paths of `line` that a program says it did not get to, each with whether it is the one of a
+/// socket. `low` is the line in lower case. A client that reaches no server often names its settings
+/// too, and it did get to those.
+fn out_of_reach<'a>(line: &'a str, low: &str) -> Vec<(&'a Path, bool)> {
+    let is_of_a_file = |after: &str| DONE_WITH_A_FILE.iter().any(|done| after.starts_with(done));
+    let is_missed = has_any(low, &WORDS_OF_A_PATH_OUT_OF_REACH)
+        || WORDS_OF_NOT_DONE
+            .iter()
+            .any(|not| low.split(not).skip(1).any(is_of_a_file));
+    if !is_missed && !low.contains("connect") {
+        return Vec::new();
+    }
+    words(line)
+        .into_iter()
+        .filter_map(|word| Some((path_in(word)?, names_a_socket(word))))
+        .filter(|(_, is_socket)| is_missed || *is_socket)
+        .collect()
+}
+
+/// The words of `line`, without the marks around them and without [`WORDS_OF_THE_SYSTEM`], which are
+/// no names. A path is one word, with its spaces, where the line says where it ends: beside those,
+/// and between quotes.
+fn words(line: &str) -> Vec<&str> {
+    let low = line.to_ascii_lowercase();
+    let said = WORDS_OF_THE_SYSTEM
+        .iter()
+        .find_map(|said| Some((low.find(said)?, said.len())));
+    let Some((at, length)) = said else {
+        return words_of(line);
+    };
+    let (before, said) = line.split_at(at);
+    let after = said.get(length..).unwrap_or_default();
+
+    // `cat: /a b: No such file or directory`, which Java puts in parentheses.
+    let ended = before
+        .strip_suffix(": ")
+        .or_else(|| before.strip_suffix(" ("));
+    let (before, path) = ended
+        .map(|text| text.split_at(text.rfind(" /").map_or(0, |space| space + 1)))
+        .filter(|(_, path)| path.starts_with('/') && !path.contains(": "))
+        .unwrap_or((before, ""));
+    let mut words = words_of(before);
+    words.extend(Some(path).filter(|path| !path.is_empty()));
+    // `zsh: no such file or directory: /a b`
+    let path = after.strip_prefix(": ");
+    if let Some(path) = path.filter(|path| path.starts_with('/')) {
+        words.push(path);
+    } else {
+        words.extend(words_of(after));
+    }
+    words
+}
+
+/// The words of `text`, where a path between quotes is one.
+fn words_of(text: &str) -> Vec<&str> {
+    let pieces: Vec<&str> = text.split(|c: char| "\"'`‘’“”".contains(c)).collect();
+    let mut words = Vec::new();
+    for (at, piece) in pieces.iter().enumerate() {
+        let is_quoted = at > 0 && at + 1 < pieces.len();
+        if is_quoted && path_in(piece).is_some() {
+            words.push(*piece);
+            continue;
+        }
+        let parts = piece.split(|c: char| c.is_whitespace() || "<>|;,()[]{}=".contains(c));
+        words.extend(parts.map(|word| word.trim_end_matches([':', '.'])));
+    }
+    words.retain(|word| !word.is_empty());
+    words
 }
 
 /// The absolute path that `word` is, without the line and the column that can follow it.
@@ -342,17 +415,11 @@ fn path_in(word: &str) -> Option<&Path> {
     absolute(address.map_or(word, |path| path.strip_prefix("//").unwrap_or(path)))
 }
 
-/// What a box refuses when it hides `path`, which a program printed as `word`. A socket is told
-/// apart by how it is named alone, because the text never says what is at a hidden path.
-fn of_a_hidden(path: &Path, word: &str) -> Refusal {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let is_socket =
-        word.starts_with("unix:") || name.ends_with(".sock") || name.starts_with(".s.PGSQL.");
-    if is_socket {
-        Refusal::Socket(path.into())
-    } else {
-        Refusal::Hidden(path.into())
-    }
+/// Whether `word` names a socket. The name alone tells it from a file, because the text never says
+/// what is at a hidden path.
+fn names_a_socket(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or_default();
+    word.starts_with("unix:") || name.ends_with(".sock") || name.starts_with(".s.PGSQL.")
 }
 
 /// The program that `line` says was not started, when it runs as another user, such as `ps` and
@@ -362,12 +429,13 @@ fn program_of_another(sight: &Sight, line: &str) -> Option<Refusal> {
     // After these comes its name alone. Anywhere else, `at` or `write` is a word of the language.
     let alone = ["spawn ", "not permitted: "]
         .into_iter()
-        .filter_map(|before| words(line.split_once(before)?.1).next())
+        .filter_map(|before| words(line.split_once(before)?.1).into_iter().next())
         .flat_map(|name| {
             ["/bin", "/usr/bin", "/usr/sbin", "/sbin"].map(|folder| Path::new(folder).join(name))
         });
-    let named = words(line).filter_map(absolute).map(PathBuf::from);
+    let named = words(line).into_iter().filter_map(absolute);
     named
+        .map(PathBuf::from)
         .chain(alone)
         .find(|program| !sight.hides(program) && runs_as_another(program))
         .map(Refusal::RunsAsAnother)
@@ -383,15 +451,8 @@ fn runs_as_another(program: &Path) -> bool {
 /// The write that `line` says Linux refused: to a protected file, or outside the folders of the
 /// box. Both get the same words, and a program that works in another folder may name neither.
 fn write_refused_in(confinement: &Confinement, line: &str) -> Refusal {
-    let [said, _] = WORDS_OF_A_READ_ONLY_PLACE;
-    let low = line.to_ascii_lowercase();
-    // Those words are no names, and a project can have a folder called `system`.
-    let (before, after) = low.find(said).map_or((line, ""), |at| {
-        let (before, rest) = line.split_at(at);
-        (before, rest.get(said.len()..).unwrap_or_default())
-    });
     let mut outside = None;
-    for (at, word) in words(before).chain(words(after)).enumerate() {
+    for (at, word) in words(line).into_iter().enumerate() {
         let path = confinement.tree.join(word);
         if confinement
             .protected
@@ -532,7 +593,8 @@ impl Refusal {
                     "`permissions.read.allow` opens a path to read, when it keeps no credentials."
                 };
                 format!(
-                    "`{}`, which is hidden and answers that it does not exist. {instead}",
+                    "`{}`, which is hidden. A program finds nothing there, or cannot open it. \
+                     {instead}",
                     path.display()
                 )
             }
@@ -556,6 +618,7 @@ fn is_a_setting(path: &Path, confinement: &Confinement) -> bool {
 mod tests {
     use super::*;
     use crate::confinement::{tests::writable_box, ProxyEndpoint};
+    use crate::tools_home::ToolsHome;
 
     /// The words are those macOS writes, one report of each kind that a box gives.
     #[test]
@@ -728,6 +791,10 @@ mod tests {
                 outside("/usr/x"),
             ),
             (
+                "/bin/bash: line 1: /usr/a folder/x: Read-only file system",
+                outside("/usr/a folder/x"),
+            ),
+            (
                 "/bin/bash: line 1: note.txt: Read-only file system",
                 Refusal::Write(None),
             ),
@@ -751,23 +818,48 @@ mod tests {
         ];
         plain.readable = vec![home.join(".tool"), root.join("open")];
         plain.sockets = vec![home.join("open.sock")];
+        plain.tools_home = Some(ToolsHome {
+            path: root.join("own"),
+            person: home.clone(),
+            shown: Vec::new(),
+            downloads: false,
+        });
         let output = format!(
             "cat: {home}/.netrc: No such file or directory\n\
+             warning: unable to access '{home}/.gitconfig': Permission denied\n\
              Error: ENOENT, open '{home}/.tool/token', '{home}/.tool/version'\n\
              can't open {root}/open/a.key:3:7 nor {root}/open/b.txt nor {root}/w/main.rs\n\
+             cat: {root}/own/.npmrc: No such file or directory\n\
+             ls: {home}/App Support/ls: No such file or directory\n\
+             ls: cannot access '{home}/App Support/gnu ls': No such file or directory\n\
+             zsh:1: no such file or directory: {home}/App Support/zsh\n\
+             FileNotFoundException: {home}/App Support/java (No such file or directory)\n\
              Cannot connect to the daemon at unix://{home}/.docker/docker.sock. Is it running?\n\
              connect {home}/open.sock\n\
+             failed to connect to 127.0.0.1:4 (connection refused), config={home}/service.yaml\n\
              assertion failed, see {home}/report.txt and https://example.com/x",
             home = home.display(),
             root = root.display(),
         );
-        let expected = [
-            Refusal::Hidden(home.join(".netrc")),
-            Refusal::Hidden(home.join(".tool/token")),
-            Refusal::Hidden(root.join("open/a.key")),
-            Refusal::Socket(home.join(".docker/docker.sock")),
+        let missed = [
+            ".netrc",
+            ".gitconfig",
+            ".tool/token",
+            ".npmrc",
+            "App Support/ls",
+            "App Support/gnu ls",
+            "App Support/zsh",
+            "App Support/java",
         ];
-        assert_eq!(of_the_output(&plain, &output), expected.into());
+        let expected: BTreeSet<Refusal> = missed
+            .map(|place| Refusal::Hidden(home.join(place)))
+            .into_iter()
+            .chain([
+                Refusal::Hidden(root.join("open/a.key")),
+                Refusal::Socket(home.join(".docker/docker.sock")),
+            ])
+            .collect();
+        assert_eq!(of_the_output(&plain, &output), expected);
 
         let line = |at: usize| format!("missing: a b c d {}/{at} not found\n", home.display());
         let long: String = (0..PATHS_LOOKED_UP * 2).map(line).collect();

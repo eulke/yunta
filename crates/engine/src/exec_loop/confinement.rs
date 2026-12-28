@@ -1034,8 +1034,9 @@ pub(crate) async fn bind_provider_network(
     Ok(network)
 }
 
-/// The home of the tools in a box that may read `readable`. `None` where it does not hide the
-/// home of the person, or where another sandbox is around it.
+/// The home of the tools in a box that may read `readable` and use what the configuration opens of
+/// this machine. `None` where it does not hide the home of the person, or where another sandbox is
+/// around it.
 fn tools_home(
     config: &Config,
     external_sandbox: bool,
@@ -1043,8 +1044,16 @@ fn tools_home(
     host_paths: &HostPaths,
     readable: &[PathBuf],
 ) -> Option<ToolsHome> {
-    (config.host.read.mode != ReadMode::Open && !external_sandbox)
-        .then(|| ToolsHome::new(session_dir, &host_paths.home, readable))
+    if config.host.read.mode == ReadMode::Open || external_sandbox {
+        return None;
+    }
+    let opened = opened_of_the_system(config, host_paths).into_iter();
+    let opened = opened.filter_map(|part| match part {
+        SystemPart::Path(path) => Some(path),
+        SystemPart::Name(_) => None,
+    });
+    let places: Vec<PathBuf> = readable.iter().cloned().chain(opened).collect();
+    Some(ToolsHome::new(session_dir, &host_paths.home, &places))
 }
 
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
@@ -2976,6 +2985,22 @@ mod tests {
         }
     }
 
+    /// A tool that looks in its home for a socket that a person opened finds it there, as it finds
+    /// what the box may read.
+    #[test]
+    fn the_home_of_the_tools_shows_what_a_person_opens_of_their_own() {
+        let td = tempfile::tempdir().unwrap();
+        let host_paths = yunta_testkit::host::host_paths(td.path().join("home"));
+        let places = [".tool", "run.sock"].map(PathBuf::from);
+        let [tool, socket] = places.each_ref().map(|place| host_paths.home.join(place));
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(&socket, "").unwrap();
+        let mut config = Config::default();
+        config.host.system.allow = vec!["~/run.sock".into(), "com.apple.any".into()];
+        let home = tools_home(&config, false, td.path(), &host_paths, &[tool]).unwrap();
+        assert_eq!(home.shown, places);
+    }
+
     /// A command that says `localhost` beside a host reaches both: the host through the proxy, and
     /// its own server without it. One that says it alone has no proxy to keep away from.
     #[tokio::test]
@@ -3042,7 +3067,7 @@ mod tests {
             let kept_off = confinement.env.get("NO_PROXY").map(String::as_str);
             assert_eq!(
                 kept_off,
-                asks_a_proxy.then_some("localhost,127.0.0.1,::1"),
+                asks_a_proxy.then_some(yunta_sandbox::confinement::WITHOUT_THE_PROXY),
                 "{network:?}"
             );
         }

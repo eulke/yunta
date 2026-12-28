@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yunta_domain::id::{ByteSize, DurationSpec};
 use yunta_domain::launch::SandboxBackend;
-use yunta_domain::network::LOCALHOST;
 
 use crate::host_paths::HostPaths;
-#[cfg(unix)]
 use crate::sight::Sight;
 use crate::tools_home::ToolsHome;
+
+/// What the HTTP clients of a box do not ask the proxy for: this machine, by its name and its
+/// addresses. Python compares the last one with its brackets, as a URL has it.
+pub const WITHOUT_THE_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 
 /// Local seed and lifetime policy for private tool directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,10 +309,13 @@ impl Confinement {
     /// The links between the names of what this box shows and the places where it is. A program
     /// goes by the name, so it finds nothing where the box hides one of them.
     pub(crate) fn links_to_what_it_shows(&self) -> BTreeSet<PathBuf> {
+        let sight = Sight::of(self);
         self.readable
             .iter()
             .chain(self.named_of_the_system())
+            .filter(|path| !sight.hides(path))
             .flat_map(|path| links_followed(path))
+            .map(|link| in_its_folder(&link))
             .collect()
     }
 
@@ -345,7 +350,7 @@ impl Confinement {
             .collect();
         if self.starts_servers() && self.network != Network::None {
             for name in ["NO_PROXY", "no_proxy"] {
-                variables.insert(name.to_string(), format!("{LOCALHOST},127.0.0.1,::1"));
+                variables.insert(name.to_string(), WITHOUT_THE_PROXY.to_string());
             }
         }
         variables
@@ -421,6 +426,15 @@ pub enum SandboxError {
     Process(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// `path` in its folder by the name that the disk has for it. For what is not followed: a link that
+/// is itself the matter, or a leaf glob.
+pub(crate) fn in_its_folder(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => canonicalize_best_effort(folder).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Canonicalizes `path` through its longest existing ancestor so symlinked roots
@@ -1281,10 +1295,16 @@ pub fn matches_read_deny(candidate: &Path, read_deny: &[String], host_paths: &Ho
 /// Whether `name` matches a leaf glob in which `*` stands for any run of characters and every
 /// other character for itself: the one pattern language of `permissions.read.deny` and of a
 /// replaceable file's temporaries, which Seatbelt renders as a regular expression and `bwrap`
-/// expands against the directory.
+/// expands against the directory. Seatbelt takes no account of letter case, like the disk of a Mac.
 pub(crate) fn leaf_glob_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = name.chars().collect();
+    let letters = |text: &str| -> Vec<char> {
+        if cfg!(target_os = "macos") {
+            text.to_lowercase().chars().collect()
+        } else {
+            text.chars().collect()
+        }
+    };
+    let (p, t) = (letters(pattern), letters(name));
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;

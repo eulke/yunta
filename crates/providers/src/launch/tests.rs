@@ -17,6 +17,7 @@ use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_sandbox::ca_bundle::CaBundle;
 use yunta_sandbox::confinement::{
     Confinement, Network, PinnedLoopbackEndpoint, ProxyEndpoint, ReplaceableFile, ResourceLimits,
+    WITHOUT_THE_PROXY,
 };
 use yunta_sandbox::tools_home::ToolsHome;
 
@@ -1518,7 +1519,7 @@ fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
         let output = shell.env_remove("NO_PROXY").output().unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
-    let expected = format!("{}|localhost,127.0.0.1,::1", home.display());
+    let expected = format!("{}|{WITHOUT_THE_PROXY}", home.display());
 
     let claude = launch("claude");
     let script = machine.root.join("session/commands-env.sh");
@@ -1556,7 +1557,7 @@ fn only_the_commands_of_an_agent_find_the_home_of_the_tools() {
 
     let corp = launch("corp").confinement;
     assert_eq!(corp.tools_home, None);
-    assert_eq!(corp.env["NO_PROXY"], "localhost,127.0.0.1,::1");
+    assert_eq!(corp.env["NO_PROXY"], WITHOUT_THE_PROXY);
 }
 
 /// Codex under `loads: run` gets a home built for the conversation: `config.toml` holds the file

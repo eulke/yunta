@@ -145,7 +145,12 @@ fn at(path: &Path) -> String {
 
 /// Every name `glob` matches, when its leaf has a `*`.
 fn matching(glob: &Path) -> Option<String> {
-    leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}\")"))
+    leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}$\")"))
+}
+
+/// Every name `glob` matches, and everything below it.
+fn matching_or_below(glob: &Path) -> Option<String> {
+    leaf_glob_seatbelt_regex(glob).map(|rx| format!("(regex #\"{rx}(/|$)\")"))
 }
 
 /// A port of this machine, or all of them.
@@ -333,7 +338,7 @@ fn writes(profile: &mut Profile, confinement: &Confinement, places: &Places) {
             }
         }
         for glob in &places.hidden_globs {
-            let Some((parent, filter)) = glob.parent().zip(matching(glob)) else {
+            let Some((parent, filter)) = glob.parent().zip(matching_or_below(glob)) else {
                 continue;
             };
             let parent = canonicalize_best_effort(parent);
@@ -435,11 +440,14 @@ fn reads(
     rules.extend(folders().map(|path| (depth(path), false, below(path))));
     rules.extend(targets.iter().map(|path| (depth(path), false, at(path))));
     rules.extend(places.hidden.iter().map(|p| (depth(p), true, below(p))));
-    let globs = temporaries.iter().map(|glob| (*glob, false));
-    for (glob, hidden) in globs.chain(places.hidden_globs.iter().map(|g| (g.as_path(), true))) {
-        if let Some((parent, filter)) = glob.parent().zip(matching(glob)) {
+    let shown = temporaries.iter();
+    let shown = shown.map(|glob| (*glob, false, matching(glob)));
+    let hidden = places.hidden_globs.iter();
+    let hidden = hidden.map(|glob| (glob.as_path(), true, matching_or_below(glob)));
+    for (glob, is_hidden, filter) in shown.chain(hidden) {
+        if let Some((parent, filter)) = glob.parent().zip(filter) {
             let leaf = depth(&canonicalize_best_effort(parent)).saturating_add(1);
-            rules.push((leaf, hidden, filter));
+            rules.push((leaf, is_hidden, filter));
         }
     }
     rules.sort();
@@ -608,6 +616,7 @@ fn escape_scheme(path: &Path) -> String {
     out
 }
 
+/// The start of a path up to a leaf that the leaf glob `path` matches.
 fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let leaf = path.file_name()?.to_str()?;
@@ -628,7 +637,6 @@ fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
             push_scheme_regex_escaped(ch.encode_utf8(&mut buf), &mut out);
         }
     }
-    out.push('$');
     Some(out)
 }
 
@@ -933,7 +941,7 @@ mod tests {
             "an equal-depth read deny must follow the temporaries' read allow:\n{profile}"
         );
         assert!(
-            profile.contains("(hide (regex #\"^/Users/alice/\\.config/[^/]*\\.key$\"))"),
+            profile.contains("(hide (regex #\"^/Users/alice/\\.config/[^/]*\\.key(/|$)\"))"),
             "unreadable leaf glob must render as a Seatbelt regex deny:\n{profile}"
         );
 

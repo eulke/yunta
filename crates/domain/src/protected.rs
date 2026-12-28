@@ -65,25 +65,29 @@ pub struct OpenedSettings {
 impl OpenedSettings {
     #[must_use]
     pub fn by<'a>(scope: impl IntoIterator<Item = &'a String>) -> Self {
-        let scope: Vec<&str> = scope
-            .into_iter()
-            .map(|pattern| pattern.trim().trim_start_matches("./"))
-            .collect();
         let mut opened = Self::default();
-        for settings in SETTINGS_OF_TOOLS {
-            let mut naming = Vec::new();
-            for pattern in &scope {
-                let places = places_of(settings, pattern);
-                if places.iter().any(|place| place.is_match(name_of(settings))) {
-                    opened.at_the_root.insert(settings);
-                }
-                if !places.is_empty() {
-                    naming.push((*pattern).to_owned());
+        let mut naming = BTreeMap::<_, Vec<String>>::new();
+        for pattern in scope {
+            let pattern = folded(pattern.trim());
+            // A scope can also spell out a file with the marks of a pattern in its name: `[id].json`.
+            let itself = globset::escape(&pattern);
+            for pattern in alternatives(pattern).chain([itself]) {
+                let pattern = pattern.trim_start_matches("./");
+                let first = pattern.split('/').find(|part| *part != "**");
+                for settings in SETTINGS_OF_TOOLS {
+                    let name = name_of(settings);
+                    if pattern.split('/').any(|part| part == name) {
+                        naming.entry(settings).or_default().push(pattern.into());
+                    }
+                    if first == Some(name) {
+                        opened.at_the_root.insert(settings);
+                    }
                 }
             }
-            if let Some(naming) = crate::config::compile_protected_globs_best_effort(&naming) {
-                opened.named.insert(settings, naming);
-            }
+        }
+        for (settings, naming) in naming {
+            let naming = crate::config::compile_protected_globs_best_effort(&naming);
+            opened.named.extend(naming.map(|naming| (settings, naming)));
         }
         opened
     }
@@ -91,11 +95,12 @@ impl OpenedSettings {
     /// Whether `path` of the tree is, or is inside, a setting that stays closed.
     #[must_use]
     pub fn leave_closed(&self, path: &str) -> bool {
+        let path = folded(path);
         let is_open = |settings| {
             let naming = self.named.get(settings);
-            naming.is_some_and(|naming| naming.is_match(path))
+            naming.is_some_and(|naming| naming.is_match(&path))
         };
-        folded(path).split('/').any(|part| {
+        path.split('/').any(|part| {
             let mut settings = SETTINGS_OF_TOOLS.into_iter();
             settings.any(|settings| part == name_of(settings) && !is_open(settings))
         })
@@ -117,31 +122,29 @@ fn name_of(settings: &str) -> &str {
     settings.trim_end_matches('/')
 }
 
-/// The places where `pattern` names `settings`: the pattern up to each name, with the braces that
-/// are open there closed. `{web/.vscode,src}/**` gives `{web/.vscode}`.
+/// The patterns that `pattern` stands for, one for each choice in its braces, because a setting that
+/// one choice names stays closed in the others: `{web/.vscode,src}/**` gives `web/.vscode/**` and
+/// `src/**`.
 #[cfg(feature = "full")]
-fn places_of(settings: &str, pattern: &str) -> Vec<globset::GlobMatcher> {
-    let pattern = folded(pattern);
-    let ends = pattern.match_indices(['/', '{', '}', ',']);
-    let ends = ends.map(|(at, _)| at).chain([pattern.len()]);
-    let mut places = Vec::new();
-    let mut start = 0;
-    for end in ends {
-        let is_named = pattern.get(start..end) == Some(name_of(settings));
-        start = end + 1;
-        if !is_named {
-            continue;
-        }
-        let place = pattern.get(..end).unwrap_or_default();
-        let closed = place.matches('}').count();
-        let open = place.matches('{').count().saturating_sub(closed);
-        let place = place.to_owned() + &"}".repeat(open);
-        let glob = globset::GlobBuilder::new(&place)
-            .literal_separator(true)
-            .build();
-        places.extend(glob.map(|glob| glob.compile_matcher()));
-    }
-    places
+fn alternatives(pattern: String) -> impl Iterator<Item = String> {
+    /// How many are looked at. A person writes a handful, and an agent can write in one line more
+    /// than fit in memory. What the rest name stays closed.
+    const LOOKED_AT: usize = 1000;
+    let mut pending = vec![pattern];
+    let next = move || loop {
+        let pattern = pending.pop()?;
+        // The first pair of braces that closes has no other inside.
+        let choices = pattern.split_once('}').and_then(|(open, after)| {
+            let (before, choices) = open.rsplit_once('{')?;
+            Some((before, choices, after))
+        });
+        let Some((before, choices, after)) = choices else {
+            return Some(pattern);
+        };
+        let choices = choices.split(',');
+        pending.extend(choices.map(|choice| format!("{before}{choice}{after}")));
+    };
+    std::iter::from_fn(next).take(LOOKED_AT)
 }
 
 #[cfg(all(test, feature = "full"))]
@@ -159,18 +162,26 @@ mod tests {
             (&["**"][..], "src/main.rs", open),
             (&["**"], ".vscode/tasks.json", closed),
             (&["**"], "web/.envrc", closed),
-            // A Mac reads these two as `web/.vscode/tasks.json`.
+            // A Mac reads these as `web/.vscode/tasks.json`.
             (&["**"], "web/.VSCode/tasks.json", closed),
             (&["**"], "web/.v\u{17f}code/tasks.json", closed),
+            (&["web/.VSCode/**"], "web/.vscode/tasks.json", open),
+            (&["web/.vscode/**"], "web/.VSCode/tasks.json", open),
             (&[".v*/**", "docs/vscode/**"], ".vscode/tasks.json", closed),
             (&[".vscode/**"], ".vscode/tasks.json", open),
             (&[".vscode"], ".vscode/tasks.json", open),
             (&["**/.vscode/**"], "web/.vscode/tasks.json", open),
             (&["{.vscode,src}/**"], ".vscode/tasks.json", open),
+            (&["{.vscode,src}/**"], "src/.vscode/tasks.json", closed),
+            (&["{docs/.vscode,*}/**"], ".vscode/tasks.json", closed),
+            (&["a/{b,{c,.vscode}}/**"], "a/.vscode/tasks.json", open),
+            (&["a/{b,{c,.vscode}}/**"], "a/b/.vscode/tasks.json", closed),
             (&["**", "docs/.vscode/**"], "docs/.vscode/tasks.json", open),
             (&["**", "docs/.vscode/**"], ".vscode/tasks.json", closed),
             (&["**", ".vscode/launch.json"], ".vscode/tasks.json", closed),
             (&[".vscode/**"], ".vscode/.envrc", closed),
+            (&[".vscode/{a}[.json"], ".vscode/{a}[.json", open),
+            (&[".vscode/{a}[.json"], ".vscode/tasks.json", closed),
         ] {
             assert_eq!(
                 opened_by(scope).leave_closed(path),
@@ -178,6 +189,15 @@ mod tests {
                 "{scope:?}: {path}"
             );
         }
+    }
+
+    /// One line can stand for more patterns than fit in memory, and what it names stays closed.
+    #[test]
+    fn a_pattern_with_endless_alternatives_opens_nothing_and_takes_no_time() {
+        let endless = "{a,b}".repeat(64) + "/.vscode/**";
+        let opened = opened_by(&[&endless]);
+        assert!(opened.leave_closed(".vscode/tasks.json"));
+        assert_eq!(opened.closed_at_the_root(), SETTINGS_OF_TOOLS);
     }
 
     #[test]
@@ -191,6 +211,8 @@ mod tests {
             ("**/.vscode/**", open),
             ("{.vscode,src}/**", open),
             ("{src,.vscode/launch.json}", open),
+            ("{src,./.vscode}/**", open),
+            (".vscode/[.json", open),
             ("docs/.vscode/**", closed),
             ("*/.vscode/**", closed),
             ("{docs,web}/.vscode/**", closed),

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 
 use tokio::net::TcpSocket;
 
@@ -53,7 +53,8 @@ pub(crate) fn ports_in_use() -> io::Result<BTreeSet<Port>> {
         )));
     }
     let of_services = (1..FIRST_FREE_PORT).chain(SERVICE_PORTS);
-    ports.extend(of_services.filter(|port| is_taken(*port)).map(Port::Tcp));
+    let of_services = of_services.flat_map(|port| [Port::Tcp(port), Port::Udp(port)]);
+    ports.extend(of_services.filter(|port| is_taken(*port)));
     Ok(ports)
 }
 
@@ -83,16 +84,24 @@ fn ports_in(listed: &str) -> BTreeSet<Port> {
     ports
 }
 
-/// Whether a program of any user has `port` for TCP, on whatever address of this machine. The
-/// system answers for the addresses of one family at a time.
-fn is_taken(port: u16) -> bool {
-    let is_refused = |socket: io::Result<TcpSocket>, any: IpAddr| {
-        socket
-            .and_then(|socket| socket.bind((any, port).into()))
-            .is_err_and(|refused| refused.kind() == io::ErrorKind::AddrInUse)
+/// Whether a program of any user has `port`, on whatever address of this machine. The system answers
+/// for the addresses of one family at a time.
+fn is_taken(port: Port) -> bool {
+    let (v4, v6) = (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED);
+    let bind = |any: IpAddr| match port {
+        Port::Tcp(port) => {
+            let socket = if any.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            socket.bind((any, port).into())
+        }
+        Port::Udp(port) => UdpSocket::bind((any, port)).map(drop),
     };
-    is_refused(TcpSocket::new_v4(), Ipv4Addr::UNSPECIFIED.into())
-        || is_refused(TcpSocket::new_v6(), Ipv6Addr::UNSPECIFIED.into())
+    [v4.into(), v6.into()]
+        .into_iter()
+        .any(|any| bind(any).is_err_and(|refused| refused.kind() == io::ErrorKind::AddrInUse))
 }
 
 #[cfg(test)]
@@ -125,13 +134,17 @@ n192.168.0.2:50112->192.168.0.1:53
     }
 
     #[test]
-    fn a_port_is_taken_while_somebody_listens_on_any_address() {
+    fn a_port_is_taken_while_somebody_has_it_on_any_address() {
         for address in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
             let server = TcpListener::bind(address).unwrap();
-            let port = server.local_addr().unwrap().port();
-            assert!(is_taken(port), "{address}");
-            drop(server);
-            assert!(!is_taken(port), "{address}");
+            let datagrams = UdpSocket::bind(address).unwrap();
+            let held = [
+                Port::Tcp(server.local_addr().unwrap().port()),
+                Port::Udp(datagrams.local_addr().unwrap().port()),
+            ];
+            assert!(held.into_iter().all(is_taken), "{address}: {held:?}");
+            drop((server, datagrams));
+            assert!(!held.into_iter().any(is_taken), "{address}: {held:?}");
         }
     }
 
@@ -139,7 +152,7 @@ n192.168.0.2:50112->192.168.0.1:53
     #[test]
     fn the_ports_in_use_hold_every_server_and_every_datagram_socket_of_the_user() {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let datagrams = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let in_use = ports_in_use().unwrap();
         for held in [
             Port::Tcp(server.local_addr().unwrap().port()),
