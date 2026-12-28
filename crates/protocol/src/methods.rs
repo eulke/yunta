@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
+use yunta_domain::bridges::{AccountLink, BridgeDescription, KnownBridge};
 use yunta_domain::cluster::{
     DeploymentOutcome, DeploymentStatusRecord, WorkerCapabilities, WorkerLeaseRecord,
     WorkerNodeRecord,
@@ -40,7 +41,11 @@ use yunta_domain::workspaces::{
     WorkspaceRemoveParams, WorkspaceSaveParams,
 };
 
-use crate::error::ErrorCode;
+use crate::bridges::{
+    BridgeListResult, BridgeNameParams, BridgeUse, IdentityListParams, IdentityListResult,
+    IdentityUnlinkParams, OnBehalfOf,
+};
+use crate::error::{ErrorCode, ProtocolError};
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::views::{
@@ -51,11 +56,12 @@ use crate::views::{
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `5` because a version `4`
-/// peer sends and reads voice frames that do not say when they were spoken, which this protocol
-/// requires; a breaking wire change increments it, so such a peer fails at `initialize`, not on
-/// the first frame it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// Current wire protocol version negotiated during `initialize`. It is `6` because a version `5`
+/// bridge says whom it acts for in a field of each method, where this protocol reads it in one
+/// place, and because a version `5` rule has conditions this one does not know; a breaking wire
+/// change increments it, so such a peer fails at `initialize`, not on the first frame it cannot
+/// decode.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +109,15 @@ impl Role {
         Self::Deployer,
     ];
 
+    /// Whether whoever has it is a program and never a person, so it opens no browser.
+    #[must_use]
+    pub const fn is_of_a_program(self) -> bool {
+        match self {
+            Self::Viewer | Self::Runner | Self::Approver | Self::Admin => false,
+            Self::Worker | Self::BridgeRelay | Self::Deployer => true,
+        }
+    }
+
     /// Authoritative method-by-role access control matrix enforced by remote servers.
     #[must_use]
     pub fn can_invoke(self, method: Method) -> bool {
@@ -120,36 +135,7 @@ impl Role {
             ),
             Self::Runner => matches!(method.min_role(), Self::Viewer | Self::Runner),
             Self::Viewer => matches!(method.min_role(), Self::Viewer),
-            Self::BridgeRelay => matches!(
-                method,
-                Method::DaemonStatus
-                    | Method::EventsSince
-                    | Method::EventsAck
-                    | Method::RunSync
-                    | Method::WorkRespond
-                    | Method::WorkSubmit
-                    | Method::WorkList
-                    | Method::WorkDiagnose
-                    | Method::WorkspaceEnabled
-                    | Method::WorkspaceWorkflows
-                    | Method::RunGet
-                    | Method::RunList
-                    | Method::RunReceipt
-                    | Method::DecisionList
-                    | Method::DecisionGet
-                    | Method::DecisionNote
-                    | Method::DecisionResolve
-                    | Method::DecisionMarkOpened
-                    | Method::RunStop
-                    | Method::RunResume
-                    | Method::RunClose
-                    | Method::RunGrant
-                    | Method::SessionSteer
-                    | Method::SessionInterrupt
-                    | Method::TokenCreate
-                    | Method::IngestionSubmit
-                    | Method::DelegationClaim
-            ),
+            Self::BridgeRelay => method.for_bridges().is_some(),
             Self::Worker => matches!(
                 method,
                 Method::DaemonStatus
@@ -328,6 +314,13 @@ method_table! {
     KnowledgeGet => "knowledge.get",
     KnowledgeSync => "knowledge.sync",
 
+    // Bridges, in their own words, and whose accounts in their tools are whose
+    BridgeList => "bridge.list",
+    BridgeForget => "bridge.forget",
+    IdentityLink => "identity.link",
+    IdentityUnlink => "identity.unlink",
+    IdentityList => "identity.list",
+
     // Bidirectional ingestion and gradual adoption
     IngestionSubmit => "ingestion.submit",
     AdoptionStatus => "adoption.status",
@@ -365,10 +358,17 @@ method_table! {
     InitiativeAbort => "initiative.abort",
     DeploymentStatus => "deployment.status",
 
-    // Internal: claims the delivery of a person a bridge speaks for, so that the bridge answers it
-    // once. Refused for a person the server does not know, and for a delivery a command spent or a
-    // bridge claimed before. Not a check of a role or of a run.
-    DelegationClaim => "delegation.claim",
+    // Internal: uses up the delivery of whoever a bridge speaks for, so that the bridge answers it
+    // once. Refused for a person the server does not know, and for a delivery that a command or
+    // another claim used before. Not a check of a role or of a run.
+    DeliveryClaim => "delivery.claim",
+
+    // Internal: a bridge says what it is when it starts. Not a permission: a work item of a bridge
+    // that never called this goes through as any other.
+    BridgeRegister => "bridge.register",
+
+    // Internal: one more reference of a bridge for a run that is there. Only a bridge writes one.
+    RunLink => "run.link",
 
     // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
     WorkerRegister => "worker.register",
@@ -401,7 +401,9 @@ impl Method {
             Self::Initialize
                 | Self::Subscribe
                 | Self::Unsubscribe
-                | Self::DelegationClaim
+                | Self::DeliveryClaim
+                | Self::BridgeRegister
+                | Self::RunLink
                 | Self::WorkerRegister
                 | Self::WorkerClaim
                 | Self::WorkerHeartbeat
@@ -472,6 +474,8 @@ impl Method {
             | Self::KnowledgeResolve
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
+            | Self::BridgeList
+            | Self::DeliveryClaim
             | Self::AdoptionStatus
             | Self::MetricsSummary
             | Self::MetricsFlaky
@@ -491,6 +495,7 @@ impl Method {
             | Self::RunResume
             | Self::RunClose
             | Self::RunSync
+            | Self::RunLink
             | Self::SessionSteer
             | Self::SessionInterrupt
             | Self::SideChatAsk
@@ -544,12 +549,16 @@ impl Method {
             | Self::PolicySave
             | Self::AuditExport
             | Self::KnowledgeSync
+            | Self::BridgeForget
+            | Self::IdentityLink
+            | Self::IdentityUnlink
+            | Self::IdentityList
             | Self::AdoptionPromote
             | Self::LearningTrigger
             | Self::LearningPurgeRun
             | Self::LearningPurgeActor
             | Self::DeploymentStatus
-            | Self::DelegationClaim
+            | Self::BridgeRegister
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -592,6 +601,10 @@ impl Method {
             | Self::WebhookRemove
             | Self::PolicySave
             | Self::AuditExport
+            | Self::BridgeForget
+            | Self::IdentityLink
+            | Self::IdentityUnlink
+            | Self::IdentityList
             | Self::LearningProposals
             | Self::LearningDismiss
             | Self::LearningTrigger
@@ -622,6 +635,7 @@ impl Method {
             | Self::RunPrune
             | Self::RunGrant
             | Self::RunSync
+            | Self::RunLink
             | Self::RunEvents
             | Self::RunReceipt
             | Self::RunStats
@@ -676,6 +690,8 @@ impl Method {
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
             | Self::KnowledgeSync
+            | Self::BridgeList
+            | Self::BridgeRegister
             | Self::IngestionSubmit
             | Self::WorkRespond
             | Self::WorkSubmit
@@ -701,7 +717,7 @@ impl Method {
             | Self::InitiativeResume
             | Self::InitiativeAbort
             | Self::DeploymentStatus
-            | Self::DelegationClaim
+            | Self::DeliveryClaim
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -933,14 +949,6 @@ pub struct SideChatAskParams {
     pub about: Option<RunReference>,
 }
 
-/// Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunActionParams {
-    pub run_id: RunId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
-}
-
 /// Parameters for `run.delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunDeleteParams {
@@ -996,6 +1004,10 @@ pub struct RunListParams {
     pub all: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Only the runs that one of these names from outside Yunta: a reference of the run, or the web
+    /// address of the pull request it opened. Each is compared as it is written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<String>,
 }
 
 /// What a stopped run goes on with.
@@ -1010,8 +1022,6 @@ pub struct RunResumeParams {
     /// `runner_override`: both say what the next session runs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `run.resume`, with whether the call waits for the run.
@@ -1052,6 +1062,14 @@ pub struct RunSyncParams {
     pub return_after_commit: bool,
 }
 
+/// Parameters for `run.link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunLinkParams {
+    pub run_id: RunId,
+    /// It starts with the name of the bridge and `:`, as every reference of a bridge.
+    pub external_ref: String,
+}
+
 /// Parameters for `run.grant`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunGrantParams {
@@ -1063,8 +1081,6 @@ pub struct RunGrantParams {
     /// The node whose cap rises. Absent for a grant to the whole run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodePath>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Result of `run.grant`: the run the grant raised, and what it raised in a person's words.
@@ -1122,6 +1138,18 @@ pub struct PartNote {
     pub text: String,
 }
 
+/// Reads where a note goes as people write it, such as `step:global-flag`, or
+/// `4-6@step:global-flag:crates/cli/src/pack.rs` for some lines of a file.
+pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
+    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
+        ProtocolError::invalid(
+            "invalid_note_address",
+            format!("invalid note address `{raw}`: {e}"),
+        )
+    })?;
+    Ok((part, passage))
+}
+
 /// Parameters for `decision.note`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionNoteParams {
@@ -1131,8 +1159,6 @@ pub struct DecisionNoteParams {
     #[serde(default)]
     pub passage: Option<Passage>,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
 }
 
 impl DecisionNoteParams {
@@ -1160,8 +1186,6 @@ pub struct DecisionMarkOpenedParams {
     pub run_id: RunId,
     pub decision_id: DecisionId,
     pub place: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// When `provider.models` asks each CLI for its models again.
@@ -1205,15 +1229,6 @@ pub struct MetricsSummaryParams {
     pub project: Option<String>,
 }
 
-/// Bridge-relayed external actor verified server-side via `identity_mappings`
-/// and `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct DelegatedActor {
-    pub provider: String,
-    pub external_account_id: String,
-    pub webhook_event_id: String,
-}
-
 /// Parameters for `decision.resolve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionResolveParams {
@@ -1231,8 +1246,6 @@ pub struct DecisionResolveParams {
     /// open. Refused with any other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
 }
@@ -1284,21 +1297,6 @@ pub struct DecisionResolveResult {
     pub warnings: Vec<String>,
 }
 
-/// What a command a bridge relayed applied to its run. Empty when there is nothing to tell, as
-/// after a note or a stop. Not whether the command ran: one that did not is an error. Not a wire
-/// type: a bridge reads it off the results of the methods it calls.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Applied {
-    /// The runner definitions `rebind` applied, each beside the one the run had.
-    pub rebound: Vec<RunnerChangeView>,
-    /// What a grant raised, in the words the engine wrote for it.
-    pub granted: Option<String>,
-    /// The model the run goes on with, when the person gave it one or a runner.
-    pub model: Option<ExactModel>,
-    /// What the person should know of what they gave the run.
-    pub warnings: Vec<String>,
-}
-
 /// Parameters for `session.steer` and `session.interrupt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionMessageParams {
@@ -1311,8 +1309,6 @@ pub struct SessionMessageParams {
     /// gives the key back to its sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `workflow.get`.
@@ -1480,6 +1476,9 @@ pub struct BoxRunResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// What the sandbox refused to a command that failed, where something says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     pub backend: String,
 }
 
@@ -1853,6 +1852,9 @@ pub struct MethodSpec {
     pub mcp_tool: Option<String>,
     pub internal: bool,
     pub min_role: Role,
+    /// How a bridge uses it. Absent when it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_bridges: Option<BridgeUse>,
     pub errors: Vec<ErrorCode>,
     pub params_schema: serde_json::Value,
     pub result_schema: serde_json::Value,
@@ -1871,6 +1873,9 @@ pub struct NotificationSpec {
 pub struct MethodsDocument {
     pub protocol_version: u32,
     pub error_codes: Vec<ErrorCode>,
+    /// What a bridge says beside the parameters of a method, as `on_behalf_of`, when it uses the
+    /// method for a person.
+    pub on_behalf_of: serde_json::Value,
     pub methods: Vec<MethodSpec>,
     pub notifications: Vec<NotificationSpec>,
 }
@@ -1886,6 +1891,7 @@ pub fn methods_document() -> MethodsDocument {
                 mcp_tool: (!m.is_internal()).then(|| m.mcp_tool_name()),
                 internal: m.is_internal(),
                 min_role: m.min_role(),
+                for_bridges: m.for_bridges(),
                 errors: ErrorCode::ALL.to_vec(),
                 params_schema,
                 result_schema,
@@ -1909,6 +1915,7 @@ pub fn methods_document() -> MethodsDocument {
     MethodsDocument {
         protocol_version: PROTOCOL_VERSION,
         error_codes: ErrorCode::ALL.to_vec(),
+        on_behalf_of: schema_val::<OnBehalfOf>(),
         methods,
         notifications,
     }
@@ -1996,11 +2003,11 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_flattening_run_request::<RunStartParams>(),
             schema_val::<RunStartResult>(),
         ),
-        Method::RunGet => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
-        Method::RunSync => (schema_val::<RunSyncParams>(), schema_val::<RunView>()),
-        Method::RunStop | Method::RunClose => {
-            (schema_val::<RunActionParams>(), schema_val::<RunView>())
+        Method::RunGet | Method::RunStop | Method::RunClose => {
+            (schema_val::<RunIdParams>(), schema_val::<RunView>())
         }
+        Method::RunSync => (schema_val::<RunSyncParams>(), schema_val::<RunView>()),
+        Method::RunLink => (schema_val::<RunLinkParams>(), schema_val::<RunView>()),
         Method::RunDelete => (
             schema_val::<RunDeleteParams>(),
             schema_val::<RunDeleteResult>(),
@@ -2212,6 +2219,24 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<KnowledgeSyncParams>(),
             schema_val::<KnowledgeSyncResult>(),
         ),
+        Method::BridgeRegister => (
+            schema_val::<BridgeDescription>(),
+            schema_val::<KnownBridge>(),
+        ),
+        Method::BridgeList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<BridgeListResult>(),
+        ),
+        Method::BridgeForget => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
+        Method::IdentityLink => (schema_val::<AccountLink>(), schema_val::<AccountLink>()),
+        Method::IdentityUnlink => (
+            schema_val::<IdentityUnlinkParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::IdentityList => (
+            schema_val::<IdentityListParams>(),
+            schema_val::<IdentityListResult>(),
+        ),
         Method::IngestionSubmit => (
             schema_val::<IngestionSubmitParams>(),
             schema_val::<IngestionSubmitResult>(),
@@ -2328,7 +2353,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<WorkerClaimParams>(),
             schema_val::<WorkerClaimResult>(),
         ),
-        Method::DelegationClaim => (schema_val::<DelegatedActor>(), schema_val::<AckResult>()),
+        Method::DeliveryClaim => (schema_val::<EmptyParams>(), schema_val::<AckResult>()),
         Method::WorkerHeartbeat => (
             schema_val::<WorkerHeartbeatParams>(),
             schema_val::<WorkerHeartbeatResult>(),
@@ -2614,12 +2639,16 @@ pub struct PolicySaveParams {
     pub ttl_ms: Option<i64>,
 }
 
-/// One protocol command audit record stored separately from per-run event logs.
+/// One protocol command audit record stored separately from per-run event logs. A command that
+/// sends work to several places leaves one for each, which names the place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditRecord {
     pub seq: u64,
     pub timestamp_ms: i64,
     pub actor_id: String,
+    /// The bridge that carried the command, when it was for a person of its tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_by: Option<String>,
     pub role: Role,
     pub surface: Surface,
     pub method: String,
@@ -2628,6 +2657,12 @@ pub struct AuditRecord {
     pub error_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// Parameters for `audit.export`.
@@ -2776,16 +2811,54 @@ pub struct IngestionSubmitParams {
     pub cooldown_ms: Option<i64>,
 }
 
-/// Result of `ingestion.submit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Result of `ingestion.submit`. Both lists are empty when the event brings nothing new to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IngestionSubmitResult {
-    pub accepted: bool,
-    pub deduplicated: bool,
-    pub occurrence_count: u64,
+    /// One per destination that has a run, started by this request or joined.
+    pub runs: Vec<IngestedRun>,
+    /// Destinations left without a run, each with its reason.
+    pub refused: Vec<RefusedDestination>,
+}
+
+/// The run that does the work of an event in one destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestedRun {
+    pub run_id: RunId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
+    pub workspace: Option<String>,
+    pub project: String,
+    /// What the run does. A run that was already there can do another workflow than the one that
+    /// was asked for.
+    pub workflow: String,
+    /// Whether this request started the run, also when it is sent again. `false` when a run was
+    /// already doing this work and the request joined it.
+    pub started: bool,
+    /// Which of the events that asked for the work of this run this one is, `1` for the one that
+    /// started it.
+    pub occurrence_count: u64,
+    /// Whether the run waits for a person before any agent reads what came from outside.
     pub gated_untrusted: bool,
     pub effective_level: AdoptionLevel,
+}
+
+/// A destination an event asked for that has no run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedDestination {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub project: String,
+    pub workflow: String,
+    pub error: ProtocolError,
+}
+
+impl RefusedDestination {
+    /// The destinations that `error` leaves without a run. None when it is about anything else.
+    #[must_use]
+    pub fn of_refusal(error: &ProtocolError) -> Vec<Self> {
+        let refused = error.data.get("refused").cloned();
+        let refused = refused.and_then(|refused| serde_json::from_value(refused).ok());
+        refused.unwrap_or_default()
+    }
 }
 
 /// Parameters for `adoption.status`.

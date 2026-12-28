@@ -1,13 +1,14 @@
 //! Persistent organizations and teams bind registered projects to one owning
 //! organization and one responsible team. Workspaces within the same organization
 //! share those projects and grant project access through unambiguous `team:<id>`
-//! subjects alongside individual users and `group:<name>` identity groups.
+//! subjects alongside individual users, `group:<name>` identity groups and `bridge:<name>` bridges.
 
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::id::BridgeName;
 use crate::workspaces::Workspace;
 
 /// Maximum byte length for organization, team, workspace, and operation slugs,
@@ -111,10 +112,11 @@ pub fn is_valid_label(s: &str) -> bool {
 }
 
 /// Validates a subject entry in an organization owner list or team member list.
-/// Accepts individual actor identifiers and `group:<name>` OIDC groups; rejects nested `team:` references.
+/// Accepts individual actor identifiers and `group:<name>` OIDC groups; rejects nested `team:`
+/// references, and bridges, which own and administer nothing.
 #[must_use]
 pub fn is_valid_directory_subject(s: &str) -> bool {
-    if !is_valid_label(s) || s.starts_with("team:") {
+    if !is_valid_label(s) || s.starts_with("team:") || s.starts_with("bridge:") {
         return false;
     }
     match s.strip_prefix("group:") {
@@ -123,7 +125,7 @@ pub fn is_valid_directory_subject(s: &str) -> bool {
     }
 }
 
-/// Validates a subject entry in a workspace member grant or workspace administrator list.
+/// Validates a subject entry in a workspace administrator list.
 /// Accepts individual actor identifiers, `group:<name>` OIDC groups, and `team:<slug>` teams.
 #[must_use]
 pub fn is_valid_workspace_subject(s: &str) -> bool {
@@ -133,26 +135,53 @@ pub fn is_valid_workspace_subject(s: &str) -> bool {
     is_valid_directory_subject(s)
 }
 
-/// Matches an individual user or `group:<name>` subject against `(actor, groups)`.
-/// Never matches a `team:<id>` subject directly against a literal actor identifier.
+/// Validates the subject of a workspace member grant: whoever can administer a workspace, or a
+/// bridge as `bridge:<name>`.
 #[must_use]
-pub fn subject_matches_principal(subject: &str, actor: &str, groups: &[String]) -> bool {
-    if subject.starts_with("team:") {
-        return false;
+pub fn is_valid_member_subject(s: &str) -> bool {
+    match s.strip_prefix("bridge:") {
+        Some(name) => BridgeName::parse(name).is_ok(),
+        None => is_valid_workspace_subject(s),
     }
-    match subject.strip_prefix("group:") {
-        Some(group) => groups.iter().any(|g| g == group),
-        None => subject == actor,
+}
+
+/// How the members of a workspace name `bridge`.
+#[must_use]
+pub fn bridge_subject(bridge: &BridgeName) -> String {
+    format!("bridge:{bridge}")
+}
+
+/// Whoever asks, to look for them among the subjects of an organization, a team or a workspace. A
+/// bridge and a person can have the same name, and what one is given is not for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Principal<'a> {
+    /// A person, or a token that goes by its name, with the groups of their identity provider.
+    Actor { id: &'a str, groups: &'a [String] },
+    /// A bridge that asks for itself, by its name.
+    Bridge(&'a str),
+}
+
+/// Whether `subject` names `principal`. A `team:<id>` names nobody by itself: whoever knows the
+/// teams looks for its members.
+#[must_use]
+pub fn subject_matches_principal(subject: &str, principal: Principal<'_>) -> bool {
+    match (subject.split_once(':'), principal) {
+        (Some(("bridge", name)), Principal::Bridge(bridge)) => name == bridge,
+        (Some(("group", name)), Principal::Actor { groups, .. }) => {
+            groups.iter().any(|group| group == name)
+        }
+        (Some(("bridge" | "team", _)), _) | (_, Principal::Bridge(_)) => false,
+        (_, Principal::Actor { id, .. }) => subject == id,
     }
 }
 
 impl Organization {
-    /// Returns `true` when `(actor, groups)` matches any owner of this organization.
+    /// Returns `true` when `principal` matches any owner of this organization.
     #[must_use]
-    pub fn has_owner(&self, actor: &str, groups: &[String]) -> bool {
+    pub fn has_owner(&self, principal: Principal<'_>) -> bool {
         self.owners
             .iter()
-            .any(|subject| subject_matches_principal(subject, actor, groups))
+            .any(|subject| subject_matches_principal(subject, principal))
     }
 
     /// Validates this organization against the remaining catalog state in one atomic revision.
@@ -213,12 +242,12 @@ impl Organization {
 }
 
 impl Team {
-    /// Returns `true` when `(actor, groups)` matches any member of this team.
+    /// Returns `true` when `principal` matches any member of this team.
     #[must_use]
-    pub fn has_member(&self, actor: &str, groups: &[String]) -> bool {
+    pub fn has_member(&self, principal: Principal<'_>) -> bool {
         self.members
             .iter()
-            .any(|subject| subject_matches_principal(subject, actor, groups))
+            .any(|subject| subject_matches_principal(subject, principal))
     }
 
     /// Validates this team against organizations and other teams in one atomic catalog revision.
@@ -280,14 +309,47 @@ mod tests {
         assert!(is_valid_workspace_subject("team:core-1"));
         assert!(!is_valid_workspace_subject("team:"));
         assert!(!is_valid_workspace_subject("team:Upper"));
+    }
 
-        assert!(!subject_matches_principal("team:core", "team:core", &[]));
-        assert!(subject_matches_principal("alice", "alice", &[]));
-        assert!(subject_matches_principal(
-            "group:eng",
-            "bob",
-            &["eng".into()]
-        ));
+    #[test]
+    fn a_bridge_is_a_member_and_neither_owns_nor_administers() {
+        assert!(is_valid_member_subject("bridge:tracker"));
+        for refused in ["bridge:", "bridge:Two Words", "bridge:workspace"] {
+            assert!(!is_valid_member_subject(refused), "{refused}");
+        }
+        for person in ["alice", "group:eng", "team:core-1"] {
+            assert!(is_valid_member_subject(person), "{person}");
+        }
+        assert!(!is_valid_directory_subject("bridge:tracker"));
+        assert!(!is_valid_workspace_subject("bridge:tracker"));
+    }
+
+    #[test]
+    fn a_subject_names_a_person_or_a_bridge_and_never_both() {
+        let groups = ["eng".to_owned()];
+        let person = |id| Principal::Actor {
+            id,
+            groups: &groups,
+        };
+        let bridge = Principal::Bridge("tracker");
+        assert!(subject_matches_principal("alice", person("alice")));
+        assert!(subject_matches_principal("group:eng", person("bob")));
+        assert!(subject_matches_principal("bridge:tracker", bridge));
+
+        for (subject, principal) in [
+            ("alice", person("bob")),
+            ("group:ops", person("bob")),
+            // A team is looked up in the directory, and who has its name is nobody of it.
+            ("team:core", person("team:core")),
+            ("tracker", bridge),
+            ("group:eng", bridge),
+            ("bridge:chat", bridge),
+            ("bridge:tracker", person("tracker")),
+            ("bridge:tracker", person("bridge:tracker")),
+        ] {
+            let matches = subject_matches_principal(subject, principal);
+            assert!(!matches, "{subject} {principal:?}");
+        }
     }
 
     #[test]
@@ -369,7 +431,6 @@ mod tests {
             projects: vec!["shop".into()],
             members: vec![Member {
                 subject: "team:checkout".into(),
-                slack_user_id: None,
                 project: "shop".into(),
                 access: Access::Run,
             }],

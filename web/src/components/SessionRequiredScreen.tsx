@@ -52,7 +52,7 @@ export function SessionRequiredScreen({
               <span>Remote server</span>
             </div>
             <p className="mt-1 text-body text-ink-muted">
-              Open a fresh GateLink from your GitHub, Slack, or Jira notification, or run{" "}
+              Open a fresh GateLink from the message that brought you here, or run{" "}
               <code className="rounded-xs bg-surface-base px-1.5 py-0.5 font-mono text-code text-ink-primary">
                 yunta open --server &lt;name&gt;
               </code>

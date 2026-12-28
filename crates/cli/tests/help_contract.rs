@@ -79,9 +79,9 @@ fn cli_help_version_schema_and_completions_stay_stable() {
     #[cfg(unix)]
     for sub_args in [
         &["bridge", "--help"][..],
-        &["bridge", "github", "--help"][..],
-        &["bridge", "jira", "--help"][..],
-        &["bridge", "slack", "--help"][..],
+        &["bridge", "install", "--help"][..],
+        &["bridge", "remove", "--help"][..],
+        &["bridge", "forget", "--help"][..],
     ] {
         let sub = Command::new(bin).args(sub_args).output().unwrap();
         assert!(sub.status.success(), "bridge help failed: {sub_args:?}");

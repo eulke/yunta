@@ -342,7 +342,6 @@ impl Outgoing {
             session_id: Some(to.session.clone()),
             message: Some(self.text.clone()),
             idempotency_key: Some(to.key.clone()),
-            delegated_actor: None,
         })
     }
 }

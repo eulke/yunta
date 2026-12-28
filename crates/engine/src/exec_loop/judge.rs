@@ -21,14 +21,17 @@ use yunta_domain::id::{
     Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
     Timestamp,
 };
+use yunta_domain::ingestion::facts_in;
 use yunta_domain::launch::LaunchIssue;
 use yunta_domain::naming::{
-    resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
-    WorkspaceVarSpec, WorktreeNamingConfig,
+    BranchNamingConfig, NamingContext, WorkspaceNamingConfig, WorkspaceVarSpec,
+    WorktreeNamingConfig,
 };
+use yunta_domain::network::NetworkSpec;
 use yunta_domain::plan::PlanDocument;
+use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
-use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
+use yunta_domain::workflow::{NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
@@ -38,6 +41,7 @@ use yunta_sandbox::process::ProcessMark;
 use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
+use yunta_workspace::run_tree::ClaimError;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
@@ -66,13 +70,13 @@ pub fn ensure_run_tree_leased(
     node: &NodePath,
     writable: bool,
 ) -> Result<(), ProtocolError> {
-    if engine.run_worktree_path(run_id).is_some() && !state.active_leases.is_empty() {
+    if !state.active_leases.is_empty() {
         let has_live_lease = if writable {
             engine.has_exclusive_lease(run_id)
         } else {
             engine.has_active_lease(run_id)
         };
-        if has_live_lease {
+        if has_live_lease && engine.run_worktree_path(run_id).is_some() {
             return Ok(());
         }
         execute_release_tree(engine, run_id, state)?;
@@ -83,9 +87,9 @@ pub fn ensure_run_tree_leased(
     execute_lease_tree(engine, run_id, state, node, writable)
 }
 
-/// Executes `Step::LeaseTree`: prepares a real named worktree (and branch) under
-/// `worktrees_root`, acquires the lease in [`yunta_workspace::manager::WorktreeManager::leases`],
-/// and appends `TreeLeased` + `BranchBound`.
+/// Executes `Step::LeaseTree`: claims a folder and a branch for the run when it has none, acquires
+/// the lease in [`yunta_workspace::manager::WorktreeManager::leases`], and appends `TreeLeased` +
+/// `BranchBound`.
 pub fn execute_lease_tree(
     engine: &Engine,
     run_id: &RunId,
@@ -99,12 +103,6 @@ pub fn execute_lease_tree(
     let (tree_path, newly_bound_branch) = if let Some(path) = existing_tree.filter(|p| p.is_dir()) {
         (path, None)
     } else {
-        let project_slug = engine
-            .project_root()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo")
-            .to_string();
         let workflow_name = state
             .workflow
             .as_ref()
@@ -140,7 +138,7 @@ pub fn execute_lease_tree(
             },
         };
         let naming_ctx = NamingContext {
-            project_slug,
+            project_slug: engine.project_slug(),
             workflow_name,
             run_id: run_id.to_string(),
             edit_id: None,
@@ -150,44 +148,25 @@ pub fn execute_lease_tree(
                 .get("work_item_title")
                 .or_else(|| state.inputs.get("request"))
                 .cloned(),
-            work_item_issue_type: state.inputs.get("issue_type").cloned(),
+            work_item_facts: facts_in(&state.inputs),
         };
-        let local_branches: BTreeSet<String> = engine
-            .workspace()
-            .local_branches()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let resolved =
-            resolve_workspace_names(&naming_cfg, &naming_ctx, &local_branches, &BTreeSet::new())
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("naming"), e.to_string())
-                })?;
-
         let commit = if state.head_commit.is_empty() {
             state.base_sha.as_str()
         } else {
             state.head_commit.as_str()
         };
-        let (prepared, bound_branch) = if engine.project_root().join(".git").exists() {
-            let p = engine
-                .workspace()
-                .prepare_named_run_tree(
-                    &resolved.worktree_rel_path,
-                    commit,
-                    Some(&resolved.branch_name),
-                )
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-                })?;
-            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
-            (p, Some(resolved.branch_name))
-        } else {
-            let p = engine.project_root().to_path_buf();
-            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
-            (p, Some(resolved.branch_name))
-        };
-        (prepared, bound_branch)
+        let claimed = engine
+            .workspace()
+            .claim_run_tree(&naming_cfg, &naming_ctx, commit)
+            .map_err(|err| {
+                let rule = match err {
+                    ClaimError::Naming(_) => "naming",
+                    ClaimError::Workspace(_) => "workspace",
+                };
+                ProtocolError::new(ErrorCode::Internal, Some(rule), err.to_string())
+            })?;
+        engine.register_run_worktree(run_id, claimed.path.clone(), claimed.branch.clone());
+        (claimed.path, Some(claimed.branch))
     };
 
     let lease_kind = if writable {
@@ -325,39 +304,11 @@ pub async fn execute_run_command(
             run_changed_digest: None,
         },
     )?;
-    let merged_network = match (
-        cmd_node.and_then(|c| c.network.as_ref()),
-        cmd_def.map(|d| d.network.as_slice()).unwrap_or(&[]),
-    ) {
-        (Some(NetworkSpec::None), _) => Some(NetworkSpec::None),
-        (Some(NetworkSpec::Open), _) => Some(NetworkSpec::Open),
-        (Some(NetworkSpec::Hosts(node_hosts)), def_hosts) => {
-            if def_hosts
-                .iter()
-                .any(|h| h.trim().eq_ignore_ascii_case("open"))
-            {
-                Some(NetworkSpec::Open)
-            } else {
-                let mut combined = node_hosts.clone();
-                for h in def_hosts {
-                    if !combined.contains(h) {
-                        combined.push(h.clone());
-                    }
-                }
-                Some(NetworkSpec::Hosts(combined))
-            }
-        }
-        (None, def_hosts) if !def_hosts.is_empty() => {
-            if def_hosts
-                .iter()
-                .any(|h| h.trim().eq_ignore_ascii_case("open"))
-            {
-                Some(NetworkSpec::Open)
-            } else {
-                Some(NetworkSpec::Hosts(def_hosts.to_vec()))
-            }
-        }
-        (None, _) => None,
+    let node_network = cmd_node.and_then(|c| c.network.as_ref());
+    let own_network = cmd_def.and_then(|own| own.network.as_ref());
+    let network = match (node_network, own_network) {
+        (Some(node), Some(own)) if !node.is_none() => Some(node.and(own)),
+        (node, own) => node.or(own).cloned(),
     };
     let mut merged_secrets = cmd_node.map(|c| c.secrets.clone()).unwrap_or_default();
     if let Some(def) = cmd_def {
@@ -398,10 +349,7 @@ pub async fn execute_run_command(
             issues.push(issue.into());
             BTreeMap::new()
         });
-    let ca_bundle = if matches!(
-        merged_network,
-        Some(NetworkSpec::Open | NetworkSpec::Hosts(_))
-    ) {
+    let ca_bundle = if network.as_ref().is_some_and(NetworkSpec::reaches_hosts) {
         crate::trust::load_ca_bundle(
             &launch_config.host,
             engine.host_paths(),
@@ -444,7 +392,7 @@ pub async fn execute_run_command(
         &sess_dir,
         super::confinement::proxy_password()?,
         None,
-        merged_network.as_ref(),
+        network.as_ref(),
         &launch_config,
         &[],
         engine.is_external_sandbox(),
@@ -488,6 +436,15 @@ pub async fn execute_run_command(
         } else {
             Vec::new()
         };
+        let scope_patterns = if state.effective_level == Some(0) {
+            state.config.workspace.test_paths.clone()
+        } else {
+            resolve_scope_patterns(
+                cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
+                &state.config,
+                &run_changed_before,
+            )
+        };
         let helper = super::confinement::resolve_helper_binary();
         // Several commands in one run can share a visit number.
         let process_mark = ProcessMark::new(
@@ -502,9 +459,16 @@ pub async fn execute_run_command(
             process_mark: &process_mark,
             step_id: Some(step.as_str()),
             writable_tree: writable,
+            scope: &scope_patterns,
             config: &launch_config,
             secrets: &secrets,
             proxy: proxy_ep.as_ref(),
+            localhost: super::confinement::network_of_step(
+                network.as_ref(),
+                &launch_config.run,
+                active_policy.as_ref(),
+            )
+            .localhost,
             external_sandbox: engine.is_external_sandbox(),
             helper_binary: helper,
             host_paths: engine.host_paths(),
@@ -556,11 +520,12 @@ pub async fn execute_run_command(
             timeout,
             effective_inline_limit(&state.config),
             &redactor,
+            proxy.as_ref(),
         )
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
 
-        Ok((run_changed_before, declared_outputs, outputs_path, outcome))
+        Ok((scope_patterns, declared_outputs, outputs_path, outcome))
     }
     .await;
 
@@ -568,35 +533,25 @@ pub async fn execute_run_command(
         p.close().await;
     }
 
-    let (run_changed_before, declared_outputs, outputs_path, outcome) = match run_res {
+    let (scope_patterns, declared_outputs, outputs_path, outcome) = match run_res {
         Ok(ran) => ran,
         Err(LaunchFailure::Refused(issue)) => return refused(vec![issue]),
         Err(LaunchFailure::Engine(err)) => return Err(err),
     };
 
-    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
     let put_res = engine
         .blobs()
-        .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+        .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
     let output_digest = put_res.ok();
 
     if outcome.passed {
         if writable && tree.join(".git").exists() {
-            let scope_patterns = if state.effective_level == Some(0) {
-                if state.config.workspace.test_paths.is_empty() {
-                    return Err(ProtocolError::refused(
-                        "adoption_level_0_test_paths_required",
-                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-                    ));
-                }
-                state.config.workspace.test_paths.clone()
-            } else {
-                resolve_scope_patterns(
-                    cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
-                    &state.config,
-                    &run_changed_before,
-                )
-            };
+            if state.effective_level == Some(0) && scope_patterns.is_empty() {
+                return Err(ProtocolError::refused(
+                    "adoption_level_0_test_paths_required",
+                    "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                ));
+            }
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
             protected_patterns.extend(state.config.judges.iter().cloned());
             let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
@@ -618,6 +573,16 @@ pub async fn execute_run_command(
                     .filter(|p| !path_in_scope_list(p, &scope_patterns))
                     .cloned()
                     .collect();
+                let settings = OpenedSettings::by(&scope_patterns);
+                let touched_protected: Vec<String> = changed
+                    .iter()
+                    .filter(|p| {
+                        audit.touched_protected.contains(p)
+                            || is_rule_of_a_run(p)
+                            || settings.leave_closed(p)
+                    })
+                    .cloned()
+                    .collect();
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -628,7 +593,7 @@ pub async fn execute_run_command(
                         silencers: Vec::new(),
                     },
                 )?;
-                if !audit.touched_protected.is_empty() {
+                if !touched_protected.is_empty() {
                     return engine.append_next_event(
                         run_id,
                         Actor::engine(),
@@ -636,8 +601,7 @@ pub async fn execute_run_command(
                             node,
                             visit,
                             failure: Failure::Protected {
-                                paths: audit
-                                    .touched_protected
+                                paths: touched_protected
                                     .into_iter()
                                     .map(|p| (p, "protected path".to_string()))
                                     .collect(),
@@ -2486,10 +2450,15 @@ fn render_receipt_markdown(
 /// that moment, never this machine's current config.
 fn receipt_sandbox_label(launch: &yunta_domain::launch::SessionLaunch) -> String {
     let backend = launch.sandbox.as_str();
-    if launch.read_mode == ReadMode::Open {
-        format!("{backend} (read.mode=open)")
-    } else {
+    let opened = [
+        (launch.read_mode == ReadMode::Open).then_some("read.mode=open"),
+        launch.system_allow.then_some("system.allow"),
+    ];
+    let opened: Vec<&str> = opened.into_iter().flatten().collect();
+    if opened.is_empty() {
         backend.to_string()
+    } else {
+        format!("{backend} ({})", opened.join(", "))
     }
 }
 
@@ -3602,7 +3571,7 @@ pub fn emit_run_stopped(
         ));
     }
     engine.release_all_leases_for_run(run_id);
-    engine.stop_and_fence_workers(run_id, Actor::engine(), reason)
+    engine.stop_and_fence_workers(run_id, &Actor::engine().into(), reason)
 }
 
 /// Discard evidence from the earlier green check when a required pass cannot run.
@@ -3704,9 +3673,9 @@ mod tests {
     use std::sync::Arc;
     use yunta_testkit::plans;
 
-    /// A receipt labels each session's box from the backend its launch recorded, so a read mode
-    /// or sandbox changed on the machine afterwards, or a receipt read on another machine, never
-    /// relabels it.
+    /// A receipt labels each session's box from what its launch recorded, so a read mode, a
+    /// sandbox or a service opened on the machine afterwards, or a receipt read on another
+    /// machine, never relabels it.
     /// Reached by: `crates/engine/src/exec_loop/judge.rs`
     #[test]
     fn a_receipt_labels_the_box_from_the_recorded_launch() {
@@ -3728,6 +3697,14 @@ mod tests {
             assert_eq!(
                 receipt_sandbox_label(&open),
                 format!("{label} (read.mode=open)")
+            );
+            let more = SessionLaunch {
+                system_allow: true,
+                ..open
+            };
+            assert_eq!(
+                receipt_sandbox_label(&more),
+                format!("{label} (read.mode=open, system.allow)")
             );
         }
     }
@@ -3795,8 +3772,8 @@ mod tests {
         EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
     };
     use yunta_domain::id::{EnvName, Timestamp};
+    use yunta_environments::ComposeBackend;
     use yunta_forge::port::UnconfiguredForge;
-    use yunta_sandbox::compose::ComposeBackend;
 
     fn test_clock() -> crate::engine::Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -3852,7 +3829,7 @@ mod tests {
                 flake_sensitive: false,
                 repeatable: true,
                 environment: None,
-                network: Vec::new(),
+                network: None,
                 secrets: Vec::new(),
             },
         );
@@ -3975,7 +3952,7 @@ mod tests {
             yunta_domain::config::CommandSpec {
                 cmd: spec.command.clone(),
                 secrets: vec![yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap()],
-                network: Vec::new(),
+                network: None,
                 repeatable: true,
                 flake_sensitive: true,
                 report: yunta_domain::config::CommandReportFormat::JunitXml,

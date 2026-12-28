@@ -25,11 +25,6 @@ Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crate
 
 The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
 
-### Two workspaces that send one ticket share its first run
-Paths: `crates/server/src/dispatch/work.rs`
-
-A ticket that arrives again joins the run it started, whichever workspace sends it. When a second workspace of the same project sends it, `link_ingestion` refuses the link after the run took the ticket, so the audit gets an allowed row and a denied one. Each workspace gets a run of its own, or the second is refused before anything is recorded, once the product says which.
-
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
@@ -55,10 +50,20 @@ Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.r
 
 The session proxy builds it empty, and private gateways pass as pinned endpoints instead. The field and its branch are deleted, with the proxy tests that fill it.
 
-### A confined command on macOS can signal processes outside its box
-Paths: `crates/sandbox/src/seatbelt.rs`
+### pnpm does not change a `node_modules` that another box installed
+Paths: `crates/sandbox/src/tools_home.rs`
 
-The Seatbelt profile says nothing of signals, so a command of a session can end any process of the daemon's account, the daemon included. On Linux `bwrap` gives each session its own processes. The profile lets a process signal only its own box once a test shows that each CLI still ends what it starts.
+pnpm writes the path of its store in `node_modules`, and on macOS each box has its home at another path. So `pnpm add` stops with `ERR_PNPM_UNEXPECTED_STORE`, and `pnpm install` starts over, with `CI=true`. It works once the boxes of a tree share the path of the store, and what one leaves there reaches no other.
+
+### A command of an agent can read the credential of its CLI
+Paths: `crates/sandbox/src/proxy.rs`, `crates/providers/src/launch/resolve.rs`
+
+They share one box, so what the CLI reads to sign in, its commands read too. The box holds no credential once the proxy adds it to the requests, which takes a proxy that opens the TLS of the provider and a CLI that signs in with a word of no worth.
+
+### A box shares the kernel of its machine
+Paths: `crates/sandbox/src/confinement.rs`
+
+A fault in the kernel opens every box. A small virtual machine for each is a third form of `Confinement`, once somebody measures what it costs a command.
 
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`

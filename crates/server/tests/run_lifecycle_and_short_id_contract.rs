@@ -1234,6 +1234,84 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
     }
 }
 
+/// Waits for an approval with a folder of its own.
+const REVIEWED_WORKFLOW: &str = r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    run: ok
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+    after: [check]
+"#;
+
+/// The database of the daemon, with the log of `broken` in a form nobody reads.
+fn database_without_the_log_of(tmp: &TempDir, broken: &RunView) -> rusqlite::Connection {
+    let database = rusqlite::Connection::open(tmp.path().join("data/yunta.db")).unwrap();
+    let break_log = "UPDATE events SET body_json = '{' WHERE run_id = ?1";
+    database.execute(break_log, [broken.id.as_str()]).unwrap();
+    database
+}
+
+/// A list without a run reads as if that run were gone, so a store that does not answer is an
+/// error. A log that nobody can read does not take the other runs with it.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch/access.rs`.
+#[tokio::test]
+async fn a_list_of_runs_fails_when_the_store_does_not_answer() {
+    let (tmp, _, _, disp) = setup_fixture();
+    let admin = AuthContext::local_admin("local-admin".to_string());
+    let starts = json!({"workflow": "gated"});
+    let broken: RunView = rpc_ok(&disp, &admin, "run.start", starts.clone()).await;
+    let reads: RunView = rpc_ok(&disp, &admin, "run.start", starts).await;
+    let database = database_without_the_log_of(&tmp, &broken);
+
+    let list = async |of: Value| -> Result<Vec<RunId>, ErrorCode> {
+        let page = rpc_raw(&disp, &admin, "run.list", of).await;
+        let page: Page<RunView> = serde_json::from_value(page.map_err(|e| e.code)?).unwrap();
+        Ok(page.items.into_iter().map(|run| run.id).collect())
+    };
+    let (all, of_a_project) = (json!({}), json!({"project": "default"}));
+    for of in [&all, &of_a_project] {
+        assert_eq!(list(of.clone()).await, Ok(vec![reads.id.clone()]), "{of}");
+    }
+
+    for (table, of) in [("run_starters", of_a_project), ("events", all)] {
+        let hide = format!("ALTER TABLE {table} RENAME TO hidden");
+        let show = format!("ALTER TABLE hidden RENAME TO {table}");
+        database.execute_batch(&hide).unwrap();
+        assert_eq!(list(of.clone()).await, Err(ErrorCode::Internal), "{table}");
+        database.execute_batch(&show).unwrap();
+        assert_eq!(list(of).await, Ok(vec![reads.id.clone()]), "{table}");
+    }
+}
+
+/// Reached by: `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn gc_leaves_the_folder_of_a_live_run_whose_log_does_not_read() {
+    let (tmp, project, engine, disp) = setup_fixture();
+    let admin = AuthContext::local_admin("local-admin".to_string());
+    let reviewed = project.join(".yunta/workflows/reviewed.yaml");
+    std::fs::write(reviewed, REVIEWED_WORKFLOW).unwrap();
+    let starts = json!({"workflow": "reviewed"});
+    let run: RunView = rpc_ok(&disp, &admin, "run.start", starts).await;
+    let folder = engine.events_for_run(&run.id).unwrap();
+    let folder = folder.into_iter().find_map(|event| match event.body {
+        EventBody::TreeLeased { tree, .. } => Some(PathBuf::from(tree)),
+        _ => None,
+    });
+    let folder = folder.expect("the run works in a folder");
+    let _: RunView = rpc_ok(&disp, &admin, "run.stop", json!({"run_id": run.id})).await;
+
+    database_without_the_log_of(&tmp, &run);
+    engine.gc(false).unwrap();
+    assert!(folder.join("README.md").is_file());
+}
+
 #[tokio::test]
 async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
     let (tmp, primary_repo, engine, disp) = setup_fixture();

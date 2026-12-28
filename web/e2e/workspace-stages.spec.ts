@@ -194,18 +194,24 @@ test.describe("Live Workspace Stages E2E", () => {
       await page.getByRole("button", { name: "Add automation" }).click();
       const autoDialog = page.getByRole("dialog", { name: "New automation" });
       await autoDialog.getByLabel("Automation ID").fill("triage-bugs");
-      await autoDialog.getByRole("combobox", { name: "Source" }).selectOption("github");
-      await autoDialog.getByLabel("Pattern").fill("checkout");
+      await autoDialog
+        .getByRole("combobox", { name: "Where it comes from" })
+        .selectOption({ label: "Another name…" });
+      await autoDialog.getByLabel("Name of the source").fill("tracker");
+      await autoDialog.getByLabel("Text", { exact: true }).fill("checkout");
       await autoDialog.getByRole("combobox", { name: "Project" }).selectOption(projId);
       await autoDialog.getByLabel("Workflow").fill("e2e-stage");
-      await autoDialog.getByLabel("GitHub repository (optional)").fill("acme/payments");
-      await autoDialog.getByLabel("Required labels (optional)").fill("bug, urgent");
+      await autoDialog.getByRole("button", { name: "Add label" }).click();
+      await autoDialog.getByLabel("Label", { exact: true }).fill("bug");
+      await autoDialog.getByRole("button", { name: "Add another fact" }).click();
+      await autoDialog.getByLabel("Name of the fact").fill("repository");
+      await autoDialog.getByLabel("Value of the fact").fill("acme/payments");
       await autoDialog.getByRole("button", { name: "Create automation" }).click();
 
       await expect(page).toHaveURL(/\/workspace\?tab=automations/);
       await expect(page.getByText("triage-bugs")).toBeVisible();
-      await expect(page.getByText("repo acme/payments")).toBeVisible();
-      await expect(page.getByText("labels: bug, urgent")).toBeVisible();
+      await expect(page.getByText("repository: acme/payments")).toBeVisible();
+      await expect(page.getByText("label: bug")).toBeVisible();
 
       await page.reload({ waitUntil: "networkidle" });
       await expect(page).toHaveURL(/\/workspace\?tab=automations/);
@@ -215,7 +221,7 @@ test.describe("Live Workspace Stages E2E", () => {
         "true",
       );
       await expect(page.getByText("triage-bugs")).toBeVisible();
-      await expect(page.getByText("repo acme/payments")).toBeVisible();
+      await expect(page.getByText("repository: acme/payments")).toBeVisible();
 
       await page.goto(`${BASE_URL}/workspace?tab=members`, { waitUntil: "networkidle" });
       await expect(page).toHaveURL(/\/workspace\?tab=members/);

@@ -54,6 +54,7 @@ zeroize.workspace = true
 yunta-blocking.workspace = true
 yunta-domain.workspace = true
 yunta-engine.workspace = true
+yunta-environments.workspace = true
 yunta-forge.workspace = true
 yunta-providers.workspace = true
 yunta-protocol.workspace = true

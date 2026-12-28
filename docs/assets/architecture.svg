@@ -99,7 +99,7 @@
       <text x="440" y="83" class="s">Claude Code, Codex, custom</text>
 
       <text x="724" y="59" class="t">Optional bridges</text>
-      <text x="724" y="83" class="s">GitHub, Jira, Slack</text>
+      <text x="724" y="83" class="s">GitHub, Jira, Slack, yours</text>
     </g>
 
     <!-- Center daemon bar -->

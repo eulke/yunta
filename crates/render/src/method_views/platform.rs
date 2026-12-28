@@ -201,35 +201,101 @@ pub fn render_knowledge_sync(res: &KnowledgeSyncResult) -> Document {
     ))
 }
 
-/// Renders work-item ingestion outcome (`yunta ingest submit`).
+/// A project with the workspace the work is for, when there is one.
+pub(super) fn place(project: &str, workspace: Option<&str>) -> String {
+    match workspace {
+        Some(workspace) => format!("{project} ({workspace})"),
+        None => project.to_owned(),
+    }
+}
+
+/// Renders where the work of an event went (`yunta ingest submit`): one row per run it started or
+/// joined, then one per destination left without a run, with the reason.
 #[must_use]
 pub fn render_ingestion_submit(res: &IngestionSubmitResult) -> Document {
-    let mut rows = vec![
-        kv("accepted", if res.accepted { "yes" } else { "no" }),
-        kv("deduplicated", if res.deduplicated { "yes" } else { "no" }),
-        kv("occurrences", res.occurrence_count.to_string()),
-        kv(
-            "untrusted gated",
-            if res.gated_untrusted { "yes" } else { "no" },
-        ),
-        kv("adoption level", adoption_level_label(res.effective_level)),
+    let started = res.runs.iter().filter(|run| run.started).count();
+    let counts = [
+        (started, "started"),
+        (res.runs.len() - started, "joined"),
+        (res.refused.len(), "refused"),
     ];
-    if let Some(run_id) = &res.run_id {
-        rows.push(kv_code("run", run_id.as_str()));
-    }
-    let (tone, icon) = if res.accepted {
+    let status = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, outcome)| format!("{count} {outcome}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (tone, icon) = if !res.refused.is_empty() {
+        (Tone::Warning, None)
+    } else if started > 0 {
         (Tone::Success, Some(IconKind::Check))
     } else {
         (Tone::Muted, None)
     };
-    let status = if res.deduplicated {
-        "deduplicated"
-    } else if res.accepted {
-        "accepted"
+    let status = if status.is_empty() {
+        "nothing new to do"
     } else {
-        "ignored"
+        status.as_str()
     };
-    headline_doc(tone, icon, "Work item ingested", status).with(kv_block(rows))
+    let mut doc = headline_doc(tone, icon, "Work item ingested", status);
+    if !res.runs.is_empty() {
+        let rows = res
+            .runs
+            .iter()
+            .map(|run| {
+                TableRow::new(vec![
+                    cell_strong(run.run_id.as_str()),
+                    cell_plain(place(&run.project, run.workspace.as_deref())),
+                    cell_plain(&run.workflow),
+                    cell_plain(match (run.started, run.gated_untrusted) {
+                        (true, true) => "started, waits for approval",
+                        (true, false) => "started",
+                        (false, _) => "joined",
+                    }),
+                    cell_plain(run.occurrence_count.to_string()),
+                    cell_plain(adoption_level_label(run.effective_level)),
+                ])
+            })
+            .collect();
+        doc = doc.with(table_block(
+            vec![
+                col_left("Run"),
+                col_left("Project"),
+                col_left("Workflow"),
+                col_left("Outcome"),
+                col_right("Events"),
+                col_left("Adoption level"),
+            ],
+            rows,
+        ));
+    }
+    if !res.refused.is_empty() {
+        let rows = res
+            .refused
+            .iter()
+            .map(|refused| {
+                TableRow::new(vec![
+                    cell_plain(place(&refused.project, refused.workspace.as_deref())),
+                    cell_plain(&refused.workflow),
+                    cell_toned(
+                        Tone::Warning,
+                        refused.error.rule.as_deref().unwrap_or("refused"),
+                    ),
+                    cell_plain(&refused.error.fix),
+                ])
+            })
+            .collect();
+        doc = doc.with(table_block(
+            vec![
+                col_left("Project"),
+                col_left("Workflow"),
+                col_left("Rule"),
+                col_left("Reason"),
+            ],
+            rows,
+        ));
+    }
+    doc
 }
 
 /// Renders gradual adoption status (`yunta adoption status|promote`).
@@ -687,4 +753,52 @@ pub fn render_deployment_status(res: &DeploymentStatusResult) -> Document {
         kv("outcome", deployment_outcome_label(res.record.outcome)),
         kv("demoted packs", res.demoted_packs.to_string()),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::{json, Value};
+    use surco_cli::{ColorDepth, GlyphSet, Terminal};
+    use surco_tokens::Theme;
+
+    use super::*;
+
+    /// The answer says each place the work of an item went to: the runs, and what has none.
+    ///
+    /// Reached by: `crates/protocol/src/methods.rs`
+    #[test]
+    fn an_item_reads_as_the_runs_it_has_and_the_places_without_one() {
+        let run = |project: &str, workspace: Option<&str>, started: bool, gated: bool| {
+            json!({
+                "run_id": "01J00000000000000000000009", "project": project, "workspace": workspace,
+                "workflow": "yunta/fix", "started": started, "gated_untrusted": gated,
+                "occurrence_count": if started { 1 } else { 2 }, "effective_level": "full_evidence",
+            })
+        };
+        let drawn = |answer: Value| {
+            let page = render_ingestion_submit(&serde_json::from_value(answer).unwrap());
+            let (theme, plain) = (Theme::dark(), ColorDepth::Plain);
+            Terminal::new(120, theme, plain, GlyphSet::Unicode, false).draw(&page)
+        };
+
+        let page = drawn(json!({
+            "runs": [run("shop", None, false, false), run("mobile", Some("apps"), true, true)],
+            "refused": [{
+                "project": "docs", "workflow": "write",
+                "error": { "code": "not_found", "rule": "not_found", "fix": "No workflow `write`." },
+            }],
+        }));
+        for words in [
+            "1 started, 1 joined, 1 refused",
+            "mobile (apps)",
+            "started, waits for approval",
+            "No workflow `write`.",
+        ] {
+            assert!(page.contains(words), "`{words}` is missing in:\n{page}");
+        }
+        let nothing = drawn(json!({ "runs": [], "refused": [] }));
+        assert!(nothing.contains("nothing new to do"), "{nothing}");
+    }
 }

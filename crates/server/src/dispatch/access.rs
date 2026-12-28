@@ -2,14 +2,16 @@
 //! Aggregate reads filter rows. A single-project request reuses the existing scoped
 //! dispatcher so downstream code sees the same boundary as a project-bound token.
 
+use super::routing::workspace_required;
 use super::workspaces::{denied, manager, permitted, Catalog};
 use super::*;
-use yunta_domain::workspaces::Access;
+use yunta_domain::workspaces::{Access, Workspace};
 use yunta_engine::engine::Engine;
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
+use yunta_protocol::bridges::BridgeUse;
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::{DecisionView, SubscriptionEvent};
+use yunta_protocol::views::{DecisionView, RunView, SubscriptionEvent};
 
 impl Catalog {
     pub fn restricted(&self, auth: &AuthContext) -> bool {
@@ -26,12 +28,6 @@ impl Catalog {
         if !self.restricted(auth) {
             return Ok(None);
         }
-        if auth.role == Role::BridgeRelay {
-            return match method {
-                "events.since" | "events.ack" | "initialize" | "daemon.status" => Ok(None),
-                _ => Err(denied()),
-            };
-        }
         let rpc = Method::parse(method).ok_or_else(denied)?;
         let level = match access_of(rpc) {
             Access::Run
@@ -46,7 +42,9 @@ impl Catalog {
         match method {
             "initialize" | "subscribe" | "unsubscribe" | "project.list" | "run.list"
             | "initiative.list" | "daemon.status" | "policy.status" | "provider.list"
-            | "provider.models" | "provider.status" => return Ok(None),
+            | "provider.models" | "provider.status" | "events.since" | "events.ack" => {
+                return Ok(None)
+            }
             "decision.list" if run_id.is_none() => return Ok(None),
             "initiative.define" | "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params.clone())?;
@@ -147,18 +145,13 @@ impl Catalog {
         auth: &AuthContext,
         project: &str,
     ) -> Result<String, ProtocolError> {
-        let mut eligible = self
-            .items
-            .iter()
-            .filter(|w| permitted(w, auth, project, Access::Run));
-        let target = eligible.next().ok_or_else(denied)?;
-        if eligible.next().is_some() {
-            return Err(ProtocolError::invalid(
-                "workspace_required",
-                "Select a workspace for this shared project.",
-            ));
+        let runs_it = |w: &&Workspace| permitted(w, auth, project, Access::Run);
+        let eligible: Vec<&Workspace> = self.items.iter().filter(runs_it).collect();
+        match eligible.as_slice() {
+            [] => Err(denied()),
+            [only] => Ok(only.id.clone()),
+            several => Err(workspace_required(several.iter().map(|w| w.id.as_str()))),
         }
-        Ok(target.id.clone())
     }
 
     pub fn source_visible(&self, auth: &AuthContext, source: &str) -> bool {
@@ -180,10 +173,11 @@ fn access_of(method: Method) -> Access {
 }
 
 impl Dispatcher {
-    /// Whether whoever calls could call `method` on this run, by the rules that request meets.
-    /// A relay carries what other people do and does nothing of its own.
+    /// Whether whoever calls could call `method` on this run, by the rules that request meets. For a
+    /// bridge it is about what it does by itself, and not about what it brings for people.
     pub(super) fn may(&self, c: &Catalog, auth: &AuthContext, run: &RunId, method: Method) -> bool {
-        auth.role != Role::BridgeRelay
+        let by_itself = || method.for_bridges().is_some_and(BridgeUse::by_itself);
+        (auth.role != Role::BridgeRelay || by_itself())
             && auth.authorize(method).is_ok()
             && self.run_accessible(c, auth, run, access_of(method))
     }
@@ -241,22 +235,59 @@ impl Dispatcher {
             let reader = self.run_reader(c, auth, &view.run);
             view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, &reader)?;
         }
-        self.mark_own_notes(auth, &mut view);
+        self.show_what_is_theirs(auth, &mut view)?;
         Ok(view)
     }
 
-    pub(super) fn mark_own_notes(&self, auth: &AuthContext, decision: &mut DecisionView) {
+    /// Fills in what of a decision is about whoever reads it: the notes they wrote, and the places
+    /// of its evidence they opened.
+    pub(super) fn show_what_is_theirs(
+        &self,
+        auth: &AuthContext,
+        decision: &mut DecisionView,
+    ) -> Result<(), ProtocolError> {
+        let reader = self.canonical_actor_key(auth);
+        let opened = self.opened_places_for_actor(&reader, &decision.id, None)?;
+        decision.opened_places = opened.into_iter().collect();
         let names = self.names_of(auth);
         let before = decision.previous_round.iter_mut();
         let before = before.flat_map(|round| &mut round.notes);
         for note in decision.notes.iter_mut().chain(before) {
             note.mine = names.contains(&note.author);
         }
+        Ok(())
     }
 
     /// Every name the log may hold what whoever calls did under.
     fn names_of(&self, auth: &AuthContext) -> BTreeSet<String> {
         [auth.actor_id.clone(), self.canonical_actor_key(auth)].into()
+    }
+
+    /// The runs of `runs` that whoever calls may read, of `project` alone when there is one. Fails
+    /// when the store does not say whose a run is, because a list that misses a run reads as if the
+    /// run were gone.
+    pub(super) fn readable_runs(
+        &self,
+        c: &Catalog,
+        auth: &AuthContext,
+        project: Option<&str>,
+        runs: Vec<RunView>,
+    ) -> Result<Vec<RunView>, ProtocolError> {
+        let restricted = c.restricted(auth);
+        if !restricted && project.is_none() {
+            return Ok(runs);
+        }
+        let mut readable = Vec::with_capacity(runs.len());
+        for run in runs {
+            let Some(of) = self.project_of_run(&run.id)? else {
+                continue;
+            };
+            let may_read = !restricted || c.accessible(auth, &of, Access::Read);
+            if may_read && project.is_none_or(|project| project == of) {
+                readable.push(run);
+            }
+        }
+        Ok(readable)
     }
 
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {

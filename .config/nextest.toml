@@ -1,6 +1,15 @@
 # How CI runs its tests: `cargo nextest run --profile ci`. Doctests, which
 # nextest does not run, stay on `cargo test --doc` with no limit of their
-# own. The default profile, for a person at a terminal, is nextest's own.
+# own. The default profile, for a person at a terminal, is nextest's own
+# but for the tests that measure time, which run alone in every profile.
+
+# A test whose name has a limit in milliseconds measures time, so it waits
+# until no other test runs and takes the whole machine. Beside others it
+# measures how they share the processors. A new one has its limit in its
+# name.
+[[profile.default.overrides]]
+filter = 'test(/[0-9]ms(_|$)/)'
+threads-required = "num-cpus"
 
 [profile.ci]
 # Every test of a run runs to its end, so one failing test hides no other.
@@ -17,3 +26,9 @@ failure-output = "immediate-final"
 # holding its job to the job's limit. The slowest test takes well under a
 # minute on a hosted runner, and five minutes is several times that.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# What a test that measures time found prints also when it passes, so the log
+# of a run says how near its limit each machine came.
+[[profile.ci.overrides]]
+filter = 'test(/[0-9]ms(_|$)/)'
+success-output = "immediate"

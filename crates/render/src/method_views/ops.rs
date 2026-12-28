@@ -12,6 +12,7 @@ use yunta_protocol::methods::{
 use super::labels::{
     role_label, schedule_catchup_label, schedule_overlap_label, token_purpose_label,
 };
+use super::platform::place;
 use crate::blocks::{
     cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
     kv_block, kv_code, note, prose, section, section_toned, table_block, titled_doc,
@@ -82,6 +83,13 @@ pub fn render_box_run(res: &BoxRunResult) -> Document {
             Tone::Warning,
             "Stderr",
             vec![code_block("stderr", None, res.stderr.trim_end())],
+        ));
+    }
+    if let Some(refused) = &res.refused {
+        doc = doc.with(section_toned(
+            Tone::Warning,
+            "Sandbox",
+            vec![code_block("sandbox", None, refused.trim_end())],
         ));
     }
     doc
@@ -419,7 +427,9 @@ pub fn render_policy_status(view: &PolicyStatusView) -> Document {
     titled_doc("Organization policy").with(kv_block(rows))
 }
 
-/// Renders protocol audit records (`yunta audit export`).
+/// Renders protocol audit records (`yunta audit export`). A record says which work it is about,
+/// because one item leaves a record for each place it asks for work in, and through which bridge the
+/// person asked.
 #[must_use]
 pub fn render_audit_export(page: &AuditExportPage) -> Document {
     let doc =
@@ -436,11 +446,19 @@ pub fn render_audit_export(page: &AuditExportPage) -> Document {
             } else {
                 ("denied", Tone::Danger)
             };
+            let actor = r.relayed_by.as_ref().map_or_else(
+                || r.actor_id.clone(),
+                |bridge| format!("{} via {bridge}", r.actor_id),
+            );
+            let project = r.project.as_deref();
+            let project = project.map(|project| place(project, r.workspace.as_deref()));
             TableRow::new(vec![
                 cell_plain(r.seq.to_string()),
-                cell_plain(&r.actor_id),
+                cell_plain(actor),
                 cell_plain(role_label(r.role)),
                 cell_strong(&r.method),
+                cell_plain(project.as_deref().unwrap_or("-")),
+                cell_plain(r.workflow.as_deref().unwrap_or("-")),
                 cell_toned(tone, state),
             ])
         })
@@ -451,8 +469,44 @@ pub fn render_audit_export(page: &AuditExportPage) -> Document {
             col_left("Actor"),
             col_left("Role"),
             col_left("Method"),
+            col_left("Project"),
+            col_left("Workflow"),
             col_left("Result"),
         ],
         rows,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+    use surco_cli::{ColorDepth, GlyphSet, Terminal};
+    use surco_tokens::Theme;
+
+    use super::*;
+
+    /// Reached by: `crates/protocol/src/methods.rs`
+    #[test]
+    fn the_records_of_one_item_say_which_work_each_is_about() {
+        let record = |seq: u64, project: &str, workspace: Option<&str>| {
+            json!({
+                "seq": seq, "timestamp_ms": 0, "actor_id": "alice", "role": "runner",
+                "relayed_by": "tracker", "surface": "bridge", "method": "ingestion.submit",
+                "allowed": true, "workspace": workspace, "project": project,
+                "workflow": "yunta/fix",
+            })
+        };
+        let page = json!({
+            "records": [record(1, "shop", None), record(2, "mobile", Some("apps"))],
+            "jsonl": "", "next_seq": 3,
+        });
+        let page = render_audit_export(&serde_json::from_value(page).unwrap());
+        let (theme, plain) = (Theme::dark(), ColorDepth::Plain);
+        let page = Terminal::new(120, theme, plain, GlyphSet::Unicode, false).draw(&page);
+        for words in ["alice via tracker", "shop", "mobile (apps)", "yunta/fix"] {
+            assert!(page.contains(words), "`{words}` is missing in:\n{page}");
+        }
+    }
 }

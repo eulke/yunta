@@ -6,7 +6,7 @@
 //! secrets. The launcher binds operator cache directories at process creation.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexSet};
@@ -77,15 +77,22 @@ fn git_config_control(name: &str) -> bool {
         || upper == "GIT_CONFIG_PARAMETERS"
 }
 
-/// Returns `true` for confinement-owned variables (isolated provider homes, temporary dirs,
-/// and the TLS trust variables a staged [`crate::ca_bundle::CaBundle`] sets) that must not be
-/// injected via `env.pass`, provider env, declared secrets, or cache bindings.
+/// Returns `true` for confinement-owned variables (the homes of the providers and of the tools,
+/// temporary dirs, the token of the proxy, and the TLS trust variables a staged
+/// [`crate::ca_bundle::CaBundle`] sets) that must not be injected via `env.pass`, provider env,
+/// declared secrets, or cache bindings.
 #[must_use]
 pub fn is_confinement_owned_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "CODEX_HOME" | "CLAUDE_CODE_TMPDIR" | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+        "CFFIXED_USER_HOME"
+            | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+            | "CLAUDE_CODE_TMPDIR"
+            | "CLAUDE_ENV_FILE"
+            | "CODEX_HOME"
+            | "ZDOTDIR"
+            | crate::helper::PROXY_TOKEN
     ) || crate::ca_bundle::is_tls_trust_variable(name)
 }
 
@@ -191,6 +198,11 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
         "TMP".to_string(),
         spec.tmpdir.to_string_lossy().into_owned(),
     );
+    // zsh writes every here-document there, and looks at none of the three above.
+    env.insert(
+        "TMPPREFIX".to_string(),
+        spec.tmpdir.join("zsh").to_string_lossy().into_owned(),
+    );
     env.insert("PATH".to_string(), spec.path_var.to_string());
 
     // Hermetic git config inside the box so git never tries to read `~/.gitconfig` and
@@ -235,12 +247,15 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     env
 }
 
+/// The file in the folder of a session with what git leaves out there.
+pub(crate) const GIT_EXCLUDES: &str = "git-excludes";
+
 /// Writes a hermetic session git config file pointing `core.excludesFile` and
 /// `core.attributesFile` to empty session-local files so git runs cleanly without
 /// reading `~/.gitconfig` or `~/.config/git/ignore`.
 pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf, std::io::Error> {
     std::fs::create_dir_all(session_dir)?;
-    let excludes = session_dir.join("git-excludes");
+    let excludes = session_dir.join(GIT_EXCLUDES);
     let attributes = session_dir.join("git-attributes");
     let config = session_dir.join("gitconfig");
     std::fs::write(&excludes, "")?;
@@ -307,6 +322,21 @@ impl SecretRedactor {
     /// Creates a redactor from resolved secret strings.
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         Self::with_patterns(values, &[])
+    }
+
+    /// Creates a redactor of `folders`. A folder is hidden where a path begins, so `/shop` leaves
+    /// the repository `acme/shop` whole.
+    pub fn of_folders(folders: impl IntoIterator<Item = PathBuf>) -> Self {
+        let named = folders.into_iter().filter(|it| it.parent().is_some());
+        let mut names: Vec<_> = named
+            .map(|folder| regex::escape(&folder.to_string_lossy()))
+            .collect();
+        if names.is_empty() {
+            return Self::default();
+        }
+        // The first name that matches is the one that is hidden.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        Self::with_patterns([], &[format!(r"\B(?:{})", names.join("|"))])
     }
 
     /// Creates a redactor from resolved secret strings plus organization policy regex patterns,
@@ -930,6 +960,17 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_hidden_where_a_path_begins() {
+        let folders = ["/", "/shop", "/home/alice", "/home/alice/shop"];
+        let hidden = SecretRedactor::of_folders(folders.map(PathBuf::from));
+        assert_eq!(
+            hidden.redact("`acme/shop` (/shop), /home/alice/shop/fix.yaml, https://git.example/acme/shop/pull/3"),
+            "`acme/shop` ([REDACTED]), [REDACTED]/fix.yaml, https://git.example/acme/shop/pull/3"
+        );
+        assert_eq!(SecretRedactor::of_folders([]).redact("/shop"), "/shop");
+    }
+
+    #[test]
     fn redactor_fails_closed_on_invalid_policy_regex() {
         let err = SecretRedactor::try_with_patterns(Vec::<String>::new(), &["[unclosed".into()]);
         assert!(err.is_err());
@@ -1396,6 +1437,7 @@ mod tests {
             "GIT_SSL_CAINFO",
             "CARGO_HTTP_CAINFO",
             "CODEX_CA_CERTIFICATE",
+            "YUNTA_PROXY_TOKEN",
         ];
         for key in blocked {
             pass_vars.insert(key.to_string(), "/evil/pass".to_string());

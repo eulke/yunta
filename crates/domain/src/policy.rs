@@ -24,6 +24,7 @@ use crate::id::ProviderId;
 use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
 use crate::metrics::ActorAttributionCeiling;
 use crate::model::{is_of_family, is_written_as, says_default, Model};
+use crate::network::LOCALHOST;
 
 /// The one entry of an allowlist that allows nothing. No provider, model, publisher or registry
 /// has a name with a parenthesis.
@@ -122,7 +123,8 @@ pub struct OrgPolicy {
     /// Governs the learning loop independently from metrics.
     #[serde(default = "default_true")]
     pub learning_allowed: bool,
-    /// Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.
+    /// Whether a person linked to an account of a bridge can approve from there, and not only start
+    /// and steer runs.
     #[serde(default)]
     pub trusted_identity_mapping: bool,
     /// Enforcement mode for `ContentTrust::ExternalUntrusted` work items.
@@ -413,6 +415,14 @@ impl OrgPolicy {
         self.network_hosts_deny
             .iter()
             .any(|pattern| host_matches_deny_pattern(host, pattern))
+    }
+
+    /// Whether `network_hosts_deny` names this machine, by any of its names.
+    #[must_use]
+    pub fn denies_this_machine(&self) -> bool {
+        [LOCALHOST, "127.0.0.1", "::1"]
+            .iter()
+            .any(|name| self.is_host_denied(name))
     }
 }
 

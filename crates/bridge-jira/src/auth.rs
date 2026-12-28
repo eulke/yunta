@@ -8,8 +8,8 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
-use yunta_client::bridge::{compute_hmac_sha256_hex, verify_prefixed_hmac_sha256};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::webhook::{hmac_sha256_hex, is_signed};
 
 /// Clock-skew leeway applied to Jira Connect JWT `exp`/`nbf` validation (`30` seconds).
 const JIRA_JWT_LEEWAY_SECS: u64 = 30;
@@ -22,7 +22,7 @@ const RFC3986_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// Atlassian Connect JWT claims verified by [`verify_jira_jwt`].
+/// The claims of the JWT that Atlassian Connect sends with a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraJwtClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,14 +43,14 @@ pub struct JiraJwtClaims {
 /// Computes a Jira HMAC-SHA256 webhook signature header (`sha256=<hex>`).
 #[must_use]
 pub fn sign_jira_webhook(secret: &str, body: &[u8]) -> String {
-    format!("sha256={}", compute_hmac_sha256_hex(secret, body))
+    format!("sha256={}", hmac_sha256_hex(secret, body))
 }
 
 /// Verifies a Jira `X-Hub-Signature` (`sha256=<hex>`) header in constant time.
 /// Always fails closed when `secret` is empty.
 #[must_use]
-pub fn verify_jira_signature(secret: &str, body: &[u8], header_value: &str) -> bool {
-    verify_prefixed_hmac_sha256(secret, "sha256=", body, header_value)
+pub(crate) fn verify_jira_signature(secret: &str, body: &[u8], header_value: &str) -> bool {
+    is_signed(secret, "sha256=", body, header_value)
 }
 
 /// Computes the official Atlassian Connect canonical query string hash (`qsh`):
@@ -113,7 +113,7 @@ pub fn sign_jira_jwt(secret: &str, claims: &JiraJwtClaims) -> Result<String, Pro
 /// - Validates `exp` and `nbf` timestamps (`30s` leeway).
 /// - Validates `iss` and `aud` when configured.
 /// - Validates canonical `qsh` against `(expected_method, expected_uri)` in constant time.
-pub fn verify_jira_jwt(
+pub(crate) fn verify_jira_jwt(
     secret: &str,
     token: &str,
     expected_method: &str,
@@ -143,12 +143,15 @@ pub fn verify_jira_jwt(
     validation.leeway = JIRA_JWT_LEEWAY_SECS;
     validation.validate_exp = true;
     validation.validate_nbf = true;
+    // Each is compared only in a token that says it, unless the token has to say it.
     if let Some(iss) = expected_iss.filter(|s| !s.trim().is_empty()) {
         validation.set_issuer(&[iss]);
+        validation.required_spec_claims.insert("iss".into());
     }
     if let Some(aud) = expected_aud.filter(|s| !s.trim().is_empty()) {
         validation.validate_aud = true;
         validation.set_audience(&[aud]);
+        validation.required_spec_claims.insert("aud".into());
     } else {
         validation.validate_aud = false;
     }

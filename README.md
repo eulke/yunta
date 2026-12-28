@@ -9,13 +9,13 @@ Yunta is a workflow engine for software teams working with coding agents. Declar
 
 [**Read the manual**](https://eulke.github.io/yunta/) · [5-minute quickstart](docs/tutorial.md)
 
-![Yunta confines the editing agent inside an OS sandbox scoped to src/**, runs the invariant test suite outside the agent, and opens human review only when checks pass.](docs/assets/flow.svg)
+![Yunta runs the editing agent inside an OS sandbox, lets only changes to src/** pass, runs the invariant test suite outside the agent, and opens human review only when checks pass.](docs/assets/flow.svg)
 
 ## Why Yunta
 
-- **Confined edits:** Each agent works in an isolated Git worktree inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) scoped to the paths you allow. Protected tests and workflow rules stay read-only.
+- **Confined edits:** Each agent works in an isolated Git worktree inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux). A step passes only when all its changes are in the `scope` you declare, and the workflow rules and the tests you protect stay read-only.
 - **Independent verification:** Test invariants run outside the editing agent. If a check fails, human approval stays locked and Yunta routes to recovery instead of trusting "Done".
-- **One engine, every surface:** Run and review the same workflow from the CLI, terminal UI, web app with Workflow Studio, desktop app, MCP, or GitHub, Jira, and Slack bridges.
+- **One engine, every surface:** Run and review the same workflow from the CLI, terminal UI, web app with Workflow Studio, desktop app, MCP, or a [bridge you install](docs/guides/bridges.md) for GitHub, Jira, Slack or a tool of your own.
 - **Deterministic replay:** Every turn, check, note, and decision appends to an event log with verifiable receipts.
 
 ## Quickstart

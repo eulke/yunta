@@ -56,6 +56,7 @@ use yunta_domain::merge_queue::{
 };
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::trust::DaemonCaBundle;
+use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
     PullRequestState,
@@ -69,7 +70,6 @@ use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{
     PreflightIssueKind, PreflightReport, PullRequestView, RunView, SubscriptionEvent,
 };
-use yunta_sandbox::compose::ComposeBackend;
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -1016,34 +1016,23 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }
 
-/// The organization knows whom Slack calls `U_ALICE`.
-fn knows_alice_in_slack(fx: &Fixture) {
-    let trusts = yunta_domain::policy::OrgPolicy {
-        trusted_identity_mapping: true,
-        ..Default::default()
+/// Alice is linked to the account `A-420` of the tracker.
+fn knows_alice_in_the_tracker(fx: &Fixture) {
+    let link = yunta_domain::bridges::AccountLink {
+        bridge: "tracker".parse().unwrap(),
+        account: "A-420".into(),
+        subject: "alice".into(),
     };
-    // The server signs a policy with the real clock, and refuses the ones that expired by it.
-    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-    let signed_at = i64::try_from(signed_at).unwrap();
-    let policy = fx.disp.policy();
-    policy.save_policy(trusts, signed_at, None, false).unwrap();
-    fx.engine.set_active_policy(policy.active_policy());
-    fx.engine
-        .set_identity_mapping("slack", "U_ALICE", "alice")
-        .unwrap();
+    assert_eq!(fx.engine.link_account(&link).unwrap(), "alice");
 }
 
-/// Relays the resume of `run` that alice asked for in Slack: the same delivery each time.
+/// Relays the resume of `run` that alice asked for in the tracker: the same delivery each time.
 async fn relays_a_resume(fx: &Fixture, run: &RunId) -> Result<Value, ProtocolError> {
-    let relay = AuthContext::remote_principal("relay".into(), Role::BridgeRelay, None);
+    let relay = AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, None);
     let resume = json!({
         "run_id": run,
         "return_after_commit": true,
-        "delegated_actor": {
-            "provider": "slack",
-            "external_account_id": "U_ALICE",
-            "webhook_event_id": "slack:Ev-1",
-        },
+        "on_behalf_of": { "account": "A-420", "delivery": "event-1" },
     });
     rpc_of(&relay, &fx.disp, "run.resume", resume).await
 }
@@ -1058,14 +1047,14 @@ async fn a_relayed_resume_of_a_run_at_work_spends_its_delivery() {
     let asked = json!({"workflow": "held", "request": "notes", "return_after_commit": true});
     let run = start(&fx.disp, asked).await.unwrap().id;
     opened(&fx.hold).await;
-    knows_alice_in_slack(&fx);
+    knows_alice_in_the_tracker(&fx);
 
     let before = fx.engine.events_for_run(&run).unwrap();
     let goes_on = relays_a_resume(&fx, &run).await.unwrap();
     assert_eq!(goes_on["run"]["status"], "running", "{goes_on:#}");
     let again = relays_a_resume(&fx, &run).await;
     let again = again.expect_err("the delivery is spent");
-    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
+    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
     assert_eq!(fx.engine.events_for_run(&run).unwrap(), before);
 
     let mut told = fx.disp.subscribe_notifications();
@@ -1082,7 +1071,7 @@ async fn a_relayed_resume_of_a_run_at_work_spends_its_delivery() {
 #[tokio::test]
 async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
     let (fx, stopped) = stopped_on_its_first_session().await;
-    knows_alice_in_slack(&fx);
+    knows_alice_in_the_tracker(&fx);
 
     let mut told = fx.disp.subscribe_notifications();
     let held = json!({"workflow": "held", "request": "the notes", "return_after_commit": true});
@@ -1099,7 +1088,7 @@ async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
     assert_eq!(resumed["run"]["status"], "running", "{resumed:#}");
     let again = relays_a_resume(&fx, &stopped).await;
     let again = again.expect_err("the delivery is spent");
-    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
+    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
 }
 
 /// Releases the agent `run` waits for, and sees the daemon drive the run to its end.
@@ -1291,7 +1280,6 @@ async fn an_approval_counts_while_something_else_is_written() {
         cap: CapKind::Tokens,
         amount: "500".into(),
         node: None,
-        delegated_actor: None,
     };
     let engine = Arc::clone(&fx.engine);
     let grants = move || drop(engine.grant_run(&grant, Actor::engine()).unwrap());
@@ -1732,14 +1720,14 @@ async fn an_initiative_is_aborted_once_its_stages_have_their_runs() {
 #[tokio::test]
 async fn a_work_item_is_accepted_without_waiting_for_its_run() {
     let fx = fixture();
-    let submits = || {
+    let submits = |delivery: &str| {
         let envelope = json!({
-            "source": "github",
+            "source": "tracker",
             "external_id": "acme/app#7",
-            "fingerprint": "github:acme/app#7",
-            "idempotency_key": "delivery-7",
+            "fingerprint": "tracker:acme/app#7",
+            "idempotency_key": delivery,
             "target": {"project_id": "default", "workflow": "held"},
-            "trigger_actor": {"external_account_id": "octocat"},
+            "trigger_actor": {"external_account_id": "ana-t"},
             "content_trust": "internal",
             "payload": {"title": "The release notes"},
         });
@@ -1748,14 +1736,14 @@ async fn a_work_item_is_accepted_without_waiting_for_its_run() {
             rpc(&fx.disp, "ingestion.submit", json!({"envelope": envelope})),
         )
     };
-    let accepted = submits().await.unwrap();
-    assert_eq!(accepted["accepted"], json!(true), "{accepted:#}");
+    let accepted = &submits("delivery-7").await.unwrap()["runs"][0];
+    assert_eq!(accepted["started"], json!(true), "{accepted:#}");
     let run: RunId = serde_json::from_value(accepted["run_id"].clone()).unwrap();
     let working = fx.engine.get_run(&run).unwrap();
     assert_eq!(working.status, RunStatus::Running, "{working:#?}");
 
-    let again = submits().await.unwrap();
-    assert_eq!(again["deduplicated"], json!(true), "{again:#}");
+    let again = &submits("delivery-8").await.unwrap()["runs"][0];
+    assert_eq!(again["started"], json!(false), "{again:#}");
     assert_eq!(again["run_id"], accepted["run_id"]);
     goes_on_to_its_end(&fx, &run).await;
 }
@@ -2287,7 +2275,7 @@ async fn silent_container_engine() -> (ComposeBackend, Arc<AtomicUsize>) {
 /// A daemon that stops asks for the environments of all its runs to be taken down at once, and
 /// goes on when nobody answers it.
 ///
-/// Reached by: `crates/engine/src/engine.rs`, `crates/sandbox/src/compose.rs`
+/// Reached by: `crates/engine/src/engine.rs`, `crates/environments/src/lib.rs`
 #[tokio::test]
 async fn a_daemon_that_stops_does_not_wait_for_a_silent_container_engine() {
     let fx = fixture();

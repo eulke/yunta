@@ -6,6 +6,7 @@
 //! and never expose owner workspace, project, workflow, actor, run ID, or private
 //! artifacts to the consumer audience.
 
+use super::routing::workspace_required;
 use super::work::{
     Caller, Handoff, HistoryAudience, NewHistoryEvent, Record, RelatedRunLink, StoredHistoryEvent,
 };
@@ -310,10 +311,7 @@ impl Dispatcher {
         match eligible.as_slice() {
             [] => Err(denied()),
             [only] => Ok(only.id.clone()),
-            _ => Err(ProtocolError::invalid(
-                "workspace_required",
-                "Select a workspace for this shared project.",
-            )),
+            several => Err(workspace_required(several.iter().map(|w| w.id.as_str()))),
         }
     }
 
@@ -526,6 +524,7 @@ impl Dispatcher {
                 preview: None,
                 initiative_id: Some(spec.id.clone()),
                 source: Some(WorkItemSource::Workspace),
+                external_ref: None,
                 workspace: consumer_ws.clone(),
                 request: request_text.clone(),
                 workflow: String::new(),
@@ -557,7 +556,7 @@ impl Dispatcher {
                     ),
                     operation: Some(op_name.to_string()),
                     inputs: validated_inputs.clone(),
-                    slack: None,
+                    ..Default::default()
                 },
                 item,
                 handoff: Some(Handoff {
@@ -1299,7 +1298,7 @@ impl Dispatcher {
         &self,
         record: &Record,
         catalog: &Catalog,
-        caller: &Caller,
+        caller: Caller<'_>,
         item: &mut WorkItem,
     ) {
         let owner_view =
@@ -1381,7 +1380,7 @@ impl Dispatcher {
         let mut derived_events: Vec<WorkHistoryEntry> = Vec::new();
         let current_rev = record.revision.unsigned_abs().max(1);
         for link in links {
-            if !self.run_visible(catalog, &caller.auth, &link.run_id) {
+            if !self.run_visible(catalog, caller.auth, &link.run_id) {
                 continue;
             }
             if let Some((summary, run_events)) = self.summarize_related_run(&link, current_rev) {
@@ -1434,7 +1433,7 @@ impl Dispatcher {
         &self,
         record: &Record,
         catalog: &Catalog,
-        caller: &Caller,
+        caller: Caller<'_>,
         history: &[WorkHistoryEntry],
         owner_view: bool,
         current_rev: u64,
@@ -1765,7 +1764,7 @@ impl Dispatcher {
         &self,
         record: &Record,
         catalog: &Catalog,
-        caller: &Caller,
+        caller: Caller<'_>,
         item: &WorkItem,
         owner_view: bool,
     ) -> WorkExplanation {
@@ -1777,7 +1776,7 @@ impl Dispatcher {
             let current_access = catalog
                 .get(&item.workspace)
                 .ok()
-                .and_then(|w| effective_access(w, &caller.auth, owner_project));
+                .and_then(|w| effective_access(w, caller.auth, owner_project));
             let origin = format!(
                 "Published operation `{op_name}` requested from workspace `{}`.",
                 record.item.workspace
@@ -1821,22 +1820,14 @@ impl Dispatcher {
             };
         }
 
-        let origin = if let Some(slack) = record.submitted.slack.as_ref() {
-            format!(
-                "Slack channel `{}/{}` in workspace `{}`.",
-                slack.team_id, slack.channel_id, item.workspace
-            )
-        } else if let Some(init_id) = item.initiative_id.as_deref() {
+        let bridge = item.source.as_ref().and_then(WorkItemSource::bridge);
+        let origin = if let Some(init_id) = item.initiative_id.as_deref() {
             format!(
                 "Initiative `{init_id}` coordinated from workspace `{}`.",
                 item.workspace
             )
-        } else if let Some(src) = item.source {
-            format!(
-                "{} request in workspace `{}`.",
-                src.as_str(),
-                item.workspace
-            )
+        } else if let Some(bridge) = bridge {
+            format!("From `{bridge}`, in workspace `{}`.", item.workspace)
         } else {
             format!("Workspace `{}` request.", item.workspace)
         };
@@ -1845,18 +1836,18 @@ impl Dispatcher {
         let mut current_access = None;
         if let Ok(w) = catalog.get(&item.workspace) {
             for project in &w.projects {
-                if effective_access(w, &caller.auth, project).is_some() {
+                if effective_access(w, caller.auth, project).is_some() {
                     granted_projects.push(project.clone());
                 }
             }
             current_access = item
                 .project
                 .as_deref()
-                .and_then(|p| effective_access(w, &caller.auth, p))
+                .and_then(|p| effective_access(w, caller.auth, p))
                 .or_else(|| {
                     w.projects
                         .iter()
-                        .filter_map(|p| effective_access(w, &caller.auth, p))
+                        .filter_map(|p| effective_access(w, caller.auth, p))
                         .max()
                 });
         }
@@ -2086,6 +2077,7 @@ mod tests {
                 preview: None,
                 initiative_id: Some(init_id.to_string()),
                 source: Some(WorkItemSource::Workspace),
+                external_ref: None,
                 workspace: "checkout".to_string(),
                 request: "CAS test".to_string(),
                 workflow: init_id.to_string(),

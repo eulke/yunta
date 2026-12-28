@@ -13,7 +13,7 @@ Find a guide or try a working example.
 
 Yunta is a workflow engine for software teams working with coding agents. Keep steps, file scopes, checks, and human decision gates in Git. Give a model one confined job at a time—Yunta evaluates the tests and policies that decide what happens next.
 
-![A workflow in Git runs a confined editing agent inside an OS sandbox scoped to src/**, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
+![A workflow in Git runs an editing agent inside an OS sandbox, lets only changes to src/** pass, runs invariant tests outside the agent, and opens human review only on passing checks.](assets/flow.svg)
 
 ## The mental model in four pieces
 
@@ -29,7 +29,7 @@ Yunta is a workflow engine for software teams working with coding agents. Keep s
 | Layer | Owns | Examples |
 | --- | --- | --- |
 | **Coding agent CLI** | Code analysis, planning, and edits inside one confined session | Claude Code, Codex, Antigravity |
-| **Yunta** | Multi-phase routing, OS write scopes, external checks, human gates, and replay | `yunta run`, Studio, the run's thread, MCP |
+| **Yunta** | Multi-phase routing, OS sandboxes, write scopes, external checks, human gates, and replay | `yunta run`, Studio, the run's thread, MCP |
 | **Forge & CI** | Repository hosting, branch protection, and post-PR integration checks | GitHub Actions, GitHub PRs, Jira, Slack |
 
 ## See the engine judge three candidates
@@ -58,7 +58,7 @@ An issue asks to cap exponential webhook retry delays at **30 seconds (`30000 ms
 
 ## Clients and integrations
 
-You can start, follow, and answer the same run from any client, or from an optional ticket or chat bridge.
+You can start, follow, and answer the same run from any client, or from a tool your team uses, with a bridge you install.
 
 ![The CLI, TUI, web app, desktop app, and MCP connect directly to the Yunta daemon. Optional bridges connect GitHub, Jira, and Slack.](assets/entry-points.svg)
 
@@ -68,6 +68,7 @@ You can start, follow, and answer the same run from any client, or from an optio
 - [Desktop app](guides/desktop.md) — Manage multiple daemons, native notifications, and embedded terminals.
 - [Claude Code and Codex (MCP)](guides/mcp.md) — Trigger and monitor Yunta workflows directly from your coding assistant.
 - [GitHub, Jira, and Slack bridges](guides/bridges.md) — Start runs from issues, tickets, or threads and route updates back.
+- [Write your own bridge](guides/writing-bridges.md) — Connect any other tool with a program in any language.
 
 ## Knowledge and team operations
 

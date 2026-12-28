@@ -8,9 +8,10 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{Actor, Event};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{RunId, Seq, Timestamp};
+use yunta_domain::id::{BridgeName, RunId, Seq, Timestamp};
 
 use crate::migrations::{
     verify_recorded_checksums, verify_sqlite_schema_contract_for_version, PROJECTION_VERSION,
@@ -18,6 +19,17 @@ use crate::migrations::{
 };
 use crate::sqlite::{deserialize_event_body, SqliteStore};
 use crate::traits::StoreError;
+
+/// A row of `identity_mappings`, or `None` for one under a name that no bridge can have.
+pub(crate) fn account_link(
+    (bridge, account, subject): (String, String, String),
+) -> Option<AccountLink> {
+    Some(AccountLink {
+        bridge: BridgeName::parse(&bridge).ok()?,
+        account,
+        subject,
+    })
+}
 
 /// Durable bearer/web/gate_link token row persisted in the `tokens` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

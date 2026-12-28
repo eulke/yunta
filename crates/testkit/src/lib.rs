@@ -5,6 +5,7 @@
 //!
 //! - `agent_double`: In-process protocol-speaking [`agent_double::ProtocolTestProvider`] over `RunToolServer`.
 //! - `host`: The daemon account a test hands in ([`host::host_paths`]): a temporary home and the test's `PATH`.
+//! - `manual`: What the pages of the manual show: their blocks, and the `yunta` commands in them.
 //! - `model_picker`: The [`model_picker::ModelPickerScript`] every other model picker runs, and what a picker shows as the scripts state it.
 //! - `models`: What each CLI answers when it is asked for its models, derived from one list of [`models::DoubleModel`].
 //! - `new_run`: The [`new_run::NewRunScript`] every New run screen runs, step by step.
@@ -18,6 +19,7 @@
 
 pub mod agent_double;
 pub mod host;
+pub mod manual;
 pub mod model_picker;
 pub mod models;
 pub mod new_run;

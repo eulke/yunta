@@ -1093,7 +1093,6 @@ async fn websocket_connection_tracks_single_active_client_and_releases_on_close(
 
 #[tokio::test]
 async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
-    use yunta_client::bridge::mint_gate_link;
     use yunta_client::http::HttpClient;
     use yunta_domain::id::{DecisionId, RunId};
 
@@ -1143,21 +1142,23 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
         .unwrap();
     let run_id = RunId::example();
     let dec_id = DecisionId::example();
-    let minted = mint_gate_link(&client, &public_url, &run_id, &dec_id, None)
+    let created: yunta_protocol::methods::TokenCreatedView = client
+        .call(
+            "token.create",
+            &TokenCreateParams {
+                name: format!("gate-{dec_id}"),
+                role: Role::Viewer,
+                project: None,
+                purpose: TokenPurpose::GateLink,
+                expires_at_ms: None,
+            },
+        )
         .await
-        .expect("mint gate link");
-    let expected_path = format!("/runs/{}/decisions/{}", run_id.as_str(), dec_id.as_str());
-    assert!(
-        minted.starts_with(&format!("{public_url}{expected_path}?t=")),
-        "mint_gate_link must target decision route: {minted}"
-    );
-    assert!(
-        !minted.contains("&next="),
-        "mint_gate_link should omit redundant next param so extra query params compose cleanly: {minted}"
-    );
+        .expect("a token for one decision");
+    let expected_path = format!("/runs/{run_id}/decisions/{dec_id}");
 
     // Duplicate/smuggled `%74=leak` alongside `?t=` must fail closed with 400 without consuming the token.
-    let path_and_query = minted.strip_prefix(&public_url).unwrap();
+    let path_and_query = format!("{expected_path}?t={}", created.token);
     let dup_req = format!("{path_and_query}&place=step:auth&lines=12-24&%74=leak");
     let (dup_status, _, _) = send_req(
         addr,

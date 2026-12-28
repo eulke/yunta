@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
   <title id="title">How an optional bridge connects an issue, ticket, or chat to a run</title>
-  <desc id="desc">GitHub, Jira, and Slack send issue context or commands through an optional bridge that checks identity and trust. Yunta applies policy, runs the workflow, and routes decisions and receipts back to the original thread.</desc>
+  <desc id="desc">GitHub, Jira, and Slack send issue context or commands through a bridge that you install, which says whose request it is. Yunta applies policy and runs the workflow, and the bridge takes decisions and receipts back to the original thread.</desc>
   <defs>
     <style>
       :root {
@@ -110,10 +110,10 @@
     <g filter="url(#br-shadow)">
       <rect x="364" y="82" width="200" height="134" rx="10" fill="var(--surface)" stroke="var(--border-default)" stroke-width="1.2"/>
     </g>
-    <text x="382" y="112" class="t">Verified relay</text>
-    <text x="382" y="138" class="s">Normalizes request,</text>
-    <text x="382" y="159" class="s">actor identity, trust level,</text>
-    <text x="382" y="180" class="s">and reply destination</text>
+    <text x="382" y="112" class="t">You install it</text>
+    <text x="382" y="138" class="s">Says what the item is</text>
+    <text x="382" y="159" class="s">and whose request it is,</text>
+    <text x="382" y="180" class="s">and answers in its place</text>
 
     <!-- Yunta Engine Box -->
     <g filter="url(#br-shadow)">

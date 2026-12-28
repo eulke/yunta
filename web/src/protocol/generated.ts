@@ -268,6 +268,7 @@ export type BoxRunParams = {
 export type BoxRunResult = {
   backend: string;
   exit_code?: number | null | undefined;
+  refused?: string | null | undefined;
   stderr: string;
   stdout: string;
 };
@@ -396,7 +397,7 @@ export type CommandSpec = {
   cmd: string;
   environment?: EnvName | null | undefined;
   flake_sensitive?: boolean | undefined;
-  network?: Array<string> | undefined;
+  network?: Array<string> | null | undefined;
   repeatable?: boolean | undefined;
   report?: CommandReportFormat | undefined;
   secrets?: Array<SecretName> | undefined;
@@ -447,6 +448,7 @@ export type Config = {
   side_chat?: SideChatConfig | undefined;
   silencers?: Array<string> | undefined;
   skills_paths?: Array<string> | undefined;
+  system?: SystemPermissions | undefined;
   upstream_proxy?: string | null | undefined;
   workspace: WorkspaceConfig;
 };
@@ -4290,6 +4292,7 @@ export type SessionLaunch = {
   managed_keys?: Array<string> | undefined;
   read_mode: ReadMode;
   sandbox: SandboxBackend;
+  system_allow?: boolean | undefined;
   upstream_proxy: boolean;
 };
 
@@ -4621,6 +4624,10 @@ export type SubscriptionEvent = {
 };
 
 export type Surface = "cli" | "tui" | "mcp" | "web" | "desktop" | "bridge" | "engine";
+
+export type SystemPermissions = {
+  allow?: Array<string> | undefined;
+};
 
 export type TaskCriterion = {
   cmd: string;

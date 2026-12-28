@@ -1,0 +1,8 @@
+version: 1
+description: Check the app
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check-it:
+    kind: command
+    run: ok

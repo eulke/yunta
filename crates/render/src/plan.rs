@@ -27,7 +27,7 @@ use yunta_domain::plan::card::{PlanBlockBody, PlanCard};
 use yunta_domain::plan::telling::{Around, Telling};
 use yunta_domain::plan::{PlanDocument, PlannedPiece};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Applied, DecisionResolveResult};
+use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
@@ -506,6 +506,20 @@ pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
         ..
     } = resolved;
     lines_of_applied(rebound, granted.as_deref(), picked.as_ref(), warnings)
+}
+
+/// What a command that a person wrote in another tool applied to its run. Empty when there is nothing
+/// to tell, as after a note or a stop. Not whether the command ran: one that did not is an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    pub rebound: Vec<RunnerChangeView>,
+    /// What a grant raised, in the words the engine wrote for it.
+    pub granted: Option<String>,
+    /// The model the run goes on with, when the person gave it one or a runner.
+    pub model: Option<ExactModel>,
+    /// What the person should know of what they gave the run.
+    pub warnings: Vec<String>,
 }
 
 /// The most characters of a command that its refusal repeats: room for every option of one, and
@@ -1228,6 +1242,7 @@ mod tests {
             diff_files: BTreeMap::new(),
             findings: Vec::new(),
             notes: Vec::new(),
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,

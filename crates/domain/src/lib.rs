@@ -11,6 +11,7 @@
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
 //! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
+//! - `bridges`: What a bridge says of itself (`BridgeDescription`), the only thing Yunta knows of one.
 //! - `cluster`: Active-Passive leader lease, Weighted Fair Queuing, worker fencing, checkpoints, K8s environments, and deployment status.
 //! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
@@ -28,16 +29,18 @@
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
+//! - `network`: What a step may reach ([`network::NetworkSpec`]): its hosts, and this machine's own ports.
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `plan`: What an agent proposes to do (`PlanDocument`), what is wrong with it (`check`), when its steps happen (`schedule`), what building it takes by what earlier runs took (`forecast`), what moved between two rounds (`rounds`) and how a person reads it on every screen (`telling` words the `card`).
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
+//! - `protected`: The files that no wide scope opens: the rules of a run, and the settings that a person's tools run when they open a folder.
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
-//! - `workspaces`: Project grants, channel bindings and work request resolution.
+//! - `workspaces`: Projects, members, rules and operations of a team, and the requests made to it.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
@@ -47,6 +50,7 @@
 //! - `resolution`: What the answer to a decision applied to its run, read back from the run's log (`applied`).
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
+pub mod bridges;
 pub mod check;
 #[cfg(feature = "full")]
 pub mod cluster;
@@ -73,11 +77,13 @@ pub mod merge_queue;
 pub mod metrics;
 pub mod model;
 pub mod naming;
+pub mod network;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;
 pub mod plan;
 pub mod policy;
+pub mod protected;
 pub mod rag;
 pub mod relay;
 pub mod resolution;

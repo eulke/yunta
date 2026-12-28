@@ -29,6 +29,7 @@ use yunta_domain::launch::SandboxBackend;
 use yunta_domain::merge_queue::MergeQueueConfig;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
+use yunta_environments::ComposeBackend;
 use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
 };
@@ -46,7 +47,6 @@ use yunta_providers::port::{
     BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
     StopReason as ProviderStopReason, Turn,
 };
-use yunta_sandbox::compose::ComposeBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::policy::PolicyManager;
@@ -831,6 +831,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "      - ~/.pnpm-store\n",
         "      - ~/.cache/uv\n",
         "      - ~/.cache/pip\n",
+        "      - ~/Library/Caches/pip\n",
+        "      - ~/Library/pnpm\n",
         "      - ~/.local/bin\n",
         "      - ~/.m2\n",
         "      - ~/.gradle\n",
@@ -838,7 +840,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
     let parsed_ok = parse_config(ok_yaml, ConfigScope::Project).unwrap();
     let resolved_ok = resolve_layers(&[parsed_ok]);
-    assert_eq!(resolved_ok.host.read.allow.len(), 9);
+    assert_eq!(resolved_ok.host.read.allow.len(), 11);
     for cred in [
         "~/.m2/settings.xml",
         "~/.m2/settings-security.xml",
@@ -1149,7 +1151,6 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("dev", Surface::Cli),
@@ -1253,7 +1254,6 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("dev", Surface::Cli),
@@ -1354,7 +1354,6 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             Actor::person("dev", Surface::Cli),

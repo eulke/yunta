@@ -15680,6 +15680,9 @@
         "state": "open"
       },
       "receipt": "sha256:bed6feb1a33733ebb10cc5fd0561f5d346c1e5ab29d29d4b36dc97bf2ef20687",
+      "external_refs": [
+        "https://example.invalid/org/repo/pull/1"
+      ],
       "project": "payments-api"
     },
     "thread": {

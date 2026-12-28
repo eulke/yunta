@@ -555,6 +555,8 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::ScheduleList
             | Method::EventsSince
             | Method::WebhookList
+            | Method::BridgeList
+            | Method::IdentityList
             | Method::PolicyStatus
             | Method::AuditExport
             | Method::WorkspacePreview

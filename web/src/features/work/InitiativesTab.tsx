@@ -9,6 +9,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, ModalDialog, type SemanticTone, TonePill } from "../../components/ui";
+import { WhichPlace } from "../../components/WhichPlace";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
 import { parseProjectEntry, useActiveProject } from "../../lib/project";
 import { getAvailableOperationContracts } from "../../lib/workspaceAccess";
@@ -128,7 +129,15 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
         ) : null}
       </div>
 
-      {mutations.start.isError ? <ErrorBanner error={mutations.start.error} /> : null}
+      {mutations.start.isError ? (
+        <WhichPlace
+          error={mutations.start.error}
+          onChoose={(place) => {
+            const { variables } = mutations.start;
+            if (variables) mutations.start.mutate({ ...variables, ...place });
+          }}
+        />
+      ) : null}
       {mutations.pause.isError ? <ErrorBanner error={mutations.pause.error} /> : null}
       {mutations.resume.isError ? <ErrorBanner error={mutations.resume.error} /> : null}
       {!abortId && mutations.abort.isError ? <ErrorBanner error={mutations.abort.error} /> : null}
@@ -192,7 +201,7 @@ export function InitiativesTab({ initiativeId }: { initiativeId?: string | undef
                       <Button
                         variant="primary"
                         size="sm"
-                        onClick={() => mutations.start.mutate(init.id)}
+                        onClick={() => mutations.start.mutate({ id: init.id })}
                       >
                         <Play className="h-3.5 w-3.5" />
                         Start

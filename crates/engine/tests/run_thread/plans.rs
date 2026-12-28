@@ -303,7 +303,6 @@ async fn resumes(at: &Project, run: &RunId) {
         grant_tokens: None,
         runner_override: None,
         model: None,
-        delegated_actor: None,
     };
     at.engine.resume_run(&resume, ana()).await.unwrap();
 }

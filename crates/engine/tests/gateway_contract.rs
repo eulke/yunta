@@ -325,7 +325,6 @@ runners:
                 grant_tokens: None,
                 runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -341,7 +340,6 @@ runners:
                 grant_tokens: None,
                 runner_override: Some(RunnerName::parse("claude").unwrap()),
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -645,7 +643,6 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
         )
@@ -831,6 +828,50 @@ async fn box_run_with_provider_is_refused_only_by_the_provider_network() {
         .await
         .expect_err("a gateway the policy denies refuses the command");
     assert_eq!(refused.rule.as_deref(), Some("policy_host_denied"));
+}
+
+/// The proxy opens no server of this machine, so a boxed command that may start its own is kept
+/// from asking it. The gateway of Yunta listens here too, and only the proxy reaches that one.
+/// Reached by: `crates/sandbox/src/confinement.rs`
+#[tokio::test]
+async fn a_boxed_command_asks_the_proxy_for_no_server_of_its_own() {
+    let fixture = setup_repo(
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway: https://gw.example.com\n",
+        "version: 1\nnetwork: {hosts: [localhost]}\n",
+        DEMO_WORKFLOW,
+    );
+    let engine = Engine::open(
+        fixture.repo.clone(),
+        fixture.person.clone(),
+        fixture.data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+        yunta_testkit::host::host_paths(fixture.tmp.path().join("home")),
+    )
+    .unwrap();
+    for (gateway_of_yunta, without_the_proxy) in [
+        (None, yunta_sandbox::confinement::WITHOUT_THE_PROXY),
+        (Some(43210), ""),
+    ] {
+        engine.set_builtin_gateway_info_hook(Arc::new(move || {
+            gateway_of_yunta.map(|port: u16| yunta_providers::launch::BuiltinGateway {
+                url: format!("http://127.0.0.1:{port}"),
+                api: yunta_providers::launch::ModelApi::AnthropicMessages,
+            })
+        }));
+        let said = engine
+            .box_run_with_provider(
+                &[r#"printf '%s' "${HTTPS_PROXY:+proxy }$NO_PROXY$no_proxy""#.to_string()],
+                Some("claude-corp"),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        let expected = format!("proxy {}", without_the_proxy.repeat(2));
+        assert_eq!(said.stdout, expected, "{gateway_of_yunta:?}: {said:?}");
+    }
 }
 
 #[cfg(unix)]

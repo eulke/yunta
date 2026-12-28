@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::{div, prelude::*, Context, Div, Entity, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunOutcome;
+use yunta_domain::ingestion::WorkItemSource;
 use yunta_domain::initiative::{InitiativeState, InitiativeView};
 use yunta_domain::routing::{WorkDiagnosisSuggestion, WorkspaceWorkflowEntry};
 use yunta_domain::workspaces::{WorkAction, WorkItem, WorkStatus, Workspace};
 
+use super::workspace_admin::told;
 use super::{
     primary_btn, section_label, small_btn, DesktopTheme, FactoryWorkspaceView,
     PendingDestructiveAction,
@@ -28,7 +30,8 @@ use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{format_run_status, WorkSubtab};
 use crate::workspaces_model::{
     available_operation_names, format_access, format_work_status, operation_contract,
-    runnable_projects, work_item_can_continue_in_initiative, WorkInboxState, WorkSubmitDraft,
+    runnable_projects, source_title, work_item_can_continue_in_initiative, KnownBridge, PlacePick,
+    SubmitRefusal, WorkInboxState, WorkSubmitDraft,
 };
 
 /// Maximum scrollable height in logical pixels for read-only operation inputs in Work detail and review (`220px`).
@@ -140,7 +143,7 @@ impl FactoryWorkspaceView {
                                 .submit_draft
                                 .inputs
                                 .insert(key_sub.clone(), text.clone());
-                            s.work_inbox.submit_draft.error = None;
+                            s.work_inbox.submit_draft.refusal = None;
                             cx.notify();
                         });
                     }
@@ -182,6 +185,7 @@ impl FactoryWorkspaceView {
             responding_id,
             respond_error,
             can_mutate,
+            bridges,
         ) = {
             let s = self.store.read(cx);
             let defined_inits: Vec<InitiativeView> = s
@@ -215,6 +219,7 @@ impl FactoryWorkspaceView {
                 s.work_inbox.responding_id.clone(),
                 s.work_inbox.respond_error.clone(),
                 WorkInboxState::role_can_mutate(s.connected_role, s.maintenance_reason.is_some()),
+                s.workspace_admin.bridges.clone(),
             )
         };
 
@@ -311,7 +316,7 @@ impl FactoryWorkspaceView {
                             cx.listener(move |this, _, _, cx| {
                                 let open_ws = this.store.update(cx, |s, cx| {
                                     s.work_inbox.submit_open = !s.work_inbox.submit_open;
-                                    s.work_inbox.submit_draft.error = None;
+                                    s.work_inbox.submit_draft.refusal = None;
                                     s.work_inbox.invalidate_diagnose();
                                     if s.work_inbox.submit_open
                                         && s.work_inbox.submit_draft.workspace.is_empty()
@@ -400,6 +405,7 @@ impl FactoryWorkspaceView {
                     is_sel,
                     can_mutate && item.can_respond,
                     busy,
+                    &bridges,
                     theme,
                     cx,
                 ));
@@ -428,6 +434,7 @@ impl FactoryWorkspaceView {
                 can_mutate,
                 can_mutate && detail.can_respond,
                 responding_id.is_some(),
+                &bridges,
                 theme,
                 cx,
             ));
@@ -493,6 +500,27 @@ impl FactoryWorkspaceView {
             .items_center()
             .gap(theme.space(Space::Xs))
             .child(caption("Workspace:", theme));
+        if runnable_workspaces.len() > 1 {
+            ws_row = ws_row.child(
+                small_btn(
+                    "wi-compose-ws-auto",
+                    "Resolve from request",
+                    !busy,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.work_inbox.submit_draft.set_workspace(String::new());
+                            s.work_inbox.invalidate_diagnose();
+                            cx.notify();
+                        });
+                    }),
+                )
+                .when(draft.workspace.is_empty(), |el| {
+                    el.bg(theme.control_selected())
+                        .border_color(theme.control_selected_border())
+                }),
+            );
+        }
         for ws in runnable_workspaces {
             let wid = ws.id.clone();
             let active = draft.workspace == wid;
@@ -718,7 +746,9 @@ impl FactoryWorkspaceView {
                     }),
                 );
             }
-            card = card.child(proj_row);
+            if active_ws.is_some() {
+                card = card.child(proj_row);
+            }
 
             card = card
                 .child(caption("Local workflow:", theme))
@@ -821,7 +851,7 @@ impl FactoryWorkspaceView {
                                     this.store.update(cx, |s, cx| {
                                         s.work_inbox.submit_draft.project = Some(p_apply.clone());
                                         s.work_inbox.submit_draft.workflow = w_apply.clone();
-                                        s.work_inbox.submit_draft.error = None;
+                                        s.work_inbox.submit_draft.refusal = None;
                                         cx.notify();
                                     });
                                 }),
@@ -832,8 +862,36 @@ impl FactoryWorkspaceView {
             }
         }
 
-        if let Some(ref err) = draft.error {
-            card = card.child(error_box(err.clone(), theme));
+        match &draft.refusal {
+            Some(SubmitRefusal::Said(why)) => {
+                card = card.child(error_box(why.clone(), theme));
+            }
+            Some(SubmitRefusal::WhichPlace(choice)) => {
+                let mut places = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme.space(Space::Xs))
+                    .child(told("wi-compose-which-place", choice.question(), theme));
+                for place in choice.picks() {
+                    let id = match &place {
+                        PlacePick::Workspace(id) | PlacePick::Project(id) => id.clone(),
+                    };
+                    places = places.child(small_btn(
+                        &format!("wi-compose-send-to-{id}"),
+                        &id,
+                        !busy,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.connection
+                                .update(cx, |c, cx| c.submit_work_item_to(place.clone(), cx));
+                        }),
+                    ));
+                }
+                card = card.child(places);
+            }
+            None => {}
         }
 
         let ws_diag = draft.workspace.clone();
@@ -876,7 +934,7 @@ impl FactoryWorkspaceView {
                     } else {
                         "Submit request"
                     },
-                    !busy && !draft.workspace.is_empty() && !draft.request.trim().is_empty(),
+                    !busy && !draft.request.trim().is_empty(),
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.connection.update(cx, |c, cx| c.submit_work_item(cx));
@@ -890,7 +948,7 @@ impl FactoryWorkspaceView {
                     cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |s, cx| {
                             s.work_inbox.submit_open = false;
-                            s.work_inbox.submit_draft.error = None;
+                            s.work_inbox.submit_draft.refusal = None;
                             s.work_inbox.invalidate_diagnose();
                             cx.notify();
                         });
@@ -899,12 +957,14 @@ impl FactoryWorkspaceView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_work_item_row(
         &self,
         item: &WorkItem,
         selected: bool,
         can_respond: bool,
         busy: bool,
+        bridges: &[KnownBridge],
         theme: &DesktopTheme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -950,6 +1010,7 @@ impl FactoryWorkspaceView {
             meta = meta.child(caption(item.workflow.clone(), theme));
         }
         meta = meta.child(caption(format!("by {}", item.actor), theme));
+        meta = meta.children(brought_by(item, bridges).map(|by| caption(by, theme)));
 
         if let Some(ref init_id) = item.initiative_id {
             let init_jump = init_id.clone();
@@ -1128,6 +1189,7 @@ impl FactoryWorkspaceView {
         can_mutate: bool,
         can_respond: bool,
         busy: bool,
+        bridges: &[KnownBridge],
         theme: &DesktopTheme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1182,6 +1244,12 @@ impl FactoryWorkspaceView {
                 .text_color(theme.ink_primary())
                 .child(SharedString::from(item.request.clone())),
         );
+        if let Some(by) = brought_by(item, bridges) {
+            let reference = item.external_ref.as_deref();
+            let reference = reference.map(|reference| format!("  ·  {reference}"));
+            let by = by + &reference.unwrap_or_default();
+            card = card.child(told("wi-detail-brought-by", by, theme));
+        }
 
         if detail_loading {
             card = card.child(caption("Loading history and deliveries...", theme));
@@ -1778,4 +1846,11 @@ fn error_box(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
         .text_size(theme.type_px(TypeRole::Caption))
         .text_color(theme.tone_danger_fg())
         .child(text.into())
+}
+
+/// The tool a work item came from. One somebody wrote in Yunta says nothing, since most do.
+fn brought_by(item: &WorkItem, bridges: &[KnownBridge]) -> Option<String> {
+    let source = item.source.as_ref();
+    let source = source.filter(|source| **source != WorkItemSource::Workspace)?;
+    Some(format!("via {}", source_title(bridges, source)))
 }

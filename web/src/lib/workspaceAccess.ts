@@ -16,7 +16,7 @@ export interface ResolvedOperationContract {
 }
 
 export interface WorkspacePermissions {
-  /** Can update workspace membership and Slack channel bindings (`can_manage`). */
+  /** Can update the members and the defaults of the workspace (`can_manage`). */
   canManage: boolean;
   /** Can edit workspace configuration, operations, automations, or remove the workspace (`can_configure`). */
   canConfigure: boolean;
@@ -34,6 +34,13 @@ export interface OrganizationPermissions {
   managedOrgIds: Set<string>;
   canManageOrg: (orgId: string) => boolean;
   canManageTeamInOrg: (orgId: string) => boolean;
+}
+
+const PREFIXED_SUBJECTS = ["team", "group", "bridge"] as const;
+
+/** Whom a grant names: `team:<id>`, `group:<id>` and `bridge:<name>`, and a user without a prefix. */
+export function subjectKind(subject: string): (typeof PREFIXED_SUBJECTS)[number] | "user" {
+  return PREFIXED_SUBJECTS.find((kind) => subject.startsWith(`${kind}:`)) ?? "user";
 }
 
 const ACCESS_RANK: Record<Access, number> = {
@@ -56,7 +63,7 @@ function maxAccess(a: Access | null, b: Access | null): Access | null {
 }
 
 /**
- * Resolves membership/channel management (`canManage`) vs full configuration/deletion
+ * Resolves management of members and defaults (`canManage`) vs full configuration/deletion
  * (`canConfigure`) for one workspace. Explicit `false` on the workspace always overrides
  * catalog-level capability.
  */
@@ -146,13 +153,10 @@ export function resolveProjectAccess(
     return { access: null, canRun: false };
   } else {
     // Non-manager payloads are redacted by the server to a single individual actor subject.
-    const distinctSubjects = new Set(allMembers.map((member) => member.subject));
-    const singleIndividualSubject =
-      distinctSubjects.size === 1 &&
-      Array.from(distinctSubjects).every(
-        (subject) => !subject.startsWith("team:") && !subject.startsWith("group:"),
-      );
-    matchingMembers = singleIndividualSubject ? projectMembers : [];
+    const [subject, ...others] = new Set(allMembers.map((member) => member.subject));
+    const isOneUser =
+      subject !== undefined && others.length === 0 && subjectKind(subject) === "user";
+    matchingMembers = isOneUser ? projectMembers : [];
   }
 
   let strongest: Access | null = null;

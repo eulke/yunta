@@ -15,6 +15,7 @@ use yunta_domain::document::{
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::plan::check::{faults, PlanRule};
 use yunta_domain::plan::PlanDocument;
+use yunta_domain::protected::RULES_OF_A_RUN;
 
 /// Result of validating a [`PlanDocument`] statically against plan and policy rules.
 #[derive(Debug, Default)]
@@ -931,18 +932,14 @@ pub fn path_in_scope_list(rel_path: &str, scope: &[String]) -> bool {
     false
 }
 
-/// Returns `true` if `rel_path` points into `.git`, `.yunta`, or repository instruction files
-/// (`AGENTS.md`, `CLAUDE.md`) that sessions may never write directly.
+/// Returns `true` if `rel_path` is one of [`RULES_OF_A_RUN`] or inside it, or the instructions for
+/// agents of a folder at any depth.
 pub fn is_hard_protected_path(rel_path: &str) -> bool {
     let clean = rel_path.trim().trim_start_matches("./");
-    clean == ".git"
-        || clean.starts_with(".git/")
-        || clean == ".yunta"
-        || clean.starts_with(".yunta/")
-        || clean == "AGENTS.md"
-        || clean.ends_with("/AGENTS.md")
-        || clean == "CLAUDE.md"
-        || clean.ends_with("/CLAUDE.md")
+    RULES_OF_A_RUN.iter().any(|rules| {
+        let of_a_folder = rules.ends_with(".md") && clean.ends_with(&format!("/{rules}"));
+        clean == *rules || clean.starts_with(&format!("{rules}/")) || of_a_folder
+    })
 }
 
 /// Returns `true` if `raw` is a broad or leading-wildcard glob (such as `*`, `**`, `**/*`,

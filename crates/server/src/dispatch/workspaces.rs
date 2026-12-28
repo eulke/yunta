@@ -1,8 +1,9 @@
-//! One catalog revision binds project grants, channel ownership and published operations.
+//! One catalog revision binds project grants, routing rules and published operations.
 //! Removing the final workspace keeps the installation managed even when the catalog is empty.
 
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use yunta_domain::routing::AutomationRule;
 use yunta_domain::workspaces::*;
 use yunta_protocol::methods::Role;
 
@@ -31,13 +32,35 @@ struct PersistedWorkspace {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     administrators: Vec<String>,
     #[serde(default)]
-    channels: Vec<Channel>,
-    #[serde(default)]
     knowledge: Vec<String>,
     #[serde(default)]
     operations: Vec<Operation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    automations: Vec<yunta_domain::routing::AutomationRule>,
+    #[serde(
+        default,
+        deserialize_with = "readable_rules",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    automations: Vec<AutomationRule>,
+}
+
+/// The rules of a saved workspace, without the ones written in a shape this server does not know.
+/// Nobody could open any workspace otherwise, not even to write those rules again.
+fn readable_rules<'de, D: Deserializer<'de>>(saved: D) -> Result<Vec<AutomationRule>, D::Error> {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let saved = Vec::<Value>::deserialize(saved)?;
+    let count = saved.len();
+    let rules = saved.into_iter().map(serde_json::from_value);
+    let rules: Vec<AutomationRule> = rules.filter_map(Result::ok).collect();
+    let left_out = count - rules.len();
+    if left_out > 0 {
+        TOLD.call_once(|| {
+            tracing::warn!(
+                left_out,
+                "a workspace has saved rules this server cannot read, so they hold for nothing; write them again"
+            );
+        });
+    }
+    Ok(rules)
 }
 
 impl From<&Workspace> for PersistedWorkspace {
@@ -50,7 +73,6 @@ impl From<&Workspace> for PersistedWorkspace {
             projects,
             members,
             administrators,
-            channels,
             knowledge,
             operations,
             automations,
@@ -68,7 +90,6 @@ impl From<&Workspace> for PersistedWorkspace {
             projects: projects.clone(),
             members: members.clone(),
             administrators: administrators.clone(),
-            channels: channels.clone(),
             knowledge: knowledge.clone(),
             operations: operations.clone(),
             automations: automations.clone(),
@@ -86,7 +107,6 @@ impl From<PersistedWorkspace> for Workspace {
             projects: w.projects,
             members: w.members,
             administrators: w.administrators,
-            channels: w.channels,
             knowledge: w.knowledge,
             operations: w.operations,
             automations: w.automations,
@@ -187,7 +207,7 @@ pub(super) fn effective_access(w: &Workspace, auth: &AuthContext, project: &str)
         return Some(Access::Approve);
     }
     let cap = role_access_cap(auth.role)?;
-    let grant = w.grant(&auth.actor_id, &auth.groups, project)?;
+    let grant = w.grant(auth.principal(), project)?;
     Some(grant.min(cap))
 }
 
@@ -195,7 +215,7 @@ pub(super) fn permitted(w: &Workspace, auth: &AuthContext, project: &str, level:
     w.projects.iter().any(|p| p == project)
         && auth.project.as_deref().is_none_or(|s| s == project)
         && (manager(auth)
-            || w.grant(&auth.actor_id, &auth.groups, project)
+            || w.grant(auth.principal(), project)
                 .is_some_and(|a| a >= level))
 }
 
@@ -269,7 +289,6 @@ impl Catalog {
                 .filter_map(|project| {
                     project_access.get(project).copied().map(|access| Member {
                         subject: auth.actor_id.clone(),
-                        slack_user_id: None,
                         project: project.clone(),
                         access,
                     })
@@ -278,9 +297,8 @@ impl Catalog {
             out.administrators.clear();
             out.operations.clear();
             out.automations.clear();
-            out.channels.clear();
         } else if !ws_configure {
-            out.automations.clear();
+            out.automations.retain(AutomationRule::is_default);
         }
         out.can_manage = Some(ws_manage);
         out.can_configure = Some(ws_configure);
@@ -345,6 +363,18 @@ impl Dispatcher {
     pub(super) fn catalog(&self) -> Result<Catalog, ProtocolError> {
         let mut catalog = self.load_persisted_catalog()?;
         catalog.expand_in_memory();
+        Ok(catalog)
+    }
+
+    /// The catalog, for a request that has no meaning on a server without workspaces.
+    pub(super) fn managed_catalog(&self) -> Result<Catalog, ProtocolError> {
+        let catalog = self.catalog()?;
+        if catalog.revision == 0 {
+            return Err(ProtocolError::refused(
+                "workspace_unconfigured",
+                "No workspace catalog is configured.",
+            ));
+        }
         Ok(catalog)
     }
 
@@ -417,7 +447,10 @@ impl Dispatcher {
                     .map_err(|msg| ProtocolError::invalid("operation_contract", msg))?;
             }
             for rule in &workspace.automations {
-                if !self.workflow_available(&rule.project, &rule.workflow)? {
+                let (Some(project), Some(workflow)) = (&rule.project, &rule.workflow) else {
+                    continue;
+                };
+                if !self.workflow_available(project, workflow)? {
                     return Err(ProtocolError::invalid(
                         "automation_workflow",
                         "Choose an installed project workflow for each automation rule.",

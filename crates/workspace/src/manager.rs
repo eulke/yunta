@@ -11,8 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::LeaseId;
 
+use crate::busy_folders::BusyFolders;
 use crate::git::{HermeticGit, WorkspaceError};
 use crate::lease::{LeaseKind, LeaseTable, TreeLease};
+use crate::run_tree::{is_checkout, run_of};
 
 /// Monotonic lease sequence for judgment worktrees managed by [`WorktreeManager`].
 static JUDGMENT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -37,11 +39,12 @@ pub struct JudgmentTree {
     _lease: Option<TreeLease>,
 }
 
-/// Summary returned by [`WorktreeManager::gc`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GcReport {
-    pub removed_trees: Vec<PathBuf>,
-    pub dry_run: bool,
+/// A checkout under the root of the folders of runs, as [`WorktreeManager::list_trees`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedTree {
+    pub path: PathBuf,
+    /// The run that made it, when it says.
+    pub run: Option<String>,
 }
 
 /// Maximum `packed-refs` file size compared byte-for-byte before falling back to metadata validation.
@@ -90,6 +93,7 @@ pub struct WorktreeManager {
     git: HermeticGit,
     head_cache: Arc<Mutex<Option<CachedGitHead>>>,
     leases: LeaseTable,
+    busy_folders: BusyFolders,
 }
 
 /// Compatibility name for callers that manage Git worktrees.
@@ -110,9 +114,21 @@ impl WorktreeManager {
             repo_root,
             worktrees_root,
             git,
-            head_cache: Arc::new(Mutex::new(None)),
+            head_cache: Arc::default(),
             leases: LeaseTable::new(),
+            busy_folders: BusyFolders::default(),
         })
+    }
+
+    /// The manager of another repository of the same daemon, whose folders stand under the same
+    /// root. Each of the two sees the leases of the other and the folders it makes or removes.
+    #[must_use]
+    pub fn for_repo(&self, repo_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            head_cache: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Returns the underlying hermetic git wrapper.
@@ -123,6 +139,10 @@ impl WorktreeManager {
     /// Returns the shared readers-writer [`LeaseTable`].
     pub fn leases(&self) -> &LeaseTable {
         &self.leases
+    }
+
+    pub(crate) fn busy_folders(&self) -> &BusyFolders {
+        &self.busy_folders
     }
 
     /// Returns the repository root directory.
@@ -149,32 +169,6 @@ impl WorktreeManager {
     /// Lists all local branches in `repo_root`, the one with the newest commit first.
     pub fn local_branches(&self) -> Result<Vec<String>, WorkspaceError> {
         self.git.list_local_branches(&self.repo_root)
-    }
-
-    /// Prepares a run worktree at a validated relative path (such as `r/<short_run_id>`),
-    /// optionally binding `branch_name` inside the worktree.
-    pub fn prepare_named_run_tree(
-        &self,
-        rel_path: &str,
-        base_sha: &str,
-        branch_name: Option<&str>,
-    ) -> Result<PathBuf, WorkspaceError> {
-        yunta_domain::naming::validate_worktree_rel_path(rel_path).map_err(|e| {
-            WorkspaceError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                e.to_string(),
-            ))
-        })?;
-        let tree_path = self.worktrees_root.join(rel_path);
-        if tree_path.exists() {
-            self.git.remove_worktree(&self.repo_root, &tree_path)?;
-        }
-        self.git
-            .add_worktree(&self.repo_root, &tree_path, base_sha)?;
-        if let Some(branch) = branch_name {
-            self.git.checkout_branch(&tree_path, branch, base_sha)?;
-        }
-        Ok(tree_path)
     }
 
     /// Inspects the current branch checked out in `tree_path` (returns `Some(new_branch)`
@@ -761,9 +755,9 @@ impl WorktreeManager {
         self.git.remove_worktree(&self.repo_root, tree_path)
     }
 
-    /// Validates that `tree_path` is an existing non-symlink directory strictly confined
-    /// inside canonical `worktrees_root` (rejecting `..` components and symlinks) and
-    /// returns its canonical path.
+    /// Validates that `tree_path` is an existing checkout strictly confined inside canonical
+    /// `worktrees_root` (rejecting `..` components and symlinks) and returns its canonical path.
+    /// Any other folder there can have the checkouts of several runs inside it.
     #[must_use]
     pub fn confine_existing_run_tree(&self, tree_path: &Path) -> Option<PathBuf> {
         if tree_path
@@ -773,7 +767,7 @@ impl WorktreeManager {
             return None;
         }
         let meta = std::fs::symlink_metadata(tree_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() || !is_checkout(tree_path) {
             return None;
         }
         let canon_root = std::fs::canonicalize(&self.worktrees_root).ok()?;
@@ -784,32 +778,50 @@ impl WorktreeManager {
         Some(canon_tree)
     }
 
-    /// Removes a worktree path strictly confined under canonical `worktrees_root`
-    /// (rejecting `..` traversal and symlinks), pruning empty ancestor directories up
-    /// to `worktrees_root`. Returns `Ok(true)` when a directory existed and was removed.
-    pub fn remove_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
-        let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
-            return Ok(false);
-        };
-        let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
-        self.unmount_tree_overlays(&canon_tree);
-        self.git.remove_worktree(&self.repo_root, &canon_tree)?;
-        prune_empty_ancestors(canon_tree.parent(), &canon_root);
-        Ok(true)
+    /// Removes the checkout `tree_path`, strictly confined under canonical `worktrees_root`
+    /// (rejecting `..` traversal and symlinks), pruning empty ancestor directories up to
+    /// `worktrees_root`. `run` is whose it was when somebody looked, if it said so: a checkout that
+    /// another run made there since stays. Returns whether it removed one.
+    pub fn remove_run_tree(
+        &self,
+        tree_path: &Path,
+        run: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
+        self.remove_tree_of(run, tree_path, |tree| {
+            self.git.remove_worktree(&self.repo_root, tree)
+        })
     }
 
-    /// Removes a confined run worktree directory under `worktrees_root` without invoking git
-    /// against `self.repo_root`, used when reclaiming directories for runs whose owning
-    /// repository has been removed or unregistered.
-    pub fn remove_orphaned_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
+    /// [`Self::remove_run_tree`] without invoking git against `self.repo_root`, used when reclaiming
+    /// directories for runs whose owning repository has been removed or unregistered.
+    pub fn remove_orphaned_run_tree(
+        &self,
+        tree_path: &Path,
+        run: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
+        self.remove_tree_of(run, tree_path, |tree| {
+            Ok(yunta_blocking::run(|| std::fs::remove_dir_all(tree))?)
+        })
+    }
+
+    fn remove_tree_of(
+        &self,
+        run: Option<&str>,
+        tree_path: &Path,
+        remove: impl FnOnce(&Path) -> Result<(), WorkspaceError>,
+    ) -> Result<bool, WorkspaceError> {
+        let Some(_removing) = self.busy_folders.take(tree_path) else {
+            return Ok(false);
+        };
         let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
             return Ok(false);
         };
+        if run_of(&canon_tree).is_some_and(|owner| Some(owner.as_str()) != run) {
+            return Ok(false);
+        }
         let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
         self.unmount_tree_overlays(&canon_tree);
-        if canon_tree.exists() {
-            yunta_blocking::run(|| std::fs::remove_dir_all(&canon_tree))?;
-        }
+        remove(&canon_tree)?;
         prune_empty_ancestors(canon_tree.parent(), &canon_root);
         Ok(true)
     }
@@ -947,26 +959,37 @@ impl WorktreeManager {
         self.git.reset_hard(run_tree, commit)
     }
 
-    /// Prunes clean, inactive worktrees under `worktrees_root`, preserving active
-    /// `run-<id>`, nested `r/<short_id>`, and named template worktrees as well as any
-    /// worktree containing uncommitted changes.
-    pub fn gc(
-        &self,
-        keep_runs: &BTreeSet<String>,
-        dry_run: bool,
-    ) -> Result<GcReport, WorkspaceError> {
-        let mut report = GcReport {
-            removed_trees: Vec::new(),
-            dry_run,
-        };
+    /// Every checkout under the root of the folders of runs.
+    pub fn list_trees(&self) -> Result<Vec<ListedTree>, WorkspaceError> {
         if !self.worktrees_root.is_dir() {
-            return Ok(report);
+            return Ok(Vec::new());
         }
         let mut leaves = Vec::new();
         collect_worktree_leaves(&self.worktrees_root, &mut leaves)?;
         leaves.sort();
+        let listed = |path: PathBuf| ListedTree {
+            run: run_of(&path),
+            path,
+        };
+        Ok(leaves.into_iter().map(listed).collect())
+    }
 
-        for path in leaves {
+    /// Prunes the clean, inactive worktrees of `trees`, preserving active
+    /// `run-<id>`, nested `r/<short_id>`, and named template worktrees as well as any
+    /// worktree containing uncommitted changes. Returns the ones it removed, or would with
+    /// `dry_run`.
+    ///
+    /// Whoever calls lists `trees` first and reads `keep_runs` after. In the other order the folder
+    /// of a run that starts in between reads as one that a gone run left.
+    pub fn gc(
+        &self,
+        trees: Vec<ListedTree>,
+        keep_runs: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Result<Vec<ListedTree>, WorkspaceError> {
+        let mut removed = Vec::new();
+        for tree in trees {
+            let ListedTree { path, run } = &tree;
             let leaf_name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -979,7 +1002,11 @@ impl WorktreeManager {
 
             // Never delete a worktree currently protected by an active read or write lease
             // (including live `judge-*` worktrees and running session trees).
-            if self.leases.active_count(&path) > 0 {
+            if self.leases.active_count(path) > 0 {
+                continue;
+            }
+            // The name of a folder does not have to say whose it is.
+            if run.as_ref().is_some_and(|run| keep_runs.contains(run)) {
                 continue;
             }
             let judge_tokens: Vec<String> = if let Some(rest) = leaf_name.strip_prefix("judge-") {
@@ -1034,17 +1061,14 @@ impl WorktreeManager {
                 continue;
             }
             // Fail closed: never delete a dirty worktree or one whose git status cannot be verified.
-            if self.git.is_dirty(&path).unwrap_or(true) {
+            if self.git.is_dirty(path).unwrap_or(true) {
                 continue;
             }
-            if !dry_run {
-                self.unmount_tree_overlays(&path);
-                self.git.remove_worktree(&self.repo_root, &path)?;
-                prune_empty_ancestors(path.parent(), &self.worktrees_root);
+            if dry_run || self.remove_run_tree(path, run.as_deref())? {
+                removed.push(tree);
             }
-            report.removed_trees.push(path);
         }
-        Ok(report)
+        Ok(removed)
     }
 }
 
@@ -1110,7 +1134,7 @@ fn collect_worktree_leaves(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Wor
             it.skip_current_dir();
             continue;
         }
-        if entry.path().join(".git").exists() {
+        if is_checkout(entry.path()) {
             out.push(entry.path().to_path_buf());
             it.skip_current_dir();
         }
@@ -1433,11 +1457,23 @@ fn path_has_overlay_option_chars(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::run_tree::tests::claim;
     use tempfile::TempDir;
 
-    fn init_temp_repo() -> (TempDir, PathBuf) {
+    /// The folders `gc` removes of all there are, or would.
+    pub(crate) fn collect(
+        wm: &WorktreeManager,
+        keep_runs: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Vec<PathBuf> {
+        let trees = wm.list_trees().unwrap();
+        let removed = wm.gc(trees, keep_runs, dry_run).unwrap();
+        removed.into_iter().map(|tree| tree.path).collect()
+    }
+
+    pub(crate) fn init_temp_repo() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1679,11 +1715,11 @@ mod tests {
         assert!(!run_tree.join("AGENTS.md").exists());
 
         // GC removes everything when keep_runs is empty.
-        let dry = wm.gc(&BTreeSet::new(), true).unwrap();
-        assert!(!dry.removed_trees.is_empty());
+        let dry = collect(&wm, &BTreeSet::new(), true);
+        assert!(!dry.is_empty());
         assert!(run_tree.exists());
-        let real = wm.gc(&BTreeSet::new(), false).unwrap();
-        assert_eq!(real.removed_trees.len(), dry.removed_trees.len());
+        let real = collect(&wm, &BTreeSet::new(), false);
+        assert_eq!(real, dry);
         assert!(!run_tree.exists());
     }
 
@@ -1696,27 +1732,20 @@ mod tests {
             &yunta_testkit::host::path_var(),
         )
         .unwrap();
-        let base = wm.resolve_base(None).unwrap();
 
         let active_id = "run12345abcdef";
         let stale_id = "stale999000000";
         let dirty_id = "dirty777000000";
 
-        let active_tree = wm
-            .prepare_named_run_tree("r/run12345", &base, Some("yunta/active"))
-            .unwrap();
-        let stale_tree = wm
-            .prepare_named_run_tree("r/stale999", &base, Some("yunta/stale"))
-            .unwrap();
-        let dirty_tree = wm
-            .prepare_named_run_tree("r/dirty777", &base, Some("yunta/dirty"))
-            .unwrap();
+        let active_tree = claim(&wm, active_id, "r/run12345", "yunta/active").path;
+        let stale_tree = claim(&wm, stale_id, "r/stale999", "yunta/stale").path;
+        let dirty_tree = claim(&wm, dirty_id, "r/dirty777", "yunta/dirty").path;
         std::fs::write(dirty_tree.join("uncommitted.txt"), "keep me\n").unwrap();
 
         let mut keep = BTreeSet::new();
         keep.insert(active_id.to_string());
 
-        let report = wm.gc(&keep, false).unwrap();
+        let removed = collect(&wm, &keep, false);
         assert!(
             active_tree.exists(),
             "active r/<short_id> must be preserved"
@@ -1729,15 +1758,14 @@ mod tests {
             !stale_tree.exists(),
             "clean stale r/<short_id> must be removed"
         );
-        assert_eq!(report.removed_trees, vec![stale_tree]);
+        assert_eq!(removed, [stale_tree]);
 
         // Clean up dirty file, verify second gc removes dirty_tree while keeping active_tree.
         let _ = std::fs::remove_file(dirty_tree.join("uncommitted.txt"));
-        let report2 = wm.gc(&keep, false).unwrap();
+        let removed_later = collect(&wm, &keep, false);
         assert!(active_tree.exists());
         assert!(!dirty_tree.exists());
-        assert_eq!(report2.removed_trees.len(), 1);
-        let _ = (stale_id, dirty_id);
+        assert_eq!(removed_later, [dirty_tree]);
     }
 
     /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -1803,9 +1831,7 @@ mod tests {
             .unwrap();
 
         let base = wm.resolve_base(None).unwrap();
-        let tree = wm
-            .prepare_named_run_tree("r/push0001", &base, Some("yunta/fix-1"))
-            .unwrap();
+        let tree = claim(&wm, "push0001", "r/push0001", "yunta/fix-1").path;
         std::fs::write(tree.join("hello.txt"), "updated\n").unwrap();
         let head = wm
             .engine_commit(&tree, "push0001", "build", "update hello")
@@ -1855,9 +1881,7 @@ mod tests {
         )
         .unwrap();
         let base = wm.resolve_base(None).unwrap();
-        let tree = wm
-            .prepare_named_run_tree("r/audit-invalid-glob", &base, None)
-            .unwrap();
+        let tree = claim(&wm, "audit", "r/audit-invalid-glob", "audit").path;
         std::fs::write(tree.join("Cargo.lock"), "lock\n").unwrap();
         std::fs::write(tree.join("[bracket].txt"), "literal\n").unwrap();
 
@@ -1947,9 +1971,7 @@ mod tests {
 
         // Exercise real `git` status, diff_name_only, changed_files_between, and diff_files
         // on filenames with spaces, literal ` -> `, and non-ASCII UTF-8.
-        let tree = wm
-            .prepare_named_run_tree("r/utf8-spaces", &cli_head, Some("yunta/utf8-spaces"))
-            .unwrap();
+        let tree = claim(&wm, "utf8", "r/utf8-spaces", "yunta/utf8-spaces").path;
         let spaced = "my dir/file name.rs";
         let utf8 = "src/café naïve.rs";
         let arrow = "a -> b.txt";
@@ -2055,7 +2077,8 @@ mod tests {
         assert_eq!(wm.resolve_base(None).unwrap(), sha3);
 
         // Switching to a new branch at sha1 must immediately reflect sha1.
-        wm.git().checkout_branch(&repo, "alt", &sha1).unwrap();
+        let on_alt = ["checkout", "-b", "alt", &sha1];
+        wm.git().run(&repo, &on_alt).unwrap();
         assert_eq!(wm.resolve_base(None).unwrap(), sha1);
 
         // Detaching HEAD to sha2 must immediately reflect sha2.
@@ -2084,7 +2107,7 @@ mod tests {
         // Parent-dir traversal (`..`) out of `worktrees_root` must be refused.
         let traversal = wt_root.join("..").join("outside-target");
         assert!(wm.confine_existing_run_tree(&traversal).is_none());
-        assert!(!wm.remove_run_tree(&traversal).unwrap());
+        assert!(!wm.remove_run_tree(&traversal, None).unwrap());
         assert!(
             sentinel.is_file(),
             "traversal must never delete outside directory"
@@ -2098,7 +2121,7 @@ mod tests {
             let symlink_path = link_parent.join("evil-link");
             std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
             assert!(wm.confine_existing_run_tree(&symlink_path).is_none());
-            assert!(!wm.remove_run_tree(&symlink_path).unwrap());
+            assert!(!wm.remove_run_tree(&symlink_path, None).unwrap());
             assert!(
                 sentinel.is_file(),
                 "symlink must never delete outside target"
@@ -2111,7 +2134,7 @@ mod tests {
         let head = wm.resolve_base(None).unwrap();
         wm.git().add_worktree(&repo, &valid_tree, &head).unwrap();
         assert!(wm.confine_existing_run_tree(&valid_tree).is_some());
-        assert!(wm.remove_run_tree(&valid_tree).unwrap());
+        assert!(wm.remove_run_tree(&valid_tree, None).unwrap());
         assert!(!valid_tree.exists());
         assert!(
             !wt_root.join("r").exists(),
@@ -2206,7 +2229,7 @@ mod tests {
         .unwrap();
 
         let keep: BTreeSet<String> = ["01KEEP99".to_string()].into_iter().collect();
-        let report = wm.gc(&keep, false).unwrap();
+        let removed = collect(&wm, &keep, false);
         assert!(live_path.exists(), "leased JudgmentTree must survive GC");
         assert!(
             keep_path.exists(),
@@ -2220,12 +2243,12 @@ mod tests {
             !stale_path.exists(),
             "unleased inactive judge-* worktree should be garbage collected"
         );
-        assert_eq!(report.removed_trees, vec![stale_path]);
+        assert_eq!(removed, [stale_path]);
 
         drop(live_jt);
-        let report2 = wm.gc(&keep, false).unwrap();
+        let removed_later = collect(&wm, &keep, false);
         assert!(!live_path.exists());
-        assert_eq!(report2.removed_trees, vec![live_path]);
+        assert_eq!(removed_later, [live_path]);
     }
 
     #[test]

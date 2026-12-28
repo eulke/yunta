@@ -27,8 +27,8 @@ pub enum MergeQueueMode {
     /// publish `yunta/verified`, and call forge PR merge API with expected head SHA.
     #[default]
     PrApiStrict,
-    /// Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;
-    /// Yunta re-judges `merge_group` and publishes `yunta/verified`.
+    /// The forge has a queue of its own that puts the merges in order. Yunta re-judges each
+    /// `merge_group` and publishes `yunta/verified`.
     External,
     /// Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.
     ManualPrMerge,

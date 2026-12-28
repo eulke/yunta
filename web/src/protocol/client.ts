@@ -44,7 +44,7 @@ export class YuntaRpcError extends Error {
     super(error.fix || error.rule || error.code);
     this.name = "YuntaRpcError";
     this.code = error.code;
-    this.rule = error.rule;
+    this.rule = error.rule ?? undefined;
     this.data = error.data;
     this.fix = error.fix;
     this.httpStatus = httpStatus;
@@ -155,6 +155,24 @@ export function extractConflictRevision(
     }
   }
   return null;
+}
+
+/** A place a request can be for, as the parameter that names it. */
+export type Place = { readonly workspace: string } | { readonly project: string };
+
+/** The places a refusal offers when a request does not say which one it is for. */
+export function offeredPlaces(error: unknown): Place[] {
+  const data: unknown = error instanceof YuntaRpcError ? error.data : null;
+  if (typeof data !== "object" || data === null) return [];
+  const { workspaces, projects } = data as Record<string, unknown>;
+  return [
+    ...idsOf(workspaces).map((workspace) => ({ workspace })),
+    ...idsOf(projects).map((project) => ({ project })),
+  ];
+}
+
+function idsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
 }
 
 export function hasMinimumRole(
