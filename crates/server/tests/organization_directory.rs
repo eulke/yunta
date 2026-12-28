@@ -579,12 +579,12 @@ async fn organization_team_isolation_effective_grants_and_revocation_revalidatio
     assert_eq!(rm_proj_ref.code, ErrorCode::Refused);
 }
 
-/// Delegated workspace administration allows editing members and channels only,
-/// hides automation rules while preserving them on membership-only saves,
-/// ignores client-supplied derived fields, and blocks any self-grant or elevation.
+/// Delegated workspace administration allows editing the members and the rules that only say where
+/// requests go, hides the rules that start work while preserving them on every save, ignores
+/// client-supplied derived fields, and blocks any self-grant or elevation.
 /// Reached by: `crates/domain/src/workspaces.rs`, `crates/server/src/dispatch/organizations.rs`, `crates/server/src/dispatch/workspaces.rs`.
 #[tokio::test]
-async fn delegated_workspace_admin_manages_members_and_channels_without_execution_or_self_elevation(
+async fn delegated_workspace_admin_manages_members_and_defaults_without_execution_or_self_elevation(
 ) {
     let (tmp, d) = fixture().await;
 
@@ -627,8 +627,8 @@ async fn delegated_workspace_admin_manages_members_and_channels_without_executio
                 {"subject": "alice", "project": "shop", "access": "read"}
             ],
             "automations": [{
-                "id": "gh-shop",
-                "source": "github",
+                "id": "checkout-items",
+                "source": "tracker",
                 "pattern": "checkout",
                 "project": "shop",
                 "workflow": "review",
@@ -672,19 +672,20 @@ async fn delegated_workspace_admin_manages_members_and_channels_without_executio
     edited["members"] = json!([
         {"subject": "alice", "project": "shop", "access": "run"}
     ]);
-    edited["channels"] = json!([
-        {"team_id": "T1", "channel_id": "C1", "project": "shop"}
-    ]);
+    let room = json!([{
+        "id": "shop-room", "source": "chat", "pattern": "*", "project": "shop", "enabled": true,
+        "conditions": {"facts": {"room": "T1/C1"}}
+    }]);
+    edited["automations"] = room.clone();
     edited["can_configure"] = json!(true);
     edited["project_access"] = json!({"shop": "approve"});
     let saved = rpc(&d, &dana, "workspace.save", json!({"workspace": edited}))
         .await
         .unwrap();
-    assert_eq!(saved["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["automations"], room);
     assert_eq!(saved["can_manage"], true);
     assert_eq!(saved["can_configure"], false);
     assert_eq!(saved["project_access"], json!({}));
-    assert!(saved.get("automations").is_none());
 
     // Derived response fields never enter the persisted catalog record.
     let (_, persisted_catalog) = d
@@ -709,21 +710,23 @@ async fn delegated_workspace_admin_manages_members_and_channels_without_executio
     drop(d);
     let d = open(&tmp);
     let admin_after = admin(&d, "workspace.list", json!({})).await;
+    let rules_of = |workspace: &Value| -> Vec<String> {
+        let rules = workspace["automations"].as_array().unwrap().iter();
+        rules
+            .map(|rule| rule["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
     assert_eq!(
-        admin_after["items"][0]["automations"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        rules_of(&admin_after["items"][0]),
+        ["checkout-items", "shop-room"]
     );
-    assert_eq!(admin_after["items"][0]["automations"][0]["id"], "gh-shop");
 
     for (field, value) in [
         (
             "automations",
             json!([{
                 "id": "sneaky-rule",
-                "source": "github",
+                "source": "tracker",
                 "pattern": "urgent",
                 "project": "shop",
                 "workflow": "review",
@@ -750,6 +753,26 @@ async fn delegated_workspace_admin_manages_members_and_channels_without_executio
         assert_eq!(err.code, ErrorCode::Forbidden);
         assert_eq!(err.rule.as_deref(), Some("workspace_admin_scope"));
     }
+
+    let mut of_another_project = saved.clone();
+    of_another_project["automations"][0]["project"] = json!("mobile");
+    let of_another_project = json!({"workspace": of_another_project});
+    let refused = rpc(&d, &dana, "workspace.save", of_another_project).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Invalid);
+
+    let mut without_rooms = saved.clone();
+    without_rooms["automations"] = json!([]);
+    let saved = rpc(
+        &d,
+        &dana,
+        "workspace.save",
+        json!({"workspace": without_rooms}),
+    )
+    .await
+    .unwrap();
+    assert!(saved.get("automations").is_none());
+    let left = admin(&d, "workspace.list", json!({})).await;
+    assert_eq!(rules_of(&left["items"][0]), ["checkout-items"]);
 
     for self_subject in ["dana", "group:support", "team:ops"] {
         let mut attempt = saved.clone();
@@ -950,7 +973,7 @@ nodes:
             ],
             "automations": [{
                 "id": "secret-mobile-rule",
-                "source": "github",
+                "source": "tracker",
                 "pattern": "crash",
                 "project": "mobile",
                 "workflow": "review",
@@ -1158,7 +1181,7 @@ async fn multi_org_owner_receives_scoped_managed_ids_and_redacted_non_owner_orgs
             "projects": ["shop"],
             "automations": [{
                 "id": "acme-rule",
-                "source": "github",
+                "source": "tracker",
                 "pattern": "bug",
                 "project": "shop",
                 "workflow": "review",
@@ -1179,7 +1202,7 @@ async fn multi_org_owner_receives_scoped_managed_ids_and_redacted_non_owner_orgs
             "members": [{"subject": "olivia", "project": "billing", "access": "read"}],
             "automations": [{
                 "id": "gamma-rule",
-                "source": "github",
+                "source": "tracker",
                 "pattern": "invoice",
                 "project": "billing",
                 "workflow": "review",

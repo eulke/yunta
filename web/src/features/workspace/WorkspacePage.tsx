@@ -30,13 +30,15 @@ import {
   getAvailableOperationContracts,
   resolveProjectAccess,
   resolveWorkspacePermissions,
+  subjectKind,
 } from "../../lib/workspaceAccess";
 import { yuntaClient } from "../../protocol/client";
-import type { Access, Channel, Role, Workspace } from "../../protocol/generated";
+import type { Access, Role, Workspace } from "../../protocol/generated";
 import {
   type OrganizationRecord,
   queryKeys,
   type TeamRecord,
+  useKnownBridges,
   useMaintenanceState,
   useOrganizations,
   useTeams,
@@ -48,15 +50,14 @@ import {
 } from "../../protocol/queries";
 import { WorkspaceEditor } from "../work/WorkspaceEditor";
 import {
-  AutomationConditionBadges,
   type AutomationRuleDraft,
   AutomationRuleFields,
+  AutomationRuleLine,
   createEmptyAutomationDraft,
   toAutomationDraft,
   toAutomationRulePayload,
   validateAutomationDraft,
 } from "./automationRules";
-import { FORM_HINT_CLASS } from "./workspaceForms";
 
 export type WorkspaceTab =
   "overview" | "projects" | "knowledge" | "members" | "operations" | "automations" | "settings";
@@ -74,6 +75,13 @@ const WORKSPACE_TABS: readonly (readonly [WorkspaceTab, string])[] = [
   ["automations", "Automations"],
   ["settings", "Settings"],
 ];
+
+const SUBJECT_PILLS = {
+  user: { label: "User", tone: "neutral" },
+  team: { label: "Team", tone: "info" },
+  group: { label: "Group", tone: "accent" },
+  bridge: { label: "Bridge", tone: "neutral" },
+} as const;
 
 function accessTone(access: Access): SemanticTone {
   switch (access) {
@@ -99,7 +107,6 @@ function buildWritableWorkspacePayload(
     projects: workspace.projects,
     knowledge: workspace.knowledge ?? [],
     members: workspace.members ?? [],
-    channels: workspace.channels ?? [],
     operations: workspace.operations ?? [],
     automations,
   };
@@ -251,6 +258,7 @@ function WorkspaceHubContent({
     workspaceReady && workspace && tab === "knowledge" ? workspace.projects : [],
   );
 
+  const bridges = useKnownBridges();
   const saveAutomations = useMutation({
     mutationFn: async (nextAutomations: WorkspaceAutomation[]) => {
       if (!workspace) throw new Error("No active workspace");
@@ -467,7 +475,6 @@ function WorkspaceHubContent({
   const workspaceMembers = workspace.members ?? [];
   const workspaceAdmins = workspace.administrators ?? [];
   const workspaceKnowledge = workspace.knowledge ?? [];
-  const workspaceChannels = workspace.channels ?? [];
 
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9 space-y-5">
@@ -509,7 +516,7 @@ function WorkspaceHubContent({
           ) : canManageWorkspace ? (
             <Button variant="secondary" size="sm" onClick={() => setEditorMode("edit")}>
               <Pencil className="h-3.5 w-3.5" />
-              Manage members &amp; channels
+              Manage members &amp; defaults
             </Button>
           ) : null}
         </div>
@@ -923,8 +930,9 @@ function WorkspaceHubContent({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <p className="max-w-prose text-body text-ink-muted">
               Delegated administrators and project access grants for users, teams (
-              <code className="font-mono text-code">team:&lt;id&gt;</code>), and identity groups (
-              <code className="font-mono text-code">group:&lt;id&gt;</code>).
+              <code className="font-mono text-code">team:&lt;id&gt;</code>), identity groups (
+              <code className="font-mono text-code">group:&lt;id&gt;</code>), and bridges (
+              <code className="font-mono text-code">bridge:&lt;name&gt;</code>).
             </p>
             {canManageWorkspace ? (
               <Button size="sm" variant="secondary" onClick={() => setEditorMode("edit")}>
@@ -963,17 +971,18 @@ function WorkspaceHubContent({
                 title="No project grants visible"
                 description={
                   canManageWorkspace
-                    ? "Add user, team:<id>, or group:<id> grants to control read, run, and approve access per project."
+                    ? "Add user, team:<id>, group:<id>, or bridge:<name> grants to control read, run, and approve access per project."
                     : "Only grants matching your account appear here."
                 }
               />
             ) : (
               <ul className="divide-y divide-border-subtle border-y border-border-subtle">
                 {workspaceMembers.map((member) => {
-                  const isTeam = member.subject.startsWith("team:");
-                  const isGroup = member.subject.startsWith("group:");
-                  const teamId = isTeam ? member.subject.slice("team:".length) : "";
-                  const resolvedTeam = isTeam ? teamById.get(teamId) : undefined;
+                  const kind = subjectKind(member.subject);
+                  const resolvedTeam =
+                    kind === "team"
+                      ? teamById.get(member.subject.slice("team:".length))
+                      : undefined;
                   return (
                     <li
                       key={`${member.project}:${member.subject}`}
@@ -984,14 +993,9 @@ function WorkspaceHubContent({
                           <span className="font-mono text-label text-ink-primary break-all">
                             {member.subject}
                           </span>
-                          <TonePill tone={isTeam ? "info" : isGroup ? "accent" : "neutral"}>
-                            {isTeam ? "Team" : isGroup ? "Group" : "User"}
+                          <TonePill tone={SUBJECT_PILLS[kind].tone}>
+                            {SUBJECT_PILLS[kind].label}
                           </TonePill>
-                          {member.slack_user_id ? (
-                            <span className="font-mono text-caption text-ink-muted">
-                              Slack {member.slack_user_id}
-                            </span>
-                          ) : null}
                         </div>
                         {resolvedTeam ? (
                           <p className="text-caption text-ink-muted">
@@ -1170,17 +1174,20 @@ function WorkspaceHubContent({
         <section aria-label="Workspace automations" className="space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <p className="max-w-prose text-body text-ink-muted">
-              Declarative rules that route matching Slack, GitHub, or Jira requests to a project
-              workflow inside {workspace.name}.
+              {canConfigureWorkspace
+                ? `Rules that say which requests are for ${workspace.name} and where they go. One with a workflow starts work by itself. A default says where requests go that no other rule takes.`
+                : canManageWorkspace
+                  ? `Defaults say which requests are for ${workspace.name} and where they go. The rules that start work by themselves are for whoever configures the workspace, and are not shown.`
+                  : `Whoever manages ${workspace.name} says which requests are for it and where they go.`}
             </p>
-            {canConfigureWorkspace ? (
+            {canManageWorkspace ? (
               <Button
                 size="sm"
                 variant="primary"
                 onClick={() => setAutomationEditor({ mode: "new" })}
               >
                 <Plus className="h-3.5 w-3.5" />
-                Add automation
+                {canConfigureWorkspace ? "Add automation" : "Add default"}
               </Button>
             ) : null}
           </div>
@@ -1191,11 +1198,13 @@ function WorkspaceHubContent({
 
           {workspaceAutomations.length === 0 ? (
             <EmptyState
-              title="No automations configured"
+              title={canConfigureWorkspace ? "No automations configured" : "No defaults to show"}
               description={
                 canConfigureWorkspace
-                  ? "Add a declarative automation rule to trigger a workflow from Slack, GitHub, or Jira."
-                  : "No automations are configured on this workspace."
+                  ? "Add a rule to start a workflow when a request holds for it, or a default to say where requests go."
+                  : canManageWorkspace
+                    ? "Add a default to say which project requests go to."
+                    : "Only whoever manages this workspace sees its rules."
               }
             />
           ) : (
@@ -1203,28 +1212,10 @@ function WorkspaceHubContent({
               {workspaceAutomations.map((auto, index) => (
                 <li
                   key={auto.id}
-                  className="flex flex-wrap items-start justify-between gap-3 py-3.5"
+                  className="flex flex-wrap items-center justify-between gap-3 py-3.5"
                 >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-label font-medium text-ink-primary">
-                        {auto.id}
-                      </span>
-                      <TonePill tone={(auto.enabled ?? true) ? "success" : "neutral"}>
-                        {(auto.enabled ?? true) ? "Enabled" : "Disabled"}
-                      </TonePill>
-                      <TonePill tone="info">{auto.source}</TonePill>
-                    </div>
-                    <p className="font-mono text-caption text-ink-body break-all">
-                      Pattern: {auto.pattern}
-                    </p>
-                    <p className="text-caption text-ink-muted">
-                      Target: <span className="font-mono text-ink-primary">{auto.project}</span> /{" "}
-                      <span className="font-mono text-ink-primary">{auto.workflow}</span>
-                    </p>
-                    <AutomationConditionBadges conditions={auto.conditions} />
-                  </div>
-                  {canConfigureWorkspace ? (
+                  <AutomationRuleLine rule={auto} bridges={bridges} />
+                  {canManageWorkspace ? (
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         size="sm"
@@ -1272,18 +1263,12 @@ function WorkspaceHubContent({
         <section aria-label="Workspace settings" className="space-y-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <p className="max-w-prose text-body text-ink-muted">
-              Workspace binding, organization link, Slack channel routing, and related configuration
-              pages.
+              Workspace binding, organization link, and related configuration pages.
             </p>
             {canConfigureWorkspace ? (
               <Button size="sm" variant="primary" onClick={() => setEditorMode("edit")}>
                 <Settings className="h-3.5 w-3.5" />
                 Edit workspace settings
-              </Button>
-            ) : canManageWorkspace ? (
-              <Button size="sm" variant="secondary" onClick={() => setEditorMode("edit")}>
-                <Settings className="h-3.5 w-3.5" />
-                Manage Slack channels
               </Button>
             ) : null}
           </div>
@@ -1338,31 +1323,6 @@ function WorkspaceHubContent({
               </Link>
             </div>
           </div>
-
-          <div className="space-y-3">
-            <h2 className="text-title3 text-ink-primary">
-              Slack channels ({workspaceChannels.length})
-            </h2>
-            {workspaceChannels.length === 0 ? (
-              <p className="text-body text-ink-muted">
-                No Slack channels are bound to this workspace.
-              </p>
-            ) : (
-              <ul className="divide-y divide-border-subtle border-y border-border-subtle">
-                {workspaceChannels.map((channel) => (
-                  <li
-                    key={`${channel.team_id}:${channel.channel_id}`}
-                    className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-label"
-                  >
-                    <span className="font-mono text-ink-primary">
-                      {channel.team_id} / {channel.channel_id}
-                    </span>
-                    <TonePill tone="neutral">{channel.project ?? "Ask when ambiguous"}</TonePill>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
         </section>
       ) : null}
 
@@ -1384,7 +1344,7 @@ function WorkspaceHubContent({
         />
       ) : null}
 
-      {automationEditor && canConfigureWorkspace ? (
+      {automationEditor && canManageWorkspace ? (
         <AutomationEditorModal
           mode={automationEditor.mode}
           initial={automationEditor.mode === "edit" ? automationEditor.value : null}
@@ -1392,8 +1352,8 @@ function WorkspaceHubContent({
             .filter((_, idx) => automationEditor.mode === "new" || idx !== automationEditor.index)
             .map((item) => item.id)}
           projects={workspace.projects}
-          channels={workspaceChannels}
           workflows={allWorkflows}
+          defaultsOnly={!canConfigureWorkspace}
           busy={saveAutomations.isPending}
           error={saveAutomations.isError ? saveAutomations.error : null}
           onCancel={() => {
@@ -1471,8 +1431,8 @@ function AutomationEditorModal({
   initial,
   existingIds,
   projects,
-  channels,
   workflows,
+  defaultsOnly,
   busy,
   error,
   onCancel,
@@ -1482,8 +1442,8 @@ function AutomationEditorModal({
   initial: WorkspaceAutomation | null;
   existingIds: string[];
   projects: string[];
-  channels: Channel[];
   workflows: WorkspaceWorkflowItem[];
+  defaultsOnly: boolean;
   busy: boolean;
   error: unknown;
   onCancel: () => void;
@@ -1495,16 +1455,17 @@ function AutomationEditorModal({
 
   const trimmedId = draft.id.trim();
   const duplicate = existingIds.includes(trimmedId);
-  const validationError = validateAutomationDraft(draft, projects, channels);
+  const validationError = validateAutomationDraft(draft, projects);
   const valid = !duplicate && validationError === null;
+  const what = defaultsOnly ? "default" : "automation";
 
   return (
     <ModalDialog
       open
       onOpenChange={onCancel}
       maxWidthClass="max-w-[38rem]"
-      title={mode === "edit" ? "Edit automation" : "New automation"}
-      description="Declare when matching Slack, GitHub, or Jira requests route to a project workflow."
+      title={mode === "edit" ? `Edit ${what}` : `New ${what}`}
+      description="Say which requests this holds for and where they go."
       dismissDisabled={busy}
       footer={
         <>
@@ -1517,7 +1478,7 @@ function AutomationEditorModal({
             form="workspace-automation-form"
             disabled={!valid || busy}
           >
-            {busy ? "Saving…" : mode === "edit" ? "Save automation" : "Create automation"}
+            {busy ? "Saving…" : mode === "edit" ? `Save ${what}` : `Create ${what}`}
           </Button>
         </>
       }
@@ -1535,9 +1496,9 @@ function AutomationEditorModal({
           <AutomationRuleFields
             draft={draft}
             projects={projects}
-            channels={channels}
             workflows={workflows}
             datalistId="automation-modal-workflows"
+            defaultsOnly={defaultsOnly}
             disabled={busy}
             onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
           />
@@ -1545,14 +1506,9 @@ function AutomationEditorModal({
 
         {duplicate ? (
           <p role="alert" className="text-label text-tone-danger-fg">
-            An automation with this ID already exists in this workspace.
+            A rule with this ID already exists in this workspace.
           </p>
         ) : null}
-
-        <p className={FORM_HINT_CLASS}>
-          Wildcard-only patterns such as <code>*</code> require at least one explicit source
-          condition.
-        </p>
 
         {error ? <ErrorBanner error={error} /> : null}
       </form>

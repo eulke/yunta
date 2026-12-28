@@ -1,14 +1,17 @@
 //! Checksummed forward-only PostgreSQL schema migrations with advisory-lock
 //! serialization across concurrent Control Plane replicas.
 
-use sha2::{Digest as _, Sha256};
 use tokio_postgres::Client;
 
-use crate::migrations::PROJECTION_VERSION;
+use crate::migrations::{
+    migration_checksum_parts, DROP_ACTIVE_BRANCHES_SQL, INCIDENTS_BY_WORK_SQL,
+    INCIDENT_REQUESTS_SQL, PROJECTION_VERSION, RUN_EXTERNAL_REFS_SQL, RUN_VOICE_SQL, SIDE_CHAT_SQL,
+    WORKSPACE_EVENTS_SQL,
+};
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 9;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 10;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -578,16 +581,35 @@ WHERE fingerprint NOT LIKE 'proj:%'
 const POSTGRES_MIGRATION_6_SQL: &str =
     "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens BIGINT NOT NULL DEFAULT 0;";
 
-const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
-    (1, POSTGRES_MIGRATION_1_SQL),
-    (2, POSTGRES_MIGRATION_2_SQL),
-    (3, POSTGRES_MIGRATION_3_SQL),
-    (4, POSTGRES_MIGRATION_4_SQL),
-    (5, POSTGRES_MIGRATION_5_SQL),
-    (6, POSTGRES_MIGRATION_6_SQL),
-    (7, crate::migrations::WORKSPACE_EVENTS_SQL),
-    (8, crate::migrations::RUN_VOICE_SQL),
-    (9, crate::migrations::SIDE_CHAT_SQL),
+/// An older schema marker can come back over the table of today, whose rows stay as they are.
+const UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL: &str = "DO $$ BEGIN IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'incidents' AND column_name = 'workflow'
+) THEN
+";
+
+/// The parts of each migration, which run as one batch.
+const POSTGRES_MIGRATIONS: &[(u32, &[&str])] = &[
+    (1, &[POSTGRES_MIGRATION_1_SQL]),
+    (2, &[POSTGRES_MIGRATION_2_SQL]),
+    (3, &[POSTGRES_MIGRATION_3_SQL]),
+    (4, &[POSTGRES_MIGRATION_4_SQL]),
+    (5, &[POSTGRES_MIGRATION_5_SQL]),
+    (6, &[POSTGRES_MIGRATION_6_SQL]),
+    (7, &[WORKSPACE_EVENTS_SQL]),
+    (8, &[RUN_VOICE_SQL]),
+    (9, &[SIDE_CHAT_SQL]),
+    (
+        10,
+        &[
+            UNLESS_INCIDENTS_ARE_KEPT_BY_WORK_SQL,
+            INCIDENTS_BY_WORK_SQL,
+            "\nEND IF; END $$;",
+            INCIDENT_REQUESTS_SQL,
+            RUN_EXTERNAL_REFS_SQL,
+            DROP_ACTIVE_BRANCHES_SQL,
+        ],
+    ),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -614,10 +636,6 @@ pub fn validate_pg_schema(schema: &str) -> Result<(), StoreError> {
         )));
     }
     Ok(())
-}
-
-fn pg_checksum(sql: &str) -> String {
-    const_hex::encode(Sha256::digest(sql.as_bytes()))
 }
 
 /// Applies all pending forward PostgreSQL migrations inside `schema` under an
@@ -821,8 +839,8 @@ async fn read_pg_versions_and_verify_checksums(
                     supported: POSTGRES_SCHEMA_VERSION,
                 });
             }
-            if let Some((_, sql)) = POSTGRES_MIGRATIONS.iter().find(|(v, _)| *v == ver) {
-                let expected = pg_checksum(sql);
+            if let Some((_, parts)) = POSTGRES_MIGRATIONS.iter().find(|(v, _)| *v == ver) {
+                let expected = migration_checksum_parts(parts);
                 if stored_sum != expected {
                     return Err(StoreError::ChecksumMismatch {
                         migration: usize::try_from(ver).unwrap_or(0),
@@ -862,7 +880,7 @@ pub(crate) async fn apply_migrations_locked(
     }
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    for &(version, sql) in POSTGRES_MIGRATIONS {
+    for &(version, parts) in POSTGRES_MIGRATIONS {
         if version <= current_version {
             continue;
         }
@@ -870,7 +888,7 @@ pub(crate) async fn apply_migrations_locked(
             .transaction()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-        tx.batch_execute(sql).await.map_err(|e| {
+        tx.batch_execute(&parts.concat()).await.map_err(|e| {
             StoreError::Migration(format!("postgres migration {version} failed: {e}"))
         })?;
         if version == 4 {
@@ -897,7 +915,7 @@ pub(crate) async fn apply_migrations_locked(
                 }
             }
         }
-        let checksum = pg_checksum(sql);
+        let checksum = migration_checksum_parts(parts);
         tx.execute(
             "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
              VALUES ($1, $2, $3)
@@ -1038,16 +1056,21 @@ mod tests {
                 9u32,
                 "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
             ),
+            (
+                10u32,
+                "9d8abcf94eb225212eeb6f0175cb273993bf17c1b1eb910b026a4b3b553965a3",
+            ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());
         assert_eq!(
             expected.len(),
             usize::try_from(POSTGRES_SCHEMA_VERSION).unwrap()
         );
-        for (&(ver, sql), &(exp_ver, exp_sum)) in POSTGRES_MIGRATIONS.iter().zip(expected.iter()) {
+        for (&(ver, parts), &(exp_ver, exp_sum)) in POSTGRES_MIGRATIONS.iter().zip(expected.iter())
+        {
             assert_eq!(ver, exp_ver);
             assert_eq!(
-                pg_checksum(sql),
+                migration_checksum_parts(parts),
                 exp_sum,
                 "PostgreSQL migration {ver} checksum changed; shipped migrations are immutable"
             );

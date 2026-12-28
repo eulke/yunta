@@ -1,3 +1,4 @@
+import { isKebabId } from "../../lib/names";
 import type { ResolvedOperationContract } from "../../lib/workspaceAccess";
 import type { StageWaitFor, UpstreamNoChangesPolicy } from "../../protocol/generated";
 
@@ -25,8 +26,6 @@ export interface UpstreamPlaceholderToken {
   keySuggestion: string;
   token: string;
 }
-
-const KEBAB_ID_RE = /^[a-z][a-z0-9-]{0,47}$/;
 
 /** Extracts unique `(stageId, field)` references from `${stages.<id>.<field>}` placeholders. */
 export function extractStageRefs(text: string): Array<{ stageId: string; field: string }> {
@@ -135,7 +134,7 @@ export function validateInitiativeStageInputs(
             continue;
           }
           const outKey = refField.slice("outputs.".length);
-          if (!KEBAB_ID_RE.test(outKey)) {
+          if (!isKebabId(outKey)) {
             errors.push(
               `Stage "${stageId}" references invalid output name "${outKey}" on operation stage "${refStage}".`,
             );
@@ -199,7 +198,7 @@ export function buildUpstreamPlaceholderTokens(
       const upContract = contractsByName.get(other.operation.trim());
       if (!upContract || upContract.outputs.length === 0) continue;
       for (const outName of upContract.outputs) {
-        if (!KEBAB_ID_RE.test(outName)) continue;
+        if (!isKebabId(outName)) continue;
         tokens.push({
           label: `${upId}.outputs.${outName}`,
           keySuggestion: outName,

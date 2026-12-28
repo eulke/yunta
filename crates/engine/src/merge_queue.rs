@@ -1212,7 +1212,7 @@ where
                 Ok(sha) => sha,
                 Err(yunta_forge::port::ForgeError::Transport(msg)) => {
                     // Ambiguous outcome (timeout, connection reset, or response parse error after
-                    // GitHub may have merged): retain `Rejudging` so the recovery watcher reconciles
+                    // the forge may have merged): retain `Rejudging` so the recovery watcher reconciles
                     // against live forge PR state instead of re-syncing or evicting a merged PR.
                     return Err(ProtocolError::new(
                         ErrorCode::Unavailable,

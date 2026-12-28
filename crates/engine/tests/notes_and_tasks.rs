@@ -476,7 +476,6 @@ nodes:
                 part: Part::Plan,
                 passage: None,
                 text: "Tighten summary".into(),
-                delegated_actor: None,
             },
             actor.clone(),
         )
@@ -491,7 +490,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             actor.clone(),
@@ -517,7 +515,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             actor.clone(),
@@ -542,7 +539,6 @@ nodes:
                 part: Part::Plan,
                 passage: None,
                 text: "Cannot note external gate".into(),
-                delegated_actor: None,
             },
             actor.clone(),
         )
@@ -650,7 +646,6 @@ nodes:
         answers: BTreeMap::new(),
         notes: Vec::new(),
         model: None,
-        delegated_actor: None,
         expected_revision: Some(run.revision),
     };
     // The connection drops after commit, before the client receives its reply.
@@ -906,7 +901,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
+async fn ten_node_noop_workflow_costs_each_node_under_200ms() {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj-bench");
     std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -1072,7 +1067,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: Some(run.revision),
         }
     }
@@ -1124,7 +1118,6 @@ async fn the_text_of_an_answer_that_sends_work_back_reaches_the_agent_that_does_
                 part: Part::Plan,
                 passage: None,
                 text: "Say it in the summary too.".into(),
-                delegated_actor: None,
             },
             alice(),
         )
@@ -1184,7 +1177,6 @@ async fn an_answer_counts_while_the_run_stands_where_its_decision_was_read() {
                 part: Part::Plan,
                 passage: None,
                 text: "Say it in the summary too.".into(),
-                delegated_actor: None,
             },
             alice(),
         )

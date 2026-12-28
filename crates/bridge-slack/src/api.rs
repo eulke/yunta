@@ -3,13 +3,12 @@
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, ClientBuilder, StatusCode};
 use serde_json::{json, Value};
 use slack_blocks::Block;
 use url::Url;
-use yunta_client::bridge::parse_retry_after_header;
-use yunta_client::http::{http_client_builder, ClientCaBundle};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::webhook::retry_after;
 
 /// Default Slack Web API base URL.
 pub const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api";
@@ -38,12 +37,12 @@ pub struct SlackApiClient {
 }
 
 impl SlackApiClient {
-    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`, trusting
-    /// the system's roots plus `ca_bundle`.
+    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`, over the
+    /// client that `http` starts.
     pub fn new(
         api_base_url: &str,
         bot_token: impl Into<String>,
-        ca_bundle: &ClientCaBundle,
+        http: ClientBuilder,
     ) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(api_base_url.trim()).map_err(|e| {
             ProtocolError::invalid(
@@ -57,13 +56,10 @@ impl SlackApiClient {
                 "Slack API URL must use http:// or https://",
             ));
         }
-        let http = http_client_builder(ca_bundle)
-            .and_then(|builder| {
-                builder
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
-                    .build()
-            })
+        let http = http
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
+            .build()
             .map_err(|e| {
                 ProtocolError::internal(format!("failed to build Slack HTTP client: {e}"))
             })?;
@@ -234,14 +230,14 @@ impl SlackApiClient {
                         || r.status().is_server_error() =>
                 {
                     let status = r.status();
-                    let retry_after = parse_retry_after_header(
+                    let asked = retry_after(
                         r.headers()
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok()),
                         Duration::from_secs(SLACK_API_MAX_RETRY_AFTER_SECS),
                     );
                     if let Some(base_delay) = backoff.next() {
-                        let delay = retry_after.unwrap_or(base_delay);
+                        let delay = asked.unwrap_or(base_delay);
                         tokio::time::sleep(delay).await;
                         continue;
                     }

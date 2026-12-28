@@ -15,10 +15,10 @@ use slack_blocks::elems::Button;
 use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
-use yunta_domain::document::Receipt;
-use yunta_domain::id::OptionId;
-use yunta_domain::model::ModelPick;
-use yunta_protocol::views::{DecisionView, RunView};
+use yunta_bridge::domain::document::Receipt;
+use yunta_bridge::domain::id::OptionId;
+use yunta_bridge::domain::model::ModelPick;
+use yunta_bridge::protocol::views::{DecisionView, RunView};
 
 use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
 
@@ -110,7 +110,7 @@ fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, Decisio
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let brief = yunta_render::plan::review_brief(decision);
+    let brief = yunta_bridge::render::plan::review_brief(decision);
     let doc = brief.document(decision);
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
@@ -168,7 +168,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
             Button::builder()
                 .text(truncate_slack_label("Open in Yunta", SLACK_LABEL_MAX_CHARS))
                 .action_id(format!("yunta:gate_link:{}", decision.id))
-                .value(anchor_value)
+                .value(format!("{}:{anchor_value}", decision.run))
                 .url(link.to_string())
                 .build(),
         );
@@ -224,7 +224,7 @@ pub fn build_confirmation_modal(
         .enumerate()
         .find(|(_, entry)| &entry.option == option)
         .map(|(idx, entry)| {
-            yunta_render::plan::format_confirm_consequences(
+            yunta_bridge::render::plan::format_confirm_consequences(
                 idx + 1,
                 entry,
                 decision_for_slack.as_ref(),
@@ -381,7 +381,8 @@ pub(crate) fn build_applied_modal(lines: &[String]) -> Value {
     })
 }
 
-fn truncate_mrkdwn_block(md: &mut String) {
+/// Cuts `md` to what one block of Slack takes.
+pub(crate) fn truncate_mrkdwn_block(md: &mut String) {
     if md.len() > SLACK_TEXT_LIMIT {
         let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
         while end > 0 && !md.is_char_boundary(end) {
@@ -405,14 +406,14 @@ pub fn markdown_section_block(markdown: impl Into<String>) -> Block<'static> {
 /// Builds validated Block Kit sections and plain fallback text for a run status update.
 #[must_use]
 pub fn build_run_status_blocks(run: &RunView) -> (String, Vec<Block<'static>>) {
-    let doc = yunta_render::views::render_run_status(run);
+    let doc = yunta_bridge::render::views::render_run_status(run);
     messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK))
 }
 
 /// Builds validated Block Kit sections and plain fallback text for a run [`Receipt`].
 #[must_use]
 pub fn build_receipt_blocks(receipt: &Receipt) -> (String, Vec<Block<'static>>) {
-    let doc = yunta_render::views::render_receipt(receipt);
+    let doc = yunta_bridge::render::views::render_receipt(receipt);
     messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK))
 }
 
@@ -434,14 +435,23 @@ fn messages_to_blocks(rendered: Vec<Message>) -> (String, Vec<Block<'static>>) {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use yunta_domain::document::{FindingSeverity, Part};
-    use yunta_domain::event::DecisionKind;
-    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
-    use yunta_protocol::views::{
+    use yunta_bridge::domain::document::{FindingSeverity, Part};
+    use yunta_bridge::domain::event::DecisionKind;
+    use yunta_bridge::domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_bridge::protocol::views::{
         DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
     };
 
     use super::*;
+
+    /// Slack refuses a whole message for one button or one title that is too long.
+    #[test]
+    fn a_label_is_cut_to_what_slack_takes() {
+        let long = "Confirm: approve-with-very-long-option-identifier";
+        let cut = truncate_slack_label(long, SLACK_LABEL_MAX_CHARS);
+        assert_eq!(cut, "Confirm: approve-with...");
+        assert_eq!(cut.chars().count(), SLACK_LABEL_MAX_CHARS);
+    }
 
     #[test]
     fn confirmation_modal_separates_note_routing_so_mandatory_disclosures_never_truncate() {
@@ -519,6 +529,7 @@ mod tests {
                 answer: None,
             }],
             notes,
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
@@ -638,6 +649,7 @@ mod tests {
                 answer: None,
             }],
             notes,
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,
@@ -686,8 +698,8 @@ mod tests {
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn review_card_shows_the_consequences_without_sharing_private_content() {
-        let mut review = yunta_render::stories::sample_plan_review_decision();
-        review.questions = Some(yunta_domain::document::QuestionsDocument::example());
+        let mut review = yunta_bridge::render::stories::sample_plan_review_decision();
+        review.questions = Some(yunta_bridge::domain::document::QuestionsDocument::example());
         review.notes[0].text = "PRIVATE_NOTE".into();
         let card = build_decision_card(&review, Some("https://review.example/case"));
         assert!(card.buttons.is_empty());
@@ -712,7 +724,7 @@ mod tests {
         let restricted = build_decision_card(&review, None).plain_fallback;
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
-        review.kind = yunta_domain::event::DecisionKind::Failure;
+        review.kind = yunta_bridge::domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure = build_decision_card(&review, None).plain_fallback;
         assert!(!failure.contains("PRIVATE_ERROR"));
@@ -752,6 +764,7 @@ mod tests {
             diff_files: BTreeMap::new(),
             findings: Vec::new(),
             notes: Vec::new(),
+            opened_places: Vec::new(),
             previous_round: None,
             resolved_option: None,
             resolved_text: None,

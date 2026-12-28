@@ -615,7 +615,6 @@ async fn launch_refusal(engine: &Engine) -> Vec<Said> {
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             },
             actor(),

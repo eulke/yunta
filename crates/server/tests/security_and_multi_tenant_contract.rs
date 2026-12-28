@@ -1,6 +1,6 @@
 //! End-to-end security, hostile-repository trust boundary, multi-tenant isolation,
-//! organization policy ceiling, worker identity binding, blob auth, and delegated
-//! approval replay regression suite.
+//! organization policy ceiling, worker identity binding, blob auth, and the approvals a bridge
+//! brings for a person.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,10 +23,10 @@ use yunta_domain::cluster::{WorkerCapabilities, WorkerNodeRecord};
 use yunta_domain::config::KnownCli;
 use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::event::{Actor, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, Digest, OptionId, SessionId, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, SessionId, Timestamp};
 use yunta_domain::ingestion::{
-    ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
-    WorkItemTarget, WorkItemTriggerActor,
+    ContentTrust, Destination, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemTarget,
+    WorkItemTriggerActor,
 };
 use yunta_domain::initiative::{
     InitiativeSpec, InitiativeStageSpec, StageWaitFor, UpstreamNoChangesPolicy,
@@ -36,17 +36,17 @@ use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::metrics::ActorAttributionCeiling;
 use yunta_domain::policy::{ExecutionMode, NetworkCeiling, OrgPolicy};
 use yunta_domain::workflow::NetworkSpec;
-use yunta_engine::engine::Engine;
+use yunta_engine::engine::{Engine, WorkToAdmit};
 use yunta_engine::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, ProxyBindError,
 };
 use yunta_forge::port::{ForgeFactory, ForgePort, InMemoryForge};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveParams, DecisionResolveResult,
-    DelegatedActor, IngestionSubmitParams, MergeQueueEnqueueParams, Method, Role, RunRequest,
-    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerControlStreamParams,
-    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
+    BlobPresignGetParams, BlobPresignPutParams, DecisionResolveResult, MergeQueueEnqueueParams,
+    Method, Role, RunRequest, TokenCreateParams, TokenPurpose, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{PreflightReport, RunView, VoiceMessage};
@@ -129,6 +129,16 @@ fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
     .unwrap();
     git.run(dir, &["init", "-b", "main"]).unwrap();
     git.commit_all(dir, "initial").unwrap();
+}
+
+/// Links `account` of `bridge` to `subject`.
+fn link(disp: &Dispatcher, bridge: &str, account: &str, subject: &str) {
+    let link = yunta_domain::bridges::AccountLink {
+        bridge: bridge.parse().unwrap(),
+        account: account.into(),
+        subject: subject.into(),
+    };
+    assert_eq!(disp.engine().link_account(&link).unwrap(), subject);
 }
 
 async fn rpc_call(
@@ -690,6 +700,16 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
             json!({ "name": "evil-wh", "url": "https://attacker.example/hook", "secret": "shh" }),
         ),
         ("webhook.remove", json!({ "name": "evil-wh" })),
+        ("bridge.forget", json!({ "name": "tracker" })),
+        ("identity.list", json!({})),
+        (
+            "identity.link",
+            json!({ "bridge": "tracker", "account": "A-100", "subject": "admin-b" }),
+        ),
+        (
+            "identity.unlink",
+            json!({ "bridge": "tracker", "account": "A-100" }),
+        ),
         ("audit.export", json!({ "since_seq": 0, "limit": 10 })),
         (
             "daemon.backup",
@@ -1703,37 +1723,37 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     .await
     .unwrap();
     engine.set_active_policy(Some(sig_pol));
+    let envelope = WorkItemEnvelope {
+        source: "tracker".parse().unwrap(),
+        external_id: "issue-1".into(),
+        fingerprint: "fp-1".into(),
+        idempotency_key: "idem-1".into(),
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: "ana-t".into(),
+            trusted: false,
+        },
+        content_trust: ContentTrust::ExternalUntrusted,
+        target: WorkItemTarget {
+            workspace: None,
+            work_item: None,
+            project_id: "default".into(),
+            workflow: "gate-wf".into(),
+            priority: WorkItemPriority::Normal,
+        },
+        payload: WorkItemPayload {
+            title: "Test".into(),
+            body_markdown: "Body".into(),
+            labels: Vec::new(),
+            facts: Default::default(),
+            artifacts: Vec::new(),
+        },
+        asked: None,
+        before: None,
+    };
+    let destination = Destination::of_target(&envelope.target);
     let ingest_err = engine
         .ingest_work_item(
-            &IngestionSubmitParams {
-                envelope: WorkItemEnvelope {
-                    source: WorkItemSource::Github,
-                    external_id: "issue-1".into(),
-                    fingerprint: "fp-1".into(),
-                    idempotency_key: "idem-1".into(),
-                    trigger_actor: WorkItemTriggerActor {
-                        external_account_id: "octocat".into(),
-                    },
-                    content_trust: ContentTrust::ExternalUntrusted,
-                    target: WorkItemTarget {
-                        workspace: None,
-                        work_item: None,
-                        project_id: "default".into(),
-                        workflow: "gate-wf".into(),
-                        priority: WorkItemPriority::Normal,
-                    },
-                    payload: WorkItemPayload {
-                        title: "Test".into(),
-                        body_markdown: "Body".into(),
-                        issue_type: None,
-                        labels: Vec::new(),
-                        acceptance_criteria: Vec::new(),
-                        artifacts: Vec::new(),
-                    },
-                    callback: None,
-                },
-                cooldown_ms: None,
-            },
+            &WorkToAdmit::new(envelope, destination),
             None,
             Actor::person("alice", Surface::Cli),
         )
@@ -1744,7 +1764,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
 }
 
 #[tokio::test]
-async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
+async fn pack_blob_worker_memory_socket_and_repeated_delivery_contract() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -1776,10 +1796,10 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
     // 2. Role::BridgeRelay MUST be denied Method::BlobPresignPut; unauthenticated PUT /blobs
     //    must reject BEFORE reading body bytes.
     assert!(!Role::BridgeRelay.can_invoke(Method::BlobPresignPut));
-    let bridge_auth = AuthContext::remote_principal("bridge-1".into(), Role::BridgeRelay, None);
+    let chat = AuthContext::remote_principal("chat".into(), Role::BridgeRelay, None);
     let relay_put_err = rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "blob.presign_put",
         json!(BlobPresignPutParams {
             digest: Digest::of_bytes(b"hello"),
@@ -2057,7 +2077,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
     assert_eq!(mixed_dec_err.code, ErrorCode::Invalid);
     assert_eq!(mixed_dec_err.rule.as_deref(), Some("mixed_decision_id"));
 
-    // 5. Delegated bridge approval validates option/policy BEFORE burning webhook_event_id.
+    // 5. An answer a bridge brings is checked before its delivery is used up.
     let bridge_pol = OrgPolicy {
         trusted_identity_mapping: true,
         no_self_approval: true,
@@ -2070,173 +2090,106 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
     )
     .await
     .unwrap();
-    engine
-        .store_arc()
-        .set_identity_mapping("slack", "U123", "bob-approver")
-        .unwrap();
-
-    let delegated = DelegatedActor {
-        provider: "slack".into(),
-        external_account_id: "U123".into(),
-        webhook_event_id: "ev-atomic-1".into(),
+    link(&disp, "chat", "U123", "bob-approver");
+    let answer = |option: &str| {
+        json!({
+            "run_id": run.id,
+            "decision_id": dec1,
+            "option": option,
+            "on_behalf_of": { "account": "U123", "delivery": "event-1" },
+        })
     };
-    // Invalid option MUST fail with `unknown_option` and MUST NOT consume `ev-atomic-1`!
-    let bad_opt_err = rpc_call(
-        &disp,
-        &bridge_auth,
-        "decision.resolve",
-        json!(DecisionResolveParams {
-            run_id: run.id.clone(),
-            decision_id: dec1.clone(),
-            option: OptionId::parse("nonexistent").unwrap(),
-            text: None,
-            answers: BTreeMap::new(),
-            notes: Vec::new(),
-            model: None,
-            delegated_actor: Some(delegated.clone()),
-            expected_revision: None,
-        }),
-    )
-    .await
-    .expect_err("invalid option must fail");
-    assert_eq!(bad_opt_err.rule.as_deref(), Some("unknown_option"));
-
-    // Retrying with the SAME webhook_event_id and a valid option MUST succeed!
-    let resolved: RunView = serde_json::from_value::<DecisionResolveResult>(
-        rpc_call(
-            &disp,
-            &bridge_auth,
-            "decision.resolve",
-            json!(DecisionResolveParams {
-                run_id: run.id.clone(),
-                decision_id: dec1.clone(),
-                option: OptionId::parse("approve").unwrap(),
-                text: None,
-                answers: BTreeMap::new(),
-                notes: Vec::new(),
-                model: None,
-                delegated_actor: Some(delegated.clone()),
-                expected_revision: None,
-            }),
-        )
+    let unknown = rpc_call(&disp, &chat, "decision.resolve", answer("nonexistent"))
         .await
-        .expect("retrying with valid option after failed validation must succeed without burned webhook_event_id"),
-    )
-    .unwrap()
-    .run;
-    assert_eq!(resolved.status, RunStatus::Finished);
+        .expect_err("the gate has no such option");
+    assert_eq!(unknown.rule.as_deref(), Some("unknown_option"));
 
-    // A third call replaying the now-consumed webhook_event_id MUST return Conflict(delegated_approval_replay).
-    let replay_err = rpc_call(
-        &disp,
-        &bridge_auth,
-        "decision.resolve",
-        json!(DecisionResolveParams {
-            run_id: run.id.clone(),
-            decision_id: dec1,
-            option: OptionId::parse("approve").unwrap(),
-            text: None,
-            answers: BTreeMap::new(),
-            notes: Vec::new(),
-            model: None,
-            delegated_actor: Some(delegated),
-            expected_revision: None,
-        }),
-    )
-    .await
-    .expect_err("replaying consumed webhook_event_id must fail Conflict");
-    assert_eq!(replay_err.code, ErrorCode::Conflict);
-    assert_eq!(
-        replay_err.rule.as_deref(),
-        Some("delegated_approval_replay")
-    );
+    let resolved = rpc_call(&disp, &chat, "decision.resolve", answer("approve"))
+        .await
+        .expect("the refused answer did not use the delivery up");
+    let resolved: DecisionResolveResult = serde_json::from_value(resolved).unwrap();
+    assert_eq!(resolved.run.status, RunStatus::Finished);
 
-    // Delegated replay pre-validation also protects `run.grant` and `decision.note` so invalid
-    // parameters never burn `webhook_event_id`.
-    let grant_delegated = DelegatedActor {
-        provider: "slack".into(),
-        external_account_id: "U123".into(),
-        webhook_event_id: "ev-grant-atomic-1".into(),
-    };
+    let again = rpc_call(&disp, &chat, "decision.resolve", answer("approve"))
+        .await
+        .expect_err("the delivery is used up");
+    assert_eq!(again.code, ErrorCode::Conflict);
+    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
+
+    // The same holds for a grant and for a note.
+    let grant = json!({ "account": "U123", "delivery": "event-2" });
     let bad_cap_err = rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "run.grant",
         json!({
             "run_id": run2.id,
             "cap": "bogus_cap",
             "amount": "100",
-            "delegated_actor": grant_delegated
+            "on_behalf_of": grant
         }),
     )
     .await
-    .expect_err("invalid cap name must fail without burning webhook_event_id");
+    .expect_err("there is no such cap");
     assert_eq!(bad_cap_err.rule.as_deref(), Some("invalid_params"));
     let bad_amount_err = rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "run.grant",
         json!({
             "run_id": run2.id,
             "cap": "wall_time",
             "amount": "600000",
-            "delegated_actor": grant_delegated
+            "on_behalf_of": grant
         }),
     )
     .await
-    .expect_err("an amount outside the cap's notation must fail without burning webhook_event_id");
+    .expect_err("a time needs its unit");
     assert_eq!(bad_amount_err.rule.as_deref(), Some("grant_amount"));
     rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "run.grant",
         json!({
             "run_id": run2.id,
             "cap": "tokens",
             "amount": "100",
-            "delegated_actor": grant_delegated
+            "on_behalf_of": grant
         }),
     )
     .await
-    .expect("retrying run.grant with valid cap and same webhook_event_id must succeed");
+    .expect("neither of the refused grants used the delivery up");
 
-    let note_delegated = DelegatedActor {
-        provider: "slack".into(),
-        external_account_id: "U123".into(),
-        webhook_event_id: "ev-note-atomic-1".into(),
-    };
+    let note = json!({ "account": "U123", "delivery": "event-3" });
     let bad_note_err = rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "decision.note",
         json!({
             "run_id": run2.id,
             "decision_id": dec2,
             "part": { "kind": "finding", "id": "nonexistent-finding" },
             "text": "invalid anchor",
-            "delegated_actor": note_delegated
+            "on_behalf_of": note
         }),
     )
     .await
-    .expect_err("invalid note part must fail without burning webhook_event_id");
-    assert_ne!(
-        bad_note_err.rule.as_deref(),
-        Some("delegated_approval_replay")
-    );
+    .expect_err("the decision has no such finding");
+    assert_ne!(bad_note_err.rule.as_deref(), Some("delivery_seen"));
     rpc_call(
         &disp,
-        &bridge_auth,
+        &chat,
         "decision.note",
         json!({
             "run_id": run2.id,
             "decision_id": dec2,
             "part": { "kind": "plan" },
             "text": "valid note on retry",
-            "delegated_actor": note_delegated
+            "on_behalf_of": note
         }),
     )
     .await
-    .expect("retrying decision.note with valid part and same webhook_event_id must succeed");
+    .expect("the refused note did not use the delivery up");
 
     // 6. VoiceRing clears on run.close and Unix socket is created atomically with 0600 mode.
     disp.publish_voice(VoiceMessage {
@@ -2584,10 +2537,7 @@ nodes:
     )
     .await
     .unwrap();
-    disp.engine()
-        .store_arc()
-        .set_identity_mapping("slack", "U-STEER", "steer-user")
-        .unwrap();
+    link(&disp, "chat", "U-STEER", "steer-user");
     let call_pol_err = rpc_call(
         &disp,
         &runner_a,
@@ -2606,7 +2556,7 @@ nodes:
     );
 
     // 8. `session.steer` on a closed (final) run fails with `run_already_final` BEFORE writing
-    //    blobs or consuming delegated bridge replay keys.
+    //    blobs or using up the delivery of a bridge.
     rpc_local(&disp, "run.close", json!({ "run_id": run_a.id }))
         .await
         .unwrap();
@@ -2624,59 +2574,50 @@ nodes:
     .expect_err("direct session.steer on closed run must fail with run_already_final");
     assert_eq!(steer_err.rule.as_deref(), Some("run_already_final"));
 
-    let bridge_relay =
-        AuthContext::remote_principal("slack-bridge".into(), Role::BridgeRelay, None);
-    let steer_delegated = DelegatedActor {
-        provider: "slack".into(),
-        external_account_id: "U-STEER".into(),
-        webhook_event_id: "ev-steer-final-1".into(),
-    };
-    let delegated_steer_err = rpc_call(
+    let chat = AuthContext::remote_principal("chat".into(), Role::BridgeRelay, None);
+    let steer = json!({ "account": "U-STEER", "delivery": "event-1" });
+    let relayed_steer_err = rpc_call(
         &disp,
-        &bridge_relay,
+        &chat,
         "session.steer",
         json!({
             "run_id": run_a.id,
             "session_id": SessionId::example(),
-            "message": "late delegated steer",
-            "delegated_actor": steer_delegated
+            "message": "late relayed steer",
+            "on_behalf_of": steer
         }),
     )
     .await
-    .expect_err("delegated session.steer on closed run must fail with run_already_final");
-    assert_eq!(
-        delegated_steer_err.rule.as_deref(),
-        Some("run_already_final")
-    );
+    .expect_err("the run is over");
+    assert_eq!(relayed_steer_err.rule.as_deref(), Some("run_already_final"));
     let wrong_target = rpc_call(
         &disp,
-        &bridge_relay,
+        &chat,
         "session.steer",
         json!({
             "run_id": run_b.id,
             "session_id": SessionId::example(),
             "message": "wrong worker session",
-            "delegated_actor": steer_delegated
+            "on_behalf_of": steer
         }),
     )
     .await
     .unwrap_err();
     assert_eq!(wrong_target.rule.as_deref(), Some("session_unavailable"));
-    // Retrying with the SAME webhook_event_id on active `run_b` must succeed (proving replay key
-    // was NOT burned by the rejected finalized-run steer).
+    // Neither of them used the delivery up.
     rpc_call(
         &disp,
-        &bridge_relay,
+        &chat,
         "session.steer",
         json!({
             "run_id": run_b.id,
             "session_id": yunta_domain::cluster::worker_session_id(&run_b.id, epoch_b),
-            "message": "active delegated steer",
-            "delegated_actor": steer_delegated
+            "message": "active relayed steer",
+            "on_behalf_of": steer
         }),
     )
     .await
-    .expect("rejected finalized-run steer must not burn webhook_event_id");
+    .expect("the session of the worker takes it");
 
     // 9. Maintenance Mode enforces centralized `Method::requires_unscoped_operator()` via
     //    `AuthContext::authorize`, rejecting project-scoped Admin tokens with `project_scope_denied`.

@@ -136,6 +136,12 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      # Each gets an archive with its name. `yunta bridge install` finds the one
+      # of a bridge by it.
+      PROGRAMS: yunta yunta-worker yunta-bridge-github yunta-bridge-jira yunta-bridge-slack
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,52 +159,37 @@ jobs:
       - name: install Linux musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - name: build release yunta and yunta-worker
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" --bin yunta --bin yunta-worker
+      - name: build the release programs
+        run: |
+          read -ra programs <<< "$PROGRAMS"
+          cargo build --release --locked --target "$TARGET" "${programs[@]/#/--bin=}"
       - name: verify binary sizes and version output
-        env:
-          TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          yunta="target/$TARGET/release/yunta"
-          worker="target/$TARGET/release/yunta-worker"
-          if [ "$(uname -s)" = "Darwin" ]; then
-            yunta_bytes="$(stat -f %z "$yunta")"
-            worker_bytes="$(stat -f %z "$worker")"
-          else
-            yunta_bytes="$(stat -c %s "$yunta")"
-            worker_bytes="$(stat -c %s "$worker")"
-          fi
-          echo "yunta ($TARGET): $yunta_bytes bytes (ceiling 52428800)" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "yunta-worker ($TARGET): $worker_bytes bytes (ceiling 10485760)" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$yunta_bytes" -gt 52428800 ]; then
-            echo "::error::yunta binary exceeded 50 MiB ceiling ($yunta_bytes bytes)"
-            exit 1
-          fi
-          if [ "$worker_bytes" -gt 10485760 ]; then
-            echo "::error::yunta-worker binary exceeded 10 MiB ceiling ($worker_bytes bytes)"
-            exit 1
-          fi
-          if [ "$TARGET" = "aarch64-apple-darwin" ] || [ "$TARGET" = "x86_64-unknown-linux-musl" ] || [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
-            test "$("$yunta" --version)" = "yunta $VERSION"
-            test "$("$worker" --version)" = "yunta-worker $VERSION"
-          fi
+          for program in $PROGRAMS; do
+            case "$program" in
+              yunta) ceiling=52428800 ;;
+              *) ceiling=10485760 ;;
+            esac
+            built="target/$TARGET/release/$program"
+            bytes="$(wc -c < "$built" | tr -d ' ')"
+            echo "$program ($TARGET): $bytes bytes (ceiling $ceiling)" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$bytes" -gt "$ceiling" ]; then
+              echo "::error::$program is over its ceiling of $ceiling bytes ($bytes bytes)"
+              exit 1
+            fi
+            # The macOS runner is Apple silicon and cannot be counted on to run the others.
+            if [ "$TARGET" != "x86_64-apple-darwin" ]; then
+              test "$("$built" --version)" = "$program $VERSION"
+            fi
+          done
       - name: package Unix archives
-        env:
-          TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          stage="yunta-${VERSION}-${TARGET}"
-          mkdir -p "$stage"
-          cp "target/$TARGET/release/yunta" LICENSE README.md "$stage/"
-          tar czf "${stage}.tar.gz" "$stage"
-
-          wstage="yunta-worker-${VERSION}-${TARGET}"
-          mkdir -p "$wstage"
-          cp "target/$TARGET/release/yunta-worker" LICENSE README.md "$wstage/"
-          tar czf "${wstage}.tar.gz" "$wstage"
+          for program in $PROGRAMS; do
+            stage="$program-$VERSION-$TARGET"
+            mkdir -p "$stage"
+            cp "target/$TARGET/release/$program" LICENSE README.md "$stage/"
+            tar czf "$stage.tar.gz" "$stage"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yunta-${{ matrix.target }}
@@ -623,3 +614,13 @@ jobs:
           fi
           test "$("$YUNTA_INSTALL_DIR/yunta" --version)" = "yunta $VERSION"
           test "$("$YUNTA_INSTALL_DIR/yunta-worker" --version)" = "yunta-worker $VERSION"
+      - name: yunta installs and runs a bridge of the release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          YUNTA_HOME: ${{ runner.temp }}/home
+          YUNTA_RELEASES_URL: https://github.com/${{ github.repository }}/releases/download
+        run: |
+          for bridge in github jira slack; do
+            "$RUNNER_TEMP/bin/yunta" bridge install "$bridge"
+            test "$("$RUNNER_TEMP/bin/yunta" bridge "$bridge" --version)" = "yunta-bridge-$bridge $VERSION"
+          done

@@ -1,5 +1,10 @@
-//! Persistent product workspaces reference registered projects. A channel narrows the
-//! candidates before the server checks the actor and token scope.
+//! Persistent product workspaces reference registered projects. Members say who may work in each
+//! project, and the rules of a workspace ([`crate::routing`]) say which requests are for it.
+//!
+//! Work is asked for in one way, from a screen of Yunta or through a bridge. A bridge adds what it
+//! knows of the request as labels and facts, and a reference of its own to find the item again. None
+//! of it is about where the bridge read the request or who else reads the answer there: that is
+//! the bridge's to know.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,10 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::RunId;
+use crate::ingestion::Facts;
 pub use crate::organizations::{
-    is_valid_directory_subject, is_valid_label, is_valid_slug, is_valid_workspace_subject,
-    subject_matches_principal, Organization, OrganizationListResult, OrganizationRemoveParams,
-    OrganizationSaveParams, Team, TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
+    is_valid_directory_subject, is_valid_label, is_valid_member_subject, is_valid_slug,
+    is_valid_workspace_subject, subject_matches_principal, Organization, OrganizationListResult,
+    OrganizationRemoveParams, OrganizationSaveParams, Principal, Team, TeamListParams,
+    TeamListResult, TeamRemoveParams, TeamSaveParams,
 };
 
 #[derive(
@@ -25,19 +32,10 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Member {
+    /// A person by their identifier, or `group:<name>`, `team:<id>` or `bridge:<name>`.
     pub subject: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack_user_id: Option<String>,
     pub project: String,
     pub access: Access,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Channel {
-    pub team_id: String,
-    pub channel_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -80,12 +78,11 @@ pub struct Workspace {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub administrators: Vec<String>,
     #[serde(default)]
-    pub channels: Vec<Channel>,
-    #[serde(default)]
     pub knowledge: Vec<String>,
     #[serde(default)]
     pub operations: Vec<Operation>,
-    /// Declarative workspace routing and automation rules. Only callers with configuration permission view or modify them.
+    /// The rules that say which requests are for this workspace and where they go. Whoever manages
+    /// the workspace sees and edits its defaults, and whoever configures it all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automations: Vec<crate::routing::AutomationRule>,
     /// Derived for the caller. Only administrators see the full definitions.
@@ -95,7 +92,8 @@ pub struct Workspace {
     /// revealing owner workspaces, projects, workflows, or sibling consumers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_contracts: Vec<OperationContract>,
-    /// Derived for the caller. Indicates whether the caller can edit members and channels on this workspace.
+    /// Derived for the caller. Indicates whether the caller can edit the members of this workspace and
+    /// the rules that only give its requests a project.
     /// Not `can_configure`, which covers full workspace configuration and deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_manage: Option<bool>,
@@ -126,16 +124,8 @@ pub struct WorkspaceRemoveParams {
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SlackOrigin {
-    pub team_id: String,
-    pub channel_id: String,
-    pub user_id: String,
-    pub trigger_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_ts: Option<String>,
-}
-
+/// A request for work. What it leaves out of the destination is for the rules of the workspaces to
+/// say, and then for whoever asked to choose.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkSubmitParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,8 +139,16 @@ pub struct WorkSubmitParams {
     pub operation: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// What a bridge finds this item by later. It starts with the name of the bridge and `:`, and
+    /// the rest is the bridge's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<SlackOrigin>,
+    pub external_ref: Option<String>,
+    /// Labels of the request, which rules can ask for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// What a bridge knows of the request beside its words, which rules can ask for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: Facts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -168,18 +166,18 @@ pub struct WorkRespondParams {
     pub action: WorkAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<SlackOrigin>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkListParams {
+    /// One item, by its own id or by the id of a run or an initiative of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<SlackOrigin>,
+    /// Only the items submitted with one of these references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -277,6 +275,9 @@ pub struct WorkItem {
     pub initiative_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::ingestion::WorkItemSource>,
+    /// What the bridge in `source` finds this item by, shown to whoever asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     pub workspace: String,
     pub request: String,
     pub workflow: String,
@@ -331,12 +332,10 @@ impl Workspace {
     }
 
     #[must_use]
-    pub fn grant(&self, actor: &str, groups: &[String], project: &str) -> Option<Access> {
+    pub fn grant(&self, principal: Principal<'_>, project: &str) -> Option<Access> {
         self.members
             .iter()
-            .filter(|m| {
-                m.project == project && subject_matches_principal(&m.subject, actor, groups)
-            })
+            .filter(|m| m.project == project && subject_matches_principal(&m.subject, principal))
             .map(|m| m.access)
             .max()
     }
@@ -367,45 +366,19 @@ impl Workspace {
             }
         }
         let mut grants = BTreeSet::new();
-        let mut identities = std::collections::BTreeMap::new();
         for m in &self.members {
-            if let Some(user) = &m.slack_user_id {
-                if !is_valid_label(user)
-                    || m.subject.starts_with("group:")
-                    || m.subject.starts_with("team:")
-                    || identities
-                        .insert(user, &m.subject)
-                        .is_some_and(|old| old != &m.subject)
-                {
-                    return Err("map each Slack user to a single individual subject");
-                }
-            }
             if !projects.contains(&m.project)
-                || !is_valid_workspace_subject(&m.subject)
+                || !is_valid_member_subject(&m.subject)
                 || !grants.insert((&m.project, &m.subject))
             {
-                return Err("each subject needs one grant per workspace project");
+                return Err("give each person, `group:<name>`, `team:<id>` or `bridge:<name>` one grant per workspace project");
             }
-        }
-        if !identities.is_empty()
-            && self
-                .channels
-                .iter()
-                .map(|c| &c.team_id)
-                .collect::<BTreeSet<_>>()
-                .len()
-                > 1
-        {
-            return Err(
-                "Slack user grants require channels from a single Slack team per workspace",
-            );
         }
         if self.knowledge.iter().any(|s| !is_valid_label(s))
             || self.knowledge.iter().collect::<BTreeSet<_>>().len() != self.knowledge.len()
         {
             return Err("choose distinct knowledge source identifiers");
         }
-        let mut channels = BTreeSet::new();
         let mut operations = BTreeSet::new();
         let all: Vec<&Self> = others
             .iter()
@@ -413,15 +386,6 @@ impl Workspace {
             .chain(std::iter::once(self))
             .collect();
         for w in &all {
-            for c in &w.channels {
-                if !is_valid_label(&c.team_id)
-                    || !is_valid_label(&c.channel_id)
-                    || !channels.insert((&c.team_id, &c.channel_id))
-                    || c.project.as_ref().is_some_and(|p| !w.projects.contains(p))
-                {
-                    return Err("bind each Slack team and channel once to a workspace and optional member project");
-                }
-            }
             for op in &w.operations {
                 if !is_valid_slug(&op.name)
                     || !operations.insert(&op.name)
@@ -522,63 +486,5 @@ impl Workspace {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Resolution {
-    Unavailable,
-    NeedsSelection { projects: Vec<String> },
-    Ready { project: String },
-}
-
-/// Explicit destinations never fall through to an unrelated visible project.
-#[must_use]
-pub fn resolve_target(
-    mut eligible: Vec<String>,
-    explicit: Option<&str>,
-    default: Option<&str>,
-) -> Resolution {
-    eligible.sort();
-    eligible.dedup();
-    if let Some(id) = explicit.or(default) {
-        return if eligible.iter().any(|p| p == id) {
-            Resolution::Ready {
-                project: id.to_string(),
-            }
-        } else {
-            Resolution::Unavailable
-        };
-    }
-    match eligible.as_slice() {
-        [] => Resolution::Unavailable,
-        [p] => Resolution::Ready { project: p.clone() },
-        _ => Resolution::NeedsSelection { projects: eligible },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn denied_explicit_target_never_selects_the_channel_default() {
-        assert_eq!(
-            resolve_target(vec!["web".into()], Some("api"), Some("web")),
-            Resolution::Unavailable
-        );
-        assert_eq!(
-            resolve_target(vec!["web".into(), "api".into()], None, None),
-            Resolution::NeedsSelection {
-                projects: vec!["api".into(), "web".into()]
-            }
-        );
-        assert_eq!(
-            resolve_target(vec!["web".into(), "api".into()], Some("api"), Some("web")),
-            Resolution::Ready {
-                project: "api".into()
-            }
-        );
     }
 }

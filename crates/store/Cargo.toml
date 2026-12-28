@@ -38,6 +38,7 @@ yunta-blocking.workspace = true
 yunta-domain.workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 
 [lints]
 workspace = true

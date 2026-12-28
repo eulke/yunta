@@ -401,7 +401,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -428,7 +427,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -592,7 +590,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -758,7 +755,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -948,7 +944,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1029,7 +1024,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1057,7 +1051,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1252,7 +1245,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1386,7 +1378,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1516,7 +1507,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1589,7 +1579,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1680,7 +1669,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -1887,7 +1875,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2155,7 +2142,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2574,7 +2560,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2828,7 +2813,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2962,7 +2946,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -3096,7 +3079,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -3352,7 +3334,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )
@@ -3557,7 +3538,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -3927,7 +3907,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -4378,7 +4357,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -4602,7 +4580,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )
@@ -4821,7 +4798,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5089,7 +5065,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5253,7 +5228,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5289,7 +5263,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5553,7 +5526,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5607,7 +5579,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5647,7 +5618,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -5981,7 +5951,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -6603,7 +6572,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -6630,7 +6598,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )

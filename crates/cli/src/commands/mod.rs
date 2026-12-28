@@ -4,6 +4,7 @@
 //! [`crate::cli`] so CLI and MCP share the exact same daemon protocol and event
 //! semantics.
 
+mod bridges;
 mod config;
 mod models;
 mod ops;
@@ -34,6 +35,8 @@ use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
 
+#[cfg(unix)]
+pub use self::bridges::{install_bridge, remove_bridge, run_bridge};
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
 use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction};
@@ -425,7 +428,9 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::Initialize
         | Method::Subscribe
         | Method::Unsubscribe
-        | Method::DelegationClaim
+        | Method::DeliveryClaim
+        | Method::BridgeRegister
+        | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -515,6 +520,11 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::WebhookList => Some("webhook list"),
         Method::WebhookSet => Some("webhook set"),
         Method::WebhookRemove => Some("webhook remove"),
+        Method::BridgeList => Some("bridge list"),
+        Method::BridgeForget => Some("bridge forget"),
+        Method::IdentityList => Some("identity list"),
+        Method::IdentityLink => Some("identity link"),
+        Method::IdentityUnlink => Some("identity unlink"),
         Method::PolicyStatus => Some("policy status"),
         Method::PolicySave => Some("policy save"),
         Method::AuditExport => Some("audit export"),
@@ -629,7 +639,7 @@ pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput
 
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
-pub use yunta_client::bridge::parse_note_address;
+pub use yunta_protocol::methods::parse_note_address;
 
 /// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
 /// against `transport` using detected process TTY state.
@@ -941,6 +951,14 @@ pub async fn execute_parsed(
         }
         Command::Daemon { action } => ops::handle_daemon(&ctx, action).await,
         Command::Token { action } => ops::handle_token(&ctx, action).await,
+        Command::Identity { action } => bridges::handle_identity(&ctx, action).await,
+        Command::Bridge { action } => {
+            #[cfg(unix)]
+            let installed = crate::bridges::Installed::in_data(&crate::default_data_dir()).names();
+            #[cfg(not(unix))]
+            let installed = [];
+            bridges::handle_bridge(&ctx, &installed, action).await
+        }
         Command::Schema { document } => {
             ctx.exec(Method::DocumentShape, json!({ "kind": document }))
                 .await
@@ -988,7 +1006,6 @@ pub async fn execute_parsed(
         ),
         #[cfg(unix)]
         Command::Restore { .. }
-        | Command::Bridge { .. }
         | Command::SessionBridge
         | Command::SandboxHelper { .. } => CliOutput::err(
             "host-local commands must be started via the `yunta` binary\n".into(),

@@ -17,7 +17,7 @@ use crate::expr::{
     collect_refs, eval_expr, eval_fits, expr_calls_open, extract_templates, gate_enum_type,
     type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
-use crate::id::{NodeId, NodePath, OptionId, OutputName, RunnerName};
+use crate::id::{FactName, NodeId, NodePath, OptionId, OutputName, RunnerName};
 use crate::workflow::{
     FailureRoute, GateOption, IfMissing, Independence, InputType, NetworkSpec, Node, NodeCriterion,
     NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource,
@@ -1479,12 +1479,16 @@ impl<const WITH_CALLEES: bool> TypeEnv for WorkflowTypeEnv<'_, WITH_CALLEES> {
             ("project", [field]) if field == "slug" => Some(ExprType::Text),
             ("workflow", [field]) if field == "name" => Some(ExprType::Text),
             ("work_item", [field]) => match field.as_str() {
-                "source" | "external_id" | "title" | "issue_type" => {
+                "source" | "external_id" | "title" => {
                     Some(ExprType::Optional(Box::new(ExprType::Text)))
                 }
                 "labels" => Some(ExprType::Optional(Box::new(ExprType::ListText))),
                 _ => None,
             },
+            // Which facts there are is up to each bridge, so any name one can have may be absent.
+            ("work_item", [field, name]) if field == "facts" && FactName::parse(name).is_ok() => {
+                Some(ExprType::Optional(Box::new(ExprType::Text)))
+            }
             ("attributes", [_]) => Some(ExprType::Optional(Box::new(ExprType::Text))),
             ("vars", [_]) => Some(ExprType::Text),
             _ => None,
@@ -4936,13 +4940,13 @@ defaults:
   runner: r
   on_failure: { "*": ask }
 inputs:
-  ticket: { type: text, required: true }
+  request: { type: text, required: true }
   flag: { type: bool, default: false }
   retries: { type: int, default: 1 }
   mode: { type: enum, values: [fast, safe], default: fast }
   brief: { type: spec, required: false }
 outputs:
-  in-text: inputs.ticket
+  in-text: inputs.request
   in-bool: inputs.flag
   in-int: inputs.retries
   in-enum: inputs.mode
@@ -4959,6 +4963,7 @@ outputs:
   var-env: vars.env
   opt-title: work_item.title
   opt-title-q: work_item.title?
+  opt-fact: work_item.facts.found-in
   opt-attr: attributes.tier
   expr-present: present(work_item.labels)
   expr-coalesce: coalesce(work_item.title, "none")
@@ -5002,6 +5007,7 @@ nodes:
             "var-env",
             "opt-title",
             "opt-title-q",
+            "opt-fact",
             "opt-attr",
             "expr-present",
             "expr-coalesce",
@@ -5036,7 +5042,7 @@ description: Parent re-exporting called workflow outputs across two arms
 defaults:
   on_failure: { "*": ask }
 inputs:
-  ticket: { type: text, required: true }
+  request: { type: text, required: true }
 outputs:
   fwd-scalar: nodes.first.opt-title
   fwd-labels: nodes.first.non-scalar-labels
@@ -5048,12 +5054,12 @@ nodes:
     kind: call
     workflow: child
     inputs:
-      ticket: inputs.ticket
+      request: inputs.request
   second:
     kind: call
     workflow: child
     inputs:
-      ticket: inputs.ticket
+      request: inputs.request
 "#;
         let parent_wf = crate::workflow::parse_workflow(parent_yaml).unwrap();
         let mut ctx = CheckContext::default();

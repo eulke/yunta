@@ -1,7 +1,12 @@
-//! Workspace commands use the signed Slack origin for each request. The server
-//! chooses the authorized projects and rechecks access on selection and start.
-//! Private replies never populate the public channel or thread delivery indexes
-//! and never echo raw operation input values or server contract details.
+//! Commands on a server with workspaces, where work belongs to teams.
+//!
+//! Each is asked for the person who wrote it, and the server chooses among the projects they may use
+//! and checks their access again when they select one and when they start. What it goes by beside
+//! their words is the fact of the channel, for the rules of the teams. So the bridge says nothing of
+//! a team that the server did not say to that person.
+//!
+//! Every reply is private, and it never repeats the values of an operation's inputs or what the
+//! server says of its contract.
 
 use std::collections::BTreeMap;
 
@@ -9,21 +14,28 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use clap::{ArgAction, Parser, Subcommand};
 use serde_json::json;
-use yunta_client::http::HttpClient;
-use yunta_domain::id::InputName;
-use yunta_domain::routing::{
+use yunta_bridge::command_words;
+use yunta_bridge::domain::id::InputName;
+use yunta_bridge::domain::routing::{
     WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
 };
-use yunta_domain::workspaces::{
-    SlackOrigin, WorkAction, WorkItem, WorkListParams, WorkRespondParams, WorkStatus,
-    WorkSubmitParams,
+use yunta_bridge::domain::workspaces::{
+    WorkAction, WorkItem, WorkListParams, WorkRespondParams, WorkStatus, WorkSubmitParams,
 };
-use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::views::Page;
-use yunta_render::views::run_scope_label;
+use yunta_bridge::protocol::bridges::rule;
+use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::views::Page;
+use yunta_bridge::refusal::{runs_of_teams, which_place};
+use yunta_bridge::render::views::run_scope_label;
+use yunta_bridge::{Bridge, Person};
 
+use super::blocks::escape_slack_text;
 use super::mentions::{format_diagnose_private, format_workflows_private};
-use super::{map_err_response, SlackServerState, SlackSlashForm, SLACK_TEXT_LIMIT};
+use super::place::Place;
+use super::{ephemeral_reply, map_err_response, SlackCommand, SlackServerState, SLACK_TEXT_LIMIT};
+
+/// The flags `/yunta run` takes only on a server with workspaces.
+const WORKSPACE_RUN_FLAGS: [&str; 2] = ["--operation", "--input"];
 
 #[derive(Parser)]
 #[command(
@@ -32,7 +44,8 @@ use super::{map_err_response, SlackServerState, SlackSlashForm, SLACK_TEXT_LIMIT
     disable_help_subcommand = true
 )]
 struct SlashCommand {
-    #[arg(long, global = true)]
+    // A second `--run` is no error here: the parser of the live commands refuses it, and says why.
+    #[arg(long, global = true, overrides_with = "run")]
     run: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -98,7 +111,7 @@ enum Command {
         text: Vec<String>,
     },
     #[command(external_subcommand)]
-    Live(Vec<String>),
+    Live(#[expect(dead_code, reason = "the runs read the whole line again")] Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,12 +162,8 @@ fn parse_operation_inputs(
     Ok(parsed)
 }
 
-pub(super) async fn enabled(client: &HttpClient) -> Result<bool, ProtocolError> {
-    client.call("workspace.enabled", &json!({})).await
-}
-
-pub(super) async fn ignore_live_event(client: &HttpClient) -> Option<Response> {
-    match enabled(client).await {
+pub(super) async fn ignore_live_event(bridge: &Bridge) -> Option<Response> {
+    match bridge.has_workspaces().await {
         Ok(false) => None,
         Ok(true) => {
             Some(Json(json!({ "ok": true, "ignored": "private_workspace" })).into_response())
@@ -181,7 +190,7 @@ pub(super) fn unavailable_text() -> &'static str {
     "This request is unavailable here. Check the workspace, channel and your access in Yunta."
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     private(unavailable_text())
 }
 
@@ -192,6 +201,84 @@ pub(super) fn action_error_text(error: &ProtocolError) -> &'static str {
         }
         _ => unavailable_text(),
     }
+}
+
+/// What somebody reads in private of why Yunta did not take their `command`, as Slack text. `None`
+/// when there is no more to say than that it is unavailable, which must not tell a stranger that
+/// something is there.
+///
+/// `asked_in` is where a request that looks for a project comes from. It is told what a rule has to
+/// ask for, because only Slack shows a person those ids, and none of them is what they call the
+/// channel.
+pub(super) fn refusal_text(
+    command: &str,
+    asked_in: Option<&Place>,
+    refusal: &ProtocolError,
+) -> Option<String> {
+    let text = which_place(command, refusal).or_else(|| {
+        match (refusal.rule.as_deref()?, asked_in) {
+            (rule::ACCOUNT_NOT_LINKED, _) => Some(refusal.fix.clone()),
+            (rule::WORKFLOW_REQUIRED, _) => Some(
+                "Nothing says which workflow to run. Name one after `/yunta run`. `/yunta workflows` lists them."
+                    .into(),
+            ),
+            ("workspace_access", Some(place)) => Some(format!(
+                "{} An administrator can give this channel a project with a rule that asks for the fact `channel` with `{}`.",
+                unavailable_text(),
+                place.channel_fact()
+            )),
+            _ => None,
+        }
+    });
+    text.as_deref().map(escape_slack_text)
+}
+
+/// The answer to `command`, which Yunta did not take, with `otherwise` when there is no more to say.
+fn refused(
+    command: &str,
+    asked_in: Option<&Place>,
+    refusal: &ProtocolError,
+    otherwise: &str,
+) -> Response {
+    match refusal_text(command, asked_in, refusal) {
+        Some(text) => ephemeral_reply(&[text]),
+        None => private(otherwise),
+    }
+}
+
+/// What the server gets of any request for work made in `place`, which Slack calls `name`. `key` is
+/// how one that comes again is known.
+pub(super) fn work_from(bridge: &Bridge, place: &Place, name: &str, key: &str) -> WorkSubmitParams {
+    WorkSubmitParams {
+        idempotency_key: bridge.reference(key),
+        external_ref: Some(bridge.reference(place.named(name))),
+        facts: place.facts(),
+        ..WorkSubmitParams::default()
+    }
+}
+
+/// The item of `id`, or without one the item that was asked for in the thread of `place`. `None` when
+/// no item is the one, or several are.
+pub(super) async fn item_of(
+    person: &Person,
+    place: &Place,
+    id: Option<String>,
+) -> Result<Option<WorkItem>, ProtocolError> {
+    let external_refs = match (&id, place.thread()) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(_)) => vec![person.bridge().reference(place)],
+        (None, None) => return Ok(None),
+    };
+    let wanted = WorkListParams {
+        target: id,
+        external_refs,
+        ..WorkListParams::default()
+    };
+    let mut found = person
+        .call::<_, Page<WorkItem>>("work.list", &wanted)
+        .await?;
+    let only = found.items.pop();
+    Ok(only.filter(|_| found.items.is_empty()))
 }
 
 pub(super) fn receipt_text(item: &WorkItem) -> String {
@@ -267,49 +354,39 @@ fn receipt(item: &WorkItem) -> Response {
     private(&receipt_text(item))
 }
 
-async fn status(state: &SlackServerState, origin: SlackOrigin, id: Option<String>) -> Response {
-    let hint = "Use /yunta status <work-id> or /yunta --run <run-id> status.";
-    if id.is_none() && origin.thread_ts.is_none() {
-        return private(hint);
-    }
+async fn status(person: &Person, sent: &SlackCommand, id: Option<String>) -> Response {
     let implicit = id.is_none();
-    let params = WorkListParams {
-        workspace: None,
-        slack: Some(origin),
-        target: id,
-    };
-    let Ok(page) = state
-        .client
-        .call::<_, Page<WorkItem>>("work.list", &params)
-        .await
-    else {
-        return unavailable();
-    };
-    match page.items.as_slice() {
-        [item] => receipt(item),
-        _ if implicit => private(hint),
-        _ => unavailable(),
+    match item_of(person, &sent.place, id).await {
+        Ok(Some(item)) => receipt(&item),
+        Ok(None) if implicit => {
+            private("Use /yunta status <work-id> or /yunta --run <run-id> status.")
+        }
+        Ok(None) => unavailable(),
+        Err(error) => refused(&sent.text, None, &error, unavailable_text()),
     }
 }
 
+/// Answers the command `sent` by `person` when it is for a server with workspaces. `None` leaves it
+/// to the runs of a server without them.
 pub(super) async fn handle_command(
     state: &SlackServerState,
-    form: &SlackSlashForm,
+    sent: &SlackCommand,
+    person: &Person,
 ) -> Option<Response> {
-    let Some(tokens) = shlex::split(&form.text) else {
+    let SlackCommand {
+        place,
+        user,
+        name,
+        text: line,
+        ..
+    } = sent;
+    let Some(tokens) = command_words::arguments(line, &WORKSPACE_RUN_FLAGS) else {
         return Some(private("Close the quotation marks in your command."));
     };
     let Ok(args) = SlashCommand::try_parse_from(&tokens) else {
         return Some(private(
             "Use /yunta run [workflow] [--workspace <id>] [--project <id>] [--operation <op>] [--input KEY=VALUE] <request> or /yunta request <operation> [--input KEY=VALUE] <request>.",
         ));
-    };
-    let origin = SlackOrigin {
-        team_id: form.team_id.clone(),
-        channel_id: form.channel_id.clone(),
-        user_id: form.user_id.clone(),
-        trigger_id: form.trigger_id.clone(),
-        thread_ts: form.thread_ts.clone().filter(|s| !s.trim().is_empty()),
     };
     if args.run.is_some()
         && !matches!(
@@ -319,174 +396,148 @@ pub(super) async fn handle_command(
     {
         return Some(private("Use --run only with status or a live command."));
     }
-    let submit = |workspace, project, workflow, request, operation, inputs| WorkSubmitParams {
-        workspace,
-        project,
-        workflow,
-        request,
-        operation,
-        inputs,
-        idempotency_key: format!(
-            "slack:{}:{}:{}:{}",
-            origin.team_id, origin.channel_id, origin.user_id, origin.trigger_id
-        ),
-        slack: Some(origin.clone()),
-    };
-    let respond = |id, action, project| WorkRespondParams {
-        id,
-        action,
-        project,
-        slack: Some(origin.clone()),
-    };
-    let result: Result<WorkItem, ProtocolError> =
-        match args.command {
-            Command::Run {
+    let key = format!("{}/{user}/{name}", place.channel_fact());
+    let from_here = work_from(&state.bridge, place, name, &key);
+    // An item that somebody names is there already, so its place is not what is wrong.
+    let looks_for_a_place = matches!(args.command, Command::Run { .. } | Command::Request { .. });
+    let result: Result<WorkItem, ProtocolError> = match args.command {
+        Command::Run {
+            workspace,
+            project,
+            operation,
+            inputs,
+            workflow,
+            prompt,
+            text,
+        } => {
+            let has_operation = operation.as_deref().is_some_and(|op| !op.trim().is_empty());
+            if !has_operation && !inputs.is_empty() {
+                return Some(private(
+                    OperationInputError::UnexpectedForNonOperation.guidance(),
+                ));
+            }
+            let inputs = match parse_operation_inputs(&inputs) {
+                Ok(parsed) => parsed,
+                Err(error) => return Some(private(error.guidance())),
+            };
+            if operation.is_none() {
+                match state.bridge.has_workspaces().await {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(_) => return Some(unavailable()),
+                }
+            }
+            let bridge_serves = &state.config.place;
+            let wanted = WorkSubmitParams {
                 workspace,
-                project,
+                project: project.or_else(|| bridge_serves.project.clone()),
+                workflow: workflow
+                    .or_else(|| bridge_serves.workflow.clone())
+                    .unwrap_or_default(),
+                request: prompt.into_iter().chain(text).collect::<Vec<_>>().join(" "),
                 operation,
                 inputs,
-                workflow,
-                prompt,
-                text,
-            } => {
-                let has_operation = operation.as_deref().is_some_and(|op| !op.trim().is_empty());
-                if !has_operation && !inputs.is_empty() {
-                    return Some(private(
-                        OperationInputError::UnexpectedForNonOperation.guidance(),
-                    ));
-                }
-                let parsed_inputs = match parse_operation_inputs(&inputs) {
-                    Ok(parsed) => parsed,
-                    Err(error) => return Some(private(error.guidance())),
-                };
-                let targeted = workspace.is_some()
-                    || project.is_some()
-                    || operation.is_some()
-                    || !parsed_inputs.is_empty();
-                let workflow = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
-                let request = prompt.into_iter().chain(text).collect::<Vec<_>>().join(" ");
-                let params = submit(
-                    workspace,
-                    project,
-                    workflow,
-                    request,
-                    operation,
-                    parsed_inputs,
-                );
-                let result = state.client.call("work.submit", &params).await;
-                if !targeted
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error.rule.as_deref() == Some("workspace_unconfigured"))
-                {
-                    return None;
-                }
-                result
-            }
-            Command::Request {
+                ..from_here
+            };
+            person.call("work.submit", &wanted).await
+        }
+        Command::Request {
+            workspace,
+            inputs,
+            operation,
+            text,
+        } => {
+            let inputs = match parse_operation_inputs(&inputs) {
+                Ok(parsed) => parsed,
+                Err(error) => return Some(private(error.guidance())),
+            };
+            let wanted = WorkSubmitParams {
                 workspace,
+                request: text.join(" "),
+                operation: Some(operation),
                 inputs,
-                operation,
-                text,
-            } => {
-                let parsed_inputs = match parse_operation_inputs(&inputs) {
-                    Ok(parsed) => parsed,
-                    Err(error) => return Some(private(error.guidance())),
-                };
-                let params = submit(
-                    workspace,
-                    None,
-                    String::new(),
-                    text.join(" "),
-                    Some(operation),
-                    parsed_inputs,
-                );
-                state.client.call("work.submit", &params).await
-            }
-            Command::Select { id, project } => {
-                state
-                    .client
-                    .call(
-                        "work.respond",
-                        &respond(id, WorkAction::Select, Some(project)),
-                    )
-                    .await
-            }
-            Command::Start { id } => {
-                state
-                    .client
-                    .call("work.respond", &respond(id, WorkAction::Start, None))
-                    .await
-            }
-            Command::Status { id } => return Some(status(state, origin, id.or(args.run)).await),
-            Command::Workflows { workspace } => {
-                let params = WorkspaceWorkflowsParams {
-                    workspace,
-                    slack: Some(origin),
-                };
-                return match state
-                    .client
-                    .call::<_, WorkspaceWorkflowsResult>("workspace.workflows", &params)
-                    .await
-                {
-                    Ok(res) => Some(private(&format_workflows_private(&res))),
-                    Err(_) => Some(unavailable()),
-                };
-            }
-            Command::Diagnose {
+                ..from_here
+            };
+            person.call("work.submit", &wanted).await
+        }
+        Command::Select { id, project } => {
+            let selects = WorkRespondParams {
+                id,
+                action: WorkAction::Select,
+                project: Some(project),
+            };
+            person.call("work.respond", &selects).await
+        }
+        Command::Start { id } => {
+            let starts = WorkRespondParams {
+                id,
+                action: WorkAction::Start,
+                project: None,
+            };
+            person.call("work.respond", &starts).await
+        }
+        Command::Status { id } => return Some(status(person, sent, id.or(args.run)).await),
+        Command::Workflows { workspace } => {
+            let params = WorkspaceWorkflowsParams {
                 workspace,
-                project,
+                facts: place.facts(),
+            };
+            let listed: Result<WorkspaceWorkflowsResult, _> =
+                person.call("workspace.workflows", &params).await;
+            return Some(match listed {
+                Ok(listed) => private(&format_workflows_private(&listed)),
+                Err(error) => refused(line, Some(place), &error, unavailable_text()),
+            });
+        }
+        Command::Diagnose {
+            workspace,
+            project,
+            workflow,
+            text,
+        } => {
+            let request = text.join(" ");
+            let params = WorkDiagnoseParams {
+                workspace,
+                request: request.clone(),
                 workflow,
-                text,
-            } => {
-                let request = text.join(" ");
-                let params = WorkDiagnoseParams {
-                    workspace,
-                    request: request.clone(),
-                    workflow,
-                    project,
-                    slack: Some(origin),
-                };
-                return match state
-                    .client
-                    .call::<_, WorkDiagnoseResult>("work.diagnose", &params)
-                    .await
-                {
-                    Ok(res) => Some(private(&format_diagnose_private(&res, &request))),
-                    Err(_) => Some(unavailable()),
-                };
-            }
-            Command::Live(tokens) => return match enabled(&state.client).await {
-                Ok(true) if tokens.first().is_some_and(|name| name == "decide") => Some(private(
-                    "Open Yunta to review decisions for this workspace.",
-                )),
+                project,
+                labels: Vec::new(),
+                facts: place.facts(),
+            };
+            let diagnosed: Result<WorkDiagnoseResult, _> =
+                person.call("work.diagnose", &params).await;
+            return Some(match diagnosed {
+                Ok(diagnosed) => private(&format_diagnose_private(&diagnosed, &request)),
+                Err(error) => refused(line, Some(place), &error, unavailable_text()),
+            });
+        }
+        Command::Live(_) => {
+            return match state.bridge.has_workspaces().await {
+                Ok(true) => Some(private(&format!(
+                    "{} Use /yunta status <work-id> here for what you asked for.",
+                    runs_of_teams().fix
+                ))),
                 Ok(false) => None,
-                Ok(true) => Some(private(
-                    "Use /yunta status <work-id> here. Open Yunta for live commands and decisions.",
-                )),
                 Err(_) => Some(unavailable()),
-            },
-        };
-    let item = match result {
-        Ok(item) => item,
-        Err(error) if error.rule.as_deref() == Some("work_request") => {
-            return Some(private(
-                "Include a request after the workflow or operation name.",
-            ));
+            }
         }
-        Err(error) if error.rule.as_deref() == Some("work_inputs") => {
-            return Some(private(
-                OperationInputError::UnexpectedForNonOperation.guidance(),
-            ));
-        }
-        Err(error) if error.rule.as_deref() == Some("operation_contract") => {
-            return Some(private(
-                "Check the operation inputs in Yunta and pass each required --input KEY=VALUE.",
-            ));
-        }
-        Err(error) => return Some(private(action_error_text(&error))),
     };
-    Some(receipt(&item))
+    let error = match result {
+        Ok(item) => return Some(receipt(&item)),
+        Err(error) => error,
+    };
+    let what_to_mend = match error.rule.as_deref() {
+        Some("work_request") => "Include a request after the workflow or operation name.",
+        Some("work_inputs") => OperationInputError::UnexpectedForNonOperation.guidance(),
+        Some("operation_contract") => {
+            "Check the operation inputs in Yunta and pass each required --input KEY=VALUE."
+        }
+        _ => {
+            let asked_in = looks_for_a_place.then_some(place);
+            return Some(refused(line, asked_in, &error, action_error_text(&error)));
+        }
+    };
+    Some(private(what_to_mend))
 }
 
 #[cfg(test)]
@@ -500,7 +551,8 @@ mod tests {
             suggested_project: None,
             preview: None,
             initiative_id: Some("checkout-review".into()),
-            source: Some(yunta_domain::ingestion::WorkItemSource::Slack),
+            source: None,
+            external_ref: None,
             workspace: "checkout".into(),
             request: "SECRET_REQUEST_TEXT_NEVER_ECHO".into(),
             workflow: "review".into(),
@@ -548,7 +600,8 @@ mod tests {
         ];
 
         for (raw_command, expected_op, expected_pairs) in cases {
-            let tokens = shlex::split(raw_command).expect("valid shell tokens");
+            let tokens = command_words::arguments(raw_command, &WORKSPACE_RUN_FLAGS)
+                .expect("valid shell tokens");
             let parsed = SlashCommand::try_parse_from(&tokens).expect("valid slash command");
             let (op, raw_inputs) = match parsed.command {
                 Command::Request {
@@ -614,7 +667,7 @@ mod tests {
     }
 
     /// Both private entry points let the sender check before repeating an uncertain start.
-    /// Reached by: `crates/bridge-slack/src/mentions.rs`.
+    /// Reached by: `crates/bridge-slack/src/mentions.rs`
     #[test]
     fn private_recovery_points_to_visible_work_and_never_echoes_error_details() {
         let failure = ProtocolError::new(ErrorCode::Unavailable, None, "SECRET");
@@ -627,7 +680,7 @@ mod tests {
         let mut item = sample_work_item();
         item.status = WorkStatus::Stopped;
         assert!(receipt_text(&item).contains("Work items"));
-        item.run_id = Some(yunta_domain::id::RunId::example());
+        item.run_id = Some(yunta_bridge::domain::id::RunId::example());
         assert!(receipt_text(&item).contains("Inbox"));
         item.status = WorkStatus::Finished;
         assert!(receipt_text(&item).contains("verify its receipt"));

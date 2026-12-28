@@ -2,9 +2,12 @@
 //! inside `FactorySection::Workspaces`.
 //!
 //! Supports structured forms for everyday setup (projects, members, `group:` and
-//! `team:` access grants, delegated administrators, knowledge sources, Slack
-//! channels, published operations with I/O, and automations) alongside a
-//! toggleable JSON editor with live schema validation for complex payloads.
+//! `team:` access grants, delegated administrators, knowledge sources, published
+//! operations with I/O, and rules) alongside a toggleable JSON editor with live
+//! schema validation for complex payloads.
+
+mod accounts;
+mod rules;
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -12,11 +15,11 @@ use std::time::Instant;
 use gpui::{div, prelude::*, Context, Div, Entity, Focusable, SharedString};
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::organizations::{Organization, Team};
-use yunta_domain::routing::{
-    AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
-};
-use yunta_domain::workspaces::{Access, Channel, Member, Operation, Workspace};
+use yunta_domain::routing::WorkspaceWorkflowEntry;
+use yunta_domain::workspaces::{Access, Member, Operation, Workspace};
 
+use self::accounts::{account_inputs, AccountField};
+use self::rules::{rule_inputs, RuleField};
 use super::{
     primary_btn, section_label, small_btn, DesktopTheme, FactoryWorkspaceView,
     PendingDestructiveAction,
@@ -26,8 +29,8 @@ use crate::theme::mono_font_family;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::FactorySection;
 use crate::workspaces_model::{
-    cycle_access, cycle_automation_source, effective_project_access, format_access, parse_csv_list,
-    slugify_id, AdminEditorMode, OrganizationEditorDraft, TeamEditorDraft, WorkspaceAdminTab,
+    cycle_access, effective_project_access, format_access, parse_csv_list, rule_line, slugify_id,
+    AdminEditorMode, KnownBridge, OrganizationEditorDraft, TeamEditorDraft, WorkspaceAdminTab,
     WorkspaceEditorDraft,
 };
 
@@ -42,16 +45,12 @@ enum AdminFieldBinding {
     WsPendingKnowledge,
     WsJson,
     WsMemberSubject(usize),
-    WsMemberSlack(usize),
-    WsChannelTeam(usize),
-    WsChannelId(usize),
     WsOpName(usize),
     WsOpWorkflow(usize),
     WsOpInputs(usize),
     WsOpOutputs(usize),
-    WsAutoId(usize),
-    WsAutoPattern(usize),
-    WsAutoWorkflow(usize),
+    Rule(usize, RuleField),
+    Account(AccountField),
     OrgName,
     OrgId,
     OrgPendingOwner,
@@ -74,7 +73,7 @@ impl FactoryWorkspaceView {
             let mut out = Vec::new();
             if let Some(ref d) = admin.workspace_draft {
                 let p = format!("ws:{}", d.draft_epoch);
-                if !d.members_and_channels_only {
+                if !d.members_and_defaults_only {
                     out.push((
                         format!("{p}:name"),
                         "Workspace name".to_string(),
@@ -121,40 +120,15 @@ impl FactoryWorkspaceView {
                 for (idx, m) in d.record.members.iter().enumerate() {
                     out.push((
                         format!("{p}:member:{idx}:subject"),
-                        "Subject (alice, group:eng, team:core)".to_string(),
+                        "Subject (alice, group:eng, team:core, bridge:tracker)".to_string(),
                         m.subject.clone(),
                         false,
                         false,
                         AdminFieldBinding::WsMemberSubject(idx),
                     ));
-                    out.push((
-                        format!("{p}:member:{idx}:slack"),
-                        "Slack user ID (optional, individual only)".to_string(),
-                        m.slack_user_id.clone().unwrap_or_default(),
-                        false,
-                        m.subject.starts_with("group:") || m.subject.starts_with("team:"),
-                        AdminFieldBinding::WsMemberSlack(idx),
-                    ));
                 }
-                for (idx, c) in d.record.channels.iter().enumerate() {
-                    out.push((
-                        format!("{p}:channel:{idx}:team"),
-                        "Slack team ID (e.g. T01234)".to_string(),
-                        c.team_id.clone(),
-                        false,
-                        false,
-                        AdminFieldBinding::WsChannelTeam(idx),
-                    ));
-                    out.push((
-                        format!("{p}:channel:{idx}:id"),
-                        "Channel ID (e.g. C01234)".to_string(),
-                        c.channel_id.clone(),
-                        false,
-                        false,
-                        AdminFieldBinding::WsChannelId(idx),
-                    ));
-                }
-                if !d.members_and_channels_only {
+                out.extend(rule_inputs(d, &admin.bridges));
+                if !d.members_and_defaults_only {
                     for (idx, op) in d.record.operations.iter().enumerate() {
                         out.push((
                             format!("{p}:op:{idx}:name"),
@@ -187,32 +161,6 @@ impl FactoryWorkspaceView {
                             false,
                             false,
                             AdminFieldBinding::WsOpOutputs(idx),
-                        ));
-                    }
-                    for (idx, auto) in d.record.automations.iter().enumerate() {
-                        out.push((
-                            format!("{p}:auto:{idx}:id"),
-                            "Automation ID".to_string(),
-                            auto.id.clone(),
-                            false,
-                            false,
-                            AdminFieldBinding::WsAutoId(idx),
-                        ));
-                        out.push((
-                            format!("{p}:auto:{idx}:pattern"),
-                            "Pattern (e.g. label:bug)".to_string(),
-                            auto.pattern.clone(),
-                            false,
-                            false,
-                            AdminFieldBinding::WsAutoPattern(idx),
-                        ));
-                        out.push((
-                            format!("{p}:auto:{idx}:workflow"),
-                            "Workflow name".to_string(),
-                            auto.workflow.clone(),
-                            false,
-                            false,
-                            AdminFieldBinding::WsAutoWorkflow(idx),
                         ));
                     }
                 }
@@ -291,6 +239,9 @@ impl FactoryWorkspaceView {
                     ));
                 }
             }
+            if admin.active_tab == WorkspaceAdminTab::LinkedAccounts {
+                out.extend(account_inputs(&admin.account_draft, &admin.bridges));
+            }
             (s.theme, admin.saving || admin.removing, out)
         };
 
@@ -302,12 +253,19 @@ impl FactoryWorkspaceView {
             if let Some(entity) = self.ws_admin_inputs.get(&key) {
                 entity.update(cx, |ti, cx| {
                     ti.set_theme(theme);
-                    ti.set_disabled(disabled, None);
+                    // The example of a field is the one of the bridge chosen now.
+                    ti.set_disabled(disabled, Some(placeholder));
                     ti.set_text(value, cx);
                 });
             } else {
                 let entity = cx.new(|cx| {
-                    TextInput::new(placeholder, multiline, theme, cx).with_submit_on_enter(false)
+                    let input = TextInput::new(placeholder, multiline, theme, cx)
+                        .with_submit_on_enter(false);
+                    match &binding {
+                        AdminFieldBinding::Rule(_, field) => input.into_form_field(field.label()),
+                        AdminFieldBinding::Account(field) => input.into_form_field(field.label()),
+                        _ => input,
+                    }
                 });
                 entity.update(cx, |ti, cx| {
                     ti.set_disabled(disabled, None);
@@ -357,6 +315,8 @@ impl FactoryWorkspaceView {
             busy,
             loading,
             global_error,
+            links_accounts,
+            link_count,
         ) = {
             let s = self.store.read(cx);
             let in_maint = s.maintenance_reason.is_some();
@@ -381,8 +341,13 @@ impl FactoryWorkspaceView {
                 s.workspace_admin.saving || s.workspace_admin.removing,
                 s.workspace_admin.loading,
                 s.workspace_admin.error.clone(),
+                s.workspace_admin
+                    .can_link_accounts(s.connected_role, in_maint),
+                s.workspace_admin.account_links.iter().flatten().count(),
             )
         };
+        let tabs = WorkspaceAdminTab::ALL.into_iter();
+        let tabs = tabs.filter(|tab| *tab != WorkspaceAdminTab::LinkedAccounts || links_accounts);
 
         let subtab_bar = div()
             .flex()
@@ -400,11 +365,12 @@ impl FactoryWorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap(theme.space(Space::Sm))
-                    .children(WorkspaceAdminTab::ALL.into_iter().map(|tab| {
+                    .children(tabs.map(|tab| {
                         let count = match tab {
                             WorkspaceAdminTab::Workspaces => ws_count,
                             WorkspaceAdminTab::Organizations => org_count,
                             WorkspaceAdminTab::Teams => team_count,
+                            WorkspaceAdminTab::LinkedAccounts => link_count,
                         };
                         let active = tab == active_tab;
                         div()
@@ -660,6 +626,7 @@ impl FactoryWorkspaceView {
             WorkspaceAdminTab::Workspaces => self.render_workspaces_tab(theme, cx),
             WorkspaceAdminTab::Organizations => self.render_organizations_tab(theme, cx),
             WorkspaceAdminTab::Teams => self.render_teams_tab(theme, cx),
+            WorkspaceAdminTab::LinkedAccounts => self.render_accounts_tab(theme, cx),
         };
         scroll = scroll.child(content);
 
@@ -688,6 +655,7 @@ impl FactoryWorkspaceView {
             projects,
             knowledge_sources,
             ws_workflows,
+            bridges,
             creation_notice,
             is_global_admin,
             managed_orgs,
@@ -708,6 +676,7 @@ impl FactoryWorkspaceView {
                 s.projects.clone(),
                 s.knowledge_sources.clone(),
                 s.workspace_admin.workspace_workflows.clone(),
+                s.workspace_admin.bridges.clone(),
                 s.catalog_creation_notice(),
                 s.workspace_admin
                     .is_unscoped_global_admin(s.connected_role, in_maint),
@@ -740,6 +709,7 @@ impl FactoryWorkspaceView {
                 &projects,
                 &knowledge_sources,
                 &ws_workflows,
+                &bridges,
                 creation_notice,
                 busy,
                 theme,
@@ -757,7 +727,7 @@ impl FactoryWorkspaceView {
                     .border_color(theme.border_subtle())
                     .text_size(theme.scaled(12.5))
                     .text_color(theme.ink_muted())
-                    .child("No workspaces are configured yet. Create a workspace to group projects, grants, channels, operations, and automations."),
+                    .child("No workspaces are configured yet. Create a workspace to group projects, grants, operations, and rules."),
             );
             return col.into_any_element();
         }
@@ -841,7 +811,7 @@ impl FactoryWorkspaceView {
                 let edit_label = if can_configure {
                     "Edit"
                 } else {
-                    "Edit members & channels"
+                    "Edit members & defaults"
                 };
                 actions = actions.child(small_btn(
                     &format!("ws-card-edit-{ws_id}"),
@@ -935,10 +905,9 @@ impl FactoryWorkspaceView {
             // Summary metrics row
             let mut meta_parts = vec![
                 format!("{} grants", ws.members.len()),
-                format!("{} channels", ws.channels.len()),
                 format!("{} knowledge", ws.knowledge.len()),
                 format!("{} operations", ws.operations.len()),
-                format!("{} automations", ws.automations.len()),
+                format!("{} rules", ws.automations.len()),
             ];
             if !ws.administrators.is_empty() {
                 meta_parts.push(format!("admins: {}", ws.administrators.join(", ")));
@@ -950,6 +919,19 @@ impl FactoryWorkspaceView {
                 ));
             }
             card = card.child(caption(meta_parts.join("  ·  "), theme));
+            card = card.children(ws.automations.iter().map(|rule| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.space(Space::Xs))
+                    .child(mono_pill(&rule.id, theme))
+                    .child(told(
+                        &format!("ws-card-rule-{}-{}", ws.id, rule.id),
+                        rule_line(rule, &bridges),
+                        theme,
+                    ))
+            }));
 
             col = col.child(card);
         }
@@ -969,6 +951,7 @@ impl FactoryWorkspaceView {
         projects: &[crate::workspace::ProjectEntry],
         knowledge_sources: &[yunta_domain::knowledge::KnowledgeSourceSpec],
         ws_workflows: &std::collections::BTreeMap<String, Vec<WorkspaceWorkflowEntry>>,
+        bridges: &[KnownBridge],
         creation_notice: crate::workspace::WorkspaceCreationNotice,
         busy: bool,
         theme: &DesktopTheme,
@@ -987,8 +970,8 @@ impl FactoryWorkspaceView {
 
         let title = if draft.is_new {
             "NEW WORKSPACE"
-        } else if draft.members_and_channels_only {
-            "EDIT WORKSPACE MEMBERS & CHANNELS"
+        } else if draft.members_and_defaults_only {
+            "EDIT WORKSPACE MEMBERS & DEFAULTS"
         } else {
             "EDIT WORKSPACE"
         };
@@ -1022,7 +1005,7 @@ impl FactoryWorkspaceView {
                                         {
                                             if d.mode == AdminEditorMode::Json {
                                                 let dir_check =
-                                                    validate_dir && !d.members_and_channels_only;
+                                                    validate_dir && !d.members_and_defaults_only;
                                                 match d.parse_json_into_record(
                                                     &others, &orgs, &teams, dir_check,
                                                 ) {
@@ -1057,12 +1040,10 @@ impl FactoryWorkspaceView {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.store.update(cx, |s, cx| {
-                                        if let Some(d) = s.workspace_admin.workspace_draft.as_mut()
-                                        {
-                                            d.sync_json_from_record();
-                                            d.mode = AdminEditorMode::Json;
-                                            cx.notify();
-                                        }
+                                        let draft = s.workspace_admin.workspace_draft.as_mut();
+                                        let shown = draft.map_or(Ok(()), |d| d.show_json());
+                                        s.workspace_admin.error = shown.err();
+                                        cx.notify();
                                     });
                                     this.sync_workspace_admin_inputs(cx);
                                 }),
@@ -1159,10 +1140,10 @@ impl FactoryWorkspaceView {
                 card = card.child(error_banner(err.clone(), theme));
             }
         } else {
-            if draft.members_and_channels_only {
+            if draft.members_and_defaults_only {
                 card = card
                     .child(caption(
-                        "Delegated workspace administrator: you can edit project access grants (members) and Slack channels only. You cannot elevate your own project access or change workspace structure.",
+                        "Delegated workspace administrator: you can edit project access grants (members) and defaults, the rules without a workflow. You cannot elevate your own project access or change workspace structure.",
                         theme,
                     ))
                     .child(caption(
@@ -1401,7 +1382,8 @@ impl FactoryWorkspaceView {
                     theme,
                 ))
                 .child(caption(
-                    "Grant read, run, or approve access to a user ID, group:<id>, or team:<id>.",
+                    "Grant read, run, or approve access to a user ID, group:<id>, team:<id>, or \
+                     bridge:<name>.",
                     theme,
                 ));
 
@@ -1442,7 +1424,6 @@ impl FactoryWorkspaceView {
                                 if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
                                     d.record.members.push(Member {
                                         subject: subj.clone(),
-                                        slack_user_id: None,
                                         project: default_proj.clone(),
                                         access: Access::Run,
                                     });
@@ -1471,9 +1452,6 @@ impl FactoryWorkspaceView {
                     .gap(theme.space(Space::Xs));
                 if let Some(inp) = self.ws_input(&format!("{p}:member:{idx}:subject")) {
                     row = row.child(div().flex_1().min_w(theme.scaled(160.0)).child(inp));
-                }
-                if let Some(inp) = self.ws_input(&format!("{p}:member:{idx}:slack")) {
-                    row = row.child(div().w(theme.scaled(140.0)).child(inp));
                 }
                 let proj_label = if member.project.is_empty() {
                     "Project: choose".to_string()
@@ -1544,7 +1522,6 @@ impl FactoryWorkspaceView {
                         if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
                             d.record.members.push(Member {
                                 subject: String::new(),
-                                slack_user_id: None,
                                 project: first_proj.clone(),
                                 access: Access::Run,
                             });
@@ -1556,8 +1533,8 @@ impl FactoryWorkspaceView {
             )));
             card = card.child(members_section);
 
-            // 5. Knowledge Sources (hidden for delegated members/channels-only admins)
-            if !draft.members_and_channels_only {
+            // 5. Knowledge Sources (hidden for delegated administrators)
+            if !draft.members_and_defaults_only {
                 let mut k_section =
                     div()
                         .flex()
@@ -1648,100 +1625,8 @@ impl FactoryWorkspaceView {
                 card = card.child(k_section);
             }
 
-            // 6. Slack Channels
-            let mut ch_section =
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(Space::Xs))
-                    .child(section_label(
-                        &format!("SLACK CHANNELS ({})", draft.record.channels.len()),
-                        theme,
-                    ));
-            for (idx, ch) in draft.record.channels.iter().enumerate() {
-                let mut row = div()
-                    .p(theme.space(Space::Xs))
-                    .rounded(theme.radius(RadiusStep::Xs))
-                    .bg(theme.surface_base())
-                    .border_1()
-                    .border_color(theme.border_subtle())
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.space(Space::Xs));
-                if let Some(inp) = self.ws_input(&format!("{p}:channel:{idx}:team")) {
-                    row = row.child(div().w(theme.scaled(140.0)).child(inp));
-                }
-                if let Some(inp) = self.ws_input(&format!("{p}:channel:{idx}:id")) {
-                    row = row.child(div().w(theme.scaled(140.0)).child(inp));
-                }
-                let cur_p = ch.project.as_deref().unwrap_or("");
-                let next_p = next_cycle_option(&ws_projects_for_rows, cur_p, true);
-                let proj_lbl = if cur_p.is_empty() {
-                    "Project: ask when ambiguous".to_string()
-                } else {
-                    format!("Project: {cur_p}")
-                };
-                row = row
-                    .child(small_btn(
-                        &format!("ws-draft-channel-proj-{idx}"),
-                        &proj_lbl,
-                        !busy,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                    if let Some(c) = d.record.channels.get_mut(idx) {
-                                        c.project = (!next_p.is_empty()).then_some(next_p.clone());
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    ))
-                    .child(small_btn(
-                        &format!("ws-draft-channel-rm-{idx}"),
-                        "×",
-                        !busy,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                    if idx < d.record.channels.len() {
-                                        d.record.channels.remove(idx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                            this.sync_workspace_admin_inputs(cx);
-                        }),
-                    ));
-                ch_section = ch_section.child(row);
-            }
-            ch_section = ch_section.child(div().flex().flex_row().child(small_btn(
-                "ws-draft-add-channel",
-                "+ Add channel",
-                !busy,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                            d.record.channels.push(Channel {
-                                team_id: String::new(),
-                                channel_id: String::new(),
-                                project: None,
-                            });
-                            cx.notify();
-                        }
-                    });
-                    this.sync_workspace_admin_inputs(cx);
-                }),
-            )));
-            card = card.child(ch_section);
-
-            // 7. Published Operations (with inputs & outputs; hidden for delegated members/channels-only admins)
-            if !draft.members_and_channels_only {
+            // 6. Published Operations (with inputs & outputs; hidden for delegated administrators)
+            if !draft.members_and_defaults_only {
                 let consumer_candidates: Vec<String> = catalog
                     .iter()
                     .filter(|w| {
@@ -1949,146 +1834,10 @@ impl FactoryWorkspaceView {
                     )));
                 }
                 card = card.child(op_section);
-
-                // 8. Automations
-                let mut auto_section =
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space(Space::Xs))
-                        .child(section_label(
-                            &format!("AUTOMATIONS ({})", draft.record.automations.len()),
-                            theme,
-                        ));
-                for (idx, auto) in draft.record.automations.iter().enumerate() {
-                    let mut row = div()
-                        .p(theme.space(Space::Xs))
-                        .rounded(theme.radius(RadiusStep::Xs))
-                        .bg(theme.surface_base())
-                        .border_1()
-                        .border_color(theme.border_subtle())
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(theme.space(Space::Xs));
-                    if let Some(inp) = self.ws_input(&format!("{p}:auto:{idx}:id")) {
-                        row = row.child(div().w(theme.scaled(120.0)).child(inp));
-                    }
-                    row = row.child(small_btn(
-                        &format!("ws-draft-auto-source-{idx}"),
-                        &format!("Source: {}", auto.source.as_str()),
-                        !busy,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                    if let Some(a) = d.record.automations.get_mut(idx) {
-                                        a.source = cycle_automation_source(a.source);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    ));
-                    if let Some(inp) = self.ws_input(&format!("{p}:auto:{idx}:pattern")) {
-                        row = row.child(div().flex_1().min_w(theme.scaled(130.0)).child(inp));
-                    }
-                    let next_p = next_cycle_option(&ws_projects_for_rows, &auto.project, false);
-                    let proj_lbl = if auto.project.is_empty() {
-                        "Project: choose".to_string()
-                    } else {
-                        format!("Project: {}", auto.project)
-                    };
-                    row = row.child(small_btn(
-                        &format!("ws-draft-auto-proj-{idx}"),
-                        &proj_lbl,
-                        !busy && !ws_projects_for_rows.is_empty(),
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                    if let Some(a) = d.record.automations.get_mut(idx) {
-                                        a.project = next_p.clone();
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                    ));
-                    if let Some(inp) = self.ws_input(&format!("{p}:auto:{idx}:workflow")) {
-                        row = row.child(div().w(theme.scaled(130.0)).child(inp));
-                    }
-                    row = row
-                        .child(
-                            small_btn(
-                                &format!("ws-draft-auto-enabled-{idx}"),
-                                if auto.enabled { "Enabled" } else { "Disabled" },
-                                !busy,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        if let Some(d) = s.workspace_admin.workspace_draft.as_mut()
-                                        {
-                                            if let Some(a) = d.record.automations.get_mut(idx) {
-                                                a.enabled = !a.enabled;
-                                            }
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                            )
-                            .when(auto.enabled, |el| {
-                                el.bg(theme.control_selected())
-                                    .border_color(theme.control_selected_border())
-                            }),
-                        )
-                        .child(small_btn(
-                            &format!("ws-draft-auto-rm-{idx}"),
-                            "×",
-                            !busy,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                        if idx < d.record.automations.len() {
-                                            d.record.automations.remove(idx);
-                                        }
-                                        cx.notify();
-                                    }
-                                });
-                                this.sync_workspace_admin_inputs(cx);
-                            }),
-                        ));
-                    auto_section = auto_section.child(row);
-                }
-                let first_proj_auto = draft.record.projects.first().cloned().unwrap_or_default();
-                auto_section = auto_section.child(div().flex().flex_row().child(small_btn(
-                    "ws-draft-add-auto",
-                    "+ Add automation",
-                    !busy,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                                let idx = d.record.automations.len() + 1;
-                                d.record.automations.push(AutomationRule {
-                                    id: format!("auto-{idx}"),
-                                    source: AutomationSource::Github,
-                                    pattern: String::new(),
-                                    project: first_proj_auto.clone(),
-                                    workflow: String::new(),
-                                    enabled: true,
-                                    conditions: AutomationConditions::default(),
-                                });
-                                cx.notify();
-                            }
-                        });
-                        this.sync_workspace_admin_inputs(cx);
-                    }),
-                )));
-                card = card.child(auto_section);
             }
+
+            // 7. Rules
+            card = card.child(self.render_rules(draft, bridges, busy, theme, cx));
         }
 
         // Footer actions
@@ -2128,7 +1877,7 @@ impl FactoryWorkspaceView {
                 }),
             ));
 
-        if !draft.is_new && !draft.members_and_channels_only {
+        if !draft.is_new && !draft.members_and_defaults_only {
             footer = self.append_destructive_button(
                 footer,
                 "ws-editor-remove",
@@ -3182,31 +2931,6 @@ fn apply_admin_field_edit(
             if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
                 if let Some(m) = d.record.members.get_mut(*idx) {
                     m.subject = text;
-                    if m.subject.starts_with("group:") || m.subject.starts_with("team:") {
-                        m.slack_user_id = None;
-                    }
-                }
-            }
-        }
-        AdminFieldBinding::WsMemberSlack(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(m) = d.record.members.get_mut(*idx) {
-                    let trimmed = text.trim().to_string();
-                    m.slack_user_id = (!trimmed.is_empty()).then_some(trimmed);
-                }
-            }
-        }
-        AdminFieldBinding::WsChannelTeam(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(c) = d.record.channels.get_mut(*idx) {
-                    c.team_id = text;
-                }
-            }
-        }
-        AdminFieldBinding::WsChannelId(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(c) = d.record.channels.get_mut(*idx) {
-                    c.channel_id = text;
                 }
             }
         }
@@ -3238,26 +2962,14 @@ fn apply_admin_field_edit(
                 }
             }
         }
-        AdminFieldBinding::WsAutoId(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(a) = d.record.automations.get_mut(*idx) {
-                    a.id = text;
-                }
+        AdminFieldBinding::Rule(idx, field) => {
+            let draft = s.workspace_admin.workspace_draft.as_mut();
+            if let Some(rule) = draft.and_then(|d| d.rules.get_mut(*idx)) {
+                field.write(rule, text);
             }
         }
-        AdminFieldBinding::WsAutoPattern(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(a) = d.record.automations.get_mut(*idx) {
-                    a.pattern = text;
-                }
-            }
-        }
-        AdminFieldBinding::WsAutoWorkflow(idx) => {
-            if let Some(d) = s.workspace_admin.workspace_draft.as_mut() {
-                if let Some(a) = d.record.automations.get_mut(*idx) {
-                    a.workflow = text;
-                }
-            }
+        AdminFieldBinding::Account(field) => {
+            field.write(&mut s.workspace_admin.account_draft, text);
         }
         AdminFieldBinding::OrgName => {
             if let Some(d) = s.workspace_admin.org_draft.as_mut() {
@@ -3341,13 +3053,13 @@ fn next_cycle_option(options: &[String], current: &str, allow_empty: bool) -> St
     }
 }
 
-fn labeled_field(label: &str, input: Entity<TextInput>, theme: &DesktopTheme) -> Div {
+fn labeled_field(label: &str, input: impl IntoElement, theme: &DesktopTheme) -> Div {
     div()
         .flex_1()
         .flex()
         .flex_col()
         .gap(theme.space(Space::Xxs))
-        .child(caption(label, theme))
+        .child(told(&format!("field-{label}"), label.to_string(), theme))
         .child(input)
 }
 
@@ -3356,6 +3068,15 @@ fn caption(text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
         .text_size(theme.type_px(TypeRole::Caption))
         .text_color(theme.ink_muted())
         .child(text.into())
+}
+
+/// A [`caption`] that whoever does not see the screen gets too. `id` is its own on the screen.
+pub(super) fn told(id: &str, text: impl Into<SharedString>, theme: &DesktopTheme) -> Div {
+    let text = gpui::Text::new(SharedString::from(id.to_string()).into(), text.into());
+    div()
+        .text_size(theme.type_px(TypeRole::Caption))
+        .text_color(theme.ink_muted())
+        .child(text)
 }
 
 fn mono_pill(text: &str, theme: &DesktopTheme) -> Div {

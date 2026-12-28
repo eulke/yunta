@@ -291,7 +291,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-blocking yunta-provider-catalog yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-blocking yunta-provider-catalog yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-tui yunta-mcp yunta-bridge yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
@@ -643,11 +643,11 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             // `yunta` weighs 45.2 MiB: its own code, the web it serves and the crates both use. The
-            // ceiling of 50 MiB, which the release checks too, leaves room for ordinary growth and
-            // catches what nobody meant to link.
+            // ceilings, which the release checks too, leave room for ordinary growth and catch what
+            // nobody meant to link.
             Step::Shell {
-                name: "build release yunta and yunta-worker and enforce binary size ceilings",
-                run: "cargo build --release --locked --bin yunta --bin yunta-worker && yunta_bytes=$(wc -c < target/release/yunta) && worker_bytes=$(wc -c < target/release/yunta-worker) && echo \"yunta=$yunta_bytes bytes (ceiling 52428800)\" && echo \"yunta-worker=$worker_bytes bytes (ceiling 10485760)\" && test \"$yunta_bytes\" -le 52428800 && test \"$worker_bytes\" -le 10485760 && ./target/release/yunta --version && ./target/release/yunta-worker --version",
+                name: "build the release programs and enforce binary size ceilings",
+                run: "programs=(yunta yunta-worker yunta-bridge-github yunta-bridge-jira yunta-bridge-slack); cargo build --release --locked \"${programs[@]/#/--bin=}\"; for program in \"${programs[@]}\"; do case \"$program\" in yunta) ceiling=52428800 ;; *) ceiling=10485760 ;; esac; bytes=$(wc -c < \"target/release/$program\"); echo \"$program=$bytes bytes (ceiling $ceiling)\"; test \"$bytes\" -le \"$ceiling\"; \"target/release/$program\" --version; done",
                 env: &[],
                 portable: true,
             },
@@ -1484,6 +1484,37 @@ mod tests {
                 vec!["build", "tests", "doctests"],
                 Err("doctests failed".to_string())
             )
+        );
+    }
+
+    /// Nobody can install a program that the release does not publish, and the release runs once its
+    /// version is merged, which is late to learn that one of them does not build.
+    ///
+    /// Reached by: `.github/workflows/release.yml`, `crates/bridge-*/Cargo.toml`
+    #[test]
+    fn a_change_is_checked_with_every_program_of_the_release() {
+        let root = workspace_root().unwrap();
+        let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        let mut lists = release.lines().map(str::trim);
+        let published = lists.find_map(|line| line.strip_prefix("PROGRAMS: "));
+        let published = published.expect("the release names its programs");
+
+        let of_ours = std::fs::read_dir(root.join("crates")).unwrap();
+        let of_ours = of_ours.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        for bridge in of_ours.filter(|name| name.starts_with("bridge-")) {
+            let program = format!("yunta-{bridge}");
+            let is_published = published.split(' ').any(|name| name == program);
+            assert!(is_published, "{program} is not in the release: {published}");
+        }
+
+        let package = JOBS.iter().find(|job| job.id == "package").unwrap();
+        let built = format!("programs=({published});");
+        assert!(
+            package
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Shell { run, .. } if run.contains(&built))),
+            "the job `package` has to build what the release publishes: {published}"
         );
     }
 

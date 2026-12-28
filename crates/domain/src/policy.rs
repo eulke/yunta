@@ -122,7 +122,8 @@ pub struct OrgPolicy {
     /// Governs the learning loop independently from metrics.
     #[serde(default = "default_true")]
     pub learning_allowed: bool,
-    /// Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.
+    /// Whether a person linked to an account of a bridge can approve from there, and not only start
+    /// and steer runs.
     #[serde(default)]
     pub trusted_identity_mapping: bool,
     /// Enforcement mode for `ContentTrust::ExternalUntrusted` work items.

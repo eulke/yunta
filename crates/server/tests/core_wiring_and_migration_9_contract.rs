@@ -926,13 +926,12 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
                 run_id: run_id.clone(),
                 decision_id: dec_id.clone(),
                 place: "changes".into(),
-                delegated_actor: None,
             }),
         )
         .await;
         // Local Web actor shares canonical local actor key with Local CLI.
         let local_places = disp
-            .opened_places_for_actor(&disp.canonical_actor_key(&local_web), None, &dec_id, None)
+            .opened_places_for_actor(&disp.canonical_actor_key(&local_web), &dec_id, None)
             .unwrap();
         assert!(
             local_places.contains("changes"),
@@ -940,7 +939,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         );
         // Remote principal stays isolated.
         let bob_places = disp
-            .opened_places_for_actor(&disp.canonical_actor_key(&remote_bob), None, &dec_id, None)
+            .opened_places_for_actor(&disp.canonical_actor_key(&remote_bob), &dec_id, None)
             .unwrap();
         assert!(
             bob_places.is_empty(),
@@ -972,7 +971,7 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
     );
     let local_cli = AuthContext::local_admin("alice".into());
     let after_restart = disp2
-        .opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), None, &dec_id, None)
+        .opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), &dec_id, None)
         .unwrap();
     assert!(
         after_restart.contains("changes"),
@@ -1609,8 +1608,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
         json!(RunListParams {
             all: true,
             limit: Some(1),
-            cursor: None,
-            project: None,
+            ..RunListParams::default()
         }),
     )
     .await;
@@ -1624,7 +1622,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
             all: true,
             limit: Some(1),
             cursor: p1.next_cursor,
-            project: None,
+            ..RunListParams::default()
         }),
     )
     .await;
@@ -2624,7 +2622,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2659,7 +2656,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2812,7 +2808,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -2831,7 +2826,6 @@ nodes:
             part: Part::Risks,
             passage: None,
             text: "x".repeat(400),
-            delegated_actor: None,
         }),
     )
     .await
@@ -2856,7 +2850,6 @@ nodes:
         part: Part::Risks,
         passage: None,
         text: "review".into(),
-        delegated_actor: None,
     };
     engine
         .note_decision(&note, Actor::person("alice", Surface::Cli))
@@ -3039,7 +3032,6 @@ nodes:
             grant_tokens: Some(500),
             runner_override: None,
             model: None,
-            delegated_actor: None,
         }),
     )
     .await
@@ -3055,7 +3047,6 @@ nodes:
             grant_tokens: Some(500),
             runner_override: None,
             model: None,
-            delegated_actor: None,
         }),
     )
     .await
@@ -6975,7 +6966,6 @@ nodes:
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                delegated_actor: None,
             },
             Actor::engine(),
         )
@@ -7086,7 +7076,7 @@ nodes:
     assert!(add_b.error.is_none());
 
     let env_default = yunta_domain::ingestion::WorkItemEnvelope {
-        source: yunta_domain::ingestion::WorkItemSource::Sentry,
+        source: "tracker".parse().unwrap(),
         external_id: "evt-shared-fp-1".into(),
         fingerprint: "shared-fp-cross-tenant".into(),
         idempotency_key: "idem-shared-fp-default".into(),
@@ -7104,7 +7094,8 @@ nodes:
             body_markdown: "details".into(),
             ..Default::default()
         },
-        callback: None,
+        asked: None,
+        before: None,
     };
     let mut env_b = env_default.clone();
     env_b.external_id = "evt-shared-fp-2".into();
@@ -7127,7 +7118,8 @@ nodes:
         .await
         .result
         .unwrap();
-    assert_eq!(ing_default_1["deduplicated"], json!(false));
+    let ing_default_1 = &ing_default_1["runs"][0];
+    assert_eq!(ing_default_1["started"], json!(true));
 
     let ing_b_1 = disp
         .handle_with_auth(
@@ -7145,9 +7137,10 @@ nodes:
         .await
         .result
         .unwrap();
+    let ing_b_1 = &ing_b_1["runs"][0];
     assert_eq!(
-        ing_b_1["deduplicated"],
-        json!(false),
+        ing_b_1["started"],
+        json!(true),
         "distinct project with identical incident fingerprint must NOT be suppressed by another project"
     );
     assert_ne!(ing_default_1["run_id"], ing_b_1["run_id"]);
@@ -7170,7 +7163,8 @@ nodes:
         .await
         .result
         .unwrap();
-    assert_eq!(ing_b_dup["deduplicated"], json!(true));
+    let ing_b_dup = &ing_b_dup["runs"][0];
+    assert_eq!(ing_b_dup["started"], json!(false));
     assert_eq!(ing_b_dup["run_id"], ing_b_1["run_id"]);
 
     // 6. Schedule project mismatch enforcement, reserved internal idempotency key rejection,
@@ -8677,7 +8671,6 @@ nodes:
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                delegated_actor: None,
             },
             Actor::engine(),
         )
@@ -8720,7 +8713,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 }),
             ),
@@ -8763,7 +8755,6 @@ nodes:
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                delegated_actor: None,
             },
             Actor::engine(),
         )
@@ -9052,7 +9043,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -9207,7 +9197,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         }),
     )
@@ -9836,7 +9825,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         };
         let occ_events = engine.events_for_run(&occupying.id).unwrap();
@@ -10980,7 +10968,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )
@@ -11157,7 +11144,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
@@ -11390,7 +11376,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )
@@ -11713,7 +11698,6 @@ nodes:
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
                     model: None,
-                    delegated_actor: None,
                     expected_revision: None,
                 }),
             )
@@ -12064,7 +12048,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )
@@ -12083,7 +12066,6 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
-                    delegated_actor: None,
                 },
                 Actor::engine(),
             )
@@ -12131,7 +12113,6 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
-                    delegated_actor: None,
                 },
                 Actor::engine(),
             )
@@ -12147,7 +12128,6 @@ nodes:
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
-            delegated_actor: None,
             expected_revision: None,
         });
         let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
@@ -12172,7 +12152,6 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
-                    delegated_actor: None,
                 },
                 Actor::engine(),
             )
@@ -12201,7 +12180,6 @@ nodes:
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
-                delegated_actor: None,
                 expected_revision: None,
             }),
         )

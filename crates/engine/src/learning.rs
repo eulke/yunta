@@ -275,7 +275,8 @@ pub fn trigger_learning_proposals(
     }
     let cursor_seq = store
         .get_cursor(LEARNING_CURSOR_STREAM, LEARNING_CURSOR_READER)
-        .map_err(store_err)?;
+        .map_err(store_err)?
+        .unwrap_or(0);
     let batch_limit = DEFAULT_LEARNING_MAX_SIGNALS_PER_BATCH;
     let mut signals = store
         .list_learning_signals(cursor_seq, batch_limit)

@@ -4,12 +4,6 @@ import {
   type StageDraft,
   validateInitiativeStageInputs,
 } from "../features/work/initiativePlan";
-import {
-  patchAutomationSource,
-  toAutomationDraft,
-  toAutomationRulePayload,
-  validateAutomationDraft,
-} from "../features/workspace/automationRules";
 import type { OrganizationListResult, Workspace } from "../protocol/generated";
 import {
   getAvailableOperationContracts,
@@ -98,6 +92,26 @@ describe("workspaceAccess permission boundaries", () => {
     expect(
       resolveProjectAccess(scopedProjection, "api", { actorId: "alice", role: "viewer" }),
     ).toEqual({ access: "read", canRun: false });
+  });
+
+  it("takes the only grant it sees as the caller's own when a user has it, and no one else", () => {
+    const seen = (subject: string): Workspace => ({
+      id: "payments",
+      name: "Payments",
+      projects: ["api"],
+      members: [{ subject, project: "api", access: "run" }],
+    });
+
+    expect(resolveProjectAccess(seen("alice"), "api", { role: "runner" })).toEqual({
+      access: "run",
+      canRun: true,
+    });
+    for (const subject of ["team:core", "group:finance", "bridge:alice"]) {
+      expect(resolveProjectAccess(seen(subject), "api", { role: "runner" })).toEqual({
+        access: null,
+        canRun: false,
+      });
+    }
   });
 
   it("uses workspace.workflows access and can_run when project_access is absent", () => {
@@ -337,45 +351,5 @@ describe("initiativePlan public-only operation placeholders", () => {
       emptyShip,
     ];
     expect(buildUpstreamPlaceholderTokens(emptyShip, emptyOpStages, contracts)).toEqual([]);
-  });
-});
-
-describe("automationRules conditions", () => {
-  it("preserves source-specific conditions on roundtrip and validates wildcard scope", () => {
-    const githubRule = {
-      id: "gh-triage",
-      source: "github" as const,
-      pattern: "*",
-      project: "api",
-      workflow: "triage",
-      enabled: true,
-      conditions: {
-        repository: "acme/payments",
-        labels: ["bug", "urgent"],
-        issue_type: "Issue",
-      },
-    };
-    const draft = toAutomationDraft(githubRule);
-    expect(validateAutomationDraft(draft, ["api"], [])).toBeNull();
-    expect(toAutomationRulePayload(draft)).toEqual(githubRule);
-
-    // Wildcard-only pattern without any condition is rejected.
-    const unscopedWildcard = toAutomationDraft({
-      id: "too-broad",
-      source: "github",
-      pattern: "*",
-      project: "api",
-      workflow: "triage",
-      enabled: true,
-    });
-    expect(validateAutomationDraft(unscopedWildcard, ["api"], [])).toMatch(
-      /explicit source condition/i,
-    );
-
-    // Switching github -> jira keeps labels & issueType while dropping repository.
-    const switchedToJira = { ...draft, ...patchAutomationSource("jira") };
-    expect(switchedToJira.repository).toBe("");
-    expect(switchedToJira.labelsText).toBe("bug, urgent");
-    expect(switchedToJira.issueType).toBe("Issue");
   });
 });
