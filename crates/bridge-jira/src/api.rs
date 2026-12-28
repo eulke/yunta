@@ -62,31 +62,26 @@ pub struct JiraApiConfig {
 /// one and its answer gets lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommentCause<'a> {
-    /// An event of a run, by its position.
-    Event { run_id: &'a str, position: u64 },
+    /// An event of a run, by its name.
+    Event { name: &'a str },
     /// A command a person gave on the issue, by the delivery that brought it. It names no run,
     /// because a command can be refused for there being none.
     Command { delivery: &'a str },
 }
 
 impl CommentCause<'_> {
-    /// The members of the comment's hidden property that name it.
-    fn members(self) -> Vec<(&'static str, Value)> {
+    /// The member of the comment's hidden property that names it.
+    fn member(self) -> (&'static str, Value) {
         match self {
-            Self::Event { run_id, position } => vec![
-                ("run_id", json!(run_id)),
-                ("event_position", json!(position)),
-            ],
-            Self::Command { delivery } => vec![("webhook_event_id", json!(delivery))],
+            Self::Event { name } => ("run_event", json!(name)),
+            Self::Command { delivery } => ("webhook_event_id", json!(delivery)),
         }
     }
 
     /// Whether `property`, the hidden one of a comment, names it.
     fn is_of(self, property: &Value) -> bool {
-        let members = self.members();
-        members
-            .iter()
-            .all(|(member, named)| property.get(member) == Some(named))
+        let (member, named) = self.member();
+        property.get(member) == Some(&named)
     }
 }
 
@@ -246,11 +241,8 @@ impl JiraApiClient {
         cause: CommentCause<'_>,
     ) -> Result<(), ProtocolError> {
         let url = self.issue_endpoint(issue_key, "comment")?;
-        let origin = ("origin", json!("bridge-jira"));
-        let members = std::iter::once(origin).chain(cause.members());
-        let property: serde_json::Map<String, Value> = members
-            .map(|(member, named)| (member.to_owned(), named))
-            .collect();
+        let (member, named) = cause.member();
+        let property = json!({ "origin": "bridge-jira", member: named });
         let payload = json!({
             "body": adf,
             "properties": [{ "key": JIRA_BRIDGE_PROPERTY_KEY, "value": property }],
@@ -487,10 +479,7 @@ pub(crate) mod tests {
             });
 
         let client = jira(app).await;
-        let event = CommentCause::Event {
-            run_id: "run-123",
-            position: 7,
-        };
+        let event = CommentCause::Event { name: "run-123/7" };
         for cause in [event, CommentCause::Command { delivery: "ev-7" }] {
             client
                 .post_comment("PAY-42", &json!({ "type": "doc" }), cause)
@@ -531,10 +520,7 @@ pub(crate) mod tests {
             .post_comment(
                 "PAY-42",
                 &json!({ "type": "doc" }),
-                CommentCause::Event {
-                    run_id: "run-123",
-                    position: 9,
-                },
+                CommentCause::Event { name: "run-123/9" },
             )
             .await
             .expect_err("failed reconciliation lookup must abort retry rather than double-posting");
@@ -585,7 +571,7 @@ pub(crate) mod tests {
                                     "id": idx.to_string(),
                                     "properties": [{
                                         "key": JIRA_BRIDGE_PROPERTY_KEY,
-                                        "value": { "run_id": "run-550", "event_position": 42 }
+                                        "value": { "run_event": "run-550/42" }
                                     }]
                                 })
                             } else {
@@ -611,10 +597,7 @@ pub(crate) mod tests {
             .post_comment(
                 "PAY-550",
                 &json!({ "type": "doc" }),
-                CommentCause::Event {
-                    run_id: "run-550",
-                    position: 42,
-                },
+                CommentCause::Event { name: "run-550/42" },
             )
             .await
             .expect("marker at comment #540 must be found across paginated GET responses");

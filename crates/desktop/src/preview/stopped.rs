@@ -209,7 +209,7 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
         pull_request: None,
         receipt: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     }
 }
 

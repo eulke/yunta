@@ -17,7 +17,8 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::parity::until;
 
 use crate::support::{
-    comment, commit_project, config, connect, inputs_in, labeled, link, token, Jira, Who, CUSTOMER,
+    comment, commit_project, config, connect, hears_all, inputs_in, labeled, link, token, Jira,
+    Who, CUSTOMER,
 };
 
 const TRIAGE_WF: &str = r#"version: 1
@@ -36,7 +37,8 @@ const ALICE: Who = ("acct-alice", "atlassian");
 /// The bridge says what an issue is, and the rules of the server say which team it is for. Whoever
 /// brings it starts only what they may, and somebody that Yunta does not know starts nothing. Runs
 /// belong to teams there and people of no team read the issue. So nothing is told of them on the
-/// issue, and no command reaches one.
+/// issue, which moves nowhere, also when the team lets the bridge read them, and no command reaches
+/// one.
 ///
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/bridges.rs`, `crates/domain/src/workspaces.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
@@ -87,7 +89,10 @@ async fn signed_jira_issue_routes_via_server_workspace_automation_and_blocks_una
         "id": "apps",
         "name": "Apps",
         "projects": ["mobile", "vault"],
-        "members": [{"subject": "alice", "project": "mobile", "access": "run"}],
+        "members": [
+            {"subject": "alice", "project": "mobile", "access": "run"},
+            {"subject": "bridge:jira", "project": "mobile", "access": "read"},
+        ],
         "automations": [
             rule("crashes", "*crash*", "mobile", urgent_mobile),
             rule("audits", "SEC-*", "vault", json!({"facts": {"project": "SEC"}})),
@@ -148,14 +153,23 @@ async fn signed_jira_issue_routes_via_server_workspace_automation_and_blocks_una
         (&joined["run_id"], &joined["started"]),
         (&json!(run), &json!(false))
     );
+    let asks = || {
+        let run = server.engine().get_run(&run).unwrap();
+        run.decisions.iter().any(|decision| decision.open)
+    };
+    until("the run asking about its issue", asks).await;
+    hears_all(&server).await;
     let told = || jira.comments_that_say("MOB-99", "");
     assert_eq!(told(), [""; 0]);
+    let moves = jira.issue("MOB-99", |issue| issue.moves.clone());
+    assert_eq!(moves, [""; 0]);
 
     // Somebody of a team reads why, and learns nothing of the runs. Nobody else reads anything.
     let teams = json!("runs_of_teams");
     let colleague = ("acct-carol", "atlassian");
     let (status, answer) = commands(2, "/yunta stop", colleague).await;
-    assert_eq!((status, &answer["error"]["rule"]), (400, &teams));
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["rule"], "account_not_linked");
     let (status, answer) = commands(3, "/yunta stop", ALICE).await;
     assert_eq!((status, &answer["refused"]["rule"]), (200, &teams));
     until("the answer on the issue", || !told().is_empty()).await;

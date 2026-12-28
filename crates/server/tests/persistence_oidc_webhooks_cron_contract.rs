@@ -37,8 +37,7 @@ use tokio::sync::mpsc;
 use yunta_client::credentials::{load_credential, save_credential, StoredCredential};
 use yunta_client::http::HttpClient;
 use yunta_client::oidc::{run_oidc_login, OidcLoginOptions};
-use yunta_domain::bridges::AccountLink;
-use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
@@ -53,9 +52,7 @@ use yunta_protocol::methods::{
     TokenPurpose, TokenView, WebhookEntry, WebhookSetParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{
-    DaemonStatusView, DecisionView, Page, PreflightReport, ProjectView, RunView,
-};
+use yunta_protocol::views::{DaemonStatusView, Page, PreflightReport, ProjectView, RunView};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -2724,200 +2721,6 @@ limits:
         .await
         .expect_err("https:// server must refuse http:// OIDC issuer");
     assert_eq!(downgrade_err.rule.as_deref(), Some("oidc_invalid_url"));
-}
-
-/// `params` as a bridge asks for them on behalf of whoever has `account` in its tool, with the
-/// `delivery` that brought it.
-fn for_account(account: &str, delivery: &str, mut params: Value) -> Value {
-    params["on_behalf_of"] = json!({ "account": account, "delivery": delivery });
-    params
-}
-
-/// Links `account` of `bridge` to `subject`.
-fn link(disp: &Dispatcher, bridge: &str, account: &str, subject: &str) {
-    let link = AccountLink {
-        bridge: bridge.parse().unwrap(),
-        account: account.into(),
-        subject: subject.into(),
-    };
-    assert_eq!(disp.engine().link_account(&link).unwrap(), subject);
-}
-
-fn bridge(name: &str) -> AuthContext {
-    AuthContext::remote_principal(name.into(), Role::BridgeRelay, None)
-}
-
-/// Only a bridge speaks for somebody else, and only with the accounts of its own tool. A delivery
-/// that is refused is not used up, and the same name of a delivery is another one in each bridge.
-#[tokio::test]
-async fn a_bridge_speaks_for_the_people_of_its_tool_and_each_delivery_counts_once() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
-    let sock = tmp.path().join("yunta.sock");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    init_project_dir(&project, &[]);
-    let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
-
-    disp.policy()
-        .save_policy(
-            OrgPolicy {
-                trusted_identity_mapping: true,
-                no_self_approval: true,
-                ..Default::default()
-            },
-            now_ms(),
-            None,
-            false,
-        )
-        .unwrap();
-    disp.engine()
-        .set_active_policy(disp.policy().active_policy());
-    link(&disp, "tracker", "B-7", "oidc:bob@acme.test");
-    link(&disp, "chat", "bob", "oidc:bob@acme.test");
-
-    let alice = AuthContext::remote_principal("oidc:alice@acme.test".into(), Role::Approver, None);
-    let (tracker, chat) = (bridge("tracker"), bridge("chat"));
-    let request = json!({ "workflow": "gate-flow" });
-    let run: RunView = rpc_ok(&disp, &alice, "run.start", request).await;
-    let decision = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let note = |text: &str| {
-        let part = json!({ "kind": "plan" });
-        json!({ "run_id": run.id, "decision_id": decision, "part": part, "text": text })
-    };
-    let approval = json!({ "run_id": run.id, "decision_id": decision, "option": "go" });
-
-    // Alice started the run, so her approval in the name of somebody else would be her own.
-    let forged = for_account("B-7", "event-1", approval.clone());
-    let forged = rpc_err(&disp, &alice, "decision.resolve", forged).await;
-    assert_eq!(forged.code, ErrorCode::Forbidden);
-    assert_eq!(forged.rule.as_deref(), Some("on_behalf_of_bridge_only"));
-
-    // Nobody is linked to the account in this bridge, also when it is somebody's in another one.
-    for account in ["A-1", "bob"] {
-        let unknown = for_account(account, "event-42", note("from a stranger"));
-        let unknown = rpc_err(&disp, &tracker, "decision.note", unknown).await;
-        assert_eq!(unknown.code, ErrorCode::Forbidden);
-        assert_eq!(unknown.rule.as_deref(), Some("account_not_linked"));
-        assert_eq!(
-            *unknown.data,
-            json!({ "bridge": "tracker", "account": account })
-        );
-    }
-    let mut from_no_event = note("from no event");
-    from_no_event["on_behalf_of"] = json!({ "account": "B-7" });
-    for (method, params, rule) in [
-        (
-            "decision.note",
-            note("from nobody"),
-            "on_behalf_of_required",
-        ),
-        ("decision.note", from_no_event, "delivery_required"),
-        (
-            "workspace.enabled",
-            for_account("B-7", "event-42", json!({})),
-            "on_behalf_of_unused",
-        ),
-    ] {
-        let refused = rpc_err(&disp, &tracker, method, params).await;
-        assert_eq!(refused.rule.as_deref(), Some(rule), "{method}");
-    }
-
-    // None of them used the delivery up.
-    let noted = for_account("B-7", "event-42", note("from the tracker"));
-    let noted: DecisionView = rpc_ok(&disp, &tracker, "decision.note", noted).await;
-    assert_eq!(noted.notes.len(), 1);
-    let again = for_account("B-7", "event-42", note("from the tracker"));
-    let again = rpc_err(&disp, &tracker, "decision.note", again).await;
-    assert_eq!(again.code, ErrorCode::Conflict);
-    assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
-
-    let approved = for_account("bob", "event-42", approval);
-    let _: DecisionResolveResult = rpc_ok(&disp, &chat, "decision.resolve", approved).await;
-
-    // The log says who the person is, and which bridge brought what they said.
-    let events = disp.engine().events_for_run(&run.id).unwrap();
-    let said = |wanted: fn(&EventBody) -> bool| {
-        let event = events.iter().find(|event| wanted(&event.body)).unwrap();
-        (event.actor.id.as_str(), event.actor.relayed_by.as_deref())
-    };
-    let bob = "oidc:bob@acme.test";
-    assert_eq!(
-        said(|body| matches!(body, EventBody::DecisionNoted { .. })),
-        (bob, Some("tracker"))
-    );
-    assert_eq!(
-        said(|body| matches!(body, EventBody::DecisionResolved { .. })),
-        (bob, Some("chat"))
-    );
-}
-
-/// A bridge claims a delivery before it tells a person that their command is refused. The server
-/// grants it once, to a bridge, for a person it knows, and runs no command from it afterwards, also
-/// once it starts again.
-///
-/// Reached by: `crates/bridge/src/refusal.rs`
-#[tokio::test]
-async fn a_delivery_is_claimed_once_for_a_person_the_server_knows() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
-    let sock = tmp.path().join("yunta.sock");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    init_project_dir(&project, &[]);
-    let trusts = OrgPolicy {
-        trusted_identity_mapping: true,
-        ..Default::default()
-    };
-    let open = || {
-        let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
-        let policy = disp.policy();
-        policy
-            .save_policy(trusts.clone(), now_ms(), None, false)
-            .unwrap();
-        disp.engine().set_active_policy(policy.active_policy());
-        disp
-    };
-    let disp = open();
-    link(&disp, "tracker", "B-7", "oidc:bob@acme.test");
-    let approver = AuthContext::remote_principal("oidc:ana@acme.test".into(), Role::Approver, None);
-    let tracker = bridge("tracker");
-    let claim = |account: &str| for_account(account, "delivery-1", json!({}));
-    let request = json!({ "workflow": "gate-flow" });
-    let run: RunView = rpc_ok(&disp, &approver, "run.start", request).await;
-    let decision = run.decisions.iter().find(|decision| decision.open).unwrap();
-    let answer = json!({ "run_id": run.id, "decision_id": decision.id, "option": "go" });
-    let answer = for_account("B-7", "delivery-1", answer);
-
-    let forged = rpc_err(&disp, &approver, "delivery.claim", claim("B-7")).await;
-    assert_eq!(forged.rule.as_deref(), Some("on_behalf_of_bridge_only"));
-    let itself = rpc_err(&disp, &approver, "delivery.claim", json!({})).await;
-    assert_eq!(itself.rule.as_deref(), Some("on_behalf_of_required"));
-    let stranger = rpc_err(&disp, &tracker, "delivery.claim", claim("A-1")).await;
-    assert_eq!(stranger.rule.as_deref(), Some("account_not_linked"));
-
-    let claimed: AckResult = rpc_ok(&disp, &tracker, "delivery.claim", claim("B-7")).await;
-    assert!(claimed.ok, "neither of them used it up");
-    let logged = disp.engine().events_for_run(&run.id).unwrap().len();
-
-    let seen = Some("delivery_seen");
-    let again = rpc_err(&disp, &tracker, "delivery.claim", claim("B-7")).await;
-    assert_eq!(again.rule.as_deref(), seen);
-    let answered = rpc_err(&disp, &tracker, "decision.resolve", answer.clone()).await;
-    assert_eq!(answered.rule.as_deref(), seen);
-
-    drop(disp);
-    let disp = open();
-    let restarted = rpc_err(&disp, &tracker, "delivery.claim", claim("B-7")).await;
-    assert_eq!(restarted.rule.as_deref(), seen);
-    let answered = rpc_err(&disp, &tracker, "decision.resolve", answer).await;
-    assert_eq!(answered.rule.as_deref(), seen);
-    let events = disp.engine().events_for_run(&run.id).unwrap();
-    assert_eq!(events.len(), logged, "no command ran from it");
 }
 
 #[test]

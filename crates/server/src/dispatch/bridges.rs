@@ -6,6 +6,10 @@
 //! own access, so no method has a rule of its own for bridges. The rejected alternative was a field
 //! in the parameters of each method, with a check in each handler that one could forget.
 //!
+//! What a bridge asks for nobody, it asks as itself, with the access of the workspaces that have
+//! `bridge:<name>` as a member. Of the runs it can reach it ends or continues only those that one of
+//! its own references names ([`Dispatcher::check_its_run`]).
+//!
 //! Nothing here starts a bridge, knows what its tool has or decides what it says to people. A
 //! bridge that never describes itself works as any other: its description only gives screens and
 //! commands the words to ask for its facts and its accounts.
@@ -16,6 +20,9 @@ use crate::auth::Relayed;
 use crate::outbox::Readers;
 use yunta_domain::bridges::{AccountLink, BridgeDescription, KnownBridge};
 use yunta_domain::id::BridgeName;
+use yunta_domain::organizations::bridge_subject;
+use yunta_domain::workspaces::Workspace;
+use yunta_engine::engine::AskedBy;
 use yunta_protocol::bridges::{
     rule, BridgeListResult, BridgeNameParams, BridgeUse, IdentityListParams, IdentityListResult,
     IdentityUnlinkParams, OnBehalfOf,
@@ -71,29 +78,54 @@ pub(super) fn readers_of(auth: &AuthContext) -> Result<Readers, ProtocolError> {
     Ok(Readers::of(bridge.as_ref(), auth.project.as_deref()))
 }
 
-/// Refuses a reference that is not of `bridge`. A reference starts with the name of whoever wrote
-/// it, so nobody finds or joins the work of another bridge, and only a bridge has any.
+/// What `external_ref` names, when `bridge` wrote it. A reference starts with the name of whoever
+/// wrote it.
+fn named_by<'a>(bridge: &str, external_ref: &'a str) -> Option<&'a str> {
+    external_ref.strip_prefix(bridge)?.strip_prefix(':')
+}
+
+/// Whether `bridge` wrote `external_ref`.
+pub(super) fn is_of(bridge: &str, external_ref: &str) -> bool {
+    named_by(bridge, external_ref).is_some()
+}
+
+/// Refuses a reference that is not of `bridge`, so nobody finds or joins the work of another one.
+/// Only a bridge has any.
+///
+/// A reference is kept and sought as it is written. So one that names nothing is refused, and one
+/// that reads as another and is not the same.
 pub(super) fn own_reference(
     bridge: Option<&BridgeName>,
     external_ref: &str,
 ) -> Result<(), ProtocolError> {
-    let own = |bridge: &BridgeName| {
-        let rest = external_ref.strip_prefix(bridge.as_str());
-        rest.and_then(|rest| rest.strip_prefix(':')).is_some()
+    let rule = "bridge_reference";
+    let Some(bridge) = bridge else {
+        return Err(forbidden(rule, "only a bridge gives its items a reference"));
     };
-    match bridge {
-        Some(bridge) if own(bridge) => Ok(()),
-        Some(bridge) => Err(forbidden(
-            "bridge_reference",
-            format!(
-                "a reference of `{bridge}` starts with `{bridge}:`, and `{external_ref}` does not"
-            ),
-        )),
-        None => Err(forbidden(
-            "bridge_reference",
-            "only a bridge gives its items a reference",
-        )),
+    let Some(thing) = named_by(bridge.as_str(), external_ref) else {
+        let other = format!(
+            "a reference of `{bridge}` starts with `{bridge}:`, and `{external_ref}` does not"
+        );
+        return Err(forbidden(rule, other));
+    };
+    if thing.is_empty() || thing.trim() != thing || thing.contains(char::is_control) {
+        let unclear = format!(
+            "after `{bridge}:` a reference names a thing, on one line and with no space around it"
+        );
+        return Err(ProtocolError::invalid(rule, unclear));
     }
+    Ok(())
+}
+
+/// Refuses what a bridge asks for nobody and only a person can ask.
+fn for_a_person(method: Method) -> ProtocolError {
+    ProtocolError::invalid(
+        "on_behalf_of_required",
+        format!(
+            "a bridge calls `{}` for a person: say whose account it is in `on_behalf_of`",
+            method.name()
+        ),
+    )
 }
 
 /// Refuses what is of a bridge that is not linked to anybody here.
@@ -151,10 +183,20 @@ impl Dispatcher {
             };
         }
         let used = method.for_bridges();
-        let person = match (said, used) {
-            (Some(person), Some(BridgeUse::Either | BridgeUse::ForAPerson)) => person,
-            (Some(person), Some(BridgeUse::OncePerDelivery)) if person.delivery.is_some() => person,
-            (Some(_), Some(BridgeUse::OncePerDelivery)) => {
+        let Some(OnBehalfOf { account, delivery }) = said else {
+            return match used {
+                Some(used) if !used.by_itself() => Err(for_a_person(method)),
+                _ => Ok(None),
+            };
+        };
+        match used {
+            None | Some(BridgeUse::Itself) => {
+                return Err(ProtocolError::invalid(
+                    "on_behalf_of_unused",
+                    format!("a bridge calls `{}` for itself, not for a person", method.name()),
+                ))
+            }
+            Some(used) if used.needs_delivery() && delivery.is_none() => {
                 return Err(ProtocolError::invalid(
                     "delivery_required",
                     format!(
@@ -163,24 +205,8 @@ impl Dispatcher {
                     ),
                 ))
             }
-            (Some(_), Some(BridgeUse::Itself) | None) => {
-                return Err(ProtocolError::invalid(
-                    "on_behalf_of_unused",
-                    format!("a bridge calls `{}` for itself, not for a person", method.name()),
-                ))
-            }
-            (None, Some(BridgeUse::ForAPerson | BridgeUse::OncePerDelivery)) => {
-                return Err(ProtocolError::invalid(
-                    "on_behalf_of_required",
-                    format!(
-                        "a bridge calls `{}` for a person: say whose account it is in `on_behalf_of`",
-                        method.name()
-                    ),
-                ))
-            }
-            (None, Some(BridgeUse::Itself | BridgeUse::Either) | None) => return Ok(None),
-        };
-        let OnBehalfOf { account, delivery } = person;
+            Some(_) => {}
+        }
         let bridge = bridge_of(auth)?;
         match self.linked_person(auth, &bridge, &account, delivery)? {
             Some(person) => Ok(Some(person)),
@@ -188,35 +214,54 @@ impl Dispatcher {
         }
     }
 
-    /// Uses up the delivery a bridge brings this request with, and refuses one that an earlier
-    /// request used. What the request changes has to be possible first, or a request that is refused
-    /// would leave the person without a second try: `applies` checks it. Nothing happens for whoever
-    /// calls by themselves.
-    ///
-    /// A request that writes to the store does it in its own transaction instead, with
-    /// [`Relayed::delivery_key`].
-    pub(super) fn once_per_delivery(
+    /// Whoever asks for something of a run, as `actor`, with the delivery that a bridge brings it
+    /// with. One that an earlier request used up is refused here, so an order sent again hears that
+    /// and not what became of its run since.
+    pub(super) fn asked_by(
         &self,
         auth: &AuthContext,
-        applies: impl FnOnce() -> Result<(), ProtocolError>,
-    ) -> Result<(), ProtocolError> {
-        let Some(key) = self.fresh_delivery(auth)? else {
-            return Ok(());
-        };
-        applies()?;
-        self.engine.use_delivery(&key, now_epoch_ms())
-    }
-
-    /// The key of the delivery this request comes with, which no earlier request used.
-    pub(super) fn fresh_delivery(
-        &self,
-        auth: &AuthContext,
-    ) -> Result<Option<String>, ProtocolError> {
-        let key = auth.relayed.as_ref().and_then(Relayed::delivery_key);
-        if let Some(key) = &key {
+        actor: &Actor,
+    ) -> Result<AskedBy, ProtocolError> {
+        let delivery_key = auth.relayed.as_ref().and_then(Relayed::delivery_key);
+        if let Some(key) = &delivery_key {
             self.engine.check_delivery(key)?;
         }
-        Ok(key)
+        Ok(AskedBy {
+            actor: actor.clone(),
+            delivery_key,
+        })
+    }
+
+    /// Refuses what a bridge asks for itself of a run that nothing of its tool names, for the
+    /// methods of [`BridgeUse::OnItsRuns`]. More tokens are an approval, which only a person gives.
+    pub(super) fn check_its_run(
+        &self,
+        auth: &AuthContext,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), ProtocolError> {
+        let used = Method::parse(method).and_then(Method::for_bridges);
+        let (Some(bridge), Some(BridgeUse::OnItsRuns)) = (calling_bridge(auth)?, used) else {
+            return Ok(());
+        };
+        if !params.get("grant_tokens").is_none_or(Value::is_null) {
+            return Err(for_a_person(Method::RunGrant));
+        }
+        let run = params.get("run_id").and_then(Value::as_str);
+        let Some(run) = run.and_then(|run| RunId::parse(run).ok()) else {
+            return Ok(());
+        };
+        let state = self.engine.fold_run_state(&run)?;
+        let named = |external_ref: &String| is_of(bridge.as_str(), external_ref);
+        if state.external_refs.iter().any(named) {
+            return Ok(());
+        }
+        Err(forbidden(
+            "bridge_run",
+            format!(
+                "no reference of `{bridge}` names run `{run}`, so it does this for a person alone"
+            ),
+        ))
     }
 
     pub(super) fn bridge_method(
@@ -237,9 +282,13 @@ impl Dispatcher {
                 })?;
                 to_val(KnownBridge { name, description })
             }
-            "bridge.remove" => {
+            "bridge.forget" => {
                 let BridgeNameParams { name } = parse_params(params)?;
-                if !self.known_bridges()?.1.contains_key(&name) {
+                let _teams_stay = self.project_register_lock.lock().map_err(|_| conflict())?;
+                self.is_let_in_nowhere(&name)?;
+                // Whoever takes the name later would speak for the people of the old one.
+                let had_links = self.engine.unlink_accounts_of(&name)?;
+                if !self.known_bridges()?.1.contains_key(&name) && !had_links {
                     return Err(ProtocolError::not_found("bridge", name.as_str()));
                 }
                 self.change_bridges(|known| {
@@ -249,13 +298,9 @@ impl Dispatcher {
             }
             "delivery.claim" => {
                 let _: EmptyParams = parse_params(params)?;
-                if auth.relayed.is_none() {
-                    return Err(ProtocolError::invalid(
-                        "on_behalf_of_required",
-                        "a delivery is claimed for whoever a bridge speaks for",
-                    ));
-                }
-                self.once_per_delivery(auth, || Ok(()))?;
+                let delivery = auth.relayed.as_ref().and_then(Relayed::delivery_key);
+                let delivery = delivery.ok_or_else(|| for_a_person(Method::DeliveryClaim))?;
+                self.engine.use_delivery(&delivery)?;
                 done()
             }
             _ => {
@@ -308,6 +353,25 @@ impl Dispatcher {
                 })
             }
         }
+    }
+
+    /// Refuses a bridge that a workspace has as a member. Whoever takes its name later would have its
+    /// access.
+    fn is_let_in_nowhere(&self, bridge: &BridgeName) -> Result<(), ProtocolError> {
+        let subject = bridge_subject(bridge);
+        let catalog = self.load_persisted_catalog()?;
+        let lets_it_in = |team: &&Workspace| team.members.iter().any(|it| it.subject == subject);
+        let teams = catalog.items.iter().filter(lets_it_in);
+        let teams: Vec<&str> = teams.map(|team| team.id.as_str()).collect();
+        if teams.is_empty() {
+            return Ok(());
+        }
+        let still = format!(
+            "`{subject}` is a member of the workspaces {}; take it out of them first",
+            teams.join(", ")
+        );
+        let refused = ProtocolError::refused("bridge_in_use", still);
+        Err(refused.with_data(json!({ "workspaces": teams })))
     }
 
     fn known_bridges(&self) -> Result<(i64, Known), ProtocolError> {

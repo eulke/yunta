@@ -109,6 +109,15 @@ impl Role {
         Self::Deployer,
     ];
 
+    /// Whether whoever has it is a program and never a person, so it opens no browser.
+    #[must_use]
+    pub const fn is_of_a_program(self) -> bool {
+        match self {
+            Self::Viewer | Self::Runner | Self::Approver | Self::Admin => false,
+            Self::Worker | Self::BridgeRelay | Self::Deployer => true,
+        }
+    }
+
     /// Authoritative method-by-role access control matrix enforced by remote servers.
     #[must_use]
     pub fn can_invoke(self, method: Method) -> bool {
@@ -307,7 +316,7 @@ method_table! {
 
     // Bridges, in their own words, and whose accounts in their tools are whose
     BridgeList => "bridge.list",
-    BridgeRemove => "bridge.remove",
+    BridgeForget => "bridge.forget",
     IdentityLink => "identity.link",
     IdentityUnlink => "identity.unlink",
     IdentityList => "identity.list",
@@ -358,6 +367,9 @@ method_table! {
     // that never called this goes through as any other.
     BridgeRegister => "bridge.register",
 
+    // Internal: one more reference of a bridge for a run that is there. Only a bridge writes one.
+    RunLink => "run.link",
+
     // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
     WorkerRegister => "worker.register",
     WorkerClaim => "worker.claim",
@@ -391,6 +403,7 @@ impl Method {
                 | Self::Unsubscribe
                 | Self::DeliveryClaim
                 | Self::BridgeRegister
+                | Self::RunLink
                 | Self::WorkerRegister
                 | Self::WorkerClaim
                 | Self::WorkerHeartbeat
@@ -482,6 +495,7 @@ impl Method {
             | Self::RunResume
             | Self::RunClose
             | Self::RunSync
+            | Self::RunLink
             | Self::SessionSteer
             | Self::SessionInterrupt
             | Self::SideChatAsk
@@ -535,7 +549,7 @@ impl Method {
             | Self::PolicySave
             | Self::AuditExport
             | Self::KnowledgeSync
-            | Self::BridgeRemove
+            | Self::BridgeForget
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -587,7 +601,7 @@ impl Method {
             | Self::WebhookRemove
             | Self::PolicySave
             | Self::AuditExport
-            | Self::BridgeRemove
+            | Self::BridgeForget
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -621,6 +635,7 @@ impl Method {
             | Self::RunPrune
             | Self::RunGrant
             | Self::RunSync
+            | Self::RunLink
             | Self::RunEvents
             | Self::RunReceipt
             | Self::RunStats
@@ -989,9 +1004,8 @@ pub struct RunListParams {
     pub all: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Only the runs that one of these names from outside Yunta: the fingerprint of the work item
-    /// that started the run, or the web address of the pull request it opened. Each is compared as
-    /// it is written.
+    /// Only the runs that one of these names from outside Yunta: a reference of the run, or the web
+    /// address of the pull request it opened. Each is compared as it is written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_refs: Vec<String>,
 }
@@ -1046,6 +1060,14 @@ pub struct RunSyncParams {
     /// moved finishes, stops or waits for a decision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub return_after_commit: bool,
+}
+
+/// Parameters for `run.link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunLinkParams {
+    pub run_id: RunId,
+    /// It starts with the name of the bridge and `:`, as every reference of a bridge.
+    pub external_ref: String,
 }
 
 /// Parameters for `run.grant`.
@@ -1982,6 +2004,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             (schema_val::<RunIdParams>(), schema_val::<RunView>())
         }
         Method::RunSync => (schema_val::<RunSyncParams>(), schema_val::<RunView>()),
+        Method::RunLink => (schema_val::<RunLinkParams>(), schema_val::<RunView>()),
         Method::RunDelete => (
             schema_val::<RunDeleteParams>(),
             schema_val::<RunDeleteResult>(),
@@ -2201,7 +2224,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<EmptyParams>(),
             schema_val::<BridgeListResult>(),
         ),
-        Method::BridgeRemove => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
+        Method::BridgeForget => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
         Method::IdentityLink => (schema_val::<AccountLink>(), schema_val::<AccountLink>()),
         Method::IdentityUnlink => (
             schema_val::<IdentityUnlinkParams>(),
@@ -2826,7 +2849,7 @@ pub struct RefusedDestination {
 }
 
 impl RefusedDestination {
-    /// The destinations that `error` leaves without a run, when it is the refusal of several.
+    /// The destinations that `error` leaves without a run. None when it is about anything else.
     #[must_use]
     pub fn of_refusal(error: &ProtocolError) -> Vec<Self> {
         let refused = error.data.get("refused").cloned();

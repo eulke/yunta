@@ -10,7 +10,7 @@
 
 use yunta_domain::bridges::{BridgeDescription, BridgeField, KnownBridge};
 use yunta_domain::id::{BridgeName, FactName};
-use yunta_domain::ingestion::{Facts, WorkItemSource};
+use yunta_domain::ingestion::{WantedFacts, WorkItemSource};
 use yunta_domain::routing::{AutomationConditions, AutomationRule};
 
 use super::bridges::{bridge_description, source_title, BridgePick};
@@ -108,7 +108,7 @@ impl RuleDraft {
             SourceDraft::Yunta => Some(WorkItemSource::Workspace),
             SourceDraft::Bridge(pick) => Some(pick.name().map_err(why)?.into()),
         };
-        let mut facts = Facts::new();
+        let mut facts = WantedFacts::new();
         for FactDraft { name, value } in &self.facts {
             let (name, value) = (name.trim(), value.trim());
             if name.is_empty() && value.is_empty() {

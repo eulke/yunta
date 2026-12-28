@@ -305,7 +305,7 @@ fn base_env(ctx: &NamingContext) -> BTreeMap<String, String> {
         }
     }
     for (name, fact) in &ctx.work_item_facts {
-        env.insert(format!("work_item.facts.{name}"), fact.clone());
+        env.insert(format!("work_item.facts.{name}"), fact.to_string());
     }
     env
 }

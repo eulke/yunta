@@ -308,7 +308,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     // The account of the builder ran out, its list names the reviewer, and the CLI of that one went
@@ -407,7 +407,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());

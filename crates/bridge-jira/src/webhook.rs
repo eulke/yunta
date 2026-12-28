@@ -15,9 +15,9 @@ use axum::extract::{Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::uri::PathAndQuery;
 use axum::http::{HeaderMap, Method, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use yunta_bridge::domain::ingestion::{
@@ -25,7 +25,7 @@ use yunta_bridge::domain::ingestion::{
 };
 use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 use yunta_bridge::refusal::Commander;
-use yunta_bridge::webhook::status_of;
+use yunta_bridge::webhook::answer;
 use yunta_bridge::written_command::{asks_for_a_run, written_command};
 
 use crate::auth::{verify_jira_jwt, verify_jira_signature};
@@ -92,10 +92,7 @@ async fn receive(
         Ok(auth) => jira.handle(auth, &headers, &body).await,
         Err(why) => Err(why),
     };
-    match done {
-        Ok(done) => Json(done).into_response(),
-        Err(why) => (status_of(why.code), Json(json!({ "error": why }))).into_response(),
-    }
+    answer(done)
 }
 
 enum JiraAuth {
@@ -240,14 +237,8 @@ impl Jira {
         if matches!(auth, JiraAuth::Hmac) {
             validate_jira_hmac_timestamp(&event, headers, (self.now_ms)())?;
         }
-        let delivery = &event.webhook_event_id;
-        let name = format!("event/{delivery}");
-        let once = self.deliveries.handle(&name, self.dispatch(&event)).await?;
-        once.ok_or_else(|| {
-            let why =
-                format!("Jira webhook delivery `{delivery}` was already processed or is in flight");
-            ProtocolError::new(ErrorCode::Conflict, Some("duplicate_webhook_delivery"), why)
-        })
+        let name = format!("event/{}", event.webhook_event_id);
+        self.deliveries.handle(&name, self.dispatch(&event)).await
     }
 
     async fn dispatch(self: &Arc<Self>, event: &JiraWebhookEvent) -> Result<Value, ProtocolError> {

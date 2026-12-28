@@ -394,6 +394,23 @@ impl PostgresStore {
         })
     }
 
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let bridge = bridge.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("DELETE FROM identity_mappings WHERE provider = $1")
+                .await
+                .map_err(pg_err)?;
+            let gone = client
+                .execute(&stmt, &[&bridge.as_str()])
+                .await
+                .map_err(pg_err)?;
+            Ok(gone > 0)
+        })
+    }
+
     pub fn account_links(
         &self,
         bridge: Option<&BridgeName>,

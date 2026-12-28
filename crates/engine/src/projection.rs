@@ -717,7 +717,7 @@ pub fn project_run_view(
                 checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
                 interrupted_non_repeatable,
             }),
-        work_item_fingerprint: state.work_item_fingerprint,
+        external_refs: state.external_refs,
         project: state
             .target
             .map(|target| target.project_id)

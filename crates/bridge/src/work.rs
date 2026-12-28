@@ -32,14 +32,14 @@ const DEFAULT_WORKFLOW: &str = "yunta/bugfix-repro";
 
 /// Where the work of a bridge goes when neither a person nor a rule of the server says.
 ///
-/// On a server with workspaces the rules say it, so there it is for a bridge that serves one place
-/// alone: only the rules of this project count, and their workflow does not.
+/// It takes nothing from the rules and narrows nothing. A bridge that may reach one project alone
+/// has a token that is bound to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct DefaultPlace {
-    /// Project that work goes to when nobody names one.
+    /// Project of the work that no rule of the server sends anywhere.
     #[arg(long, value_name = "PROJECT")]
     pub project: Option<String>,
-    /// Workflow that runs when nobody names one.
+    /// Workflow that runs when neither a person nor a rule names one.
     #[arg(long, value_name = "WORKFLOW")]
     pub workflow: Option<String>,
 }

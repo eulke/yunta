@@ -859,6 +859,9 @@ export type EventBody = {
   kind: "run_follows";
   run: RunId;
 } | {
+  external_ref: string;
+  kind: "run_linked";
+} | {
   kind: "run_stopped";
   reason: StopReason;
 } | {
@@ -1354,6 +1357,8 @@ export type ExpectedRevision = {
   kind: "revision";
   sha256: string;
 };
+
+export type Fact = string | Array<string>;
 
 export type FactTone = "neutral" | "good" | "bad";
 
@@ -2214,7 +2219,7 @@ export type NamingContext = {
   edit_id?: string | null | undefined;
   project_slug: string;
   run_id: string;
-  work_item_facts?: Record<string, string> | undefined;
+  work_item_facts?: Record<string, Fact> | undefined;
   work_item_key?: string | null | undefined;
   work_item_title?: string | null | undefined;
   workflow_name: string;
@@ -3198,6 +3203,11 @@ export type RunIdParams = {
   run_id: RunId;
 };
 
+export type RunLinkParams = {
+  external_ref: string;
+  run_id: RunId;
+};
+
 export type RunListParams = {
   all?: boolean | undefined;
   cursor?: string | null | undefined;
@@ -3320,6 +3330,7 @@ export type RunStartResult = {
   branch?: string | null | undefined;
   decisions: Array<DecisionSummaryView>;
   delivery: Array<DeliveryView>;
+  external_refs?: Array<string> | undefined;
   failures?: Array<NodeFailureView> | undefined;
   findings: Array<FindingView>;
   follows?: RunFollows | null | undefined;
@@ -3341,7 +3352,6 @@ export type RunStartResult = {
   trees: Array<TreeView>;
   usage: UsageView;
   warnings?: Array<string> | undefined;
-  work_item_fingerprint?: string | null | undefined;
   worker_recovery?: WorkerRecoveryView | null | undefined;
   workflow: string;
 };
@@ -3389,6 +3399,7 @@ export type RunView = {
   branch?: string | null | undefined;
   decisions: Array<DecisionSummaryView>;
   delivery: Array<DeliveryView>;
+  external_refs?: Array<string> | undefined;
   failures?: Array<NodeFailureView> | undefined;
   findings: Array<FindingView>;
   follows?: RunFollows | null | undefined;
@@ -3409,7 +3420,6 @@ export type RunView = {
   tasks: Array<TaskView>;
   trees: Array<TreeView>;
   usage: UsageView;
-  work_item_fingerprint?: string | null | undefined;
   worker_recovery?: WorkerRecoveryView | null | undefined;
   workflow: string;
 };
@@ -4145,7 +4155,7 @@ export type WebhookSetParams = {
 export type WorkAction = "select" | "start" | "accept" | "decline";
 
 export type WorkDiagnoseParams = {
-  facts?: Record<string, string> | undefined;
+  facts?: Record<string, Fact> | undefined;
   labels?: Array<string> | undefined;
   project?: string | null | undefined;
   request: string;
@@ -4241,7 +4251,7 @@ export type WorkItemEnvelope = {
 export type WorkItemPayload = {
   artifacts?: Array<WorkItemArtifact> | undefined;
   body_markdown?: string | undefined;
-  facts?: Record<string, string> | undefined;
+  facts?: Record<string, Fact> | undefined;
   labels?: Array<string> | undefined;
   title: string;
 };
@@ -4295,7 +4305,7 @@ export type WorkStatus = "needs_selection" | "ready" | "requested" | "running" |
 
 export type WorkSubmitParams = {
   external_ref?: string | null | undefined;
-  facts?: Record<string, string> | undefined;
+  facts?: Record<string, Fact> | undefined;
   idempotency_key: string;
   inputs?: Record<string, string> | undefined;
   labels?: Array<string> | undefined;
@@ -4604,7 +4614,7 @@ export type WorkspaceWorkflowEntry = {
 };
 
 export type WorkspaceWorkflowsParams = {
-  facts?: Record<string, string> | undefined;
+  facts?: Record<string, Fact> | undefined;
   workspace?: string | null | undefined;
 };
 
@@ -4732,7 +4742,7 @@ export const PROTOCOL_METHODS = [
   "knowledge.get",
   "knowledge.sync",
   "bridge.list",
-  "bridge.remove",
+  "bridge.forget",
   "identity.link",
   "identity.unlink",
   "identity.list",
@@ -4765,6 +4775,7 @@ export const PROTOCOL_METHODS = [
   "deployment.status",
   "delivery.claim",
   "bridge.register",
+  "run.link",
   "worker.register",
   "worker.claim",
   "worker.heartbeat",
@@ -5436,7 +5447,7 @@ export interface MethodMap {
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
-  "bridge.remove": {
+  "bridge.forget": {
     params: BridgeNameParams;
     result: AckResult;
     minRole: "admin";
@@ -5632,6 +5643,12 @@ export interface MethodMap {
     params: BridgeDescription;
     result: KnownBridge;
     minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "run.link": {
+    params: RunLinkParams;
+    result: RunView;
+    minRole: "runner";
     errors: ProtocolErrorCode;
   };
   "worker.register": {

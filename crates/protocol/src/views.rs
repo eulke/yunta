@@ -90,8 +90,10 @@ pub struct RunView {
     pub receipt: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_recovery: Option<WorkerRecoveryView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_item_fingerprint: Option<String>,
+    /// How somebody outside Yunta names this run: the item it started from, what a bridge added
+    /// later and the web address of its pull request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<String>,
     /// Canonical project key that owns this run (when registered or recorded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,

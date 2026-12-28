@@ -308,7 +308,7 @@ fn sqlite_rusqlite_migration_upgrades_schema_4_with_backup_and_verifies_checksum
 }
 
 #[test]
-fn postgres_real_migrations_events_concurrency_gc_and_p95() {
+fn postgres_real_migrations_events_concurrency_gc_and_p95_under_15ms() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
@@ -1572,7 +1572,8 @@ fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
 }
 
 /// The delivery of a bridge is spent by the batch it brings, also by one that has nothing to
-/// write. A batch the store turns down leaves it for the next try.
+/// write. A batch the store turns down leaves it for the next try. One that comes again hears that
+/// it was spent, also when the run it was for is over.
 fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
     let [goes_on, waits] = [1, 2].map(|nth| RunId::from_parts(1_700_000_330_000, nth));
     let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>, delivery: Option<&str>| {
@@ -1604,6 +1605,41 @@ fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
 
     assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 1);
     assert!(store.events_for_run(&waits).unwrap().is_empty());
+
+    let at = Timestamp::from_millis(1_700_000_330_000);
+    let noted = |last_seq, delivery: &str| {
+        let resumed = EventBody::RunResumed {
+            runner_override: None,
+            step: None,
+            versions: BTreeMap::new(),
+        };
+        let batch = vec![(Actor::engine(), resumed)];
+        store.append_delivered_batch(&goes_on, last_seq, at, batch, Some(delivery.into()))
+    };
+    noted(1, "a batch").unwrap();
+    assert!(matches!(noted(2, "a batch"), Err(StoreError::DeliveryUsed)));
+    let stops = |delivery: &str| {
+        let fence = yunta_store::traits::WorkerStopFence {
+            delivery_key: Some(delivery.into()),
+            lease_epoch: None,
+            last_seq: 2,
+            events: Vec::new(),
+        };
+        let reason = yunta_domain::event::StopReason::Person;
+        store.stop_run_and_fence_workers_atomic(&goes_on, at, Actor::engine(), reason, fence)
+    };
+    stops("a stop").unwrap();
+    assert!(matches!(stops("a stop"), Err(StoreError::DeliveryUsed)));
+    let closes = |delivery: &str| {
+        let key = Some(delivery.to_owned());
+        store.close_run_and_fence_workers_atomic(&goes_on, at, Actor::engine(), key)
+    };
+    closes("a close").unwrap();
+    assert!(matches!(closes("a close"), Err(StoreError::DeliveryUsed)));
+    let late = closes("too late");
+    assert!(matches!(late, Err(StoreError::RunFinalized { .. })));
+    assert!(!store.delivery_used("too late").unwrap());
+    assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 4);
 }
 
 #[test]
@@ -1657,6 +1693,12 @@ fn check_linked_accounts(store: &yunta_store::backend::ControlStore) {
     assert_eq!(names(&chat, "T1/ana"), None);
     assert_eq!(names(&tracker, "T1/ana").as_deref(), Some("bo"));
     assert_eq!(store.link_account(&taken).unwrap(), "bo");
+
+    // A bridge that is removed leaves its accounts to nobody, and those of another as they are.
+    assert!(store.unlink_accounts_of(&tracker).unwrap());
+    assert!(!store.unlink_accounts_of(&tracker).unwrap());
+    let left = store.account_links(None, None).unwrap();
+    assert_eq!(left, [taken]);
 }
 
 #[test]

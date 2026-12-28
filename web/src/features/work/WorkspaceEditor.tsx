@@ -531,8 +531,8 @@ export function WorkspaceEditor({
 
         <Rules title="Project access" count={members.values.length} defaultOpen={membershipOnly}>
           <p className={FORM_HINT_CLASS}>
-            Grant access to a user ID, a team such as <code>team:payments</code>, or an identity
-            group such as <code>group:billing</code>.
+            Grant access to a user ID, a team such as <code>team:payments</code>, an identity group
+            such as <code>group:billing</code>, or a bridge such as <code>bridge:tracker</code>.
           </p>
           {teamSubjects.length > 0 ? (
             <datalist id="workspace-subject-suggestions">
@@ -549,7 +549,7 @@ export function WorkspaceEditor({
                   className={FORM_FIELD_CLASS}
                   required
                   list={teamSubjects.length > 0 ? "workspace-subject-suggestions" : undefined}
-                  placeholder="alice, team:payments, or group:billing"
+                  placeholder="alice, team:payments, group:billing, or bridge:tracker"
                   value={member.subject}
                   onChange={(e) => update({ subject: e.target.value })}
                 />

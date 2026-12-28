@@ -771,6 +771,17 @@ async fn a_person_reads_the_same_of_their_work_through_a_bridge_and_nobody_else_
     assert_eq!(submitted["source"], "chat");
     assert_eq!(submitted["external_ref"], thread);
 
+    // Whoever asks for one item reads where it would start. A list of them all leaves that out.
+    let by_thread = json!({"external_refs": [thread]});
+    let by_id = json!({"target": work_id});
+    for asked in [&by_thread, &by_id] {
+        let read = rpc_ok(&d, &chat, "work.list", for_account(ALICE, asked.clone())).await;
+        assert_eq!(read["items"][0]["preview"], submitted["preview"], "{asked}");
+    }
+    assert_eq!(submitted["preview"]["project_id"], "shop", "{submitted}");
+    let every = rpc_ok(&d, &chat, "work.list", for_account(ALICE, json!({}))).await;
+    assert_eq!(every["items"][0]["preview"], Value::Null, "{every}");
+
     let init_spec = json!({
         "id": "checkout-review",
         "description": "Cross-repo checkout review",
@@ -812,8 +823,6 @@ async fn a_person_reads_the_same_of_their_work_through_a_bridge_and_nobody_else_
     drop(d);
     let d = open(&tmp);
 
-    let by_thread = json!({"external_refs": [thread]});
-    let by_id = json!({"target": work_id});
     for asked in [
         by_thread.clone(),
         by_id.clone(),
@@ -862,6 +871,50 @@ async fn a_person_reads_the_same_of_their_work_through_a_bridge_and_nobody_else_
     for asked in [by_id, by_thread] {
         let revoked = rpc_ok(&d, &chat, "work.list", for_account(ALICE, asked)).await;
         assert_eq!(revoked["items"], json!([]));
+    }
+}
+
+/// Whoever takes the work of another team in approves it, so the organization has to take approvals
+/// from a bridge. Without that, the person hears what is missing and not that they may not.
+///
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/auth.rs`
+#[tokio::test]
+async fn an_operation_is_taken_in_through_a_bridge_only_with_the_word_of_the_organization() {
+    let (_tmp, d, _, _) = setup_fixture().await;
+    let chat = user("chat", Role::BridgeRelay);
+    let link = json!({"bridge": "chat", "account": "T1/U_PAY", "subject": "pay"});
+    admin(&d, "identity.link", link).await;
+    let alice = user("alice", Role::Runner);
+    let mut asked = Vec::new();
+    for key in ["one", "two"] {
+        let submitted = rpc_ok(
+            &d,
+            &alice,
+            "work.submit",
+            json!({
+                "workspace": "checkout", "operation": "reconcile", "workflow": "",
+                "request": "Audit order", "inputs": {"order-id": "ORD-42"}, "idempotency_key": key,
+            }),
+        );
+        asked.push(submitted.await["id"].clone());
+    }
+    let respond =
+        |id: &Value, action: &str| for_account("T1/U_PAY", json!({"id": id, "action": action}));
+    for action in ["accept", "decline"] {
+        let refused = rpc(&d, &chat, "work.respond", respond(&asked[0], action)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Forbidden, "{action}");
+        assert_eq!(refused.1.as_deref(), Some("trusted_identity_mapping"));
+    }
+
+    let policy = json!({"trusted_identity_mapping": true});
+    admin(&d, "policy.save", json!({"policy": policy})).await;
+    for (id, action, status) in [
+        (&asked[0], "accept", "running"),
+        (&asked[1], "decline", "declined"),
+    ] {
+        let answered = rpc_ok(&d, &chat, "work.respond", respond(id, action)).await;
+        assert_eq!(answered["status"], status, "{action}: {answered}");
     }
 }
 

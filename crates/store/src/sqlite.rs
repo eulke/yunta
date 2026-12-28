@@ -705,6 +705,7 @@ impl SqliteStore {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -727,7 +728,6 @@ impl SqliteStore {
                 });
             }
         }
-        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
@@ -988,6 +988,14 @@ impl SqliteStore {
                 "DELETE FROM identity_mappings WHERE provider = ?1 AND external_account_id = ?2",
             )?
             .execute(params![bridge.as_str(), account])?;
+        Ok(gone > 0)
+    }
+
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let gone = conn
+            .prepare_cached("DELETE FROM identity_mappings WHERE provider = ?1")?
+            .execute([bridge.as_str()])?;
         Ok(gone > 0)
     }
 
@@ -3180,6 +3188,7 @@ impl SqliteStore {
     ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, fence.delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -3221,7 +3230,6 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
         }
-        use_delivery_in(&tx, fence.delivery_key.as_deref(), at)?;
         for (actor, body) in fence.events {
             let event = Event {
                 run: run.clone(),
@@ -3265,9 +3273,11 @@ impl SqliteStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use_delivery_in(&tx, delivery_key.as_deref(), at)?;
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -4960,6 +4970,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         }
         EventBody::RunStopped { .. }
         | EventBody::RunFollows { .. }
+        | EventBody::RunLinked { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
@@ -5030,6 +5041,8 @@ fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
     }
 }
 
+/// Uses up the delivery that brings what `tx` writes, before anything is checked of its run: an
+/// order sent again hears that it was applied, whatever became of the run since.
 fn use_delivery_in(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
     if let Some(key) = key {
         if tx.execute(

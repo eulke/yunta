@@ -9,7 +9,7 @@ use yunta_domain::id::RunId;
 use yunta_domain::ingestion::facts_in;
 
 use crate::support::{
-    comment, inputs_in, labeled, ships, App, Jira, Who, BOB, BOB_IN_YUNTA, CUSTOMER, SECRET,
+    comment, inputs_in, labeled, seen, ships, App, Jira, Who, BOB, BOB_IN_YUNTA, CUSTOMER, SECRET,
 };
 
 /// How long a token of the tests counts for (`300` seconds), longer than any of them takes.
@@ -85,6 +85,22 @@ async fn a_token_counts_for_its_own_request_and_its_own_person() {
         (
             JiraJwtClaims {
                 aud: Some("another".into()),
+                ..good()
+            },
+            401,
+            None,
+        ),
+        (
+            JiraJwtClaims {
+                iss: None,
+                ..good()
+            },
+            401,
+            None,
+        ),
+        (
+            JiraJwtClaims {
+                aud: None,
                 ..good()
             },
             401,
@@ -167,9 +183,7 @@ async fn an_issue_from_outside_waits_until_somebody_lets_it_in() {
         "{answer}"
     );
     let run: RunId = serde_json::from_value(first["run_id"].clone()).unwrap();
-    let (status, answer) = jira.sends(&bridge, &labels("first")).await;
-    assert_eq!(status, 409, "{answer}");
-    assert_eq!(answer["error"]["rule"], "duplicate_webhook_delivery");
+    assert_eq!(jira.sends(&bridge, &labels("first")).await, seen());
     let (_, answer) = jira.sends(&bridge, &labels("second")).await;
     let again = &answer["ingested"]["runs"][0];
     assert_eq!(
@@ -200,8 +214,7 @@ async fn an_issue_from_outside_waits_until_somebody_lets_it_in() {
     let by_bob = comment("PAY-100", 2, lets_in, BOB);
     let (status, answer) = jira.sends(&bridge, &by_bob).await;
     assert_eq!((status, &answer["relayed"]), (200, &json!("decide")));
-    let (status, answer) = jira.sends(&bridge, &by_bob).await;
-    assert_eq!(status, 409, "{answer}");
+    assert_eq!(jira.sends(&bridge, &by_bob).await, seen());
     let log = app.log(&run);
     let let_in = log
         .iter()
@@ -249,8 +262,8 @@ async fn the_server_gets_the_reference_and_the_facts_of_an_issue() {
         let (_, answer) = jira.sends(&bridge, &event).await;
         let run = answer["ingested"]["runs"][0]["run_id"].clone();
         let run: RunId = serde_json::from_value(run).unwrap();
-        let reference = app.read(&run).work_item_fingerprint;
-        assert_eq!(reference, Some(format!("jira:acme:{key}")));
+        let references = app.read(&run).external_refs;
+        assert_eq!(references, [format!("jira:acme:{key}")]);
         let log = app.log(&run);
         let inputs = inputs_in(&log);
         assert_eq!(serde_json::to_value(facts_in(inputs)).unwrap(), facts);

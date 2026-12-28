@@ -26,7 +26,7 @@ use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
 use yunta_bridge::protocol::methods::RunSyncParams;
 use yunta_bridge::protocol::views::RunView;
 use yunta_bridge::refusal::Commander;
-use yunta_bridge::webhook::{is_signed, status_of};
+use yunta_bridge::webhook::{answer, is_signed};
 use yunta_bridge::written_command::{asks_for_a_run, written_command};
 
 use crate::command::CommentCommand;
@@ -56,13 +56,8 @@ async fn receive(State(github): State<Arc<GitHub>>, headers: HeaderMap, body: By
         return (StatusCode::UNAUTHORIZED, refused).into_response();
     }
     let delivery = Some(header("x-github-delivery")).filter(|delivery| !delivery.is_empty());
-    match github
-        .handle(header("x-github-event"), delivery, &body)
-        .await
-    {
-        Ok(done) => Json(done).into_response(),
-        Err(why) => (status_of(why.code), Json(json!({ "error": why }))).into_response(),
-    }
+    let done = github.handle(header("x-github-event"), delivery, &body);
+    answer(done.await)
 }
 
 /// An event of GitHub, of any kind.
@@ -145,6 +140,17 @@ struct Branch {
     repo: Option<SentRepository>,
 }
 
+impl Event {
+    /// What tells it from any other event: the number of the comment it brings, which is the same in
+    /// the delivery of another webhook, or else its own `delivery`.
+    fn name(&self, delivery: Option<&str>) -> Option<String> {
+        let new = self.comment.as_ref().filter(|_| self.action == "created");
+        let of_comment = new.and_then(|comment| comment.id);
+        let of_comment = of_comment.map(|id| format!("comment-{id}"));
+        of_comment.or_else(|| delivery.map(Into::into))
+    }
+}
+
 impl SentRepository {
     fn named(&self) -> Option<Repository> {
         Repository::parse(&self.full_name)
@@ -192,8 +198,8 @@ impl Issue {
             body_markdown: self.body.clone().unwrap_or_default(),
             labels: self.labels.iter().map(|label| label.name.clone()).collect(),
             facts: [
-                (REPOSITORY, repository.to_string()),
-                (TYPE, what.to_owned()),
+                (REPOSITORY, repository.to_string().into()),
+                (TYPE, what.into()),
             ]
             .into(),
             artifacts: Vec::new(),
@@ -258,22 +264,20 @@ impl GitHub {
         if !is_of_pull_request && !matches!(kind, "issues" | "issue_comment") {
             return Ok(ignored("unsupported_event"));
         }
+        let name = event.name(delivery);
         let handled = async {
+            let name = name.as_deref();
             match kind {
-                "issues" => self.issue_changed(&repository, event, delivery).await,
-                "issue_comment" => self.commented(&repository, event, delivery).await,
+                "issues" => self.issue_changed(&repository, event, name).await,
+                "issue_comment" => self.commented(&repository, event, name).await,
                 _ => self.pull_request_changed(&repository, event).await,
             }
         };
-        let Some(delivery) = delivery else {
+        let Some(name) = &name else {
             return handled.await;
         };
-        let name = format!("event/{delivery}");
-        let once = self.deliveries.handle(&name, handled).await?;
-        once.ok_or_else(|| {
-            let why = format!("GitHub delivery `{delivery}` was already processed or is in flight");
-            ProtocolError::new(ErrorCode::Conflict, Some("duplicate_webhook_delivery"), why)
-        })
+        let name = format!("event/{name}");
+        self.deliveries.handle(&name, handled).await
     }
 
     /// The repository of `event`, when this bridge is for it.
@@ -305,7 +309,7 @@ impl GitHub {
         &self,
         repository: &Repository,
         event: Event,
-        delivery: Option<&str>,
+        name: Option<&str>,
     ) -> Result<Value, ProtocolError> {
         let Some(issue) = event.issue else {
             return Ok(ignored("missing_issue"));
@@ -350,8 +354,8 @@ impl GitHub {
             },
             content_trust: issue.content_trust(),
             before,
-            // Without the name of its delivery, nothing tells this event from another of the issue.
-            ..self.bridge.work_item(ticket, delivery, place, item)
+            // Without a name, nothing tells this event from another of the issue.
+            ..self.bridge.work_item(ticket, name, place, item)
         };
         let ingested = self.bridge.submit_event(envelope).await?;
         Ok(json!({ "ok": true, "ingested": ingested }))
@@ -362,7 +366,7 @@ impl GitHub {
         self: &Arc<Self>,
         repository: &Repository,
         event: Event,
-        delivery: Option<&str>,
+        name: Option<&str>,
     ) -> Result<Value, ProtocolError> {
         if event.action != "created" {
             return Ok(ignored("non_created_comment"));
@@ -380,8 +384,6 @@ impl GitHub {
         let Some(written) = written_command(&comment.body) else {
             return Ok(ignored("no_command"));
         };
-        let of_comment = comment.id.map(|id| format!("comment-{id}"));
-        let name = of_comment.or_else(|| delivery.map(Into::into));
         let name = name.ok_or_else(without_a_name)?;
         let account = Account::name(comment.user.as_ref().or(event.sender.as_ref()));
         let by = Commander {
@@ -391,7 +393,7 @@ impl GitHub {
         let command = CommentCommand {
             ticket: repository.ticket(issue.number),
             issue: &issue,
-            name,
+            name: name.to_owned(),
             written,
             goes_on: comment.body.trim().contains(['\r', '\n']),
             by,

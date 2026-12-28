@@ -107,27 +107,81 @@ impl<'de> Deserialize<'de> for WorkItemSource {
     }
 }
 
-/// What a bridge says of an item under names of its own, such as `repository` → `acme/shop`.
-pub type Facts = BTreeMap<FactName, String>;
+/// One thing a bridge says of an item: a text, or several where the item has more than one, such as
+/// the boards it is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Fact {
+    One(String),
+    Several(Vec<String>),
+}
 
-/// The labels and the facts of an item, or the ones a rule asks for.
+impl Fact {
+    #[must_use]
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Several(values) => values,
+        }
+    }
+}
+
+impl From<String> for Fact {
+    fn from(value: String) -> Self {
+        Self::One(value)
+    }
+}
+
+impl From<&str> for Fact {
+    fn from(value: &str) -> Self {
+        Self::One(value.to_owned())
+    }
+}
+
+impl From<Vec<String>> for Fact {
+    fn from(values: Vec<String>) -> Self {
+        Self::Several(values)
+    }
+}
+
+/// All of it in one text, for an input, an expression or a name that takes one.
+impl fmt::Display for Fact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.values().join(", "))
+    }
+}
+
+/// What a bridge says of an item under names of its own, such as `repository` → `acme/shop`.
+pub type Facts = BTreeMap<FactName, Fact>;
+
+/// What a rule asks of the facts of an item: for each a text, where `*` stands for any text and `?`
+/// for any character.
+pub type WantedFacts = BTreeMap<FactName, String>;
+
+/// The labels and the facts an item has.
 #[derive(Debug, Clone, Copy)]
 pub struct Marks<'a> {
     pub labels: &'a [String],
     pub facts: &'a Facts,
 }
 
+/// The labels and the facts a rule asks for. Not [`Marks`], the ones an item has.
+#[derive(Debug, Clone, Copy)]
+pub struct WantedMarks<'a> {
+    pub labels: &'a [String],
+    pub facts: &'a WantedFacts,
+}
+
 impl Marks<'_> {
-    /// Whether every one of `wanted` is here, in any case. What a rule wants of a fact can hold `*`
-    /// for any text and `?` for any character.
+    /// Whether every one of `wanted` is here, in any case. A fact with several values has what a
+    /// rule asks for when any of them is it.
     #[must_use]
-    pub fn include(self, wanted: Marks<'_>) -> bool {
+    pub fn include(self, wanted: WantedMarks<'_>) -> bool {
         let labelled = |wanted: &String| self.labels.iter().any(|l| l.eq_ignore_ascii_case(wanted));
         wanted.labels.iter().all(labelled)
             && wanted.facts.iter().all(|(name, wanted)| {
-                self.facts
-                    .get(name)
-                    .is_some_and(|fact| glob_match_ci(wanted, fact))
+                let mut values = self.facts.get(name).into_iter().flat_map(Fact::values);
+                values.any(|value| glob_match_ci(wanted, value))
             })
     }
 }
@@ -338,7 +392,7 @@ pub struct WorkItemEnvelope {
     pub asked: Option<AskedWork>,
     /// The item as it was before the event that sent this, when the event only changed it. A
     /// rule that already held then starts nothing, because an earlier event started its run.
-    /// Absent for an item that is new to Yunta and for a command.
+    /// Absent for an item that is new to Yunta. For a command it does not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<WorkItemPayload>,
 }
@@ -483,8 +537,7 @@ impl WorkItemEnvelope {
     /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
     /// `title + "\n\n" + body`, plus artifact digests and the typed `bindings`).
     ///
-    /// A command in a chat is about no item, so its words are its title too. `request` says them
-    /// once.
+    /// A request that is about no item has its own words for a title, and `request` says them once.
     #[must_use]
     pub fn to_workflow_inputs(
         &self,
@@ -532,7 +585,8 @@ impl WorkItemEnvelope {
                         "fingerprint" => self.fingerprint.clone(),
                         other => match fact_asked_for(other) {
                             Some(name) => {
-                                self.payload.facts.get(&name).cloned().unwrap_or_default()
+                                let fact = self.payload.facts.get(&name);
+                                fact.map(Fact::to_string).unwrap_or_default()
                             }
                             None => other.to_string(),
                         },
@@ -588,13 +642,13 @@ pub struct IngestionRouteMatch {
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
-    pub facts: Facts,
+    pub facts: WantedFacts,
 }
 
 impl IngestionRouteMatch {
     /// Whether this holds for `envelope` with the item as `payload` has it, for work in `project`.
     fn holds(&self, envelope: &WorkItemEnvelope, project: &str, payload: &WorkItemPayload) -> bool {
-        let wanted = Marks {
+        let wanted = WantedMarks {
             labels: &self.labels,
             facts: &self.facts,
         };
@@ -629,9 +683,9 @@ pub struct IngestionRouteRule {
 /// rule's when they are a `known_person`, and of the target's whoever they are. When no rule
 /// matches, the work goes where the person said, or to the bridge's target.
 ///
-/// An envelope that says how the item was `before` asks only for what its event brought: a rule
-/// that already held gives no destination, though it still ends the walk, and neither does the
-/// bridge's target. So the answer can be empty.
+/// An event that says how the item was `before` asks only for what it brought: a rule that already
+/// held gives no destination, though it still ends the walk, and neither does the bridge's target.
+/// So the answer can be empty. A command asks for its work now, whatever the item was.
 #[must_use]
 pub fn plain_destinations(
     rules: &[IngestionRouteRule],
@@ -641,6 +695,7 @@ pub fn plain_destinations(
     let asked = envelope.asked.as_ref();
     let asked_project = asked.and_then(|asked| named(asked.project.as_deref()?));
     let asked_workflow = asked.and_then(|asked| named(asked.workflow.as_deref()?));
+    let before = envelope.before.as_ref().filter(|_| asked.is_none());
     let target = Destination::of_target(&envelope.target);
     let project = asked_project.unwrap_or(&target.project_id);
 
@@ -654,10 +709,7 @@ pub fn plain_destinations(
             continue;
         }
         matched = true;
-        let held = envelope
-            .before
-            .as_ref()
-            .is_some_and(|before| rule.r#match.holds(envelope, project, before));
+        let held = before.is_some_and(|before| rule.r#match.holds(envelope, project, before));
         if !held {
             let of_the_rule = named(&rule.workflow);
             let configured = of_the_rule.unwrap_or(&target.workflow);
@@ -688,8 +740,7 @@ pub fn plain_destinations(
             break;
         }
     }
-    let nothing_asked = asked_project.is_none() && asked_workflow.is_none();
-    if matched || (nothing_asked && envelope.before.is_some()) {
+    if matched || before.is_some() {
         return found;
     }
     let workflow = asked_workflow.unwrap_or(&target.workflow);
@@ -859,8 +910,10 @@ mod tests {
         BridgeName::parse("tracker").unwrap()
     }
 
-    fn facts(facts: &[(&str, &str)]) -> Facts {
-        let named = |(name, fact): &(&str, &str)| (FactName::parse(name).unwrap(), (*fact).into());
+    /// What a bridge says of an item, or what a rule asks for.
+    fn facts<'a, F: From<&'a str>>(facts: &[(&str, &'a str)]) -> BTreeMap<FactName, F> {
+        let named =
+            |(name, fact): &(&str, &'a str)| (FactName::parse(name).unwrap(), F::from(*fact));
         facts.iter().map(named).collect()
     }
 
@@ -1041,6 +1094,14 @@ mod tests {
         let found = marked(&["web"], &[("team", "Checkout"), ("kind", "bug")]);
         assert!(holds(|_| (), &found), "in any case, and `*` for the rest");
         assert!(holds(|asked| asked.source = None, &found));
+        let of_teams = |teams: &[&str]| {
+            let mut item = found.clone();
+            let teams: Vec<String> = teams.iter().map(ToString::to_string).collect();
+            let team = FactName::parse("team").unwrap();
+            item.payload.facts.insert(team, teams.into());
+            item
+        };
+        assert!(holds(|_| (), &of_teams(&["Payments", "Checkout"])));
 
         assert!(!holds(
             |asked| asked.source = BridgeName::parse("chat").ok(),
@@ -1050,6 +1111,8 @@ mod tests {
             marked(&["web"], &[("team", "Checkout")]),
             marked(&["web"], &[("team", "Payments"), ("kind", "bug")]),
             marked(&[], &[("team", "Checkout"), ("kind", "bug")]),
+            of_teams(&["Payments", "Search"]),
+            of_teams(&[]),
         ] {
             assert!(!holds(|_| (), &less), "{:?}", less.payload);
         }
@@ -1142,6 +1205,18 @@ mod tests {
             places(&first_only, &changed(&["web"], &["web", "app"])).is_empty(),
             "a rule that already held still ends the walk"
         );
+
+        for (label, to) in [("web", "shop fix of web"), ("later", "shop yunta/fix")] {
+            let command = WorkItemEnvelope {
+                before: Some(labelled(&[label])),
+                ..commanded(&[label], None, None, true)
+            };
+            assert_eq!(
+                places(&first_only, &command),
+                [to],
+                "somebody asks for it now"
+            );
+        }
     }
 
     #[test]
@@ -1192,7 +1267,14 @@ mod tests {
                 title: "Check this order".into(),
                 body_markdown: "Details".into(),
                 labels: vec!["urgent".into()],
-                facts: facts(&[("kind", "Incident")]),
+                facts: [
+                    (FactName::parse("kind").unwrap(), "Incident".into()),
+                    (
+                        FactName::parse("boards").unwrap(),
+                        vec!["web".to_owned(), "app".to_owned()].into(),
+                    ),
+                ]
+                .into(),
                 artifacts: Vec::new(),
             },
             asked: None,
@@ -1203,6 +1285,7 @@ mod tests {
             ("a-title".into(), "payload.title".into()),
             ("b-body".into(), "payload.body_markdown".into()),
             ("c-kind".into(), "payload.facts.kind".into()),
+            ("c-boards".into(), "payload.facts.boards".into()),
             ("c-none".into(), "payload.facts.team".into()),
             ("d-ext".into(), "external_id".into()),
             ("e-fp".into(), "fingerprint".into()),
@@ -1264,6 +1347,7 @@ mod tests {
             rendered_exprs.get("c-kind").map(String::as_str),
             Some("Incident")
         );
+        assert_eq!(rendered_exprs["c-boards"], "web, app");
         assert_eq!(rendered_exprs["c-none"], "", "nobody said that fact");
         assert_eq!(facts_in(&rendered_exprs), env.payload.facts);
         assert_eq!(

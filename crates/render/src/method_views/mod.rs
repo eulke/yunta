@@ -118,6 +118,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         | Method::Unsubscribe
         | Method::DeliveryClaim
         | Method::BridgeRegister
+        | Method::RunLink
         | Method::WorkerRegister
         | Method::WorkerClaim
         | Method::WorkerHeartbeat
@@ -253,7 +254,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         | Method::ScheduleRemove
         | Method::EventsAck
         | Method::WebhookRemove
-        | Method::BridgeRemove
+        | Method::BridgeForget
         | Method::IdentityUnlink
         | Method::LearningPurgeRun
         | Method::LearningPurgeActor => serde_json::from_value::<AckResult>(val.clone())
@@ -322,7 +323,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
             .map(|e| render_webhook_entry(&e)),
         Method::BridgeList => serde_json::from_value::<BridgeListResult>(val.clone())
             .ok()
-            .map(|known| render_bridge_list(&known.items)),
+            .map(|known| render_bridge_list(&known.items, &[])),
         Method::IdentityLink => serde_json::from_value::<AccountLink>(val.clone())
             .ok()
             .map(|link| render_account_link(&link)),
@@ -470,7 +471,7 @@ fn ack_heading(method: Method) -> &'static str {
         Method::ScheduleRemove => "Schedule removed",
         Method::EventsAck => "Cursor acknowledged",
         Method::WebhookRemove => "Webhook removed",
-        Method::BridgeRemove => "Bridge forgotten",
+        Method::BridgeForget => "Bridge forgotten",
         Method::IdentityUnlink => "Account unlinked",
         Method::LearningPurgeRun => "Run signals purged",
         Method::LearningPurgeActor => "Actor signals purged",

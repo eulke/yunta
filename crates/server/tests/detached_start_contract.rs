@@ -1016,11 +1016,11 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }
 
-/// Alice is linked to the account `A-42` of the tracker.
+/// Alice is linked to the account `A-420` of the tracker.
 fn knows_alice_in_the_tracker(fx: &Fixture) {
     let link = yunta_domain::bridges::AccountLink {
         bridge: "tracker".parse().unwrap(),
-        account: "A-42".into(),
+        account: "A-420".into(),
         subject: "alice".into(),
     };
     assert_eq!(fx.engine.link_account(&link).unwrap(), "alice");
@@ -1032,7 +1032,7 @@ async fn relays_a_resume(fx: &Fixture, run: &RunId) -> Result<Value, ProtocolErr
     let resume = json!({
         "run_id": run,
         "return_after_commit": true,
-        "on_behalf_of": { "account": "A-42", "delivery": "event-1" },
+        "on_behalf_of": { "account": "A-420", "delivery": "event-1" },
     });
     rpc_of(&relay, &fx.disp, "run.resume", resume).await
 }
@@ -1727,7 +1727,7 @@ async fn a_work_item_is_accepted_without_waiting_for_its_run() {
             "fingerprint": "tracker:acme/app#7",
             "idempotency_key": delivery,
             "target": {"project_id": "default", "workflow": "held"},
-            "trigger_actor": {"external_account_id": "octocat"},
+            "trigger_actor": {"external_account_id": "ana-t"},
             "content_trust": "internal",
             "payload": {"title": "The release notes"},
         });

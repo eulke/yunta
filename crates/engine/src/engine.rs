@@ -829,6 +829,9 @@ pub struct WorkToAdmit {
     pub known_person: bool,
     /// See [`Cooldown::Named`].
     pub cooldown_ms: Option<i64>,
+    /// How a bridge names an item that somebody wrote in Yunta through it, so that it finds the run
+    /// too. An item that a bridge brings is named by its fingerprint.
+    pub external_ref: Option<String>,
 }
 
 impl WorkToAdmit {
@@ -840,6 +843,7 @@ impl WorkToAdmit {
             destination,
             known_person: false,
             cooldown_ms: None,
+            external_ref: None,
         }
     }
 }
@@ -4255,6 +4259,11 @@ impl Engine {
         self.store.account_links(bridge, subject).map_err(store_err)
     }
 
+    /// Unlinks every account of `bridge`, and says whether there was any.
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, ProtocolError> {
+        self.store.unlink_accounts_of(bridge).map_err(store_err)
+    }
+
     /// The person an account in the tool of a bridge is linked to.
     pub fn linked_subject(
         &self,
@@ -4274,9 +4283,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Uses up a delivery of a bridge, once. What records something in the store does it in its own
-    /// transaction instead.
-    pub fn use_delivery(&self, key: &str, at_ms: i64) -> Result<(), ProtocolError> {
+    /// Uses up a delivery of a bridge, once, for a request that writes nothing on a run. What an
+    /// [`AskedBy`] asks for uses its own with what it writes.
+    pub fn use_delivery(&self, key: &str) -> Result<(), ProtocolError> {
+        let at_ms = (self.clock)().as_millis();
         if !self.store.use_delivery(key, at_ms).map_err(store_err)? {
             return Err(delivery_seen());
         }
@@ -5434,7 +5444,7 @@ impl Engine {
             },
         };
         let initial_state = fold(RunState::default(), &created);
-        let (follow_up, needs_drive) = if gated_untrusted {
+        let (mut follow_up, needs_drive) = if gated_untrusted {
             let dec_id = self.next_decision_id();
             let node = NodePath::parse(yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH)
                 .unwrap_or_else(|_| NodePath::example());
@@ -5506,6 +5516,10 @@ impl Engine {
                 (Vec::new(), true)
             }
         };
+
+        if let Some(external_ref) = work.external_ref.clone() {
+            follow_up.insert(0, (actor.clone(), EventBody::RunLinked { external_ref }));
+        }
 
         let chosen_by_a_stranger = *workflow_chosen && !work.known_person;
         let key = IncidentKey {
@@ -7814,11 +7828,10 @@ impl Engine {
             let fault_id = error.rule.clone().unwrap_or_else(|| "run_execution".into());
             if self.try_stop_and_fence(
                 run_id,
-                Actor::engine(),
+                &AskedBy::from(Actor::engine()),
                 StopReason::EngineFault { fault_id },
                 &events,
                 Vec::new(),
-                None,
             )? {
                 self.release_all_leases_for_run(run_id);
                 return Ok(());
@@ -8821,21 +8834,9 @@ impl Engine {
     pub fn note_decision(
         &self,
         params: &DecisionNoteParams,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
     ) -> Result<DecisionView, ProtocolError> {
-        self.note_decision_batch(std::slice::from_ref(params), actor)
-    }
-
-    /// Validates all preconditions for a batch of gate notes without mutating state or blobs,
-    /// used before consuming single-use delegated bridge replay keys.
-    pub fn validate_note_decision_batch(
-        &self,
-        notes: &[DecisionNoteParams],
-    ) -> Result<(), ProtocolError> {
-        let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
-        let events = self.events_for_run(run_id)?;
-        let state = events.iter().fold(RunState::default(), fold);
-        self.check_notes(run_id, decision_id, &events, &state, &notes)
+        self.note_decision_batch(std::slice::from_ref(params), asked)
     }
 
     /// Checks that a decision takes notes and that each of `notes` is on something it shows.
@@ -8970,9 +8971,13 @@ impl Engine {
     pub fn note_decision_batch(
         &self,
         notes: &[DecisionNoteParams],
-        actor: Actor,
+        asked: impl Into<AskedBy>,
     ) -> Result<DecisionView, ProtocolError> {
         let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
+        let AskedBy {
+            actor,
+            delivery_key,
+        } = asked.into();
 
         /// Maximum compare-and-swap retry attempts for concurrent note batches on an open gate.
         const MAX_NOTE_BATCH_CAS_ATTEMPTS: usize = 3;
@@ -8987,10 +8992,13 @@ impl Engine {
                 effective_object_size_limit(&state.config),
                 &actor,
             )?;
-            match self
-                .store
-                .append_checked_batch(run_id, state.last_seq, (self.clock)(), items)
-            {
+            match self.store.append_delivered_batch(
+                run_id,
+                state.last_seq,
+                (self.clock)(),
+                items,
+                delivery_key.clone(),
+            ) {
                 Ok(Some(_)) => {
                     self.emit_run_event(run_id);
                     return self.get_decision(run_id, decision_id);
@@ -9229,7 +9237,7 @@ impl Engine {
     ) -> Result<RunView, ProtocolError> {
         let mut request = DecisionSubmission::scoped(params.clone());
         request.answer.expected_revision = expected_revision;
-        if self.commit_decision(&request, actor.clone(), actor_groups, None, false)? {
+        if self.commit_decision(&request, actor.clone(), actor_groups, false)? {
             self.drive_run(&params.run_id, actor).await?;
         }
         self.get_run(&params.run_id)
@@ -9241,15 +9249,24 @@ impl Engine {
     pub fn commit_decision(
         &self,
         request: &DecisionSubmission,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
         actor_groups: &[String],
-        delivery_key: Option<String>,
         remote: bool,
     ) -> Result<bool, ProtocolError> {
+        let asked = asked.into();
+        let actor = &asked.actor;
         let params = &request.answer;
         let expected_revision = params.expected_revision;
+        // The same answer again writes nothing, and still uses up the delivery that brings it.
+        let is_there = |events: &[Event]| -> Result<bool, ProtocolError> {
+            let already = self.already_resolved(actor, params, expected_revision, events)?;
+            if let (true, Some(key)) = (already, &asked.delivery_key) {
+                self.use_delivery(key)?;
+            }
+            Ok(already)
+        };
         let events = self.events_for_run(&params.run_id)?;
-        if self.already_resolved(&actor, params, expected_revision, &events)? {
+        if is_there(&events)? {
             return Ok(false);
         }
         let mut state = RunState::default();
@@ -9419,7 +9436,7 @@ impl Engine {
         };
         // The last answer unblocks scheduling. Make its notes and its grant or waiver visible
         // in the same transaction so another driver cannot observe half a reply.
-        let mut batch = self.note_events(&params.decision_id, &params.notes, obj_limit, &actor)?;
+        let mut batch = self.note_events(&params.decision_id, &params.notes, obj_limit, actor)?;
         batch.push((actor.clone(), resolved_body));
         match open_dec.kind {
             DecisionKind::Gate => {
@@ -9431,7 +9448,7 @@ impl Engine {
                     let workflow = workflow.as_ref();
                     let option = &params.option;
                     batch.extend(Self::answered_gate(
-                        &state, &open_dec, option, workflow, &actor,
+                        &state, &open_dec, option, workflow, actor,
                     ));
                 }
             }
@@ -9563,21 +9580,9 @@ impl Engine {
                     ));
                 }
             }
-            if self.try_stop_and_fence(
-                &params.run_id,
-                actor.clone(),
-                reason,
-                &events,
-                batch,
-                delivery_key,
-            )? {
+            if self.try_stop_and_fence(&params.run_id, &asked, reason, &events, batch)? {
                 self.release_all_leases_for_run(&params.run_id);
-            } else if !self.already_resolved(
-                &actor,
-                params,
-                expected_revision,
-                &self.events_for_run(&params.run_id)?,
-            )? {
+            } else if !is_there(&self.events_for_run(&params.run_id)?)? {
                 return Err(ProtocolError::new(
                     ErrorCode::Conflict,
                     Some("stale_review_revision"),
@@ -9655,18 +9660,13 @@ impl Engine {
                 batch,
                 enqueue,
                 self.load_config().run.limits.parallel_runs,
-                delivery_key,
+                asked.delivery_key.clone(),
             );
             match appended {
                 Ok(Some(_)) => self.emit_run_event(&params.run_id),
                 Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
-                    if self.already_resolved(
-                        &actor,
-                        params,
-                        expected_revision,
-                        &self.events_for_run(&params.run_id)?,
-                    )? =>
+                    if is_there(&self.events_for_run(&params.run_id)?)? =>
                 {
                     return Ok(false);
                 }
@@ -10020,40 +10020,24 @@ impl Engine {
         }
     }
 
-    async fn release_all_environments_for_run(
-        &self,
-        run_id: &RunId,
-        reason: &str,
-        record_events: bool,
-    ) {
+    /// Takes down the environments of a run, and records each in its log for `recorded`. `None` for a
+    /// run that is over: its log takes nothing more, and its last event says that it has none.
+    async fn release_all_environments_for_run(&self, run_id: &RunId, recorded: Option<&str>) {
+        let record = |env_name| {
+            let Some(reason) = recorded else { return };
+            let reason = reason.to_owned();
+            let released = EventBody::EnvironmentReleased { env_name, reason };
+            // best-effort: the environment is gone also when its log does not say so.
+            let _ = self.append_next(run_id, Actor::engine(), released);
+        };
         for (env_name, prov) in self.take_all_run_environments(run_id) {
             // best-effort: release active Compose ephemeral environments.
             let _ = self.compose_envs.release(&prov.stack_id);
-            if record_events {
-                // best-effort: append environment_released audit event when run log is open.
-                let _ = self.append_next(
-                    run_id,
-                    Actor::engine(),
-                    EventBody::EnvironmentReleased {
-                        env_name,
-                        reason: reason.to_string(),
-                    },
-                );
-            }
+            record(env_name);
         }
-        for env_name_raw in self.k8s_envs.release_all_for_run(run_id.as_str()).await {
-            if record_events {
-                if let Ok(env_name) = yunta_domain::id::EnvName::parse(&env_name_raw) {
-                    // best-effort: append environment_released audit event for K8s env.
-                    let _ = self.append_next(
-                        run_id,
-                        Actor::engine(),
-                        EventBody::EnvironmentReleased {
-                            env_name,
-                            reason: reason.to_string(),
-                        },
-                    );
-                }
+        for env_name in self.k8s_envs.release_all_for_run(run_id.as_str()).await {
+            if let Ok(env_name) = yunta_domain::id::EnvName::parse(&env_name) {
+                record(env_name);
             }
         }
     }
@@ -10259,26 +10243,24 @@ impl Engine {
     }
 
     /// Records what `decide` makes of the run as it stands, nothing when it makes nothing of it,
-    /// under `admission` when that sets the run going, and gives back what else `decide` answers.
+    /// and gives back what else `decide` answers. The delivery that brings it goes with it, and so
+    /// does one of the `places` there are for active runs, when it can set the run going.
     fn record_checked<T>(
         &self,
         run_id: &RunId,
-        admission: Option<&RunAdmission>,
+        delivery_key: Option<&str>,
+        places: Option<u32>,
         decide: impl Fn(&[Event], &RunState) -> Result<(Vec<(Actor, EventBody)>, T), ProtocolError>,
     ) -> Result<T, ProtocolError> {
         self.until_written(run_id, || {
             let (events, state) = self.existing_run(run_id)?;
             let (batch, decided) = decide(&events, &state)?;
             let (seq, now) = (state.last_seq, (self.clock)());
-            let recorded = match admission {
-                Some(RunAdmission {
-                    parallel_runs,
-                    delivery_key,
-                }) => {
-                    let (limit, key) = (*parallel_runs, delivery_key.clone());
-                    (self.store).append_admitted_batch(run_id, seq, now, batch, limit, key)
-                }
-                None => self.store.append_checked_batch(run_id, seq, now, batch),
+            let key = delivery_key.map(str::to_owned);
+            let store = &self.store;
+            let recorded = match places {
+                Some(limit) => store.append_admitted_batch(run_id, seq, now, batch, limit, key),
+                None => store.append_delivered_batch(run_id, seq, now, batch, key),
             };
             match recorded {
                 Ok(Some(recorded)) => {
@@ -10303,26 +10285,6 @@ impl Engine {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
         Ok(state)
-    }
-
-    /// Validates that `run_id` exists and is not already in a final state before consuming
-    /// a delegated bridge replay key for `run.stop` or `run.close`.
-    pub fn validate_stop_or_close_run(
-        &self,
-        run_id: &RunId,
-        action: &str,
-    ) -> Result<(), ProtocolError> {
-        let state = self.load_existing_run_state(run_id)?;
-        if state.status.is_final() {
-            return Err(ProtocolError::refused(
-                "run_already_final",
-                format!(
-                    "run `{run_id}` is already `{}` and cannot be {action}",
-                    state.status.as_str()
-                ),
-            ));
-        }
-        Ok(())
     }
 
     fn validate_run_continuation_policy(
@@ -11102,15 +11064,6 @@ impl Engine {
             .is_some_and(|driver| driver.strong_count() > 0)
     }
 
-    /// Validates the grant's amount, its scope, the run and node it names, and the organization
-    /// ceiling before consuming a delegated bridge replay key for `run.grant`.
-    pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
-        let amount = amount_to_grant(params)?;
-        let (events, state) = self.existing_run(&params.run_id)?;
-        let node = params.node.as_ref();
-        self.check_grant(&params.run_id, &state, &events, params.cap, amount, node)
-    }
-
     /// Whether `amount` of `cap`, in its base unit, may be granted to `node` of `run_id`, or to
     /// the whole run when `node` is absent: the scope suits the cap, the node is the run's, the
     /// run holds a limit of the cap there for the grant to raise, and the amount fits the room
@@ -11181,16 +11134,6 @@ impl Engine {
             }
         }
         Ok(())
-    }
-
-    /// Checks the destination before
-    /// consuming a delegated bridge replay key for `session.steer` or `session.interrupt`.
-    pub fn validate_steer_session(
-        &self,
-        params: &SessionMessageParams,
-    ) -> Result<(), ProtocolError> {
-        self.steering_target(params, &self.load_existing_run_state(&params.run_id)?)
-            .map(|_| ())
     }
 
     fn steering_target(
@@ -11292,19 +11235,12 @@ impl Engine {
     pub(crate) fn stop_and_fence_workers(
         &self,
         run_id: &RunId,
-        actor: Actor,
+        asked: &AskedBy,
         reason: StopReason,
     ) -> Result<(), ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let events = self.events_for_run(run_id)?;
-            if self.try_stop_and_fence(
-                run_id,
-                actor.clone(),
-                reason.clone(),
-                &events,
-                Vec::new(),
-                None,
-            )? {
+            if self.try_stop_and_fence(run_id, asked, reason.clone(), &events, Vec::new())? {
                 return Ok(());
             }
         }
@@ -11318,11 +11254,10 @@ impl Engine {
     fn try_stop_and_fence(
         &self,
         run_id: &RunId,
-        actor: Actor,
+        asked: &AskedBy,
         reason: StopReason,
         events: &[Event],
         mut batch: Vec<(Actor, EventBody)>,
-        delivery_key: Option<String>,
     ) -> Result<bool, ProtocolError> {
         use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
         let lease = self
@@ -11342,7 +11277,7 @@ impl Engine {
             }
         }
         let fence = WorkerStopFence {
-            delivery_key,
+            delivery_key: asked.delivery_key.clone(),
             lease_epoch: lease.map(|l| l.lease_epoch),
             last_seq: events.last().map_or(0, |ev| ev.seq.get()),
             events: batch,
@@ -11350,7 +11285,7 @@ impl Engine {
         match self.store.stop_run_and_fence_workers_atomic(
             run_id,
             (self.clock)(),
-            actor,
+            asked.actor.clone(),
             reason,
             fence,
         ) {
@@ -11373,7 +11308,12 @@ impl Engine {
     /// Stops an active run cleanly (terminating live sessions, releasing worker leases
     /// and ephemeral environments, while keeping the worktree, local branch, and Handover
     /// Digest intact for later resumption). Refuses runs already in a final state.
-    pub async fn stop_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+    pub async fn stop_run(
+        &self,
+        run_id: &RunId,
+        asked: impl Into<AskedBy>,
+    ) -> Result<RunView, ProtocolError> {
+        let asked = asked.into();
         let state = self.load_existing_run_state(run_id)?;
         if state.status.is_final() {
             return Err(ProtocolError::refused(
@@ -11384,8 +11324,8 @@ impl Engine {
                 ),
             ));
         }
-        self.stop_and_fence_workers(run_id, actor, StopReason::Person)?;
-        self.release_all_environments_for_run(run_id, "run_stopped", true)
+        self.stop_and_fence_workers(run_id, &asked, StopReason::Person)?;
+        self.release_all_environments_for_run(run_id, Some("run_stopped"))
             .await;
         self.terminate_live_sessions_for_run(run_id, &state).await;
         self.release_all_leases_for_run(run_id);
@@ -11471,29 +11411,27 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
-        self.commit_resume(params, actor.clone(), None)?;
+        self.commit_resume(params, actor.clone())?;
         self.drive_run(&params.run_id, actor).await?;
         self.get_run(&params.run_id)
     }
 
     /// Records that a stopped run goes on, with the tokens, the runner or the model a person
     /// gives it for its next sessions. Records nothing for a run that goes on already, nor for the
-    /// same resume sent again before the run did anything. The caller drives it.
-    ///
-    /// `delivery_key` is the delivery of a bridge that brought it, spent with what it records, also
-    /// when that is nothing: a resume that is refused, by the limit of active runs too, spends
-    /// nothing.
+    /// same resume sent again before the run did anything, and uses up the delivery that brings it
+    /// all the same. The caller drives it.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
-        actor: Actor,
-        delivery_key: Option<String>,
+        asked: impl Into<AskedBy>,
     ) -> Result<RunResumeResult, ProtocolError> {
-        let admission = RunAdmission {
-            parallel_runs: self.load_config().run.limits.parallel_runs,
+        let AskedBy {
+            actor,
             delivery_key,
-        };
-        let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
+        } = asked.into();
+        let key = delivery_key.as_deref();
+        let places = Some(self.load_config().run.limits.parallel_runs);
+        let recorded = self.record_checked(&params.run_id, key, places, |events, state| {
             if let Some(first) = self.repeated_resume(params, events) {
                 return Ok((Vec::new(), (first.model, first.warnings)));
             }
@@ -11518,11 +11456,16 @@ impl Engine {
     pub fn grant_run(
         &self,
         params: &RunGrantParams,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
     ) -> Result<RunGrantResult, ProtocolError> {
+        let AskedBy {
+            actor,
+            delivery_key,
+        } = asked.into();
         let amount = amount_to_grant(params)?;
         let node = params.node.as_ref();
-        self.record_checked(&params.run_id, None, |events, state| {
+        let key = delivery_key.as_deref();
+        self.record_checked(&params.run_id, key, None, |events, state| {
             self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
             let granted = EventBody::GrantRecorded {
                 cap: params.cap,
@@ -11535,6 +11478,39 @@ impl Engine {
             run: self.get_run(&params.run_id)?,
             granted: yunta_domain::grant::granted(params.cap, amount, node),
         })
+    }
+
+    /// Ties a run to `external_ref`, a name that a bridge gives something of its tool and that only
+    /// it reads. A run that has it already stays as it is, and one that is over takes no other.
+    pub fn link_run(
+        &self,
+        run_id: &RunId,
+        external_ref: &str,
+        actor: &Actor,
+    ) -> Result<RunView, ProtocolError> {
+        self.record_checked(run_id, None, None, |_, state| {
+            if state
+                .external_refs
+                .iter()
+                .any(|known| known == external_ref)
+            {
+                return Ok((Vec::new(), ()));
+            }
+            if state.status.is_final() {
+                return Err(ProtocolError::refused(
+                    "run_already_final",
+                    format!(
+                        "run `{run_id}` is already `{}` and takes no other reference",
+                        state.status.as_str()
+                    ),
+                ));
+            }
+            let linked = EventBody::RunLinked {
+                external_ref: external_ref.to_owned(),
+            };
+            Ok((vec![(actor.clone(), linked)], ()))
+        })?;
+        self.get_run(run_id)
     }
 
     /// What the organization's ceiling leaves for a grant of `cap` to the run of `state`, or
@@ -11667,8 +11643,12 @@ impl Engine {
     /// Closes a run permanently without finishing, terminating live sessions, releasing
     /// leases and ephemeral environments, and removing its run worktree and local git branch.
     /// Refuses runs already in a final state.
-    pub async fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
-        self.close_run_with_repo_available(run_id, actor, true)
+    pub async fn close_run(
+        &self,
+        run_id: &RunId,
+        asked: impl Into<AskedBy>,
+    ) -> Result<RunView, ProtocolError> {
+        self.close_run_with_repo_available(run_id, asked, true)
             .await
     }
 
@@ -11678,9 +11658,13 @@ impl Engine {
     pub async fn close_run_with_repo_available(
         &self,
         run_id: &RunId,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
         repo_available: bool,
     ) -> Result<RunView, ProtocolError> {
+        let AskedBy {
+            actor,
+            delivery_key,
+        } = asked.into();
         let state = self.load_existing_run_state(run_id)?;
         if state.status.is_final() {
             return Err(ProtocolError::refused(
@@ -11691,16 +11675,15 @@ impl Engine {
                 ),
             ));
         }
-        self.end_side_chats_of(run_id).over().await;
         let bound_branch = state
             .bound_branch
             .clone()
             .or_else(|| self.run_branch_name(run_id));
 
-        self.release_all_environments_for_run(run_id, "run_closed", true)
-            .await;
+        // First the store, which can refuse: a delivery that another request used up meanwhile, or a
+        // run that ended. Nothing of the run is taken down until it is closed.
         self.store
-            .close_run_and_fence_workers_atomic(run_id, (self.clock)(), actor)
+            .close_run_and_fence_workers_atomic(run_id, (self.clock)(), actor, delivery_key)
             .map_err(|err| match err {
                 yunta_store::traits::StoreError::RunFinalized { .. } => ProtocolError::refused(
                     "run_already_final",
@@ -11709,6 +11692,8 @@ impl Engine {
                 other => store_err(other),
             })?;
         self.emit_run_event(run_id);
+        self.end_side_chats_of(run_id).over().await;
+        self.release_all_environments_for_run(run_id, None).await;
         self.terminate_live_sessions_for_run(run_id, &state).await;
         if let Ok(closed_state) = self.fold_run_state(run_id) {
             crate::learning::capture_run_completed_signal(self, run_id, &closed_state, None);
@@ -11771,8 +11756,7 @@ impl Engine {
         self.end_side_chats_of(run_id).over().await;
         self.terminate_live_sessions_for_run(run_id, &initial_state)
             .await;
-        self.release_all_environments_for_run(run_id, "run_deleted", false)
-            .await;
+        self.release_all_environments_for_run(run_id, None).await;
 
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
         let state = self.load_existing_run_state(run_id)?;
@@ -12281,13 +12265,20 @@ impl Engine {
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
-        actor: Actor,
+        asked: impl Into<AskedBy>,
     ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, ProtocolError> {
+        let AskedBy {
+            actor,
+            delivery_key,
+        } = asked.into();
         let msg = params.message.as_deref().unwrap_or("");
         let (target, digest) = loop {
             let events = self.events_for_run(&params.run_id)?;
             let key = params.idempotency_key.as_deref();
             if key.is_some_and(|key| has_message(&events, key, &actor)) {
+                if let Some(delivery) = &delivery_key {
+                    self.use_delivery(delivery)?;
+                }
                 return Ok(None);
             }
             let state = events.iter().fold(RunState::default(), fold);
@@ -12309,11 +12300,12 @@ impl Engine {
                 interrupt,
                 idempotency_key: params.idempotency_key.clone(),
             };
-            match self.store.append_checked_batch(
+            match self.store.append_delivered_batch(
                 &params.run_id,
                 state.last_seq,
                 (self.clock)(),
                 vec![(actor.clone(), accepted)],
+                delivery_key.clone(),
             ) {
                 Ok(Some(_)) => {
                     self.emit_run_event(&params.run_id);
@@ -19368,13 +19360,26 @@ pub struct QueueTickNews {
     pub repair: Option<RunId>,
 }
 
-/// What setting a run going takes besides its checks: one of the `parallel_runs` places, and the
-/// delivery of the bridge that asked for it. The transaction that records the run going on takes
-/// both, or neither when it records nothing.
-#[derive(Debug)]
-struct RunAdmission {
-    parallel_runs: u32,
-    delivery_key: Option<String>,
+/// Who asks for something of a run, and the delivery it comes with when a bridge brings it.
+///
+/// What is asked and its delivery are written in one transaction, so an order that fails can be
+/// sent again and one that was applied cannot. The rejected alternative was to use the delivery up
+/// first: a run that moved in between refused the order and left the person without a second try.
+#[derive(Debug, Clone)]
+pub struct AskedBy {
+    pub actor: Actor,
+    /// What names the delivery among those of every bridge.
+    pub delivery_key: Option<String>,
+}
+
+impl From<Actor> for AskedBy {
+    /// Whoever asks by themselves, with no bridge between.
+    fn from(actor: Actor) -> Self {
+        Self {
+            actor,
+            delivery_key: None,
+        }
+    }
 }
 
 /// What admitting a start did: the run exists either way, and the variant says who drives it.
@@ -22638,7 +22643,6 @@ nodes:
                 &DecisionSubmission::scoped(params.clone()),
                 actor.clone(),
                 &[],
-                None,
                 false
             )
             .unwrap());

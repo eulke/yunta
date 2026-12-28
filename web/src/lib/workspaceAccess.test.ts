@@ -94,6 +94,26 @@ describe("workspaceAccess permission boundaries", () => {
     ).toEqual({ access: "read", canRun: false });
   });
 
+  it("takes the only grant it sees as the caller's own when a user has it, and no one else", () => {
+    const seen = (subject: string): Workspace => ({
+      id: "payments",
+      name: "Payments",
+      projects: ["api"],
+      members: [{ subject, project: "api", access: "run" }],
+    });
+
+    expect(resolveProjectAccess(seen("alice"), "api", { role: "runner" })).toEqual({
+      access: "run",
+      canRun: true,
+    });
+    for (const subject of ["team:core", "group:finance", "bridge:alice"]) {
+      expect(resolveProjectAccess(seen(subject), "api", { role: "runner" })).toEqual({
+        access: null,
+        canRun: false,
+      });
+    }
+  });
+
   it("uses workspace.workflows access and can_run when project_access is absent", () => {
     const ws: Workspace = {
       id: "payments",

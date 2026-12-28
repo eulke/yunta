@@ -161,9 +161,9 @@ fn build_published_operations_table(
 /// What a rule asks for beside its pattern, each label and each fact.
 fn format_rule_conditions(rule: &AutomationRule) -> String {
     let labels = rule.conditions.labels.iter();
-    let labels = labels.map(|label| format!("label {label}"));
+    let labels = labels.map(|label| format!("label: {label}"));
     let facts = rule.conditions.facts.iter();
-    let facts = facts.map(|(name, value)| format!("{name} {value}"));
+    let facts = facts.map(|(name, value)| format!("{name}: {value}"));
     join_or_dash(&labels.chain(facts).collect::<Vec<_>>())
 }
 
@@ -1062,9 +1062,9 @@ mod tests {
             "yunta/audit",
             "urgent-checkout",
             "checkout*",
-            "label urgent",
+            "label: urgent",
             "checkout-room",
-            "room R99",
+            "room: R99",
             "as asked",
         ] {
             assert!(text.contains(needle), "missing `{needle}` in:\n{text}");

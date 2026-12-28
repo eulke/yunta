@@ -1130,7 +1130,7 @@ function WorkspaceNamingPreviewSection({
         </label>
         <div className="grid grid-cols-2 gap-2">
           <label className="block space-y-1">
-            <span className="text-caption font-medium text-ink-muted">Ticket key</span>
+            <span className="text-caption font-medium text-ink-muted">Work item key</span>
             <input
               type="text"
               value={sampleKey}

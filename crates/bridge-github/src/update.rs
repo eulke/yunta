@@ -4,9 +4,9 @@
 //! it opens. The bridge writes in one repository, and a number of another names something else in it.
 //! So a run whose pull request is in another repository is told by the bridge of each.
 
-use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::id::DecisionId;
+use yunta_bridge::event_name;
 use yunta_bridge::links::{self, Anchor};
 use yunta_bridge::protocol::error::ProtocolError;
 use yunta_bridge::protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
@@ -77,16 +77,20 @@ impl Places {
 }
 
 impl GitHub {
-    /// Tells what `event` brings to the people who read its run on GitHub.
+    /// Tells what `event` brings to the people who read its run on GitHub. Nothing of a run of a team,
+    /// also when the team lets this bridge read it: more people read GitHub than work in the team.
     pub(crate) async fn tell(&self, event: PublicEventRecord) -> Result<(), ProtocolError> {
         let Some(news) = News::of(&event.kind) else {
             return Ok(());
         };
+        if self.bridge.has_workspaces().await? {
+            return Ok(());
+        }
         let Some((place, text)) = self.update(news, &event).await? else {
             return Ok(());
         };
-        let name = format!("{}/{}", event.run_id, event.position);
-        self.comment_once(&name, place.number(), text).await
+        self.comment_once(&event_name(&event), place.number(), text)
+            .await
     }
 
     /// The comment that tells `event`, and where it goes. `None` when there is nothing to tell here.
@@ -99,9 +103,7 @@ impl GitHub {
             run_id: event.run_id.clone(),
         };
         let run: RunView = self.bridge.call("run.get", &of_run).await?;
-        let ticket = run.work_item_fingerprint.as_deref();
-        let ticket = ticket.and_then(|reference| self.bridge.thing(reference));
-        let ticket = ticket.and_then(Ticket::parse);
+        let ticket = self.bridge.things_of(&run).find_map(Ticket::parse);
         let places = Places::of(self.config.repository.as_ref(), ticket, opened_by(&run));
         let Some(place) = places.first().cloned() else {
             return Ok(None);
@@ -148,9 +150,9 @@ impl GitHub {
             News::Stopped => self.on_run(&run, comment::stopped(&run)),
             News::Resumed => self.on_run(&run, comment::resumed(&run)),
             News::Finished => {
-                let receipt = self.bridge.call::<_, Receipt>("run.receipt", &of_run).await;
+                let receipt = self.bridge.receipt(&run.id).await?;
                 let link = self.link(|at| links::receipt(at, &run.id));
-                let text = comment::finished(&run, receipt.as_ref().ok());
+                let text = comment::finished(&run, receipt.as_ref());
                 text.map(|text| with_link(&text, "Open receipt in Yunta", link))
             }
         };

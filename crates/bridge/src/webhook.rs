@@ -4,10 +4,14 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{json, Value};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use yunta_protocol::error::ErrorCode;
+use yunta_protocol::bridges::rule;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 /// Bytes of a SHA-256 digest.
 const SHA256_DIGEST_BYTES: usize = 32;
@@ -23,10 +27,24 @@ pub fn retry_after(header: Option<&str>, longest: Duration) -> Option<Duration> 
     Some(Duration::from_secs(seconds).min(longest))
 }
 
+/// What a tool is answered about an event: what was `done` with it, or why nothing was.
+///
+/// One that counts already is answered as one that arrived. A tool sends again what it takes for a
+/// failure, and for many a conflict is one.
+#[must_use]
+pub fn answer(done: Result<Value, ProtocolError>) -> Response {
+    match done {
+        Ok(done) => Json(done).into_response(),
+        Err(why) if why.rule.as_deref() == Some(rule::DELIVERY_SEEN) => {
+            Json(json!({ "ok": true, "ignored": rule::DELIVERY_SEEN })).into_response()
+        }
+        Err(why) => (status_of(why.code), Json(json!({ "error": why }))).into_response(),
+    }
+}
+
 /// The status that answers an event which `code` refused. A tool sends an event again after a
 /// failure and not after a refusal, so the two are told apart.
-#[must_use]
-pub const fn status_of(code: ErrorCode) -> StatusCode {
+const fn status_of(code: ErrorCode) -> StatusCode {
     match code {
         ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
         ErrorCode::Forbidden => StatusCode::FORBIDDEN,
@@ -91,6 +109,28 @@ mod tests {
         }
         let unsigned = format!("sha256={}", hmac_sha256_hex("", body));
         assert!(!is_signed("", "sha256=", body, &unsigned));
+    }
+
+    #[test]
+    fn an_event_that_counts_already_is_answered_as_one_that_arrived() {
+        let refused = |code, rule| Err(ProtocolError::new(code, Some(rule), "not now"));
+        for (done, status) in [
+            (Ok(json!({ "ok": true })), StatusCode::OK),
+            (
+                refused(ErrorCode::Conflict, rule::DELIVERY_SEEN),
+                StatusCode::OK,
+            ),
+            (
+                refused(ErrorCode::Forbidden, rule::ACCOUNT_NOT_LINKED),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                refused(ErrorCode::Unavailable, "rate_limited"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            assert_eq!(answer(done.clone()).status(), status, "{done:?}");
+        }
     }
 
     #[test]

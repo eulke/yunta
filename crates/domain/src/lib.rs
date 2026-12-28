@@ -37,7 +37,7 @@
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
-//! - `workspaces`: Project grants, channel bindings and work request resolution.
+//! - `workspaces`: Projects, members, rules and operations of a team, and the requests made to it.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.

@@ -120,7 +120,7 @@ impl FactoryWorkspaceView {
                 for (idx, m) in d.record.members.iter().enumerate() {
                     out.push((
                         format!("{p}:member:{idx}:subject"),
-                        "Subject (alice, group:eng, team:core)".to_string(),
+                        "Subject (alice, group:eng, team:core, bridge:tracker)".to_string(),
                         m.subject.clone(),
                         false,
                         false,
@@ -1382,7 +1382,8 @@ impl FactoryWorkspaceView {
                     theme,
                 ))
                 .child(caption(
-                    "Grant read, run, or approve access to a user ID, group:<id>, or team:<id>.",
+                    "Grant read, run, or approve access to a user ID, group:<id>, team:<id>, or \
+                     bridge:<name>.",
                     theme,
                 ));
 

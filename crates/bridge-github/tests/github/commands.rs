@@ -21,7 +21,7 @@ use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_testkit::parity::until;
 
-use crate::support::{comment, config, within, App, GitHub, Who, ALICE};
+use crate::support::{comment, config, follow, seen, within, App, GitHub, Who, ALICE};
 
 /// A run whose first step waits for an answer because its account is out of quota, and the bridge
 /// of the issue it belongs to, `acme/app#42`. From here on every session works only once a person
@@ -93,6 +93,12 @@ impl RunOnGitHub {
         self.comments_as(ALICE, id, text).await.0
     }
 
+    /// Sends the comment `id` again, as GitHub does when somebody asks for its delivery once more.
+    async fn comments_again(&self, id: u64, text: &str) {
+        let answered = self.comments_as(ALICE, id, text).await;
+        assert_eq!(answered, seen(), "{text}");
+    }
+
     async fn comments_as(&self, who: Who, id: u64, text: &str) -> (u16, Value) {
         self.delivers(who, &format!("delivery-{id}"), id, text)
             .await
@@ -161,7 +167,7 @@ async fn a_command_on_github_leaves_one_comment_with_what_it_applied() {
         Some((42, applied))
     );
     github.works().await;
-    assert_eq!(github.comments(1, retry).await, 409);
+    github.comments_again(1, retry).await;
 
     assert_eq!(github.comments(2, "/yunta stop").await, 200);
     let resume = "/yunta resume --model claude/@acme/haiku";
@@ -175,7 +181,7 @@ async fn a_command_on_github_leaves_one_comment_with_what_it_applied() {
         Some((42, applied))
     );
     github.works().await;
-    assert_eq!(github.comments(3, resume).await, 409);
+    github.comments_again(3, resume).await;
 
     let goes_on = "/yunta say --interrupt go on";
     assert_eq!(github.comments(4, goes_on).await, 200);
@@ -265,12 +271,13 @@ async fn a_command_refused_on_github_is_answered_there_once() {
             within("GitHub getting why a command is refused", said.recv()).await,
             Some((42, answer(&lines)))
         );
-        assert_eq!(github.comments(delivery, command).await, 409, "{command}");
+        github.comments_again(delivery, command).await;
     }
     let mallory = (11, "mallory", "MEMBER");
-    for (id, command, status) in [(11, "/yunta stopp", 400), (12, "/yunta stop", 403)] {
-        let (answered, why) = github.comments_as(mallory, id, command).await;
-        assert_eq!(answered, status, "{command}: {why}");
+    for (id, command) in [(11, "/yunta stopp"), (12, "/yunta stop")] {
+        let (status, why) = github.comments_as(mallory, id, command).await;
+        let answered = (status, why["error"]["rule"].as_str());
+        assert_eq!(answered, (403, Some("account_not_linked")), "{command}");
     }
     assert_eq!(github.events(), before, "a refused command changes nothing");
 
@@ -294,12 +301,44 @@ async fn a_command_refused_on_github_is_answered_there_once() {
 
     assert_eq!(github.comments(23, "/yunta stop").await, 200);
     let stopped = github.events();
-    assert_eq!(github.comments(5, early).await, 409);
+    github.comments_again(5, early).await;
     assert_eq!(
         github.events(),
         stopped,
         "a refused command does not run later"
     );
+    assert!(said.try_recv().is_err(), "nothing else is said");
+    github.stop().await;
+}
+
+/// An organization that takes no approval from a bridge says so on the issue, once for each command,
+/// to the person it knows. What they may do there without it, such as stopping the run, is done.
+///
+/// Reached by: `crates/bridge/src/refusal.rs`, `crates/server/src/auth.rs`
+#[tokio::test]
+async fn an_approval_github_may_not_bring_is_answered_with_where_to_give_it() {
+    let (github, mut said) = RunOnGitHub::answering().await;
+    follow(&github.app.daemon, OrgPolicy::default());
+    let before = github.events();
+    let approvals = [
+        "/yunta decide retry",
+        "/yunta grant 5 --cap visits",
+        "/yunta note plan Tighter scope.",
+    ];
+    for (delivery, command) in (1..).zip(approvals) {
+        assert_eq!(github.comments(delivery, command).await, 200, "{command}");
+        let told = within("GitHub getting why it is not taken", said.recv()).await;
+        let (number, why) = told.unwrap();
+        assert_eq!(number, 42);
+        for words in [command, "trusted_identity_mapping", "do it in Yunta"] {
+            assert!(why.contains(words), "{words}: {why}");
+        }
+        github.comments_again(delivery, command).await;
+    }
+    assert_eq!(github.events(), before, "none of them changes the run");
+
+    assert_eq!(github.comments(4, "/yunta stop").await, 200);
+    assert_eq!(github.app.read(&github.run).status, RunStatus::Stopped);
     assert!(said.try_recv().is_err(), "nothing else is said");
     github.stop().await;
 }
@@ -327,9 +366,9 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     assert_eq!(github.comments(1, grant).await, 200);
     let said = within("the bridge saying what the grant applied", tried.recv()).await;
     assert_eq!(said, Some(answer(&["Granted the run 5 more visits"])));
-    assert_eq!(github.comments(1, grant).await, 409);
+    github.comments_again(1, grant).await;
     refuses.notify_one();
-    assert_eq!(github.comments(1, grant).await, 409);
+    github.comments_again(1, grant).await;
     let events = github.app.log(&github.run);
     let granted = events
         .iter()
@@ -353,9 +392,9 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
          memory, processes, disk",
     ];
     assert_eq!(said, Some(answer(&lines)));
-    assert_eq!(github.comments(3, refused).await, 409);
+    github.comments_again(3, refused).await;
     refuses.notify_one();
-    assert_eq!(github.comments(3, refused).await, 409);
+    github.comments_again(3, refused).await;
     assert_eq!(github.events(), before, "a refused command changes nothing");
     assert!(tried.try_recv().is_err(), "nothing else is said");
     github.stop().await;

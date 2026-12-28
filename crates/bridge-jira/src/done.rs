@@ -15,11 +15,9 @@
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::id::RunId;
-use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
-use yunta_bridge::protocol::methods::RunIdParams;
+use yunta_bridge::protocol::error::ProtocolError;
 use yunta_bridge::protocol::views::RunView;
 use yunta_bridge::Bridge;
 
@@ -83,14 +81,9 @@ async fn one_finished_since(
         if other.id > *run {
             return Ok(true);
         }
-        let of_other = RunIdParams {
-            run_id: other.id.clone(),
-        };
-        let receipt: Receipt = match bridge.call("run.receipt", &of_other).await {
-            Ok(receipt) => receipt,
-            Err(error) if error.code == ErrorCode::Unavailable => return Err(error),
-            // An issue left open is moved by hand. One moved by mistake goes unseen.
-            Err(_) => continue,
+        // An issue left open is moved by hand. One moved by mistake goes unseen.
+        let Some(receipt) = bridge.receipt(&other.id).await? else {
+            continue;
         };
         let finished_at = u64::try_from(receipt.created_at.as_millis()).unwrap_or_default();
         if *run <= RunId::from_parts(finished_at, u128::MAX) {

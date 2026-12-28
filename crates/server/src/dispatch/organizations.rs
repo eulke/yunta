@@ -23,7 +23,7 @@ impl Catalog {
                 .organizations
                 .iter()
                 .find(|o| o.id == org_id)
-                .is_some_and(|o| o.has_owner(&auth.actor_id, &auth.groups))
+                .is_some_and(|o| o.has_owner(auth.principal()))
     }
 
     pub(super) fn owns_any_organization(&self, auth: &AuthContext) -> bool {
@@ -31,7 +31,7 @@ impl Catalog {
             && self
                 .organizations
                 .iter()
-                .any(|o| o.has_owner(&auth.actor_id, &auth.groups))
+                .any(|o| o.has_owner(auth.principal()))
     }
 
     pub(super) fn subject_matches_auth(&self, subject: &str, auth: &AuthContext) -> bool {
@@ -40,9 +40,9 @@ impl Catalog {
                 .teams
                 .iter()
                 .find(|t| t.id == team_id)
-                .is_some_and(|t| t.has_member(&auth.actor_id, &auth.groups));
+                .is_some_and(|t| t.has_member(auth.principal()));
         }
-        subject_matches_principal(subject, &auth.actor_id, &auth.groups)
+        subject_matches_principal(subject, auth.principal())
     }
 
     pub(super) fn is_workspace_admin(&self, workspace: &Workspace, auth: &AuthContext) -> bool {
@@ -54,10 +54,10 @@ impl Catalog {
                         .find(|t| t.id == team_id)
                         .is_some_and(|t| {
                             workspace.organization.as_deref() == Some(t.organization.as_str())
-                                && t.has_member(&auth.actor_id, &auth.groups)
+                                && t.has_member(auth.principal())
                         })
                 } else {
-                    subject_matches_principal(subject, &auth.actor_id, &auth.groups)
+                    subject_matches_principal(subject, auth.principal())
                 }
             })
     }
@@ -106,9 +106,10 @@ impl Catalog {
                     })
                     .collect();
                 let member_of_org_team = auth.project.is_none()
-                    && self.teams.iter().any(|t| {
-                        t.organization == org.id && t.has_member(&auth.actor_id, &auth.groups)
-                    });
+                    && self
+                        .teams
+                        .iter()
+                        .any(|t| t.organization == org.id && t.has_member(auth.principal()));
                 let visible_projects: Vec<String> = org
                     .projects
                     .iter()
@@ -162,13 +163,13 @@ impl Catalog {
                 if is_global || self.is_org_owner(&team.organization, auth) {
                     return Some(team.clone());
                 }
-                if !team.has_member(&auth.actor_id, &auth.groups) {
+                if !team.has_member(auth.principal()) {
                     return None;
                 }
                 let members = team
                     .members
                     .iter()
-                    .filter(|s| subject_matches_principal(s, &auth.actor_id, &auth.groups))
+                    .filter(|s| subject_matches_principal(s, auth.principal()))
                     .cloned()
                     .collect();
                 let projects: Vec<String> = team
@@ -378,8 +379,8 @@ impl Dispatcher {
         let mut new_effective = merged.clone();
         expand_workspace_teams(&mut new_effective, &catalog.teams);
         for project in &merged.projects {
-            let before = old_effective.grant(&auth.actor_id, &auth.groups, project);
-            let after = new_effective.grant(&auth.actor_id, &auth.groups, project);
+            let before = old_effective.grant(auth.principal(), project);
+            let after = new_effective.grant(auth.principal(), project);
             if after > before {
                 return Err(workspace_self_elevation_err());
             }

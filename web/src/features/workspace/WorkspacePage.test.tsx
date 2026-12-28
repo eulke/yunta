@@ -114,6 +114,7 @@ describe("WorkspacePage", () => {
       members: [
         { subject: "team:core", project: "api", access: "run" },
         { subject: "group:finance", project: "ledger", access: "read" },
+        { subject: "bridge:tracker", project: "ledger", access: "read" },
       ],
       operations: [
         {
@@ -252,10 +253,15 @@ describe("WorkspacePage", () => {
     expect(screen.getByText("triage")).toBeTruthy();
     expect(screen.getByText("Read-only")).toBeTruthy();
 
-    // Members tab shows team:<id> and group:<id> grants
+    // Members tab says what each subject with a grant is
     fireEvent.click(screen.getByRole("tab", { name: "Members" }));
     expect(await screen.findByText("team:core")).toBeTruthy();
-    expect(screen.getByText("group:finance")).toBeTruthy();
+    const pillOf = (subject: string) => screen.getByText(subject).nextElementSibling?.textContent;
+    expect(["team:core", "group:finance", "bridge:tracker"].map(pillOf)).toEqual([
+      "Team",
+      "Group",
+      "Bridge",
+    ]);
     expect(screen.getByText("Payments Core · 2 members")).toBeTruthy();
 
     // Operations tab shows published operation contracts and consumer `available_contracts`

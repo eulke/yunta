@@ -1625,7 +1625,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
         "ingestion.submit",
         json!({
             "envelope": {
-                "source": "github",
+                "source": "tracker",
                 "external_id": "acme/repo#1",
                 "fingerprint": "fp-uninit",
                 "idempotency_key": "k-uninit",
@@ -1636,7 +1636,6 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
                     "title": "Test",
                     "body_markdown": "Body",
                     "labels": [],
-                    "acceptance_criteria": [],
                     "artifacts": []
                 }
             }
@@ -1678,7 +1677,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
         "ingestion.submit",
         json!({
             "envelope": {
-                "source": "github",
+                "source": "tracker",
                 "external_id": "acme/repo#2",
                 "fingerprint": "fp-io",
                 "idempotency_key": "k-io",
@@ -1689,7 +1688,6 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
                     "title": "Test",
                     "body_markdown": "Body",
                     "labels": [],
-                    "acceptance_criteria": [],
                     "artifacts": []
                 }
             }

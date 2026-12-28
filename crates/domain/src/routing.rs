@@ -3,8 +3,9 @@
 //!
 //! An [`AutomationRule`] says as much of the destination as it knows. With a workflow it is work
 //! that starts by itself when an item it holds for arrives. Without one it is a default: it gives a
-//! project, or only the workspace, to a request that says its workflow in another way. A default
-//! counts only where no rule with a workflow holds ([`Workspace::deciding_rules`]).
+//! project, or only the workspace, to a request that says its workflow in another way.
+//! [`Workspace::deciding_rules`] says which of them count for a request, in one order for every way
+//! in.
 //!
 //! A default is how a room of a chat, a repository or a board gets its project. Each is a fact its
 //! bridge says of the request, so all of them are one rule and a tool nobody connected yet needs
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ingestion::{Facts, Marks, WorkItemSource};
+use crate::ingestion::{Facts, Marks, WantedFacts, WantedMarks, WorkItemSource};
 use crate::organizations::{is_valid_label, is_valid_slug};
 use crate::workspaces::{Access, Workspace};
 
@@ -79,10 +80,10 @@ pub struct AutomationConditions {
     /// Labels the item has, in any case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    /// Facts the bridge says of the item, in any case. `*` stands for any text and `?` for any
-    /// character.
-    #[serde(default, skip_serializing_if = "Facts::is_empty")]
-    pub facts: Facts,
+    /// Facts the bridge says of the item, in any case. A fact with several values holds when any of
+    /// them does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: WantedFacts,
 }
 
 impl AutomationConditions {
@@ -124,6 +125,14 @@ impl AutomationRule {
     #[must_use]
     pub const fn is_default(&self) -> bool {
         self.workflow.is_none()
+    }
+
+    /// Whether this starts another workflow than the one the request names, so that all it can say
+    /// of the request is the project.
+    #[must_use]
+    pub fn is_for_another(&self, named: NamedPlace<'_>) -> bool {
+        let workflows = self.workflow.as_deref().zip(named.workflow);
+        workflows.is_some_and(|(rule, named)| rule != named)
     }
 }
 
@@ -328,7 +337,7 @@ fn is_vacuous_wildcard(pattern: &str) -> bool {
 #[must_use]
 pub fn rule_matches(rule: &AutomationRule, input: &RoutingInput<'_>) -> bool {
     let cond = &rule.conditions;
-    let wanted = Marks {
+    let wanted = WantedMarks {
         labels: &cond.labels,
         facts: &cond.facts,
     };
@@ -339,32 +348,35 @@ pub fn rule_matches(rule: &AutomationRule, input: &RoutingInput<'_>) -> bool {
 }
 
 impl Workspace {
-    /// The rules of this workspace that decide about a request: the ones with a workflow that hold
-    /// for it, and its defaults only where there is none of those. A rule for another project or
-    /// another workflow than the `named` ones says nothing of the request.
+    /// The rules of this workspace that decide about a request, of the ones that hold for it and are
+    /// not about another project than the `named` one. The first of these that there are any of:
+    ///
+    /// 1. The rules with a workflow, which is the `named` one when there is one.
+    /// 2. The defaults.
+    /// 3. The rules with another workflow than the `named` one. They still know whose the item is,
+    ///    so they give its project, and nothing when the request names that too.
     #[must_use]
     pub fn deciding_rules(
         &self,
         input: &RoutingInput<'_>,
         named: NamedPlace<'_>,
     ) -> Vec<&AutomationRule> {
-        let agrees = |rule: Option<&String>, named: Option<&str>| match (rule, named) {
-            (Some(rule), Some(named)) => rule == named,
-            _ => true,
+        let of_the_project = |rule: &&AutomationRule| {
+            let projects = rule.project.as_deref().zip(named.project);
+            projects.is_none_or(|(rule, named)| rule == named)
         };
-        let (starting, defaults): (Vec<_>, Vec<_>) = self
-            .automations
-            .iter()
-            .filter(|rule| {
-                agrees(rule.project.as_ref(), named.project)
-                    && agrees(rule.workflow.as_ref(), named.workflow)
-                    && rule_matches(rule, input)
-            })
-            .partition(|rule| !rule.is_default());
-        if starting.is_empty() {
+        let holding = self.automations.iter().filter(of_the_project);
+        let holding = holding.filter(|rule| rule_matches(rule, input));
+        let (defaults, starting): (Vec<_>, Vec<_>) = holding.partition(|rule| rule.is_default());
+        let (others, starting): (Vec<_>, Vec<_>) = starting
+            .into_iter()
+            .partition(|rule| rule.is_for_another(named));
+        if !starting.is_empty() {
+            starting
+        } else if !defaults.is_empty() || named.project.is_some() {
             defaults
         } else {
-            starting
+            others
         }
     }
 
@@ -373,7 +385,9 @@ impl Workspace {
     ///
     /// What the request names wins, then the rules that decide, and what nobody says is any project
     /// where the workflow can run. A rule that leads where the person may not go leaves the request
-    /// without a place. It is never taken to another one, because nobody would know why.
+    /// without a place. It is never taken to another one, because nobody would know why. A rule for
+    /// another workflow than the one the person chose only helps to find the project, so it does not
+    /// count where that one is not installed.
     #[must_use]
     pub fn destination(
         &self,
@@ -382,11 +396,15 @@ impl Workspace {
         may_run: impl Fn(&str) -> bool,
         installed: impl Fn(&str, &str) -> bool,
     ) -> RequestDestination {
-        let deciding = if named.project.is_some() && named.workflow.is_some() {
+        let mut deciding = if named.project.is_some() && named.workflow.is_some() {
             Vec::new()
         } else {
             self.deciding_rules(input, named)
         };
+        deciding.retain(|rule| {
+            let there = rule.project.as_deref().zip(named.workflow);
+            !rule.is_for_another(named) || there.is_some_and(|(at, chosen)| installed(at, chosen))
+        });
         // Each of them as it is, or nothing at all when there is no rule.
         let said = deciding.iter().map(|rule| Some(*rule));
         let said = said.chain(deciding.is_empty().then_some(None));
@@ -796,8 +814,10 @@ mod tests {
         BridgeName::parse(bridge).unwrap().into()
     }
 
-    fn facts(facts: &[(&str, &str)]) -> Facts {
-        let named = |(name, fact): &(&str, &str)| (FactName::parse(name).unwrap(), (*fact).into());
+    /// What a bridge says of an item, or what a rule asks for.
+    fn facts<'a, F: From<&'a str>>(facts: &[(&str, &'a str)]) -> BTreeMap<FactName, F> {
+        let named =
+            |(name, fact): &(&str, &'a str)| (FactName::parse(name).unwrap(), F::from(*fact));
         facts.iter().map(named).collect()
     }
 
@@ -989,11 +1009,31 @@ mod tests {
             goes("A crash", "42", None, None),
             "triage in mobile by [crashes]"
         );
+    }
+
+    #[test]
+    fn a_rule_for_another_workflow_than_the_chosen_one_only_says_the_project() {
         assert_eq!(
-            goes("A crash", "42", None, review),
-            "review in shop by [shop-room]",
-            "a rule for another workflow says nothing of this one"
+            goes("A crash", "1", None, Some("review")),
+            "review in mobile by [crashes]",
+            "what is about a crash is of the project that gets the crashes"
         );
+        assert_eq!(
+            goes("A crash", "42", None, Some("review")),
+            "review in shop by [shop-room]",
+            "a default is about this very request, so it goes first"
+        );
+        assert_eq!(
+            goes("A crash", "1", None, Some("fix")),
+            "fix in shop by []",
+            "the project of the crashes does not have that workflow"
+        );
+        assert_eq!(
+            goes("A crash and a stall", "1", None, Some("fix")),
+            "fix in shop by [stalls]",
+            "the rule for that workflow is there"
+        );
+        assert_eq!(goes("A crash", "1", Some("shop"), None), "which workflow");
     }
 
     #[test]

@@ -139,7 +139,7 @@ mod tests {
 
     /// Shared messages carry no credentials, and nothing of the address they are built from but
     /// where it is.
-    /// Reached by: `crates/bridge-github/src/lib.rs`, `crates/bridge-jira/src/lib.rs`, `crates/bridge-slack/src/lib.rs`
+    /// Reached by: `crates/bridge-github/src/update.rs`, `crates/bridge-jira/src/update.rs`, `crates/bridge-slack/src/lib.rs`
     #[test]
     fn a_link_keeps_only_the_place_it_opens() {
         let (at, of) = (RunId::example(), DecisionId::example());

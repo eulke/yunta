@@ -2200,7 +2200,7 @@ mod tests {
             failures: Vec::new(),
             follows: None,
             worker_recovery: None,
-            work_item_fingerprint: None,
+            external_refs: Vec::new(),
         }
     }
 

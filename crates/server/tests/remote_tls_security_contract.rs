@@ -489,83 +489,32 @@ async fn security_hardening_csprng_tokens_persistent_signing_key_and_bridge_rela
     let (_tmp2, disp2) = setup_dispatcher();
     assert_ne!(disp2.policy().keypair().public_key_bytes(), pk1);
 
-    // 3. BridgeRelay privilege separation on `token.create`.
-    let bridge_auth = AuthContext::remote_principal(
-        "github-bridge".into(),
-        Role::BridgeRelay,
-        Some("default".into()),
-    );
-
-    // BridgeRelay MUST NOT mint Service Admin or Service Viewer tokens.
-    for target_role in ["admin", "viewer"] {
-        let resp = disp1
-            .handle_with_auth(
-                RpcRequest::new(
-                    RpcId::Number(1),
-                    "token.create",
-                    json!({ "name": "escalate", "role": target_role, "purpose": "service" }),
-                ),
-                Surface::Bridge,
-                &bridge_auth,
-            )
-            .await;
+    // 3. A bridge speaks for the people whose accounts are linked, so it makes no token of anybody.
+    let bridge_auth =
+        AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, Some("default".into()));
+    let creates = async |auth: &AuthContext, role: &str, purpose: &str| {
+        let token = json!({ "name": "ana", "role": role, "purpose": purpose });
+        let request = RpcRequest::new(RpcId::Number(1), "token.create", token);
+        disp1.handle_with_auth(request, Surface::Bridge, auth).await
+    };
+    for (role, purpose) in [
+        ("admin", "service"),
+        ("viewer", "service"),
+        ("viewer", "web"),
+        ("admin", "gate_link"),
+        ("viewer", "gate_link"),
+    ] {
+        let resp = creates(&bridge_auth, role, purpose).await;
         assert_eq!(
             resp.error.as_ref().map(|e| e.code),
             Some(ErrorCode::Forbidden.json_rpc_code()),
-            "bridge_relay creating service token ({target_role}) must be Forbidden: {resp:?}"
+            "a bridge creates a {purpose} token of a {role}: {resp:?}"
         );
     }
 
-    // BridgeRelay MUST NOT mint Web tokens.
-    let web_resp = disp1
-        .handle_with_auth(
-            RpcRequest::new(
-                RpcId::Number(2),
-                "token.create",
-                json!({ "name": "web-esc", "role": "viewer", "purpose": "web" }),
-            ),
-            Surface::Bridge,
-            &bridge_auth,
-        )
-        .await;
-    assert_eq!(
-        web_resp.error.as_ref().map(|e| e.code),
-        Some(ErrorCode::Forbidden.json_rpc_code())
-    );
-
-    // BridgeRelay MUST NOT escalate role on GateLink tokens.
-    let gate_admin = disp1
-        .handle_with_auth(
-            RpcRequest::new(
-                RpcId::Number(3),
-                "token.create",
-                json!({ "name": "gate-esc", "role": "admin", "purpose": "gate_link" }),
-            ),
-            Surface::Bridge,
-            &bridge_auth,
-        )
-        .await;
-    assert_eq!(
-        gate_admin.error.as_ref().map(|e| e.code),
-        Some(ErrorCode::Forbidden.json_rpc_code())
-    );
-
-    // BridgeRelay CAN mint viewer-scoped GateLink tokens (single-use, rejected as Bearer on /rpc).
-    let gate_ok = disp1
-        .handle_with_auth(
-            RpcRequest::new(
-                RpcId::Number(4),
-                "token.create",
-                json!({ "name": "gate-pr-42", "role": "viewer", "purpose": "gate_link" }),
-            ),
-            Surface::Bridge,
-            &bridge_auth,
-        )
-        .await;
-    assert!(
-        gate_ok.error.is_none(),
-        "bridge_relay viewer gate_link should succeed: {gate_ok:?}"
-    );
+    // An administrator makes the link to a decision, which opens once and is no token of the API.
+    let admin_auth = AuthContext::remote_principal("root".into(), Role::Admin, None);
+    let gate_ok = creates(&admin_auth, "viewer", "gate_link").await;
     let gate_token = gate_ok.result.unwrap()["token"]
         .as_str()
         .unwrap()
@@ -1252,7 +1201,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         Some(ErrorCode::Forbidden.json_rpc_code())
     );
 
-    // 3. Over-HTTP project-scoped BridgeRelay RBAC + WS Worker/Deployer subscription isolation + Cookie/Bearer precedence.
+    // 3. Over-HTTP project-scoped token RBAC + WS Worker/Deployer subscription isolation + Cookie/Bearer precedence.
     let srv = RemoteServer::bind(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         Arc::clone(&disp),
@@ -1277,34 +1226,14 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         HttpClient::connect(&endpoint, &bridge_tok, "bridge", "0.1.0", Surface::Bridge)
             .await
             .unwrap();
-    let cross_proj = bridge_cli
-        .call_raw(
-            "token.create",
-            json!({
-                "name": "beta-link",
-                "role": "viewer",
-                "project": "beta",
-                "purpose": "gate_link"
-            }),
-        )
+    let link = json!({ "name": "alpha-link", "role": "viewer", "purpose": "gate_link" });
+    let by_a_bridge = bridge_cli
+        .call_raw("token.create", link)
         .await
-        .expect_err("project-scoped bridge_relay cannot mint gate_link for another project");
-    assert_eq!(cross_proj.code, ErrorCode::Forbidden);
+        .expect_err("a bridge makes no token, in its own project either");
+    assert_eq!(by_a_bridge.code, ErrorCode::Forbidden);
 
-    let scoped_ok = bridge_cli
-        .call_raw(
-            "token.create",
-            json!({
-                "name": "alpha-link",
-                "role": "viewer",
-                "purpose": "gate_link"
-            }),
-        )
-        .await
-        .expect("project-scoped bridge_relay gate_link with omitted project pins its own project");
-    assert_eq!(scoped_ok["meta"]["project"], json!("alpha"));
-
-    // Project-scoped Admin MUST NOT escape `auth.project` via `token.create { purpose: "service" }`.
+    // A project-scoped admin stays in `auth.project` with every token it creates.
     let alpha_admin_tok = disp
         .tokens()
         .create(&TokenCreateParams {
@@ -1320,32 +1249,22 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         HttpClient::connect(&endpoint, &alpha_admin_tok, "cli", "0.1.0", Surface::Cli)
             .await
             .unwrap();
-    let admin_cross_proj = alpha_admin_cli
-        .call_raw(
-            "token.create",
-            json!({
-                "name": "escape-beta",
-                "role": "admin",
-                "project": "beta",
-                "purpose": "service"
-            }),
-        )
-        .await
-        .expect_err("project-scoped admin cannot mint service token for another project");
-    assert_eq!(admin_cross_proj.code, ErrorCode::Forbidden);
-
-    let admin_pinned = alpha_admin_cli
-        .call_raw(
-            "token.create",
-            json!({
-                "name": "alpha-ci",
-                "role": "viewer",
-                "purpose": "service"
-            }),
-        )
-        .await
-        .expect("project-scoped admin minting service token without project pins its own project");
-    assert_eq!(admin_pinned["meta"]["project"], json!("alpha"));
+    for purpose in ["service", "gate_link"] {
+        let elsewhere = json!({
+            "name": "escape-beta", "role": "viewer", "project": "beta", "purpose": purpose
+        });
+        let refused = alpha_admin_cli
+            .call_raw("token.create", elsewhere)
+            .await
+            .expect_err("project-scoped admin cannot mint a token for another project");
+        assert_eq!(refused.code, ErrorCode::Forbidden, "{purpose}");
+        let of_no_project = json!({ "name": "alpha-ci", "role": "viewer", "purpose": purpose });
+        let pinned = alpha_admin_cli
+            .call_raw("token.create", of_no_project)
+            .await
+            .expect("a token without a project is of the admin's own");
+        assert_eq!(pinned["meta"]["project"], json!("alpha"), "{purpose}");
+    }
 
     // Worker and Deployer cannot subscribe to `"runs"` or `"run:<id>"` over `/ws`; Worker CAN subscribe to `"workers"`.
     let worker_tok = disp

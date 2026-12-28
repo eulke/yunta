@@ -481,25 +481,29 @@ async fn rules_are_checked_when_they_are_saved_and_start_only_what_their_person_
     assert_eq!(run["workflow"], "review");
 
     let title = "Webhook retry loop review only";
-    let mut named = tracked("acme/shop#43", title, &["bug"], incident.clone());
-    named["envelope"]["target"] = json!({ "project_id": "shop", "workflow": "review" });
-    let answer = rpc(&d, &tracker, "ingestion.submit", named).await.unwrap();
+    let mut commanded = tracked("acme/shop#43", title, &["bug"], incident.clone());
+    commanded["envelope"]["asked"] = json!({ "workflow": "review" });
+    let answer = rpc(&d, &tracker, "ingestion.submit", commanded)
+        .await
+        .unwrap();
     let run = json!({ "run_id": answer["runs"][0]["run_id"] });
     let run = admin(&d, "run.get", run).await;
     assert_eq!(run["target"]["project_id"], "shop");
     assert_eq!(run["workflow"], "review");
 
     let title = "Webhook retry loop";
-    let mut named_vault = tracked("acme/shop#44", title, &["bug"], incident.clone());
-    named_vault["envelope"]["target"] =
+    let mut by_a_command = tracked("acme/shop#44", title, &["bug"], incident.clone());
+    by_a_command["envelope"]["asked"] = json!({ "project": "vault", "workflow": "secret-audit" });
+    let mut by_the_target = tracked("acme/docs#7", "Totals are off", &[], json!({}));
+    by_the_target["envelope"]["target"] =
         json!({ "project_id": "vault", "workflow": "secret-audit" });
-    let of_the_bank = tracked(
+    let by_a_rule = tracked(
         "acme/vault#1",
         "Rotate ledger key",
         &[],
         json!({ "repository": "acme/vault" }),
     );
-    for elsewhere in [named_vault, of_the_bank] {
+    for elsewhere in [by_a_command, by_the_target, by_a_rule] {
         let denied = rpc(&d, &tracker, "ingestion.submit", elsewhere)
             .await
             .unwrap_err();

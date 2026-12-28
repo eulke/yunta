@@ -21,7 +21,7 @@ use yunta_protocol::methods::RunRequest;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_testkit::parity::until;
 
-use crate::support::{config, within, App, Issues, Jira, Who, BOB};
+use crate::support::{config, seen, within, App, Issues, Jira, Who, BOB};
 
 /// The issue whose comments give the commands.
 const ISSUE: &str = "PAY-7";
@@ -91,10 +91,16 @@ impl RunInJira {
     /// The status the bridge answers Jira with once bob comments `text` on the issue. The same
     /// `delivery` is the same event.
     async fn comments(&self, delivery: &str, text: &str) -> u16 {
-        self.comments_as(BOB, delivery, text).await
+        self.comments_as(BOB, delivery, text).await.0
     }
 
-    async fn comments_as(&self, (account, kind): Who, delivery: &str, text: &str) -> u16 {
+    /// Jira sends again what it takes for lost.
+    async fn comments_again(&self, delivery: &str, text: &str) {
+        let answered = self.comments_as(BOB, delivery, text).await;
+        assert_eq!(answered, seen(), "{text}");
+    }
+
+    async fn comments_as(&self, (account, kind): Who, delivery: &str, text: &str) -> (u16, Value) {
         let event = json!({
             "webhook_event_id": delivery,
             "issue_key": ISSUE,
@@ -104,7 +110,7 @@ impl RunInJira {
             "comment_body": text,
             "run_id": self.run,
         });
-        self.jira.sends(&self.bridge, &event).await.0
+        self.jira.sends(&self.bridge, &event).await
     }
 
     /// Waits until a session works on the run's step, which it does until a person interrupts it.
@@ -174,7 +180,7 @@ async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
         on_the_issue(comment)
     );
     jira.works().await;
-    assert_eq!(jira.comments("ev-retry", retry).await, 409);
+    jira.comments_again("ev-retry", retry).await;
 
     assert_eq!(jira.comments("ev-stop", "/yunta stop").await, 200);
     let resume = "/yunta resume --model claude/claude-haiku-9-9";
@@ -192,7 +198,7 @@ async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
         on_the_issue(comment)
     );
     jira.works().await;
-    assert_eq!(jira.comments("ev-resume", resume).await, 409);
+    jira.comments_again("ev-resume", resume).await;
 
     let goes_on = "/yunta say --interrupt go on";
     assert_eq!(jira.comments("ev-say", goes_on).await, 200);
@@ -287,13 +293,17 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
             within("Jira getting why a command is refused", said.recv()).await,
             on_the_issue(comment)
         );
-        assert_eq!(jira.comments(delivery, command).await, 409, "{command}");
+        jira.comments_again(delivery, command).await;
     }
     let stranger = ("acct-stranger", "atlassian");
-    let typo = jira.comments_as(stranger, "ev-stranger-1", "/yunta stopp");
-    assert_eq!(typo.await, 400);
-    let stop = jira.comments_as(stranger, "ev-stranger-2", "/yunta stop");
-    assert_eq!(stop.await, 403);
+    for (event, command) in [
+        ("ev-stranger-1", "/yunta stopp"),
+        ("ev-stranger-2", "/yunta stop"),
+    ] {
+        let (status, why) = jira.comments_as(stranger, event, command).await;
+        let answered = (status, why["error"]["rule"].as_str());
+        assert_eq!(answered, (403, Some("account_not_linked")), "{command}");
+    }
     assert_eq!(jira.events(), before, "a refused command changes nothing");
 
     let retry = "/yunta decide retry --model claude/claude-haiku-5-5";
@@ -307,7 +317,7 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
     jira.works().await;
     assert_eq!(jira.comments("ev-stop", "/yunta stop").await, 200);
     let stopped = jira.events();
-    assert_eq!(jira.comments("ev-early", early).await, 409);
+    jira.comments_again("ev-early", early).await;
     assert_eq!(
         jira.events(),
         stopped,
@@ -339,9 +349,9 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
     let said = within("the bridge saying what the grant applied", tried.recv()).await;
     let comment = answer("ev-grant", &["Granted the run 5 more visits"]);
     assert_eq!(said, Some(comment));
-    assert_eq!(jira.comments("ev-grant", grant).await, 409);
+    jira.comments_again("ev-grant", grant).await;
     refuses.notify_one();
-    assert_eq!(jira.comments("ev-grant", grant).await, 409);
+    jira.comments_again("ev-grant", grant).await;
     let events = jira.app.log(&jira.run);
     let granted = events
         .iter()
@@ -368,9 +378,9 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
          memory, processes, disk",
     ];
     assert_eq!(said, Some(answer("ev-refused", &lines)));
-    assert_eq!(jira.comments("ev-refused", refused).await, 409);
+    jira.comments_again("ev-refused", refused).await;
     refuses.notify_waiters();
-    assert_eq!(jira.comments("ev-refused", refused).await, 409);
+    jira.comments_again("ev-refused", refused).await;
     assert_eq!(jira.events(), before, "a refused command changes nothing");
     assert!(tried.try_recv().is_err(), "nothing else is said");
     jira.stop().await;

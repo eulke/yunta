@@ -1356,6 +1356,7 @@ impl PostgresStore {
             .await
             .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, fence.delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1411,7 +1412,6 @@ impl PostgresStore {
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
             }
-            use_delivery_in(&tx, fence.delivery_key.as_deref(), at).await?;
             for (actor, body) in fence.events {
                 let event = Event {
                     run: run_clone.clone(),
@@ -1453,6 +1453,7 @@ impl PostgresStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
@@ -1467,6 +1468,7 @@ impl PostgresStore {
             .await
             .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1562,6 +1564,7 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             }
             lock_run_xact(&tx, run_clone.as_str()).await?;
+            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1589,7 +1592,6 @@ impl PostgresStore {
                     });
                 }
             }
-            use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -3487,6 +3489,8 @@ pub(crate) fn event_kind_name(body: &EventBody) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Uses up the delivery that brings what `tx` writes, before anything is checked of its run: an
+/// order sent again hears that it was applied, whatever became of the run since.
 async fn use_delivery_in(
     tx: &deadpool_postgres::Transaction<'_>,
     key: Option<&str>,

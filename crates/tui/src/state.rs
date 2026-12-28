@@ -4530,7 +4530,7 @@ pub fn seeded_app() -> TuiApp {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let run_running = RunView {
@@ -4573,7 +4573,7 @@ pub fn seeded_app() -> TuiApp {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let run_stopped = RunView {
@@ -4603,7 +4603,7 @@ pub fn seeded_app() -> TuiApp {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let graph = WorkflowGraphView {

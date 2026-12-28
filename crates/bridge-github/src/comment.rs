@@ -207,7 +207,7 @@ pub(crate) mod tests {
             "base_sha": "abc1234", "head_commit": "def5678", "route": {"nodes": []},
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
             "usage": UsageView::default(),
-            "delivery": [], "work_item_fingerprint": format!("github:acme/app#{number}"),
+            "delivery": [], "external_refs": [format!("github:acme/app#{number}")],
         }))
         .unwrap()
     }

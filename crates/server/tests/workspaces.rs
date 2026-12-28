@@ -873,12 +873,13 @@ nodes:
     }
 }
 
-/// A bridge keeps its place among the public events of a server with workspaces, whose runs are of
-/// teams, and reads none of theirs.
+/// A bridge that no team has as a member keeps its place among the public events of a server with
+/// workspaces, and reads none of the runs, which are of teams. A member hears of those it may read,
+/// as anybody of the team does.
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/outbox.rs`, `crates/bridge/src/events.rs`.
 #[tokio::test]
-async fn a_bridge_passes_the_events_of_the_runs_of_teams_without_reading_them() {
-    let (_tmp, d, _) = fixture().await;
+async fn a_bridge_hears_of_the_runs_of_the_teams_it_is_a_member_of() {
+    let (_tmp, d, mut checkout) = fixture().await;
     let bridges = [None, Some("shop".to_string())]
         .map(|scope| AuthContext::remote_principal("tracker".into(), Role::BridgeRelay, scope));
     let reader = json!({"reader":"tracker"});
@@ -886,28 +887,59 @@ async fn a_bridge_passes_the_events_of_the_runs_of_teams_without_reading_them() 
         let first = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
         assert_eq!(first["events"], json!([]));
     }
-    let run = admin(&d, "run.start", json!({
-        "project":"shop", "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}
-    })).await;
+    let starts = async |project: &str| {
+        let asked = json!({
+            "project":project, "workspace":"checkout", "workflow":"review", "inputs":{"review":"true"}
+        });
+        admin(&d, "run.start", asked).await["id"].clone()
+    };
+    let hears = async |bridge: &AuthContext| {
+        let page = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
+        let ack = json!({"reader":"tracker","cursor":page["next_cursor"]});
+        rpc_ok(&d, bridge, "events.ack", ack).await;
+        let mut runs: Vec<Value> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["run_id"].clone())
+            .collect();
+        runs.dedup();
+        (runs, page["next_cursor"].clone())
+    };
+
+    let before = starts("shop").await;
     let events = admin(&d, "events.since", json!({"since":0})).await;
     assert!(events["events"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|row| row["run_id"] == run["id"]));
+        .any(|row| row["run_id"] == before));
     for bridge in &bridges {
-        let page = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
-        assert_eq!(page["events"], json!([]));
-        assert_eq!(page["next_cursor"], events["next_cursor"]);
-        rpc_ok(
-            &d,
-            bridge,
-            "events.ack",
-            json!({"reader":"tracker","cursor":page["next_cursor"]}),
-        )
-        .await;
-        let after = rpc_ok(&d, bridge, "events.since", reader.clone()).await;
-        assert_eq!(after, page);
+        for _ in 0..2 {
+            let (runs, place) = hears(bridge).await;
+            assert_eq!((runs, &place), (vec![], &events["next_cursor"]));
+        }
+        assert!(rpc(&d, bridge, "run.get", json!({"run_id":before}))
+            .await
+            .is_err());
+    }
+
+    let member = json!({"subject":"bridge:tracker","project":"shop","access":"read"});
+    checkout["members"].as_array_mut().unwrap().push(member);
+    admin(&d, "workspace.save", json!({"workspace":checkout})).await;
+    let (in_shop, in_mobile) = (starts("shop").await, starts("mobile").await);
+    for bridge in &bridges {
+        assert_eq!(hears(bridge).await.0, std::slice::from_ref(&in_shop));
+        let read = rpc_ok(&d, bridge, "run.get", json!({"run_id":in_shop})).await;
+        assert_eq!(read["id"], in_shop);
+        assert!(rpc(&d, bridge, "run.get", json!({"run_id":in_mobile}))
+            .await
+            .is_err());
+        let listed = rpc_ok(&d, bridge, "run.list", json!({})).await;
+        let listed = listed["items"].as_array().unwrap().iter();
+        let listed: BTreeSet<&str> = listed.map(|run| run["id"].as_str().unwrap()).collect();
+        let of_shop = [&before, &in_shop].map(|run| run.as_str().unwrap());
+        assert_eq!(listed, BTreeSet::from(of_shop));
     }
 }
 

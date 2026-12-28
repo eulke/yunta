@@ -183,7 +183,6 @@ describe("Work items", () => {
       );
       fireEvent.click(await screen.findByRole("button", { name: "New work item" }));
       const dialog = within(screen.getByRole("dialog"));
-      fireEvent.change(dialog.getByLabelText("Local workflow"), { target: { value: "release" } });
       fireEvent.change(dialog.getByLabelText("Request"), { target: { value: "Ship the fix" } });
       fireEvent.click(dialog.getByText("Submit request"));
       fireEvent.click(await dialog.findByRole("button", { name: "Select web" }));
@@ -191,6 +190,7 @@ describe("Work items", () => {
       const [first, second] = call.mock.calls
         .filter(([method]) => method === "work.submit")
         .map(([, params]) => params as WorkSubmitParams);
+      expect(first?.workflow).toBe("");
       expect(second).toEqual({ ...first, [place]: "web", idempotency_key: expect.any(String) });
       expect(second?.idempotency_key).not.toBe(first?.idempotency_key);
     },

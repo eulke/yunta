@@ -1172,7 +1172,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         pull_request: None,
         receipt: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
         project: Some("shop".into()),
         stopped_on: None,
     };
@@ -2078,6 +2078,11 @@ fn preview_mode_exercises_workspace_admin_work_inbox_and_initiatives(cx: &mut Te
         assert!(!s.workspace_admin.organizations.is_empty());
         assert!(!s.workspace_admin.teams.is_empty());
         assert!(!s.workspace_admin.workspaces.is_empty());
+        assert!(!s.workspace_admin.bridges.is_empty());
+        let linked = s.workspace_admin.account_links.iter().flatten();
+        assert_ne!(linked.count(), 0);
+        let mut rules = (s.workspace_admin.workspaces.iter()).flat_map(|ws| &ws.automations);
+        assert!(rules.any(|rule| !rule.conditions.facts.is_empty()));
         assert!(!s.work_inbox.items.is_empty());
         assert!(WorkInboxState::role_can_mutate(s.connected_role, false));
         assert!(s
@@ -2884,7 +2889,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     pull_request: None,
                     receipt: None,
                     worker_recovery: None,
-                    work_item_fingerprint: None,
+                    external_refs: Vec::new(),
                     project: Some("vault".into()),
                     stopped_on: None,
                 };

@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::id::RunId;
 use crate::ingestion::Facts;
 pub use crate::organizations::{
-    is_valid_directory_subject, is_valid_label, is_valid_slug, is_valid_workspace_subject,
-    subject_matches_principal, Organization, OrganizationListResult, OrganizationRemoveParams,
-    OrganizationSaveParams, Team, TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
+    is_valid_directory_subject, is_valid_label, is_valid_member_subject, is_valid_slug,
+    is_valid_workspace_subject, subject_matches_principal, Organization, OrganizationListResult,
+    OrganizationRemoveParams, OrganizationSaveParams, Principal, Team, TeamListParams,
+    TeamListResult, TeamRemoveParams, TeamSaveParams,
 };
 
 #[derive(
@@ -31,6 +32,7 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Member {
+    /// A person by their identifier, or `group:<name>`, `team:<id>` or `bridge:<name>`.
     pub subject: String,
     pub project: String,
     pub access: Access,
@@ -330,12 +332,10 @@ impl Workspace {
     }
 
     #[must_use]
-    pub fn grant(&self, actor: &str, groups: &[String], project: &str) -> Option<Access> {
+    pub fn grant(&self, principal: Principal<'_>, project: &str) -> Option<Access> {
         self.members
             .iter()
-            .filter(|m| {
-                m.project == project && subject_matches_principal(&m.subject, actor, groups)
-            })
+            .filter(|m| m.project == project && subject_matches_principal(&m.subject, principal))
             .map(|m| m.access)
             .max()
     }
@@ -368,10 +368,10 @@ impl Workspace {
         let mut grants = BTreeSet::new();
         for m in &self.members {
             if !projects.contains(&m.project)
-                || !is_valid_workspace_subject(&m.subject)
+                || !is_valid_member_subject(&m.subject)
                 || !grants.insert((&m.project, &m.subject))
             {
-                return Err("each subject needs one grant per workspace project");
+                return Err("give each person, `group:<name>`, `team:<id>` or `bridge:<name>` one grant per workspace project");
             }
         }
         if self.knowledge.iter().any(|s| !is_valid_label(s))

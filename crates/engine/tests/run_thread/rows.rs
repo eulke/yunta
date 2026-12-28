@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::id::{GateId, OptionId, RunId};
+use yunta_engine::engine::AskedBy;
 use yunta_forge::port::PullRequestState;
 use yunta_protocol::methods::{
     RunResumeParams, RunStartParams, SessionMessageParams, WorkerClaimParams,
@@ -1023,6 +1024,36 @@ async fn a_message_sent_again_is_written_once() {
     let late = at.engine.steer_session(&said, false, ana()).await;
     assert!(late.is_err(), "its agent ended before this one: {late:?}");
     assert_eq!(written(&at.thread(&run)).len(), 2);
+}
+
+/// A bridge can bring one message in two deliveries of its tool. The second writes nothing, and is
+/// used up all the same: it brought the message, so it cannot bring something else.
+#[tokio::test]
+async fn a_message_sent_again_uses_its_own_delivery_up() {
+    let mut at = project();
+    at.cast.hold("answer");
+    let run = at.starts("say", Some(SMALL_REQUEST)).await;
+    at.is_there("answer").await;
+    let said = SessionMessageParams {
+        run_id: run.clone(),
+        session_id: None,
+        message: Some("Say it in one line.".to_owned()),
+        idempotency_key: Some("message-1".to_owned()),
+    };
+    for delivery in ["first", "second"] {
+        let asked = AskedBy {
+            actor: ana(),
+            delivery_key: Some(delivery.to_owned()),
+        };
+        at.engine.steer_session(&said, false, asked).await.unwrap();
+        let seen = at.engine.check_delivery(delivery).unwrap_err();
+        assert_eq!(seen.rule.as_deref(), Some("delivery_seen"), "{delivery}");
+    }
+    let told = lines(&at.thread(&run));
+    let told = told.iter().filter(|line| line.contains("in one line"));
+    assert_eq!(told.count(), 1);
+    at.cast.let_go("answer");
+    at.settles().await;
 }
 
 /// Who only reads has no box to read the questions in.

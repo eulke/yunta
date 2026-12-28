@@ -12,6 +12,10 @@
 //! decides, and the log names them with the bridge that carried it. Every method would otherwise
 //! need a field of its own for it, and each handler a check that one could forget.
 //!
+//! What it asks for nobody, it asks as itself. Its name has the access that a workspace gives it,
+//! as the name of any person has theirs, so a monitor that nobody watches starts, reads and ends
+//! its own runs.
+//!
 //! To let bridges use one more method, give it a row in [`Method::for_bridges`].
 
 use schemars::JsonSchema;
@@ -56,6 +60,24 @@ pub enum BridgeUse {
     OncePerDelivery,
     /// For a person, who gets what they can see, or for itself.
     Either,
+    /// For a person as [`Self::OncePerDelivery`], or for itself on a run that one of its own
+    /// references names: one it started, or one it tied to something of its tool, which the log of
+    /// the run says too.
+    OnItsRuns,
+}
+
+impl BridgeUse {
+    /// Whether a bridge calls it with nobody behind.
+    #[must_use]
+    pub const fn by_itself(self) -> bool {
+        matches!(self, Self::Itself | Self::Either | Self::OnItsRuns)
+    }
+
+    /// Whether a request for a person has to name the delivery it comes from.
+    #[must_use]
+    pub const fn needs_delivery(self) -> bool {
+        matches!(self, Self::OncePerDelivery | Self::OnItsRuns)
+    }
 }
 
 impl Method {
@@ -69,7 +91,6 @@ impl Method {
             | Self::EventsAck
             | Self::RunSync
             | Self::WorkspaceEnabled
-            | Self::TokenCreate
             | Self::IngestionSubmit
             | Self::BridgeRegister => Some(BridgeUse::Itself),
 
@@ -80,10 +101,9 @@ impl Method {
             | Self::WorkspaceWorkflows
             | Self::DecisionMarkOpened => Some(BridgeUse::ForAPerson),
 
-            Self::RunStop
-            | Self::RunResume
-            | Self::RunClose
-            | Self::RunGrant
+            Self::RunStop | Self::RunResume | Self::RunClose => Some(BridgeUse::OnItsRuns),
+
+            Self::RunGrant
             | Self::DecisionNote
             | Self::DecisionResolve
             | Self::SessionSteer
@@ -92,7 +112,11 @@ impl Method {
 
             Self::RunGet
             | Self::RunList
+            | Self::RunThread
+            | Self::RunChanges
+            | Self::RunPlan
             | Self::RunReceipt
+            | Self::RunLink
             | Self::DecisionList
             | Self::DecisionGet => Some(BridgeUse::Either),
 
@@ -149,7 +173,7 @@ pub struct BridgeListResult {
     pub items: Vec<KnownBridge>,
 }
 
-/// Parameters for `bridge.remove`.
+/// Parameters for `bridge.forget`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeNameParams {
     pub name: BridgeName,
@@ -232,9 +256,28 @@ mod tests {
                 "{}",
                 method.name()
             );
-            if used == Some(BridgeUse::OncePerDelivery) && *method != Method::DeliveryClaim {
+            let once = used.is_some_and(BridgeUse::needs_delivery);
+            if once && *method != Method::DeliveryClaim {
                 assert_ne!(method.min_role(), Role::Viewer, "{}", method.name());
             }
+            let approves = method.min_role() == Role::Approver;
+            assert!(
+                !(approves && used.is_some_and(BridgeUse::by_itself)),
+                "{}: only a person approves",
+                method.name()
+            );
+        }
+    }
+
+    /// With any of these a bridge could speak as somebody else.
+    #[test]
+    fn a_bridge_gives_nobody_access() {
+        for method in [
+            Method::TokenCreate,
+            Method::IdentityLink,
+            Method::WorkspaceSave,
+        ] {
+            assert_eq!(method.for_bridges(), None, "{}", method.name());
         }
     }
 }

@@ -27,7 +27,9 @@ use yunta_server::http::RemoteServer;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
-use crate::support::{self, comment, commit_project, follow, knows, labeled, GitHub, Who, ALICE};
+use crate::support::{
+    self, comment, commit_project, follow, knows, labeled, seen, GitHub, Who, ALICE,
+};
 
 /// The config of each project. Until a person trusts a project more, its runs edit nothing but tests.
 const CONFIG: &str = "version: 1
@@ -237,8 +239,7 @@ impl Server {
             .await;
         let runs = self.daemon.engine().list_runs().unwrap();
         let mine = runs.into_iter().find(|run| {
-            run.work_item_fingerprint.as_deref() == Some(&fingerprint)
-                && run.project.as_deref() == Some(project)
+            run.external_refs.contains(&fingerprint) && run.project.as_deref() == Some(project)
         });
         let run = mine.unwrap();
         assert_eq!(run.status, RunStatus::Waiting);
@@ -248,7 +249,7 @@ impl Server {
     /// Every run of issue #7, the oldest first.
     fn runs(&self) -> Vec<RunView> {
         let mut runs = self.daemon.engine().list_runs().unwrap();
-        runs.retain(|run| run.work_item_fingerprint.as_deref() == Some("github:acme/app#7"));
+        runs.retain(|run| run.external_refs.contains(&"github:acme/app#7".to_owned()));
         runs.sort_by(|a, b| a.id.cmp(&b.id));
         runs
     }
@@ -452,8 +453,7 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
         "{is_there} To start again, close that run with `{close}` and send your command again."
     );
     assert_eq!(server.answer(1).await, joined);
-    let (status, answer) = server.deliver("delivery-5-again", 5, run).await;
-    assert_eq!(status, 200, "{answer}");
+    assert_eq!(server.deliver("delivery-5-again", 5, run).await, seen());
 
     // The server knows alice, whatever GitHub says of them, and the bridge alone knows carol.
     let (alice, carol) = ((10, "alice", "NONE"), (11, "carol", "MEMBER"));
@@ -589,7 +589,7 @@ async fn a_delivery_the_daemon_cannot_take_now_counts_when_it_comes_again() {
     let (status, answer) = server.deliver("delivery-1", 1, run).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
-    assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
+    assert_eq!(server.deliver("delivery-1", 1, run).await, seen());
     assert_eq!(server.answers(), [""; 0]);
     server.stop().await;
 }
@@ -625,7 +625,8 @@ async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
 }
 
 /// Four runs at a time have a place. A label whose work finds none starts it when its delivery comes
-/// again and one of them is over. Whoever writes a command is told, and writes it again.
+/// again and one of them is over. Whoever writes a command is told, and writes it again: what they
+/// were told is refused does not start later, whichever webhook brings the comment again.
 /// Reached by: `crates/bridge/src/work.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn work_that_finds_no_place_starts_later() {
@@ -664,7 +665,10 @@ async fn work_that_finds_no_place_starts_later() {
     let (status, answer) = label().await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(server.runs().len(), 1);
-    assert_eq!(server.deliver("delivery-1", 1, run).await.0, 409);
+    for delivery in ["delivery-1", "of-the-organization"] {
+        let answered = server.deliver(delivery, 1, run).await;
+        assert_eq!(answered, seen(), "{delivery}");
+    }
     server.comment(2, run).await;
     assert_eq!(server.runs().len(), 2);
     server.stop().await;
@@ -752,8 +756,8 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
 
     // The same delivery again, and the same comment in another delivery, leave one answer.
     for delivery in ["delivery-1", "delivery-1-again"] {
-        let (status, answer) = server.deliver(delivery, 1, "/yunta stop").await;
-        assert_eq!(status, 409, "{answer}");
+        let answered = server.deliver(delivery, 1, "/yunta stop").await;
+        assert_eq!(answered, seen(), "{delivery}");
     }
 
     // A run of another issue is not one of this one's, whatever names it.
@@ -823,8 +827,8 @@ async fn a_question_is_the_last_word_about_its_comment() {
     server.admin("run.close", json!({"run_id": shop.id})).await;
     for (id, body, _) in commands {
         let delivery = format!("delivery-{id}-again");
-        let (status, answer) = server.deliver(&delivery, id, body).await;
-        assert_eq!(status, 409, "{body}: {answer}");
+        let answered = server.deliver(&delivery, id, body).await;
+        assert_eq!(answered, seen(), "{body}");
     }
     server.questions(commands.len()).await;
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
@@ -843,8 +847,8 @@ async fn a_comment_that_two_webhooks_bring_counts_once() {
     let first = server.deliver("of-the-repository", 1, stop).await;
     assert_eq!(first, (200, sent_to(&shop)));
     let mobile = server.run_for(7, "mobile").await;
-    let (status, answer) = server.deliver("of-the-organization", 1, stop).await;
-    assert_eq!(status, 409, "{answer}");
+    let second = server.deliver("of-the-organization", 1, stop).await;
+    assert_eq!(second, seen());
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
     assert_eq!(server.comment(2, stop).await, sent_to(&mobile));
     server.stop().await;

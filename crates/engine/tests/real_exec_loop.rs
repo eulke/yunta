@@ -8462,7 +8462,7 @@ nodes:
         };
         for round in 1..=ROUNDS {
             engine.stop_run(&run, actor.clone()).await.unwrap();
-            let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone(), None));
+            let answers = answers_at_once(|| engine.commit_resume(&resume, actor.clone()));
             let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
             let turned_down = grant_tokens.map_or(0, |_| answers.len() - 1);
             assert_eq!(refused.len(), turned_down, "{round}: {answers:?}");

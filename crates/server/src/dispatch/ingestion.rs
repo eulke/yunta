@@ -21,7 +21,7 @@
 //! Every destination leaves its record in the audit. The one of a run goes in the transaction that
 //! writes the run, so the two are never apart and the start pays for one commit.
 
-use super::bridges::{calling_bridge, not_linked, own_reference};
+use super::bridges::{calling_bridge, is_of, not_linked, own_reference};
 use super::routing::{
     join_rule_ids, project_required, stamp_rule_trace, trim_non_empty, workflow_required,
     workspace_required,
@@ -38,7 +38,7 @@ use yunta_domain::workspaces::{Access, Workspace};
 use yunta_engine::engine::{Engine, PreloadedStartConfig, WorkToAdmit};
 use yunta_protocol::methods::{
     AuditRecord, IngestedRun, IngestionSubmitParams, IngestionSubmitResult, Method,
-    RefusedDestination, Role,
+    RefusedDestination, Role, TokenView,
 };
 
 /// The project a request is for when nobody names one.
@@ -162,8 +162,9 @@ impl Dispatcher {
             return Err(denied());
         }
         let bridge = calling_bridge(auth)?;
-        if let Some(bridge) = &bridge {
-            is_its_own(bridge, &envelope)?;
+        match &bridge {
+            Some(bridge) => is_its_own(bridge, &envelope)?,
+            None => self.is_of_no_bridge(auth, &envelope, at_ms)?,
         }
         let scope = auth.project.as_deref();
         let catalog = self.catalog()?;
@@ -215,7 +216,8 @@ impl Dispatcher {
 
         let mut checked = None;
         let places = if managed {
-            if auth.role == Role::BridgeRelay {
+            if sender.auth.relayed.is_some() {
+                // Whoever asks for the work is not always whoever wrote the item.
                 envelope.content_trust = ContentTrust::ExternalUntrusted;
             }
             let installed = |project: &str, workflow: &str| {
@@ -252,9 +254,41 @@ impl Dispatcher {
         Ok(Some((sent, places)))
     }
 
+    /// Refuses an item that somebody brings by hand as one of a bridge that works for this server:
+    /// the bridge would find its run, and the rules would read facts that its tool never said. An
+    /// administrator can, to try a rule out.
+    fn is_of_no_bridge(
+        &self,
+        auth: &AuthContext,
+        envelope: &WorkItemEnvelope,
+        at_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        if auth.role == Role::Admin {
+            return Ok(());
+        }
+        let source = envelope.source.as_str();
+        let works_here = |token: &TokenView| {
+            token.role == Role::BridgeRelay
+                && !token.revoked
+                && token.expires_at_ms.is_none_or(|end| end > at_ms)
+        };
+        let tokens = self.tokens.list()?;
+        let mut bridges = tokens.iter().filter(|token| works_here(token));
+        let said = bridges
+            .find(|bridge| bridge.name == source || is_of(&bridge.name, &envelope.fingerprint));
+        match said {
+            None => Ok(()),
+            Some(bridge) => Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("bridge_source"),
+                format!("only the bridge `{}` brings its items", bridge.name),
+            )),
+        }
+    }
+
     /// Who sent `envelope`: whoever calls, or the person a bridge brings it for, so that a run names
     /// whoever asked for it and not the bridge. An item nobody in particular brought is the bridge's
-    /// own, and a workspace gives access to the name of a bridge as to any other.
+    /// own, and a workspace gives it access as `bridge:<name>`.
     ///
     /// On a server with workspaces nobody is let in by an account that is not linked. On a plain one
     /// they are recorded by it, and `known` says how much of what they write counts.
@@ -274,12 +308,11 @@ impl Dispatcher {
             });
         };
         let known = managed || envelope.trigger_actor.trusted;
-        let itself = auth.actor(Surface::Bridge);
         let account = &envelope.trigger_actor.external_account_id;
         if account.trim().is_empty() {
             return Ok(Sender {
                 auth: auth.clone(),
-                actor: itself,
+                actor: auth.actor(Surface::Bridge),
                 known,
             });
         }
@@ -296,9 +329,8 @@ impl Dispatcher {
         Ok(Sender {
             auth: auth.clone(),
             actor: Actor {
-                id: format!("{bridge}:{account}"),
                 relayed_by: Some(bridge.to_string()),
-                ..itself
+                ..Actor::person(format!("{bridge}:{account}"), Surface::Bridge)
             },
             known,
         })
@@ -358,6 +390,7 @@ impl Dispatcher {
             destination: to.clone(),
             known_person: sent.sender.known,
             cooldown_ms: sent.cooldown_ms,
+            external_ref: None,
         };
         let audit_row = AuditLog::store_row(&sent.record(to, None));
         let admitted = engine
@@ -432,8 +465,8 @@ fn in_scope(scope: &str, project: &str) -> Result<(), ProtocolError> {
 /// The error of a call that leaves every one of its destinations without a run. Whoever sent the
 /// event reads in its code and rule whether to send it again, so a reason that passes by itself
 /// goes first. That somebody may not start work there goes last: a bridge tells that to nobody,
-/// and the other reasons with it. It is the error of one destination as it is, and with
-/// `names_them` its message tells each of several.
+/// and the other reasons with it. Its data has each destination with its error, and with
+/// `names_them` its message tells the ones of several.
 fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> ProtocolError {
     let place = |one: &&RefusedDestination| match one.error.code {
         ErrorCode::Unavailable | ErrorCode::Internal => 0,
@@ -444,8 +477,9 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
     let first = refused.iter().min_by_key(place);
     let first = first.map(|one| one.error.clone());
     let first = first.unwrap_or_else(|| ProtocolError::internal("no destination to refuse"));
+    let places = json!({ "refused": refused });
     if refused.len() == 1 || !names_them {
-        return first;
+        return first.with_data(places);
     }
     let reasons = refused
         .iter()
@@ -465,16 +499,14 @@ fn no_run_anywhere(refused: Vec<RefusedDestination>, names_them: bool) -> Protoc
         fix: format!("No run started. {reasons}"),
         ..first
     }
-    .with_data(json!({ "refused": refused }))
+    .with_data(places)
 }
 
 /// What an envelope asks for on a server with workspaces, as the rules of the teams read it.
 struct Sought<'a> {
     envelope: &'a WorkItemEnvelope,
-    /// The project of a command, else the one of the token or of the target of the bridge.
-    project: Option<&'a str>,
-    /// The workflow of a command, else the one of the target of the bridge.
-    workflow: Option<&'a str>,
+    /// What a command names. A token bound to a project names that one.
+    named: NamedPlace<'a>,
     words: String,
     /// The item before an edit, with its words. A command asks for its work now, whatever the item
     /// was, so it has none.
@@ -484,32 +516,23 @@ struct Sought<'a> {
 impl<'a> Sought<'a> {
     /// What `envelope` asks for with a token bound to `scope`.
     fn by(envelope: &'a WorkItemEnvelope, scope: Option<&'a str>) -> Self {
-        let (command, target) = (envelope.asked.as_ref(), &envelope.target);
+        let command = envelope.asked.as_ref();
         let asked = |part: fn(&AskedWork) -> Option<&str>| trim_non_empty(command.and_then(part));
-        let project = asked(|work| work.project.as_deref()).or(scope);
-        let workflow = asked(|work| work.workflow.as_deref());
         let before = envelope.before.as_ref().filter(|_| command.is_none());
         Self {
             envelope,
-            project: project.or(trim_non_empty(Some(&target.project_id))),
-            workflow: workflow.or(trim_non_empty(Some(&target.workflow))),
+            named: NamedPlace {
+                project: asked(|work| work.project.as_deref()).or(scope),
+                workflow: asked(|work| work.workflow.as_deref()),
+            },
             words: words_of(&envelope.payload, envelope.body()),
             before: before.map(|was| (was, words_of(was, &was.body_markdown))),
         }
     }
 
-    /// The project a command names.
-    fn asked_project(&self) -> Option<&'a str> {
-        let command = self.envelope.asked.as_ref()?;
-        trim_non_empty(command.project.as_deref())
-    }
-
-    fn named(&self) -> NamedPlace<'a> {
-        NamedPlace {
-            project: self.project,
-            // A command that names both says all of it, so a rule only leaves its trace on them.
-            workflow: self.asked_project().and(self.workflow),
-        }
+    /// The workflow of the bridge's target, which runs where neither a command nor a rule says one.
+    fn usual_workflow(&self) -> Option<&'a str> {
+        trim_non_empty(Some(&self.envelope.target.workflow))
     }
 
     /// The item with the marks of `payload` and its `words`.
@@ -522,17 +545,20 @@ impl<'a> Sought<'a> {
         }
     }
 
+    fn now(&self) -> RoutingInput<'_> {
+        self.item(&self.envelope.payload, &self.words)
+    }
+
     /// The rules of `team` that this gives something to do.
     ///
     /// Those that decide about the item. An edit asks for nothing by itself, so for one they are
     /// only the ones that did not hold before, and a default is no news without a workflow.
     fn rules_of<'t>(&self, team: &'t Workspace) -> Vec<&'t AutomationRule> {
-        let now = self.item(&self.envelope.payload, &self.words);
-        let mut rules = team.deciding_rules(&now, self.named());
+        let mut rules = team.deciding_rules(&self.now(), self.named);
         if let Some((payload, words)) = &self.before {
             let was = self.item(payload, words);
             rules.retain(|rule| {
-                !rule_matches(rule, &was) && (self.workflow.is_some() || !rule.is_default())
+                !rule_matches(rule, &was) && (self.usual_workflow().is_some() || !rule.is_default())
             });
         }
         rules
@@ -554,74 +580,74 @@ impl<'a> Sought<'a> {
 struct Offer<'a> {
     team: &'a Workspace,
     rule: &'a AutomationRule,
+    /// Whether the rule says that this work starts, and not only where it goes.
+    starts: bool,
     projects: Vec<&'a str>,
-    /// `None` when neither the envelope nor the rule says one.
+    /// `None` when nothing says one.
     workflow: Option<&'a str>,
 }
 
 /// Every place an envelope asks for work in, on a server with workspaces, for the grants of `person`.
 ///
-/// Each team decides with its own rules ([`Sought::rules_of`]), and each rule that `person` may run
-/// gives a destination. The project of the token or of the bridge's target only narrows the rules
-/// that count, and a workflow that is said takes the place of the rule's. Whether the workflow is
-/// there is for the admission to find out, so a rule that names a missing one is told and not passed
-/// over.
+/// Each team where `person` may start work decides with its own rules ([`Sought::rules_of`]), and
+/// each rule that holds gives a destination. What a command names wins over the rule, and the
+/// workflow of the bridge's target is for a rule that says none. Whether the workflow is there is
+/// for the admission to find out, so a rule that names a missing one is told and not passed over.
 ///
-/// A rule with a workflow says that work starts, so an item that several of them hold for gets a run
-/// in each place. A default only says where requests go, so a command that fits several is answered
-/// with the question of which one, as when it names a project that several teams share: whoever wrote
-/// it can answer. Nobody can for an event, so all the places that are clear get their run.
+/// A rule can say that work starts, so an item that several of those hold for gets a run in each
+/// place. The others only say where requests go, so a command that fits several is answered with the
+/// question of which one, as when it names a project that several teams share: whoever wrote it can
+/// answer. Nobody can for an event, so all the places that are clear get their run.
 ///
-/// An edit goes nowhere else than where a rule takes it. For any other envelope that no rule holds
-/// for, the work goes where it says if it says all of it, and is `denied` otherwise. No project is
-/// guessed for it, because it starts at once and nobody confirms it.
+/// A rule that leads where `person` may not start work leaves the item without a place. It is never
+/// taken to another one, because nobody would know why. What no rule holds for goes to the bridge's
+/// target ([`place_of_the_target`]), except for an edit, which only a rule takes anywhere.
 fn managed_destinations(
     catalog: &Catalog,
     person: &AuthContext,
     sought: &Sought<'_>,
     installed: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<Destination>, ProtocolError> {
-    let Sought {
-        envelope,
-        project,
-        workflow,
-        ref words,
-        ..
-    } = *sought;
+    let (envelope, named) = (sought.envelope, sought.named);
     let command = envelope.asked.as_ref();
-    let asked_workspace = command.and_then(|asked| trim_non_empty(asked.workspace.as_deref()));
-    let workspace = asked_workspace.or(trim_non_empty(envelope.target.workspace.as_deref()));
+    let asked = |part: fn(&AskedWork) -> Option<&str>| trim_non_empty(command.and_then(part));
 
-    let may_run = |team: &Workspace, project: &str| permitted(team, person, project, Access::Run);
-    let open = |team: &Workspace| project.is_none_or(|project| may_run(team, project));
-    let teams: Vec<&Workspace> = match workspace {
-        Some(id) => vec![Some(catalog.get(id)?)
-            .filter(|team| open(team))
-            .ok_or_else(denied)?],
-        None if sought.asked_project().is_some() => {
-            let item = sought.item(&envelope.payload, words);
-            let teams = catalog.workspaces_for(person, sought.named(), &item, Access::Run);
-            if teams.len() > 1 {
-                return Err(workspace_required(
-                    teams.iter().map(|team| team.id.as_str()),
-                ));
-            }
-            teams
+    let mut teams = catalog.open_teams(person, named.project, Access::Run);
+    if let Some(id) = asked(|work| work.workspace.as_deref()) {
+        teams.retain(|team| team.id == id);
+        if teams.is_empty() {
+            return Err(denied());
         }
-        None => catalog.items.iter().filter(|team| open(team)).collect(),
-    };
+    } else if asked(|work| work.project.as_deref()).is_some() {
+        teams = catalog.workspaces_for(person, named, &sought.now(), Access::Run);
+        if teams.len() > 1 {
+            return Err(workspace_required(
+                teams.iter().map(|team| team.id.as_str()),
+            ));
+        }
+    }
 
+    let (mut a_rule_holds, mut one_knows_better) = (false, false);
     let mut offers: Vec<Offer<'_>> = Vec::new();
     for team in &teams {
         for rule in sought.rules_of(team) {
-            let given = rule.project.as_deref().or(project);
-            let workflow = workflow.or(rule.workflow.as_deref());
+            let by_another = rule.is_for_another(named);
+            let given = named.project.or(rule.project.as_deref());
+            let workflow = named.workflow.or(rule.workflow.as_deref());
+            let workflow = workflow.or(sought.usual_workflow());
+            let there = |project: &str| workflow.is_some_and(|run| installed(project, run));
+            if by_another && !given.is_some_and(there) {
+                // It only helps to find a project where the workflow of the command is.
+                continue;
+            }
+            a_rule_holds = true;
+            one_knows_better |= !by_another;
             let mut projects: Vec<&str> = team.projects.iter().map(String::as_str).collect();
             projects.retain(|id| {
-                may_run(team, id)
+                permitted(team, person, id, Access::Run)
                     && match (given, workflow) {
                         (Some(given), _) => given == *id,
-                        (None, Some(workflow)) => installed(id, workflow),
+                        (None, Some(_)) => there(id),
                         (None, None) => true,
                     }
             });
@@ -629,11 +655,17 @@ fn managed_destinations(
                 offers.push(Offer {
                     team,
                     rule,
+                    starts: !by_another && !rule.is_default(),
                     projects,
                     workflow,
                 });
             }
         }
+    }
+    if one_knows_better {
+        // A rule that knows the workflow, or a default, knows more than the others, also when it
+        // leads where `person` may not start work.
+        offers.retain(|offer| !offer.rule.is_for_another(named));
     }
 
     let clear = |offer: &Offer<'_>| offer.projects.len() == 1 && offer.workflow.is_some();
@@ -654,24 +686,11 @@ fn managed_destinations(
         }
     }
     if found.is_empty() {
-        if sought.before.is_some() {
-            return Ok(Vec::new());
-        }
-        let (Some(project), Some(workflow)) = (project, workflow) else {
-            return Err(denied());
+        return match sought.before {
+            Some(_) => Ok(Vec::new()),
+            None if a_rule_holds => Err(denied()),
+            None => place_of_the_target(catalog, person, sought).map(|place| vec![place]),
         };
-        let team = match teams.as_slice() {
-            [only] => Some(only.id.as_str()),
-            // Somebody whose role runs the project without a team.
-            _ if !catalog.restricted(person) => None,
-            [] => return Err(denied()),
-            several => {
-                return Err(workspace_required(
-                    several.iter().map(|team| team.id.as_str()),
-                ))
-            }
-        };
-        return Ok(vec![place_of(team, project, workflow)]);
     }
     Ok(found
         .into_iter()
@@ -688,9 +707,50 @@ fn managed_destinations(
         .collect())
 }
 
+/// Where work goes that no rule of a team of `person` knows: where a command says, and for the rest
+/// where the bridge's target says. `denied` when that is not all of it: no project is guessed,
+/// because the work starts at once and nobody confirms it.
+fn place_of_the_target(
+    catalog: &Catalog,
+    person: &AuthContext,
+    sought: &Sought<'_>,
+) -> Result<Destination, ProtocolError> {
+    let (envelope, named) = (sought.envelope, sought.named);
+    let target = &envelope.target;
+    let of_the_target = trim_non_empty(Some(&target.project_id));
+    let project = named.project.or(of_the_target).ok_or_else(denied)?;
+    let workflow = named.workflow.or(sought.usual_workflow());
+    let workflow = workflow.ok_or_else(denied)?;
+
+    let command = envelope.asked.as_ref();
+    let asked = command.and_then(|asked| trim_non_empty(asked.workspace.as_deref()));
+    // The target says one place, so its team says nothing of another project.
+    let usual = trim_non_empty(target.workspace.as_deref());
+    let usual = usual.filter(|_| of_the_target == Some(project));
+    let mut teams = catalog.open_teams(person, Some(project), Access::Run);
+    if let Some(id) = asked.or(usual) {
+        teams.retain(|team| team.id == id);
+        if teams.is_empty() {
+            return Err(denied());
+        }
+    }
+    let team = match teams.as_slice() {
+        [only] => Some(only.id.as_str()),
+        // Somebody whose role runs the project without a team.
+        _ if !catalog.restricted(person) => None,
+        [] => return Err(denied()),
+        several => {
+            return Err(workspace_required(
+                several.iter().map(|team| team.id.as_str()),
+            ))
+        }
+    };
+    Ok(place_of(team, project, workflow))
+}
+
 /// What there is to ask before `offers` can be places to go to, if anything.
 fn question_about(offers: &[Offer<'_>]) -> Option<ProtocolError> {
-    if offers.iter().any(|offer| offer.rule.is_default()) {
+    if offers.iter().any(|offer| !offer.starts) {
         let teams = offers.iter().map(|offer| offer.team.id.as_str());
         let teams: BTreeSet<&str> = teams.collect();
         if teams.len() > 1 {

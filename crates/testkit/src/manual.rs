@@ -101,6 +101,16 @@ impl Page {
         blocks
     }
 
+    /// The rows of its tables, as the cells of each. A cell that writes a bar as `\|` is read as two.
+    #[must_use]
+    pub fn rows(&self) -> Vec<Vec<String>> {
+        let cells = |line: &str| {
+            let row = line.trim().strip_prefix('|')?.strip_suffix('|')?;
+            Some(row.split('|').map(|cell| cell.trim().to_owned()).collect())
+        };
+        self.text.lines().filter_map(cells).collect()
+    }
+
     /// The `yunta` commands of its shell blocks.
     #[must_use]
     pub fn commands(&self) -> Vec<ShownCommand> {
@@ -230,6 +240,20 @@ mod tests {
                         .map(str::to_owned)
                         .to_vec()
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_read_by_its_cells() {
+        let page = page("a | b\n\n| Whom | What |\n| --- | --- |\n| Itself | `a`, `b` |\n");
+        let row = |cells: [&str; 2]| cells.map(str::to_owned).to_vec();
+        assert_eq!(
+            page.rows(),
+            [
+                row(["Whom", "What"]),
+                row(["---", "---"]),
+                row(["Itself", "`a`, `b`"])
             ]
         );
     }

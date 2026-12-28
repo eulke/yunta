@@ -337,7 +337,7 @@ nodes:
                 priority: WorkItemPriority::Normal,
             },
             trigger_actor: WorkItemTriggerActor {
-                external_account_id: "octocat".into(),
+                external_account_id: "ana-t".into(),
                 trusted: false,
             },
             content_trust: ContentTrust::Internal,
@@ -345,7 +345,7 @@ nodes:
                 title: "Fix checkout totals".into(),
                 body_markdown: "Totals drift by one cent".into(),
                 labels: vec!["billing".into()],
-                facts: [("type".parse().unwrap(), "Bug".to_owned())].into(),
+                facts: [("type".parse().unwrap(), "Bug".into())].into(),
                 artifacts: Vec::new(),
             },
             asked: None,

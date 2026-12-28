@@ -224,7 +224,7 @@ mod tests {
             "base_sha": "abc1234", "head_commit": "def5678", "route": {"nodes": []},
             "tasks": [], "decisions": [], "findings": [], "sessions": [], "trees": [],
             "usage": UsageView::default(),
-            "delivery": [], "work_item_fingerprint": "jira:acme:PAY-10",
+            "delivery": [], "external_refs": ["jira:acme:PAY-10"],
         }))
         .unwrap()
     }

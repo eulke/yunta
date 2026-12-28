@@ -100,16 +100,18 @@ impl FactoryWorkspaceView {
         let Some(links) = links else {
             return tab.into_any_element();
         };
-        if bridges.is_empty() && links.is_empty() {
-            return tab
-                .child(told(
-                    "accounts-no-bridge",
-                    "No bridge is connected: install one with `yunta bridge install <name>`, and \
-                     start it with `yunta bridge <name>`.",
-                    theme,
-                ))
-                .into_any_element();
-        }
+        let note = if !links.is_empty() {
+            None
+        } else if bridges.is_empty() {
+            Some(told(
+                "accounts-no-bridge",
+                "No bridge is connected: install one with `yunta bridge install <name>`, and \
+                 start it with `yunta bridge <name>`.",
+                theme,
+            ))
+        } else {
+            Some(told("accounts-none", "No account is linked.", theme))
+        };
 
         let mut rows = Vec::new();
         for link in &links {
@@ -161,9 +163,7 @@ impl FactoryWorkspaceView {
             ));
         }
         tab.child(self.render_account_form(&draft, &bridges, &links, busy, theme, cx))
-            .when(rows.is_empty(), |tab| {
-                tab.child(told("accounts-none", "No account is linked.", theme))
-            })
+            .children(note)
             .children(rows)
             .into_any_element()
     }

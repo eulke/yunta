@@ -366,7 +366,7 @@ pub fn all_stories() -> Vec<Story> {
         failures: Vec::new(),
         follows: None,
         worker_recovery: None,
-        work_item_fingerprint: None,
+        external_refs: Vec::new(),
     };
 
     let graph = WorkflowGraphView {

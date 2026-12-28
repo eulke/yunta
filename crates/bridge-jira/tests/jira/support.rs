@@ -24,11 +24,13 @@ use yunta_domain::id::{BridgeName, RunId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{EventsSinceParams, Role, TokenCreateParams, TokenPurpose};
 use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_server::outbox::Readers;
 use yunta_testkit::agent_double::ProtocolTestProvider;
+use yunta_testkit::parity::until;
 
 /// What Jira signs its events and its tokens with.
 pub const SECRET: &str = "jira-secret";
@@ -251,6 +253,12 @@ impl Jira {
     }
 }
 
+/// What Jira is answered about an event that the bridge handled before: that it arrived, because Jira
+/// sends again what is answered with a conflict.
+pub fn seen() -> (u16, Value) {
+    (200, json!({"ok": true, "ignored": "delivery_seen"}))
+}
+
 /// The event of the comment `id`, which `who` writes on `issue`. `body` is text, or a document as
 /// Jira keeps it.
 pub fn comment(issue: &str, id: u64, body: impl Into<Value>, (account, kind): Who) -> Value {
@@ -325,6 +333,21 @@ pub fn follow(server: &Dispatcher, policy: OrgPolicy) {
     saved.unwrap();
     let engine = server.engine();
     engine.set_active_policy(server.policy().active_policy());
+}
+
+/// Waits until the bridge is done with all that happened in the runs of `server`.
+pub async fn hears_all(server: &Dispatcher) {
+    let readers = Readers::of(Some(&BridgeName::parse("jira").unwrap()), None);
+    let next = EventsSinceParams {
+        since: None,
+        reader: Some(config().reader),
+        limit: None,
+    };
+    until("the bridge reading the events", || {
+        let left = server.outbox().since_filtered(&next, &readers, |_| true);
+        left.unwrap().events.is_empty()
+    })
+    .await;
 }
 
 /// Links the Jira account `account` to `person`.

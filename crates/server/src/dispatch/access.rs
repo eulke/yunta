@@ -9,6 +9,7 @@ use yunta_domain::workspaces::{Access, Workspace};
 use yunta_engine::engine::Engine;
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
+use yunta_protocol::bridges::BridgeUse;
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::views::{DecisionView, RunView, SubscriptionEvent};
 
@@ -27,12 +28,6 @@ impl Catalog {
         if !self.restricted(auth) {
             return Ok(None);
         }
-        if auth.role == Role::BridgeRelay {
-            return match method {
-                "events.since" | "events.ack" | "initialize" | "daemon.status" => Ok(None),
-                _ => Err(denied()),
-            };
-        }
         let rpc = Method::parse(method).ok_or_else(denied)?;
         let level = match access_of(rpc) {
             Access::Run
@@ -47,7 +42,9 @@ impl Catalog {
         match method {
             "initialize" | "subscribe" | "unsubscribe" | "project.list" | "run.list"
             | "initiative.list" | "daemon.status" | "policy.status" | "provider.list"
-            | "provider.models" | "provider.status" => return Ok(None),
+            | "provider.models" | "provider.status" | "events.since" | "events.ack" => {
+                return Ok(None)
+            }
             "decision.list" if run_id.is_none() => return Ok(None),
             "initiative.define" | "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params.clone())?;
@@ -176,10 +173,11 @@ fn access_of(method: Method) -> Access {
 }
 
 impl Dispatcher {
-    /// Whether whoever calls could call `method` on this run, by the rules that request meets.
-    /// A relay carries what other people do and does nothing of its own.
+    /// Whether whoever calls could call `method` on this run, by the rules that request meets. For a
+    /// bridge it is about what it does by itself, and not about what it brings for people.
     pub(super) fn may(&self, c: &Catalog, auth: &AuthContext, run: &RunId, method: Method) -> bool {
-        auth.role != Role::BridgeRelay
+        let by_itself = || method.for_bridges().is_some_and(BridgeUse::by_itself);
+        (auth.role != Role::BridgeRelay || by_itself())
             && auth.authorize(method).is_ok()
             && self.run_accessible(c, auth, run, access_of(method))
     }

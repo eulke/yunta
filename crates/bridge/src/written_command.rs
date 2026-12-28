@@ -7,8 +7,8 @@
 //! would send an answer or a message to work the person did not mean, and nobody would see it.
 //!
 //! [`Person::choose_run`] asks the server for the runs of an item and chooses. A bridge that knows
-//! the runs some other way gives them to [`WrittenCommand::choose_run`]. Either way it is the bridge
-//! that sends the command and gives the question.
+//! the runs some other way gives them to [`Person::choose_among`]. Either way it is the bridge that
+//! sends the command and gives the question.
 
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{RunId, RunRef, RunRefMatch};
@@ -133,8 +133,7 @@ impl WrittenCommand {
     ///
     /// With no run the command fits, it goes to the newest one and the server says why that run
     /// cannot take it.
-    #[must_use]
-    pub fn choose_run(&self, runs: &[RunView]) -> Option<RunChoice> {
+    fn choose_run(&self, runs: &[RunView]) -> Option<RunChoice> {
         let mut runs: Vec<&RunView> = runs.iter().collect();
         runs.sort_by(|a, b| b.id.cmp(&a.id));
         let newest = runs.first()?;
@@ -246,15 +245,25 @@ pub(crate) fn once_for_each(
 impl Person {
     /// Where `command` of theirs goes among the runs of the items any of `references` names, of
     /// which they see those they may. `None` when there is none.
-    ///
-    /// A question is the last word about its command, so it uses up the delivery. Sent again when
-    /// fewer runs are left, the command would fit one of them, which its writer did not choose.
     pub async fn choose_run(
         &self,
         command: &WrittenCommand,
         references: impl IntoIterator<Item = String>,
     ) -> Result<Option<RunChoice>, ProtocolError> {
-        let choice = command.choose_run(&self.runs_of(references).await?);
+        let runs = self.runs_of(references).await?;
+        self.choose_among(command, &runs).await
+    }
+
+    /// Where `command` of theirs goes among `runs`, in any order. `None` when there is none.
+    ///
+    /// A question is the last word about its command, so it uses up the delivery. Sent again when
+    /// fewer runs are left, the command would fit one of them, which its writer did not choose.
+    pub async fn choose_among(
+        &self,
+        command: &WrittenCommand,
+        runs: &[RunView],
+    ) -> Result<Option<RunChoice>, ProtocolError> {
+        let choice = command.choose_run(runs);
         if matches!(choice, Some(RunChoice::Ask(_))) {
             self.claim_delivery().await.map_err(or_unavailable)?;
         }

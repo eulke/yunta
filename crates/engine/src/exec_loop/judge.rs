@@ -3578,7 +3578,7 @@ pub fn emit_run_stopped(
         ));
     }
     engine.release_all_leases_for_run(run_id);
-    engine.stop_and_fence_workers(run_id, Actor::engine(), reason)
+    engine.stop_and_fence_workers(run_id, &Actor::engine().into(), reason)
 }
 
 /// Discard evidence from the earlier green check when a required pass cannot run.

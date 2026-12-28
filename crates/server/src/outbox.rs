@@ -254,9 +254,14 @@ impl OutboxHub {
         let max_scan = limit
             .saturating_mul(FILTERED_SCAN_MULTIPLIER)
             .max(MIN_FILTERED_SCAN_ROWS);
+        let last = self.last_event()?;
+        // A server that went back to an earlier copy of its store has fewer events than its readers
+        // were told of, so a position past the last one says nothing here. What this server keeps of
+        // a reader is of the same copy.
         let start_after = match (params.since, &params.reader) {
-            (Some(position), _) => position,
-            (None, Some(reader)) => self.place_of(readers, reader)?,
+            (Some(position), _) if position <= last => position,
+            (_, Some(reader)) => self.place_of(readers, reader)?,
+            (Some(_), None) => last,
             (None, None) => 0,
         };
         let redactor = self.active_redactor();
@@ -335,13 +340,22 @@ impl OutboxHub {
         if !readers.of_a_bridge {
             return Ok(0);
         }
-        let now = self.store.last_public_event().map_err(store_err)?;
+        let now = self.last_event()?;
         self.ack(readers, reader, now)?;
         Ok(now)
     }
 
-    /// Keeps `cursor` as the last event that `reader`, one of `readers`, is done with.
+    fn last_event(&self) -> Result<u64, ProtocolError> {
+        self.store.last_public_event().map_err(store_err)
+    }
+
+    /// Keeps `cursor` as the last event that `reader`, one of `readers`, is done with. One past the
+    /// last event there is changes nothing: it is of a later copy of the store than this one, and the
+    /// reader would miss what comes until then.
     pub fn ack(&self, readers: &Readers, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
+        if cursor > self.last_event()? {
+            return Ok(());
+        }
         let kept = self.store.set_cursor(&readers.stream, reader, cursor);
         kept.map_err(store_err)
     }

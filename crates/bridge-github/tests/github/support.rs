@@ -17,11 +17,15 @@ use yunta_domain::ingestion::{Destination, WorkItemEnvelope};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Engine, WorkToAdmit};
 use yunta_forge::port::{ForgePort, InMemoryForge};
-use yunta_protocol::methods::{AdoptionPromoteParams, Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::methods::{
+    AdoptionPromoteParams, EventsSinceParams, Role, TokenCreateParams, TokenPurpose,
+};
 use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_server::outbox::Readers;
 use yunta_testkit::agent_double::ProtocolTestProvider;
+use yunta_testkit::parity::until;
 
 /// What GitHub and the bridge sign the events with.
 const SECRET: &str = "gh-secret";
@@ -82,6 +86,12 @@ impl GitHub {
         let answer = answer.await.unwrap();
         (answer.status().as_u16(), answer.json().await.unwrap())
     }
+}
+
+/// What GitHub is answered about an event that the bridge handled before: that it arrived, so that it
+/// does not come again.
+pub fn seen() -> (u16, Value) {
+    (200, json!({"ok": true, "ignored": "delivery_seen"}))
 }
 
 /// The event of the comment `id`, which `who` writes on `issue`.
@@ -169,6 +179,21 @@ pub fn follow(daemon: &Dispatcher, policy: OrgPolicy) {
     saved.unwrap();
     let engine = daemon.engine();
     engine.set_active_policy(daemon.policy().active_policy());
+}
+
+/// Waits until the bridge is done with all that happened in the runs of `daemon`.
+pub async fn hears_all(daemon: &Dispatcher) {
+    let readers = Readers::of(Some(&BridgeName::parse("github").unwrap()), None);
+    let next = EventsSinceParams {
+        since: None,
+        reader: Some(config().reader),
+        limit: None,
+    };
+    until("the bridge reading the events", || {
+        let left = daemon.outbox().since_filtered(&next, &readers, |_| true);
+        left.unwrap().events.is_empty()
+    })
+    .await;
 }
 
 /// Links the GitHub account `login` to `person`.

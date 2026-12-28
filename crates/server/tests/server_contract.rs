@@ -602,13 +602,14 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
         .expect("bind remote server");
     let endpoint = server.local_addr().to_string();
 
-    // Mint one token per role in Role::ALL.
+    // Mint one token per role in Role::ALL. That of a bridge has the name of the bridge, which is in
+    // lowercase.
     let mut tokens_by_role: Vec<(Role, String)> = Vec::new();
     for &role in Role::ALL {
         let created = disp
             .tokens()
             .create(&TokenCreateParams {
-                name: format!("actor-{role:?}"),
+                name: format!("actor-{role:?}").to_lowercase(),
                 role,
                 project: None,
                 purpose: TokenPurpose::Service,

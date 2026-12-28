@@ -168,12 +168,29 @@ fn asked_by<'a>(
 }
 
 impl Catalog {
-    /// Whose a request can be, of the workspaces where whoever asks has access of `level` to the
-    /// project it names, or to any: the ones that know the request by a rule, or all of them when
-    /// none does.
+    /// The workspaces where whoever asks has access of `level` to `project`, or to any project of
+    /// theirs when they name none.
     ///
-    /// What the other workspaces say of it does not count. Their rules are about their own people,
-    /// and nobody outside can tell that they have any.
+    /// What the other workspaces say of a request does not count. Their rules are about their own
+    /// people, and nobody outside can tell that they have any.
+    pub(super) fn open_teams(
+        &self,
+        auth: &AuthContext,
+        project: Option<&str>,
+        level: Access,
+    ) -> Vec<&Workspace> {
+        let reaches = |team: &&Workspace| {
+            let mut projects = team.projects.iter().map(String::as_str);
+            projects.any(|id| {
+                project.is_none_or(|project| project == id) && permitted(team, auth, id, level)
+            })
+        };
+        self.items.iter().filter(reaches).collect()
+    }
+
+    /// Whose a request can be, of the [`Self::open_teams`] for what it names: the ones that know it
+    /// by a rule, or all of them when none does. A rule for another workflow than the one it names
+    /// counts when nobody has a better one.
     pub(super) fn workspaces_for(
         &self,
         auth: &AuthContext,
@@ -181,21 +198,19 @@ impl Catalog {
         request: &RoutingInput<'_>,
         level: Access,
     ) -> Vec<&Workspace> {
-        let open = |team: &&Workspace| match named.project {
-            Some(project) => permitted(team, auth, project, level),
-            None => {
-                let mut projects = team.projects.iter();
-                projects.any(|project| permitted(team, auth, project, level))
+        let open = self.open_teams(auth, named.project, level);
+        for by_another in [false, true] {
+            let knows_it = |team: &&Workspace| {
+                let rules = team.deciding_rules(request, named);
+                let mut rules = rules.iter();
+                rules.any(|rule| rule.is_for_another(named) == by_another)
+            };
+            let known: Vec<&Workspace> = open.iter().copied().filter(knows_it).collect();
+            if !known.is_empty() {
+                return known;
             }
-        };
-        let open: Vec<&Workspace> = self.items.iter().filter(open).collect();
-        let knows_it = |team: &&Workspace| !team.deciding_rules(request, named).is_empty();
-        let known: Vec<&Workspace> = open.iter().copied().filter(knows_it).collect();
-        if known.is_empty() {
-            open
-        } else {
-            known
         }
+        open
     }
 
     /// The workspace a request is for: the one it names, or the only one it can be for.
@@ -343,7 +358,9 @@ impl Dispatcher {
                 let mut leads_here = deciding
                     .iter()
                     .filter(|rule| rule.project.as_ref() == Some(project));
-                let is_default_project = leads_here.clone().any(|rule| rule.is_default());
+                let is_default_project = leads_here
+                    .clone()
+                    .any(|rule| rule.is_default() || rule.is_for_another(named));
                 let matched_rule = leads_here
                     .find(|rule| rule.workflow.as_ref() == Some(&wf.name))
                     .map(|rule| rule.id.clone());

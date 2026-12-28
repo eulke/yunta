@@ -700,15 +700,15 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
             json!({ "name": "evil-wh", "url": "https://attacker.example/hook", "secret": "shh" }),
         ),
         ("webhook.remove", json!({ "name": "evil-wh" })),
-        ("bridge.remove", json!({ "name": "tracker" })),
+        ("bridge.forget", json!({ "name": "tracker" })),
         ("identity.list", json!({})),
         (
             "identity.link",
-            json!({ "bridge": "tracker", "account": "A-1", "subject": "admin-b" }),
+            json!({ "bridge": "tracker", "account": "A-100", "subject": "admin-b" }),
         ),
         (
             "identity.unlink",
-            json!({ "bridge": "tracker", "account": "A-1" }),
+            json!({ "bridge": "tracker", "account": "A-100" }),
         ),
         ("audit.export", json!({ "since_seq": 0, "limit": 10 })),
         (
@@ -1729,7 +1729,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
         fingerprint: "fp-1".into(),
         idempotency_key: "idem-1".into(),
         trigger_actor: WorkItemTriggerActor {
-            external_account_id: "octocat".into(),
+            external_account_id: "ana-t".into(),
             trusted: false,
         },
         content_trust: ContentTrust::ExternalUntrusted,

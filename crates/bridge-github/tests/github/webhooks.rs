@@ -7,7 +7,7 @@ use yunta_domain::id::RunId;
 use yunta_domain::policy::OrgPolicy;
 use yunta_testkit::parity::until;
 
-use crate::support::{comment, config, follow, knows, labeled, App, GitHub, Who, ALICE};
+use crate::support::{comment, config, follow, knows, labeled, seen, App, GitHub, Who, ALICE};
 
 /// Somebody who is nobody to the repository.
 const OUTSIDER: Who = (77, "outsider", "NONE");
@@ -237,11 +237,11 @@ async fn a_change_of_a_pull_request_has_its_run_look_at_it_once() {
     let synced = json!({"ok": true, "synced": true, "run_id": run});
     assert_eq!((status, answer), (200, synced));
     assert_eq!(app.forge.get_pull_request_calls(42), asked + 1);
-    let (status, answer) = github.sends(&bridge, "pull_request", "sync", &event).await;
-    assert_eq!(status, 409, "{answer}");
+    let again = github.sends(&bridge, "pull_request", "sync", &event).await;
+    assert_eq!(again, seen());
     bridge.stop().await;
     let again = app.bridge(of_app, app.forge.clone()).await;
-    let (status, answer) = github.sends(&again, "pull_request", "sync", &event).await;
-    assert_eq!(status, 409, "{answer}");
+    let after_a_restart = github.sends(&again, "pull_request", "sync", &event).await;
+    assert_eq!(after_a_restart, seen());
     assert_eq!(app.forge.get_pull_request_calls(42), asked + 1);
 }

@@ -113,7 +113,7 @@ impl AccountLink {
             return Err("write the account as the bridge writes it, on one line");
         }
         if !is_valid_directory_subject(&self.subject) || self.subject.starts_with("group:") {
-            return Err("link an account to one person, not to a group or a team");
+            return Err("link an account to one person, not to a group, a team or a bridge");
         }
         Ok(())
     }
@@ -131,7 +131,7 @@ mod tests {
                 "title": "Acme Tracker",
                 "version": "1.4.0",
                 "facts": {"team": {"title": "Team", "example": "checkout"}},
-                "account": {"title": "Badge", "example": "A-42", "hint": "It is on your profile"},
+                "account": {"title": "Badge", "example": "A-420", "hint": "It is on your profile"},
             });
             change(&mut described);
             let described: BridgeDescription = serde_json::from_value(described).unwrap();
@@ -162,13 +162,14 @@ mod tests {
             account: account.into(),
             subject: subject.into(),
         };
-        assert_eq!(link("A-42/ana", "ana@acme.test").validate(), Ok(()));
+        assert_eq!(link("A-420/ana", "ana@acme.test").validate(), Ok(()));
         for (account, subject) in [
             (" ", "ana@acme.test"),
-            ("A-42\n", "ana@acme.test"),
-            ("A-42", ""),
-            ("A-42", "group:web"),
-            ("A-42", "team:web"),
+            ("A-420\n", "ana@acme.test"),
+            ("A-420", ""),
+            ("A-420", "group:web"),
+            ("A-420", "team:web"),
+            ("A-420", "bridge:tracker"),
         ] {
             assert!(link(account, subject).validate().is_err());
         }

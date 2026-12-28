@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use yunta_bridge::deliveries::Deliveries;
-use yunta_bridge::domain::document::Receipt;
 use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::id::{DecisionId, RunId};
+use yunta_bridge::event_name;
 use yunta_bridge::links::{self, Anchor};
-use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::ProtocolError;
 use yunta_bridge::protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
 use yunta_bridge::protocol::views::{DecisionView, RunView};
+use yunta_bridge::refusal::is_for_later;
 use yunta_bridge::written_command::run_name;
 
 use crate::adf::markdown_to_adf;
@@ -28,7 +29,8 @@ use crate::Jira;
 /// Comment, remote link and transition that an event of a run brings to its issue.
 struct IssueUpdate {
     run_id: RunId,
-    event_position: u64,
+    /// The name of the event.
+    event: String,
     issue: Issue,
     /// The comment, in ADF. `None` when the event only moves the issue.
     comment: Option<Value>,
@@ -67,12 +69,13 @@ impl Jira {
 
     /// The issue that started `run`, when it is one of the site of this bridge.
     fn issue_of(&self, run: &RunView) -> Option<Issue> {
-        let issue = self.bridge.thing(run.work_item_fingerprint.as_deref()?)?;
-        Issue::parse(issue).filter(|issue| issue.site() == self.config.site_id)
+        let mut issues = self.bridge.things_of(run).filter_map(Issue::parse);
+        issues.find(|issue| issue.site() == self.config.site_id)
     }
 
     /// What an event of a run changes in the issue that started it, or `None` when it changes
-    /// nothing.
+    /// nothing. The run of a team changes nothing, also when the team lets this bridge read it: more
+    /// people read the issue than work in the team.
     ///
     /// An event that can be the last one of the issue moves it to Done, when [`done`] says so. An
     /// event can be read long after it happened, so what a run that is over did before its end no
@@ -94,6 +97,9 @@ impl Jira {
             "run_resumed" => None,
             _ => return Ok(None),
         };
+        if self.bridge.has_workspaces().await? {
+            return Ok(None);
+        }
         let params = RunIdParams {
             run_id: ev.run_id.clone(),
         };
@@ -111,7 +117,7 @@ impl Jira {
         };
         let mut update = IssueUpdate {
             run_id: ev.run_id.clone(),
-            event_position: ev.position,
+            event: event_name(ev),
             issue,
             comment: None,
             transition_id: transition_id.filter(|_| moves),
@@ -131,12 +137,12 @@ impl Jira {
             "run_finished" if run.status == RunStatus::Finished => {
                 let mut message = format!("Run {} finished.", run_name(&run));
                 message.push_str(&still_going(&rest.open));
-                match self.bridge.call::<_, Receipt>("run.receipt", &params).await {
-                    Ok(receipt) => {
+                match self.bridge.receipt(&run.id).await? {
+                    Some(receipt) => {
                         message.push_str("\n\n");
                         message.push_str(&receipt_markdown(&receipt));
                     }
-                    Err(_) => message.push_str(" The bridge cannot read the receipt."),
+                    None => message.push_str(" The bridge cannot read the receipt."),
                 }
                 let link = self.link(|at| links::receipt(at, &run.id));
                 linked_jira_update(&message, "Open receipt in Yunta", link.as_deref())
@@ -237,7 +243,7 @@ impl Jira {
                     }
                     return;
                 }
-                Err(error) if error.code == ErrorCode::Unavailable => {
+                Err(error) if is_for_later(&error) => {
                     tokio::time::sleep(self.config.poll_interval).await;
                 }
                 Err(error) => {
@@ -261,17 +267,10 @@ async fn deliver(
     deliveries: &Deliveries,
     update: &IssueUpdate,
 ) -> Result<bool, ProtocolError> {
-    let IssueUpdate {
-        run_id,
-        event_position,
-        ..
-    } = update;
+    let IssueUpdate { run_id, event, .. } = update;
     let issue_key = update.issue.key();
     if let Some(comment) = &update.comment {
-        let cause = CommentCause::Event {
-            run_id: run_id.as_str(),
-            position: *event_position,
-        };
+        let cause = CommentCause::Event { name: event };
         let mut is_posted = false;
         let posted = async {
             // Right also after a restart that lost the file of what was posted.
@@ -281,8 +280,7 @@ async fn deliver(
             }
             Ok(())
         };
-        let name = format!("comment/{run_id}/{event_position}");
-        let kept = deliveries.once(&name, posted).await;
+        let kept = deliveries.once(&format!("comment/{event}"), posted).await;
         if !is_posted {
             return kept.map(|()| false);
         }
@@ -334,7 +332,7 @@ mod tests {
     fn update() -> IssueUpdate {
         IssueUpdate {
             run_id: RunId::example(),
-            event_position: 12,
+            event: "the stop".into(),
             issue: Issue::new("acme", "PAY-10"),
             comment: None,
             transition_id: None,
@@ -371,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn replay_after_restart_keeps_the_newer_issue_status() {
         let prior = json!({"properties": [{"key": JIRA_BRIDGE_PROPERTY_KEY, "value": {
-            "origin": "bridge-jira", "run_id": RunId::example(), "event_position": 12,
+            "origin": "bridge-jira", "run_event": "the stop",
         }}]});
         let writes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&writes);

@@ -3,7 +3,7 @@
 //! - `untrusted-safe` static checker across every disallowed escape path (including parallel branch)
 //! - Ed25519 `packs.lock` signature verification (`packs.require_signature`)
 //! - Adoption Levels 0–1 status, promotion ceiling, and frozen `run_created.effective_level`
-//! - GitHub Issue ingestion via `ingestion.submit` with anti-loop and trust classification.
+//! - A work item from outside via `ingestion.submit`, with the trust its content has.
 
 #![allow(
     clippy::unwrap_used,
@@ -212,7 +212,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 source: "tracker".parse().unwrap(),
                 external_id: format!("acme/app#{idx}"),
                 fingerprint: format!("tracker:acme/app#{idx}"),
-                idempotency_key: format!("gh-evt-{idx}"),
+                idempotency_key: format!("event-{idx}"),
                 target: WorkItemTarget {
                     workspace: None,
                     work_item: None,
@@ -221,7 +221,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                     priority: WorkItemPriority::Normal,
                 },
                 trigger_actor: WorkItemTriggerActor {
-                    external_account_id: "octocat".into(),
+                    external_account_id: "ana-t".into(),
                     trusted: false,
                 },
                 content_trust: ContentTrust::Internal,
@@ -323,7 +323,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 source: "tracker".parse().unwrap(),
                 external_id: "acme/app#9999".into(),
                 fingerprint: "tracker:acme/app#9999".into(),
-                idempotency_key: format!("gh-dup-{i}"),
+                idempotency_key: format!("again-{i}"),
                 target: WorkItemTarget {
                     workspace: None,
                     work_item: None,
@@ -332,7 +332,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                     priority: WorkItemPriority::Normal,
                 },
                 trigger_actor: WorkItemTriggerActor {
-                    external_account_id: "octocat".into(),
+                    external_account_id: "ana-t".into(),
                     trusted: false,
                 },
                 content_trust: ContentTrust::Internal,

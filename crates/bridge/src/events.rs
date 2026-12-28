@@ -3,10 +3,11 @@
 //! The server keeps how far a reader got, so a bridge that starts again goes on where it stopped,
 //! and one that is new to it hears nothing of the runs of before. An event can come twice, when the
 //! bridge stops between handling it and saying so. So whoever writes in a tool from here gives its
-//! message a name, as [`Deliveries::once`] takes it.
+//! message a name for [`Deliveries::once`], and [`event_name`] is one.
 //!
 //! An event that the tool can take later waits, and the ones after it with it. One that it will
-//! never take is left behind, or nothing else would arrive.
+//! never take is left behind, or nothing else would arrive. While Yunta takes no more requests for
+//! now, the event waits and none of its tries is gone.
 //!
 //! [`Deliveries::once`]: crate::deliveries::Deliveries::once
 
@@ -14,6 +15,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -21,6 +23,7 @@ use yunta_protocol::methods::{
 };
 
 use crate::connection::Bridge;
+use crate::refusal::passes_by_itself;
 
 /// Events asked for at once: more than happen between two readings of a busy server, and few enough
 /// for what was handled to be told to it often.
@@ -36,7 +39,23 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// Times an event is tried when its tool keeps failing, before it is left behind for the others.
 const TRIES: u32 = 5;
 
-/// Whether an event that `code` refused is refused again however many times it is tried.
+/// What tells `event` from every other one, to name the message that tells it.
+///
+/// Its run and its position do not. A server that goes back to an earlier copy of its store gives
+/// the positions after it to other events, and their messages would be taken for told.
+#[must_use]
+pub fn event_name(event: &PublicEventRecord) -> String {
+    let PublicEventRecord {
+        position,
+        kind,
+        run_id,
+        payload,
+    } = event;
+    let what = Sha256::digest(format!("{kind} {payload}"));
+    format!("{run_id}/{position}/{}", const_hex::encode(what))
+}
+
+/// Whether an event that is refused with `code` is refused again however many times it is tried.
 const fn is_for_good(code: ErrorCode) -> bool {
     match code {
         ErrorCode::Invalid
@@ -77,6 +96,9 @@ impl Progress {
         Handled: Future<Output = Result<(), ProtocolError>>,
     {
         if let Err(error) = event.await {
+            if passes_by_itself(&error) {
+                return Err(error);
+            }
             let tries = match self.failing {
                 Some((failing, tries)) if failing == position => tries.saturating_add(1),
                 _ => 1,
@@ -151,7 +173,9 @@ where
     Handled: Future<Output = Result<(), ProtocolError>>,
 {
     let next = EventsSinceParams {
-        since: progress.done,
+        // The place the server keeps is of the same copy of its store as its events, so it goes by
+        // that one. It is only told what it does not know yet.
+        since: progress.done.filter(|_| progress.done != progress.told),
         reader: Some(reader.to_owned()),
         limit: Some(EVENTS_AT_ONCE),
     };
@@ -162,15 +186,15 @@ where
             break Ok(());
         }
         let Some(event) = events.next() else {
-            // What this bridge may not see is not in the page, and is passed too.
-            progress.done = progress.done.max(Some(page.next_cursor));
+            // The place is the server's to say: it passes what this bridge may not see.
+            progress.done = Some(page.next_cursor);
             break Ok(());
         };
         if let Err(error) = progress.handle(event.position, on_event(event)).await {
             break Err(error);
         }
     };
-    if let Some(done) = progress.done.filter(|_| progress.done > progress.told) {
+    if let Some(done) = progress.done.filter(|_| progress.done != progress.told) {
         let done = EventsAckParams {
             reader: reader.to_owned(),
             cursor: done,
@@ -184,7 +208,125 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::connection::tests::bridge_of;
+    use crate::deliveries::Deliveries;
+    use serde_json::{json, Value};
+
+    /// A server that has the events of one run, and the place it keeps of its reader.
+    struct Server {
+        /// What happened, from position 1 on.
+        kinds: Vec<&'static str>,
+        place: usize,
+        /// Whether it is away the next time it is told a place.
+        misses_a_place: bool,
+    }
+
+    impl Server {
+        fn answers(&mut self, method: &str, asked: &Value) -> Result<Value, ProtocolError> {
+            let number = |name: &str| {
+                let number = asked.get(name).and_then(Value::as_u64)?;
+                Some(usize::try_from(number).unwrap())
+            };
+            if method == "events.ack" {
+                if std::mem::take(&mut self.misses_a_place) {
+                    return Err(ProtocolError::new(ErrorCode::Unavailable, None, "away"));
+                }
+                self.place = number("cursor").unwrap();
+                return Ok(json!({ "ok": true }));
+            }
+            let last = self.kinds.len();
+            let since = number("since").filter(|since| *since <= last);
+            let event = |(before, kind): (usize, &&str)| {
+                let run = yunta_domain::id::RunId::example();
+                json!({ "position": before + 1, "kind": kind, "run_id": run, "payload": {} })
+            };
+            let after = self.kinds.iter().enumerate();
+            let after = after.skip(since.unwrap_or(self.place)).map(event);
+            Ok(json!({ "events": after.collect::<Vec<_>>(), "next_cursor": last }))
+        }
+    }
+
+    /// A server that goes back to an earlier copy of its store gives the positions after it to other
+    /// events. Each is told, also when there are more of them by then than the bridge knew of.
+    #[tokio::test]
+    async fn what_happens_after_a_server_goes_back_is_told() {
+        let server = Arc::new(Mutex::new(Server {
+            kinds: Vec::new(),
+            place: 1,
+            misses_a_place: false,
+        }));
+        let asked = Arc::clone(&server);
+        let answers = move |method: &str, params: &Value| {
+            let mut server = asked.lock().unwrap();
+            server.answers(method, params)
+        };
+        let bridge = bridge_of(answers).await;
+        let (deliveries, told) = (Deliveries::open(None).await, Mutex::new(Vec::new()));
+        let mut tells = |event: PublicEventRecord| {
+            let (deliveries, told) = (&deliveries, &told);
+            async move {
+                let message = async {
+                    told.lock().unwrap().push(event.kind.clone());
+                    Ok(())
+                };
+                deliveries.once(&event_name(&event), message).await
+            }
+        };
+        let mut progress = Progress::default();
+        let (_stop, stopping) = watch::channel(false);
+        for (is_back, kinds) in [
+            (false, &["run_started", "run_stopped"][..]),
+            (true, &["run_started"]),
+            (false, &["run_started", "run_closed"]),
+            (true, &["run_started", "run_resumed", "run_finished"]),
+        ] {
+            {
+                let mut server = server.lock().unwrap();
+                server.kinds = kinds.to_vec();
+                if is_back {
+                    server.place = 1;
+                }
+            }
+            let read = read_on(&bridge, "mine", &mut progress, &stopping, &mut tells);
+            read.await.unwrap();
+        }
+        let told = told.into_inner().unwrap();
+        assert_eq!(
+            told,
+            ["run_stopped", "run_closed", "run_resumed", "run_finished"]
+        );
+    }
+
+    /// The server goes by the place it keeps, so what it misses of it is said to it again.
+    #[tokio::test]
+    async fn an_event_is_handled_once_when_the_server_misses_it() {
+        let server = Arc::new(Mutex::new(Server {
+            kinds: vec!["run_started", "run_stopped"],
+            place: 0,
+            misses_a_place: true,
+        }));
+        let asked = Arc::clone(&server);
+        let answers = move |method: &str, params: &Value| {
+            let mut server = asked.lock().unwrap();
+            server.answers(method, params)
+        };
+        let bridge = bridge_of(answers).await;
+        let (mut progress, mut handled) = (Progress::default(), Vec::new());
+        let (_stop, stopping) = watch::channel(false);
+        for is_told in [false, true] {
+            let mut handles = |event: PublicEventRecord| {
+                handled.push(event.position);
+                async { Ok(()) }
+            };
+            let read = read_on(&bridge, "mine", &mut progress, &stopping, &mut handles);
+            assert_eq!(read.await.is_ok(), is_told);
+        }
+        assert_eq!(handled, [1, 2]);
+        assert_eq!(server.lock().unwrap().place, 2);
+    }
 
     /// A failure of the tool holds the events after it back, and one it will never take does not.
     #[tokio::test]
@@ -202,6 +344,13 @@ mod tests {
 
         let left = progress.handle(3, refused(ErrorCode::NotFound)).await;
         assert_eq!((left, progress.done), (Ok(()), Some(3)));
+
+        // Too many requests in a minute is no failure of the event.
+        for _ in 0..=TRIES {
+            let limited = ProtocolError::new(ErrorCode::Refused, Some("rate_limited"), "later");
+            assert!(progress.handle(4, async { Err(limited) }).await.is_err());
+        }
+        assert_eq!((progress.done, progress.failing), (Some(3), None));
 
         // The tries of one event are not those of the next.
         assert!(progress

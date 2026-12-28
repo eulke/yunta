@@ -307,7 +307,7 @@ impl Project {
         and(&mut answer);
         let request = yunta_protocol::methods::DecisionSubmission::scoped(answer);
         self.engine
-            .commit_decision(&request, ana(), &[], None, false)
+            .commit_decision(&request, ana(), &[], false)
             .unwrap();
     }
 

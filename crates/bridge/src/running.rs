@@ -43,6 +43,9 @@ impl RunningBridge {
 
     /// Answers the tool with `routes` at `address`, and whoever asks whether the bridge is there at
     /// `/healthz`.
+    ///
+    /// Trap: whoever reaches the address reaches the routes. Each one finds out that a request is of
+    /// the tool before it reads any of it, such as with [`is_signed`](crate::webhook::is_signed).
     pub async fn listen(
         &mut self,
         address: SocketAddr,

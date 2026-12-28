@@ -18,9 +18,10 @@
 //!
 //! - `connection`: the connection of a bridge, and the people it asks for.
 //! - `work`: the work it brings, and what whoever asked for it is told of what did not start.
-//! - [`command`], [`written_command`]: `/yunta` commands, and the run each goes to. `apply` applies
-//!   one and [`refusal`] says who is told that it is refused.
-//! - `running`: what a bridge does until it is stopped. `events` is the part that hears from Yunta.
+//! - [`command`], [`command_words`], [`written_command`]: `/yunta` commands, and the run each goes
+//!   to. `apply` applies one and [`refusal`] says who is told that it is refused.
+//! - `running`: what a bridge does until it is stopped. `events` is the part that hears from Yunta,
+//!   and [`event_name`] names a message that tells one.
 //! - [`webhook`], [`deliveries`]: how a tool signs, repeats and slows down its requests.
 //! - [`links`]: addresses of a run and a decision in Yunta, safe to write where anybody reads.
 //! - [`program`]: the options, the start and the end of the program.
@@ -36,8 +37,10 @@
 //! use axum::body::Bytes;
 //! use axum::extract::State;
 //! use axum::http::{HeaderMap, StatusCode};
+//! use axum::response::{IntoResponse, Response};
 //! use axum::{routing::post, Router};
 //! use clap::Parser;
+//! use serde_json::json;
 //! use yunta_bridge::domain::{bridges::BridgeDescription, ingestion::WorkItemPayload};
 //! use yunta_bridge::program::{self, BridgeOptions, NotStarted};
 //! use yunta_bridge::{webhook, Bridge, DefaultPlace, RunningBridge};
@@ -73,14 +76,14 @@
 //!     State(tracker): State<Arc<Tracker>>,
 //!     headers: HeaderMap,
 //!     body: Bytes,
-//! ) -> StatusCode {
+//! ) -> Response {
 //!     let Tracker { bridge, place, secret } = &*tracker;
 //!     let signature = headers.get("x-signature").and_then(|signed| signed.to_str().ok());
 //!     if !webhook::is_signed(secret, "sha256=", &body, signature.unwrap_or_default()) {
-//!         return StatusCode::UNAUTHORIZED;
+//!         return StatusCode::UNAUTHORIZED.into_response();
 //!     }
 //!     let Ok(sent) = serde_json::from_slice::<Labeled>(&body) else {
-//!         return StatusCode::BAD_REQUEST;
+//!         return StatusCode::BAD_REQUEST.into_response();
 //!     };
 //!     let item = WorkItemPayload {
 //!         title: sent.title,
@@ -88,10 +91,8 @@
 //!         ..WorkItemPayload::default()
 //!     };
 //!     let work = bridge.work_item(sent.item, Some(&sent.event), place, item);
-//!     match bridge.submit_event(work).await {
-//!         Ok(_) => StatusCode::OK,
-//!         Err(refused) => webhook::status_of(refused.code),
-//!     }
+//!     let brought = bridge.submit_event(work).await;
+//!     webhook::answer(brought.map(|places| json!({ "brought": places })))
 //! }
 //!
 //! async fn start(options: Options) -> Result<RunningBridge, NotStarted> {
@@ -131,6 +132,7 @@ mod work;
 pub mod written_command;
 
 pub use connection::{Bridge, Person};
+pub use events::event_name;
 pub use running::RunningBridge;
 pub use work::DefaultPlace;
 pub use {yunta_domain as domain, yunta_protocol as protocol, yunta_render as render};

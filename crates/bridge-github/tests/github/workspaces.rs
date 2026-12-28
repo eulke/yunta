@@ -17,7 +17,9 @@ use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_testkit::parity::until;
 
-use crate::support::{comment, commit_project, config, connect, knows, link, token, GitHub, Who};
+use crate::support::{
+    comment, commit_project, config, connect, hears_all, knows, link, token, GitHub, Who,
+};
 
 const FIX_WF: &str = r#"version: 1
 description: Fix checkout webhook retries
@@ -35,8 +37,8 @@ const OCTO_ALICE: Who = (10, "Octo-Alice", "MEMBER");
 
 /// The bridge says what an issue is, and the rules of the server say which team it is for. Whoever
 /// brings it starts only what they may, and somebody that Yunta does not know starts nothing. Runs
-/// belong to teams there and an issue can be public. So nothing is told of them on the issue, and no
-/// command reaches one.
+/// belong to teams there and an issue can be public. So nothing is told of them on the issue, also
+/// when the team lets the bridge read them, and no command reaches one.
 ///
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/bridges.rs`, `crates/domain/src/workspaces.rs`, `crates/bridge/src/refusal.rs`
 #[tokio::test]
@@ -88,7 +90,10 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
         "id": "commerce",
         "name": "Commerce",
         "projects": ["shop", "vault"],
-        "members": [{"subject": "alice", "project": "shop", "access": "run"}],
+        "members": [
+            {"subject": "alice", "project": "shop", "access": "run"},
+            {"subject": "bridge:github", "project": "shop", "access": "read"},
+        ],
         "automations": [
             rule("retries", "*retry*", "shop", bugs_of_shop),
             rule("secrets", "*secret*", "vault", of("acme/vault")),
@@ -167,13 +172,20 @@ async fn signed_github_issue_routes_via_server_workspace_automation_and_blocks_u
         (&joined["run_id"], &joined["started"]),
         (&json!(run), &json!(false))
     );
+    let asks = || {
+        let run = daemon.engine().get_run(&run).unwrap();
+        run.decisions.iter().any(|decision| decision.open)
+    };
+    until("the run asking about its issue", asks).await;
+    hears_all(&daemon).await;
     assert_eq!(forge.comments_for(42), [""; 0]);
 
     // Somebody of a team reads why, and learns nothing of the runs. Nobody else reads anything.
     let teams = json!("runs_of_teams");
     let member = (78, "carol", "MEMBER");
     let (status, answer) = commands(2, "/yunta stop", member).await;
-    assert_eq!((status, &answer["error"]["rule"]), (400, &teams));
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["rule"], "account_not_linked");
     let (status, answer) = commands(3, "/yunta stop", OCTO_ALICE).await;
     assert_eq!((status, &answer["refused"]["rule"]), (200, &teams));
     until("the answer on the issue", || {

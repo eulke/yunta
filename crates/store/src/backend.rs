@@ -313,6 +313,23 @@ impl ControlStore {
         )
     }
 
+    /// [`Self::append_checked_batch`] of what somebody asks for through a bridge: the batch uses
+    /// up the delivery of `delivery_key`, and one that is not written leaves it for the next try.
+    pub fn append_delivered_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        delivery_key: Option<String>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        let expected = Some(expected_last_seq);
+        dispatch_store!(
+            self,
+            append_batch_internal(run, expected, at, items, None, None, delivery_key)
+        )
+    }
+
     /// An answer, its route, admission of newly runnable work and any
     /// authorized retry all commit at the same observed revision.
     #[allow(clippy::too_many_arguments)]
@@ -437,8 +454,12 @@ impl ControlStore {
         run: &RunId,
         at: Timestamp,
         actor: Actor,
+        delivery_key: Option<String>,
     ) -> Result<Option<(String, u64)>, StoreError> {
-        dispatch_store!(self, close_run_and_fence_workers_atomic(run, at, actor))
+        dispatch_store!(
+            self,
+            close_run_and_fence_workers_atomic(run, at, actor, delivery_key)
+        )
     }
 
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
@@ -470,6 +491,11 @@ impl ControlStore {
     /// Whether there was a link to take away.
     pub fn unlink_account(&self, bridge: &BridgeName, account: &str) -> Result<bool, StoreError> {
         dispatch_store!(self, unlink_account(bridge, account))
+    }
+
+    /// Whether `bridge` had any link to take away.
+    pub fn unlink_accounts_of(&self, bridge: &BridgeName) -> Result<bool, StoreError> {
+        dispatch_store!(self, unlink_accounts_of(bridge))
     }
 
     /// The links of `bridge` and of `subject`, by bridge and account. What is `None` leaves none

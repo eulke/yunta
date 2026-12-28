@@ -143,12 +143,15 @@ pub(crate) fn verify_jira_jwt(
     validation.leeway = JIRA_JWT_LEEWAY_SECS;
     validation.validate_exp = true;
     validation.validate_nbf = true;
+    // Each is compared only in a token that says it, unless the token has to say it.
     if let Some(iss) = expected_iss.filter(|s| !s.trim().is_empty()) {
         validation.set_issuer(&[iss]);
+        validation.required_spec_claims.insert("iss".into());
     }
     if let Some(aud) = expected_aud.filter(|s| !s.trim().is_empty()) {
         validation.validate_aud = true;
         validation.set_audience(&[aud]);
+        validation.required_spec_claims.insert("aud".into());
     } else {
         validation.validate_aud = false;
     }

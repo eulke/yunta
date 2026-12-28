@@ -5,6 +5,7 @@ import { ErrorBanner } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { bridgeChoice, isBridgeName, NAMED_BY_HAND, sourceTitle } from "../../lib/bridges";
 import { isOneLine } from "../../lib/names";
+import { subjectKind } from "../../lib/workspaceAccess";
 import type { AccountLink, BridgeField, KnownBridge } from "../../protocol/generated";
 import { useAccountLinkMutations, useAccountLinks, useBridges } from "../../protocol/queries";
 import { FORM_FIELD_CLASS, FORM_HINT_CLASS, FORM_LABEL_CLASS } from "../workspace/workspaceForms";
@@ -41,12 +42,10 @@ export function LinkedAccounts() {
             )}
           </p>
         </div>
-        {known.length > 0 || linked.length > 0 ? (
-          <Button variant="secondary" size="sm" onClick={() => setLinking(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            Link account
-          </Button>
-        ) : null}
+        <Button variant="secondary" size="sm" onClick={() => setLinking(true)}>
+          <Plus className="h-3.5 w-3.5" />
+          Link account
+        </Button>
       </div>
 
       {bridges.isError ? (
@@ -116,8 +115,8 @@ function LinkAccountModal({
   const bridge = named ? typed.trim() : picked;
   const field = bridges.find(({ name }) => name === bridge)?.account ?? ANY_ACCOUNT;
   const person = subject.trim();
-  const isGroup = /^(group|team):/.test(person);
-  const valid = isBridgeName(bridge) && isOneLine(account.trim()) && isOneLine(person) && !isGroup;
+  const isUser = subjectKind(person) === "user";
+  const valid = isBridgeName(bridge) && isOneLine(account.trim()) && isOneLine(person) && isUser;
   const busy = link.isPending;
 
   return (
@@ -212,11 +211,11 @@ function LinkAccountModal({
               onChange={(e) => setSubject(e.target.value)}
             />
           </label>
-          {isGroup ? (
+          {isUser ? null : (
             <p role="alert" className="text-label text-tone-danger-fg">
-              An account belongs to one person, not to a group or a team.
+              An account belongs to one person, not to a group, a team or a bridge.
             </p>
-          ) : null}
+          )}
         </div>
         {link.isError ? <ErrorBanner error={link.error} /> : null}
       </form>

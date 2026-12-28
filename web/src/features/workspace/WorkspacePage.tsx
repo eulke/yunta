@@ -30,6 +30,7 @@ import {
   getAvailableOperationContracts,
   resolveProjectAccess,
   resolveWorkspacePermissions,
+  subjectKind,
 } from "../../lib/workspaceAccess";
 import { yuntaClient } from "../../protocol/client";
 import type { Access, Role, Workspace } from "../../protocol/generated";
@@ -74,6 +75,13 @@ const WORKSPACE_TABS: readonly (readonly [WorkspaceTab, string])[] = [
   ["automations", "Automations"],
   ["settings", "Settings"],
 ];
+
+const SUBJECT_PILLS = {
+  user: { label: "User", tone: "neutral" },
+  team: { label: "Team", tone: "info" },
+  group: { label: "Group", tone: "accent" },
+  bridge: { label: "Bridge", tone: "neutral" },
+} as const;
 
 function accessTone(access: Access): SemanticTone {
   switch (access) {
@@ -922,8 +930,9 @@ function WorkspaceHubContent({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <p className="max-w-prose text-body text-ink-muted">
               Delegated administrators and project access grants for users, teams (
-              <code className="font-mono text-code">team:&lt;id&gt;</code>), and identity groups (
-              <code className="font-mono text-code">group:&lt;id&gt;</code>).
+              <code className="font-mono text-code">team:&lt;id&gt;</code>), identity groups (
+              <code className="font-mono text-code">group:&lt;id&gt;</code>), and bridges (
+              <code className="font-mono text-code">bridge:&lt;name&gt;</code>).
             </p>
             {canManageWorkspace ? (
               <Button size="sm" variant="secondary" onClick={() => setEditorMode("edit")}>
@@ -962,17 +971,18 @@ function WorkspaceHubContent({
                 title="No project grants visible"
                 description={
                   canManageWorkspace
-                    ? "Add user, team:<id>, or group:<id> grants to control read, run, and approve access per project."
+                    ? "Add user, team:<id>, group:<id>, or bridge:<name> grants to control read, run, and approve access per project."
                     : "Only grants matching your account appear here."
                 }
               />
             ) : (
               <ul className="divide-y divide-border-subtle border-y border-border-subtle">
                 {workspaceMembers.map((member) => {
-                  const isTeam = member.subject.startsWith("team:");
-                  const isGroup = member.subject.startsWith("group:");
-                  const teamId = isTeam ? member.subject.slice("team:".length) : "";
-                  const resolvedTeam = isTeam ? teamById.get(teamId) : undefined;
+                  const kind = subjectKind(member.subject);
+                  const resolvedTeam =
+                    kind === "team"
+                      ? teamById.get(member.subject.slice("team:".length))
+                      : undefined;
                   return (
                     <li
                       key={`${member.project}:${member.subject}`}
@@ -983,8 +993,8 @@ function WorkspaceHubContent({
                           <span className="font-mono text-label text-ink-primary break-all">
                             {member.subject}
                           </span>
-                          <TonePill tone={isTeam ? "info" : isGroup ? "accent" : "neutral"}>
-                            {isTeam ? "Team" : isGroup ? "Group" : "User"}
+                          <TonePill tone={SUBJECT_PILLS[kind].tone}>
+                            {SUBJECT_PILLS[kind].label}
                           </TonePill>
                         </div>
                         {resolvedTeam ? (

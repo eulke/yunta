@@ -64,9 +64,9 @@ use yunta_protocol::methods::{
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, Method,
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
     ProjectParams, ResumeSubmission, Role, RunChangesParams, RunDeleteParams, RunEventsParams,
-    RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
-    RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunSyncParams, RunVoiceParams,
-    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    RunGrantParams, RunIdParams, RunLinkParams, RunListParams, RunPlanParams, RunPreflightParams,
+    RunPruneParams, RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunSyncParams,
+    RunVoiceParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
     ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
     SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
     WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
@@ -107,7 +107,7 @@ use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
 use crate::topic::Topic;
 use crate::voice::VoiceRing;
-use bridges::{bridge_named, readers_of};
+use bridges::{bridge_named, calling_bridge, own_reference, readers_of};
 
 /// Default poll interval in seconds for the background cron scheduler worker.
 pub const DEFAULT_SCHEDULE_POLL_SECS: u64 = 15;
@@ -1884,6 +1884,7 @@ impl Dispatcher {
                 | "run.delete"
                 | "run.grant"
                 | "run.sync"
+                | "run.link"
                 | "run.events"
                 | "run.receipt"
                 | "run.stats"
@@ -1981,7 +1982,7 @@ impl Dispatcher {
                 return self.workspace_method(method, params, auth)
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
-            "bridge.list" | "bridge.register" | "bridge.remove" | "delivery.claim" => {
+            "bridge.list" | "bridge.register" | "bridge.forget" | "delivery.claim" => {
                 return self.bridge_method(method, params, auth)
             }
             "identity.link" | "identity.unlink" | "identity.list" => {
@@ -2001,6 +2002,7 @@ impl Dispatcher {
         let catalog = self.catalog()?;
         let managed = catalog.scope_request(self, auth, method, &params)?;
         let auth = managed.as_ref().unwrap_or(auth);
+        self.check_its_run(auth, method, &params)?;
         let actor = auth.actor(surface);
 
         match method {
@@ -2804,10 +2806,8 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "stop run")?;
-                self.once_per_delivery(auth, || {
-                    eng.validate_stop_or_close_run(&p.run_id, "stopped")
-                })?;
-                let run = eng.stop_run(&p.run_id, actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let run = eng.stop_run(&p.run_id, asked).await?;
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
                 to_val(run)
@@ -2818,6 +2818,7 @@ impl Dispatcher {
                     return_after_commit,
                 } = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
+                let asked = self.asked_by(auth, &actor)?;
                 if p.grant_tokens.is_some() {
                     auth.authorize(Method::RunGrant)?;
                     let starter = self.resolve_run_starter(&p.run_id)?;
@@ -2837,8 +2838,7 @@ impl Dispatcher {
                     auth.remote,
                     now_epoch_ms(),
                 )?;
-                let delivery = self.fresh_delivery(auth)?;
-                let mut resumed = eng.commit_resume(&p, actor.clone(), delivery)?;
+                let mut resumed = eng.commit_resume(&p, asked)?;
                 resumed.run = self
                     .drive_on(&eng, &p.run_id, actor, auth.remote, return_after_commit)
                     .await?;
@@ -2848,11 +2848,9 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let (eng, repo_available) =
                     self.engine_for_run_with_availability_authorized(auth, &p.run_id, "close run")?;
-                self.once_per_delivery(auth, || {
-                    eng.validate_stop_or_close_run(&p.run_id, "closed")
-                })?;
+                let asked = self.asked_by(auth, &actor)?;
                 let run = eng
-                    .close_run_with_repo_available(&p.run_id, actor, repo_available)
+                    .close_run_with_repo_available(&p.run_id, asked, repo_available)
                     .await?;
                 self.voice.clear(&p.run_id);
                 self.gateway.evict_run(p.run_id.as_str());
@@ -2930,10 +2928,19 @@ impl Dispatcher {
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
-                self.once_per_delivery(auth, || eng.validate_grant_run(&p))?;
-                let granted = eng.grant_run(&p, actor)?;
+                let granted = eng.grant_run(&p, self.asked_by(auth, &actor)?)?;
                 self.publish_run_change(&granted.run);
                 to_val(granted)
+            }
+            "run.link" => {
+                let p: RunLinkParams = parse_params(params)?;
+                let bridge = match &auth.relayed {
+                    Some(by) => Some(by.bridge.clone()),
+                    None => calling_bridge(auth)?,
+                };
+                own_reference(bridge.as_ref(), &p.external_ref)?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "link run")?;
+                to_val(eng.link_run(&p.run_id, &p.external_ref, &actor)?)
             }
             "run.sync" => {
                 let p: RunSyncParams = parse_params(params)?;
@@ -3212,8 +3219,8 @@ impl Dispatcher {
                             &first.run_id,
                             "note decision for run",
                         )?;
-                        self.once_per_delivery(auth, || eng.validate_note_decision_batch(&batch))?;
-                        let dec = eng.note_decision_batch(&batch, actor)?;
+                        let asked = self.asked_by(auth, &actor)?;
+                        let dec = eng.note_decision_batch(&batch, asked)?;
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
@@ -3225,11 +3232,7 @@ impl Dispatcher {
                             &p.run_id,
                             "note decision for run",
                         )?;
-                        self.once_per_delivery(auth, || {
-                            let one = std::slice::from_ref(&p);
-                            eng.validate_note_decision_batch(one)
-                        })?;
-                        let dec = eng.note_decision(&p, actor)?;
+                        let dec = eng.note_decision(&p, self.asked_by(auth, &actor)?)?;
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
@@ -3270,7 +3273,7 @@ impl Dispatcher {
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
-                let delivery = self.fresh_delivery(auth)?;
+                let asked = self.asked_by(auth, &actor)?;
                 self.authorize_handoff_entry_gate_resolve(&catalog, auth, &eng, p)?;
                 // Another model and a runner's new definition are fixed from the lists there are
                 // when the answer is written.
@@ -3279,13 +3282,8 @@ impl Dispatcher {
                     eng.ask_for_models_to_go_on(&p.run_id, provider, auth.remote)
                         .await?;
                 }
-                let continue_run = eng.commit_decision(
-                    &request,
-                    actor.clone(),
-                    &auth.groups,
-                    delivery,
-                    auth.remote,
-                )?;
+                let continue_run =
+                    eng.commit_decision(&request, asked, &auth.groups, auth.remote)?;
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
                 let answered = eng.get_run(&p.run_id)?;
                 self.outbox.notify_deliveries();
@@ -3313,8 +3311,8 @@ impl Dispatcher {
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "steer session")?;
-                self.once_per_delivery(auth, || eng.validate_steer_session(&p))?;
-                let lease = eng.steer_session(&p, false, actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let lease = eng.steer_session(&p, false, asked).await?;
                 let detail = if lease.is_some() {
                     "Yunta records the message and requests worker delivery. Agent receipt is unconfirmed."
                 } else {
@@ -3335,8 +3333,8 @@ impl Dispatcher {
             "session.interrupt" => {
                 let p: SessionMessageParams = parse_params(params)?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "interrupt session")?;
-                self.once_per_delivery(auth, || eng.validate_steer_session(&p))?;
-                let lease = eng.steer_session(&p, true, actor).await?;
+                let asked = self.asked_by(auth, &actor)?;
+                let lease = eng.steer_session(&p, true, asked).await?;
                 self.broadcast_worker_control(&p.run_id, lease, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
@@ -4884,6 +4882,13 @@ impl Dispatcher {
             }
             "token.create" => {
                 let mut p: TokenCreateParams = parse_params(params)?;
+                let is_a_link = p.purpose != yunta_protocol::methods::TokenPurpose::Service;
+                if is_a_link && p.role.is_of_a_program() {
+                    return Err(ProtocolError::invalid(
+                        "token_role",
+                        "a link that opens Yunta in a browser is for a person: give it the role `viewer`, `runner`, `approver` or `admin`",
+                    ));
+                }
                 match p.purpose {
                     yunta_protocol::methods::TokenPurpose::Web => {
                         if auth.remote || auth.role != Role::Admin {
@@ -4936,6 +4941,14 @@ impl Dispatcher {
                         }
                         if p.role == Role::BridgeRelay {
                             bridge_named(&p.name)?;
+                            // It speaks for everybody whose account is linked under its name.
+                            if auth.project.is_some() {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("project_scope_denied"),
+                                    "only an administrator of the whole server creates the token of a bridge",
+                                ));
+                            }
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
                         let created = self.tokens.create(&p)?;
@@ -4953,18 +4966,11 @@ impl Dispatcher {
                         to_val(created)
                     }
                     yunta_protocol::methods::TokenPurpose::GateLink => {
-                        if !matches!(auth.role, Role::Admin | Role::BridgeRelay) {
+                        if auth.role != Role::Admin {
                             return Err(ProtocolError::new(
                                 ErrorCode::Forbidden,
-                                Some("role_denied"),
-                                "gate_link tokens require `bridge_relay` or `admin` role",
-                            ));
-                        }
-                        if auth.role == Role::BridgeRelay && p.role != Role::Viewer {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("role_escalation"),
-                                "bridge_relay can only mint viewer-scoped gate_link tokens",
+                                Some("admin_only"),
+                                "gate_link tokens can only be created by an admin",
                             ));
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
@@ -5134,13 +5140,10 @@ impl Dispatcher {
             }
             "events.since" => {
                 let p: EventsSinceParams = parse_params(params)?;
-                // Workspace relays act on behalf of a verified caller. Their background
-                // reader has no such caller, so it may advance without seeing run events.
-                let private_relay = auth.role == Role::BridgeRelay && catalog.restricted(auth);
                 let scope = auth.project.as_deref();
                 to_val(self.outbox.since_filtered(&p, &readers_of(auth)?, |rid| {
-                    !private_relay
-                        && scope.is_none_or(|project| self.run_belongs_to_project(rid, project))
+                    scope.is_none_or(|project| self.run_belongs_to_project(rid, project))
+                        && self.run_visible(&catalog, auth, rid)
                 })?)
             }
             "events.ack" => {
@@ -9974,7 +9977,7 @@ mod run_change_tests {
             pull_request: None,
             receipt: None,
             worker_recovery: None,
-            work_item_fingerprint: None,
+            external_refs: Vec::new(),
             project: None,
             stopped_on: None,
             target: None,

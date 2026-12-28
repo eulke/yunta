@@ -479,12 +479,27 @@ fn an_account_is_linked_refused_as_somebody_elses_and_unlinked(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn a_server_without_bridges_says_how_one_is_connected(cx: &mut TestAppContext) {
+fn a_server_without_bridges_says_how_one_is_connected_and_links_the_accounts_of_the_first(
+    cx: &mut TestAppContext,
+) {
     let daemon = BridgedDaemon::new(json!([]), vec![shop(json!([]))]);
     let mut desk = Desk::open(cx, daemon);
     desk.goes_to_the_accounts();
     desk.assert_says(&["`yunta bridge install <name>`", "`yunta bridge <name>`"]);
-    assert!(!desk.is_painted("account-bridge-another"));
+
+    desk.click("account-bridge-another");
+    desk.write("account:bridge", "tracker");
+    desk.write("account:account", "A-700");
+    desk.write("account:person", "alice");
+    desk.click("account-link");
+    desk.wait("it was never linked", |s| {
+        (s.workspace_admin.account_links.as_ref()).is_some_and(|links| links.len() == 1)
+    });
+    assert_eq!(
+        desk.daemon.last(Method::IdentityLink),
+        json!({"bridge": "tracker", "account": "A-700", "subject": "alice"})
+    );
+    desk.assert_says(&["A-700"]);
 }
 
 #[gpui::test]

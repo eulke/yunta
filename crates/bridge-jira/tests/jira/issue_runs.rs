@@ -29,8 +29,8 @@ use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
 use crate::support::{
-    self, commit_project, config, connect, follow, link, token, Issue, Jira, Who, BOB, CUSTOMER,
-    DONE, NEEDS_HUMAN,
+    self, commit_project, config, connect, follow, link, seen, token, Issue, Jira, Who, BOB,
+    CUSTOMER, DONE, NEEDS_HUMAN,
 };
 
 /// Somebody who works there and is linked to a person of Yunta.
@@ -282,8 +282,7 @@ impl Server {
             .await;
         let runs = self.yunta.engine().list_runs().unwrap();
         let mine = runs.into_iter().find(|run| {
-            run.work_item_fingerprint.as_deref() == Some(&fingerprint)
-                && run.project.as_deref() == Some(project)
+            run.external_refs.contains(&fingerprint) && run.project.as_deref() == Some(project)
         });
         let run = mine.unwrap();
         assert_eq!(run.status, RunStatus::Waiting);
@@ -323,7 +322,7 @@ impl Server {
     fn runs_of(&self, site: &str, issue: &str) -> Vec<RunView> {
         let fingerprint = format!("jira:{site}:{issue}");
         let mut runs = self.yunta.engine().list_runs().unwrap();
-        runs.retain(|run| run.work_item_fingerprint.as_deref() == Some(&fingerprint));
+        runs.retain(|run| run.external_refs.contains(&fingerprint));
         runs.sort_by(|a, b| a.id.cmp(&b.id));
         runs
     }
@@ -537,12 +536,14 @@ async fn a_delivery_the_server_cannot_take_now_counts_when_jira_sends_it_again()
     server.refuse(None);
     bridge.stop().await;
     let bridge = server.connect().await;
-    for (minutes, id, answered) in [(-6, 2, 401), (101, 2, 401), (90, 1, 200), (90, 1, 409)] {
+    for (minutes, id, answered) in [(-6, 2, 401), (101, 2, 401), (90, 1, 200)] {
         let now = NOW_MS + minutes * MINUTE_MS;
         server.now_ms.store(now, Ordering::Relaxed);
         let (status, answer) = server.comment(&bridge, "PAY-1", id, run).await;
         assert_eq!(status, answered, "{minutes} minutes later: {answer}");
     }
+    let once_more = server.comment(&bridge, "PAY-1", 1, run).await;
+    assert_eq!(once_more, seen());
     assert_eq!(server.runs("PAY-1").len(), 1);
     assert_eq!(server.comments_that_say("PAY-1", "fix: "), [""; 0]);
     server.stop(bridge).await;
@@ -757,14 +758,14 @@ async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
     assert_eq!(server.status(&mobile), RunStatus::Waiting);
 
     // The same delivery again leaves one answer, also when the bridge has forgotten the first.
-    assert_eq!(say(1, "/yunta stop").await.0, 409);
+    assert_eq!(say(1, "/yunta stop").await, seen());
     let restarted = JiraBridgeConfig {
         reader: "restarted".into(),
         ..config()
     };
     let restarted = server.connect_with(restarted).await;
-    let (status, answer) = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
-    assert_eq!(status, 409, "{answer}");
+    let again = server.comment(&restarted, "PAY-7", 1, "/yunta stop").await;
+    assert_eq!(again, seen());
     restarted.stop().await;
 
     // A run of another issue is not one of this one's, whatever names it.
@@ -836,8 +837,8 @@ async fn a_question_is_the_last_word_about_its_comment() {
     bridge.stop().await;
     let bridge = server.connect().await;
     for (id, body, _) in commands {
-        let (status, answer) = server.comment(&bridge, "PAY-1", id, body).await;
-        assert_eq!(status, 409, "{body}: {answer}");
+        let again = server.comment(&bridge, "PAY-1", id, body).await;
+        assert_eq!(again, seen(), "{body}");
     }
     server.questions("PAY-1", commands.len()).await;
     assert_eq!(server.status(&mobile), RunStatus::Waiting);

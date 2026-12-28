@@ -207,7 +207,7 @@ pub(super) fn effective_access(w: &Workspace, auth: &AuthContext, project: &str)
         return Some(Access::Approve);
     }
     let cap = role_access_cap(auth.role)?;
-    let grant = w.grant(&auth.actor_id, &auth.groups, project)?;
+    let grant = w.grant(auth.principal(), project)?;
     Some(grant.min(cap))
 }
 
@@ -215,7 +215,7 @@ pub(super) fn permitted(w: &Workspace, auth: &AuthContext, project: &str, level:
     w.projects.iter().any(|p| p == project)
         && auth.project.as_deref().is_none_or(|s| s == project)
         && (manager(auth)
-            || w.grant(&auth.actor_id, &auth.groups, project)
+            || w.grant(auth.principal(), project)
                 .is_some_and(|a| a >= level))
 }
 

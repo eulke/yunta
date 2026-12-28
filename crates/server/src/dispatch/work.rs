@@ -106,8 +106,9 @@ impl NewHistoryEvent {
 
 struct LaunchOptions<'a> {
     surface: Surface,
-    /// Whether the team that runs this is not the one that asked for it.
-    for_another_team: bool,
+    /// What somebody of the team that runs this asked for. `None` when another team did: what its
+    /// people know of the item is theirs, and the contract of the operation says all that is told.
+    submitted: Option<&'a WorkSubmitParams>,
     input_map: &'a BTreeMap<String, String>,
     attempt: Option<u32>,
 }
@@ -1446,6 +1447,9 @@ impl Dispatcher {
         auth: &AuthContext,
         surface: Surface,
     ) -> Result<Value, ProtocolError> {
+        if matches!(p.action, WorkAction::Accept | WorkAction::Decline) {
+            auth.authorize_approval()?;
+        }
         let catalog = self.managed_catalog()?;
         let caller = Caller {
             auth,
@@ -1602,7 +1606,7 @@ impl Dispatcher {
                         auth,
                         LaunchOptions {
                             surface,
-                            for_another_team: true,
+                            submitted: None,
                             input_map: &handoff_inputs,
                             attempt: Some(attempt),
                         },
@@ -1687,7 +1691,7 @@ impl Dispatcher {
                         auth,
                         LaunchOptions {
                             surface,
-                            for_another_team: false,
+                            submitted: Some(&r.submitted),
                             input_map: &empty_inputs,
                             attempt: None,
                         },
@@ -1819,7 +1823,7 @@ impl Dispatcher {
     ) -> Result<RunId, ProtocolError> {
         let LaunchOptions {
             surface,
-            for_another_team,
+            submitted,
             input_map,
             attempt,
         } = opts;
@@ -1841,7 +1845,7 @@ impl Dispatcher {
         .await?;
         let actor = auth.actor(surface);
         let source = item.source.clone().unwrap_or(WorkItemSource::Workspace);
-        let external = for_another_team || source.bridge().is_some();
+        let external = submitted.is_none() || source.bridge().is_some();
         let key = match attempt {
             Some(a) if a > INITIAL_STAGE_ATTEMPT => {
                 format!("workspace:{}:{}:attempt:{a}", item.id, item.workspace)
@@ -1868,6 +1872,8 @@ impl Dispatcher {
             },
             payload: WorkItemPayload {
                 title: item.request.clone(),
+                labels: submitted.map(|p| p.labels.clone()).unwrap_or_default(),
+                facts: submitted.map(|p| p.facts.clone()).unwrap_or_default(),
                 ..Default::default()
             },
             asked: None,
@@ -1880,9 +1886,13 @@ impl Dispatcher {
             inputs: IngestionInputBindings::Literals(input_map.clone()),
             ..Destination::of_target(&envelope.target)
         };
+        let work = WorkToAdmit {
+            external_ref: submitted.and_then(|p| p.external_ref.clone()),
+            ..WorkToAdmit::new(envelope, destination)
+        };
         let admitted = target
             .admit_work_item(
-                &WorkToAdmit::new(envelope, destination),
+                &work,
                 policy.as_ref(),
                 &actor,
                 Some(yunta_engine::engine::PreloadedStartConfig {

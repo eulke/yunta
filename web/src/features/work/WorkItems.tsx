@@ -994,7 +994,6 @@ function NewWorkItem({
   const declaredInputKeys = (selectedContract?.inputs ?? []).filter((key) => key !== "request");
   const valid =
     request.trim() &&
-    (!local || workflow.trim()) &&
     (!local || !project || workspace.projects.includes(project)) &&
     (!operation || (Boolean(selectedContract) && (!local || project)));
 
@@ -1136,7 +1135,7 @@ function NewWorkItem({
                 Local workflow
                 <input
                   className={field}
-                  required
+                  placeholder="Unless a rule says it"
                   list="local-workflows"
                   value={workflow}
                   onChange={(e) => setWorkflow(e.target.value)}

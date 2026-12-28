@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
-use yunta_domain::event::{Actor, Surface};
+use yunta_domain::event::{Actor, ActorKind, Surface};
 use yunta_domain::id::BridgeName;
 use yunta_domain::ingestion::WorkItemSource;
+use yunta_domain::organizations::Principal;
 use yunta_protocol::bridges::rule;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -117,12 +118,32 @@ impl AuthContext {
         }
     }
 
+    /// Whoever calls, to look for them among the members of a workspace or a team.
+    #[must_use]
+    pub fn principal(&self) -> Principal<'_> {
+        if self.role == Role::BridgeRelay {
+            Principal::Bridge(&self.actor_id)
+        } else {
+            Principal::Actor {
+                id: &self.actor_id,
+                groups: &self.groups,
+            }
+        }
+    }
+
     /// Whoever calls, as an event keeps them.
     #[must_use]
     pub fn actor(&self, surface: Surface) -> Actor {
+        let itself = if self.role == Role::BridgeRelay {
+            ActorKind::Bridge
+        } else {
+            ActorKind::Person
+        };
         Actor {
+            kind: itself,
+            id: self.actor_id.clone(),
+            via: surface,
             relayed_by: self.relayed.as_ref().map(|by| by.bridge.to_string()),
-            ..Actor::person(self.actor_id.clone(), surface)
         }
     }
 
@@ -134,15 +155,24 @@ impl AuthContext {
             .map_or(WorkItemSource::Workspace, |by| by.bridge.clone().into())
     }
 
+    /// Refuses an approval that a bridge brings to an organization that takes none that way. What an
+    /// approval of somebody else needs is for whoever asks to check.
+    pub fn authorize_approval(&self) -> Result<(), ProtocolError> {
+        if self.relayed.is_none() || self.role.can_invoke(Method::DecisionResolve) {
+            return Ok(());
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some(rule::TRUSTED_IDENTITY_MAPPING),
+            "an approval, a note or more of a limit through a bridge needs `trusted_identity_mapping: true` in the signed policy of the organization; without it, do it in Yunta",
+        ))
+    }
+
     /// Checks whether this caller's role and project scope are authorized to invoke `method`.
     pub fn authorize(&self, method: Method) -> Result<(), ProtocolError> {
         if !self.role.can_invoke(method) {
-            if self.relayed.is_some() && Role::Approver.can_invoke(method) {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some(rule::TRUSTED_IDENTITY_MAPPING),
-                    "an approval through a bridge needs `trusted_identity_mapping: true` in the signed policy of the organization; without it, answer in Yunta",
-                ));
+            if Role::Approver.can_invoke(method) {
+                self.authorize_approval()?;
             }
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,

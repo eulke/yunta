@@ -88,8 +88,11 @@ describe("linked accounts", () => {
     expect(dialog.getByText("As in the address of a profile.")).toBeTruthy();
     const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Link account" });
     fireEvent.change(account, { target: { value: "sam-dev" } });
-    fireEvent.change(dialog.getByLabelText("Person"), { target: { value: "team:payments" } });
-    expect(submit.disabled).toBe(true);
+    for (const several of ["team:payments", "group:finance", "bridge:tracker"]) {
+      fireEvent.change(dialog.getByLabelText("Person"), { target: { value: several } });
+      expect(dialog.getByRole("alert")).toBeTruthy();
+      expect(submit.disabled).toBe(true);
+    }
     fireEvent.change(dialog.getByLabelText("Person"), { target: { value: "sam" } });
     fireEvent.click(submit);
 
@@ -128,13 +131,24 @@ describe("linked accounts", () => {
     expect(sentTo("identity.unlink")).toEqual([{ bridge: "chat", account: "T1/U5" }]);
   });
 
-  it("says how to connect a bridge, and nothing else, on a server that knows none", async () => {
+  it("says how to connect a bridge on a server that knows none, and links accounts of one to come", async () => {
     open([]);
     const accounts = await section();
     expect(accounts.getByText(/connect its bridge/).textContent).toBe(
       "To take requests from another tool, connect its bridge with yunta bridge install <name> and yunta bridge <name>.",
     );
-    expect(accounts.queryByRole("button")).toBeNull();
+    fireEvent.click(accounts.getByRole("button", { name: "Link account" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Link account" }));
+    const write = (label: string, value: string) =>
+      fireEvent.change(dialog.getByLabelText(label), { target: { value } });
+    write("Name of the bridge", "tracker");
+    write("Account", "octo-cat");
+    write("Person", "alice");
+    fireEvent.click(dialog.getByRole("button", { name: "Link account" }));
+    expect(await accounts.findByText("octo-cat")).toBeTruthy();
+    expect(sentTo("identity.link")).toEqual([
+      { bridge: "tracker", account: "octo-cat", subject: "alice" },
+    ]);
   });
 
   it("is only for whoever administers the whole server", async () => {

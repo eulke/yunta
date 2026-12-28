@@ -138,6 +138,15 @@ impl Server {
         self.admin("identity.link", link).await;
     }
 
+    /// Saves the first team again after `change`.
+    async fn changes_the_team(&self, change: impl FnOnce(&mut Value)) {
+        let teams = self.admin("workspace.list", json!({})).await;
+        let mut team = teams["items"][0].clone();
+        change(&mut team);
+        self.admin("workspace.save", json!({ "workspace": team }))
+            .await;
+    }
+
     /// With two teams that share `shop`, each with a rule of its own for the label `bug`.
     async fn with_two_teams_in_shop() -> Self {
         let rule = |id: &str| json!([automation(id, "bug", "shop", "fix")]);
@@ -293,9 +302,20 @@ fn commanded(mut item: Value, asked: Value, trusted: bool) -> Value {
     item
 }
 
-/// `item` for the rules of the teams, which a target of the bridge's own would win over.
-fn for_the_teams(mut item: Value) -> Value {
-    item["target"] = json!({ "project_id": "", "workflow": "" });
+/// `item` from a bridge that says no place for what the rules of the teams do not know.
+fn for_the_teams(item: Value) -> Value {
+    with_target(item, json!({ "project_id": "", "workflow": "" }))
+}
+
+fn with_target(mut item: Value, target: Value) -> Value {
+    item["target"] = target;
+    item
+}
+
+/// `item` as the one with that number, which is another one for its runs.
+fn numbered(mut item: Value, number: u8) -> Value {
+    item["external_id"] = json!(format!("acme/app#{number}"));
+    item["fingerprint"] = json!(format!("tracker:acme/app#{number}"));
     item
 }
 
@@ -304,6 +324,15 @@ fn automation(id: &str, label: &str, project: &str, workflow: &str) -> Value {
     json!({
         "id": id, "source": "tracker", "pattern": "*", "project": project, "workflow": workflow,
         "conditions": { "labels": [label] },
+    })
+}
+
+/// A rule of a team that sends what is asked for on the items with the label `project` there. It
+/// says no workflow, so it starts nothing by itself.
+fn default_for(project: &str) -> Value {
+    json!({
+        "id": format!("of-{project}"), "source": "tracker", "pattern": "*", "project": project,
+        "conditions": { "labels": [project] },
     })
 }
 
@@ -715,6 +744,11 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     let alone = server.sends(&item(&["mobile"])).await.unwrap_err();
     assert_eq!(alone.rule.as_deref(), Some("config_invalid"));
     assert!(!alone.fix.contains("No run started"), "{}", alone.fix);
+    for (refused, apps) in [(&neither, &["shop", "mobile"][..]), (&alone, &["mobile"])] {
+        let places = refused.data["refused"].as_array().unwrap().iter();
+        let named: Vec<&Value> = places.map(|place| &place["project"]).collect();
+        assert_eq!(named, apps, "one place is told as several are");
+    }
 
     std::fs::write(config("shop"), "version: 1\n").unwrap();
     let one = server.sends(&both).await.unwrap();
@@ -807,8 +841,8 @@ nodes:
     assert_eq!(neither.rule.as_deref(), Some("not_found"));
 }
 
-/// An item can be read by people who do not know the projects of a team, so a bridge gets one
-/// reason and no list of places. An administrator gets the list.
+/// An item can be read by people who do not know the projects of a team, so the reason that a bridge
+/// can write there names none. It has them as data, and an administrator reads them.
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`
 #[tokio::test]
 async fn a_bridge_is_told_no_place_of_a_team() {
@@ -824,7 +858,8 @@ async fn a_bridge_is_told_no_place_of_a_team() {
     let sent = for_the_teams(item(&["bug"]));
     let told = server.sends(&sent).await.unwrap_err();
     assert_eq!(told.fix, "verify `workflow` identifier `fix` exists");
-    assert!(told.data.get("refused").is_none(), "{told:?}");
+    let refused = [0, 1].map(|place| &told.data["refused"][place]["workflow"]);
+    assert_eq!(refused, ["fix", "review"]);
 
     let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
     let told = server.sends_as(&admin, &another(&sent)).await.unwrap_err();
@@ -890,10 +925,8 @@ async fn two_teams_that_share_an_app_each_get_their_run_of_an_item() {
 async fn a_label_reaches_every_team_of_the_app_its_bridge_is_for() {
     let server = Server::with_two_teams_in_shop().await;
     let numbered = |number: u8, labels: &[&str], workflow: &str| {
-        let mut item = item(labels);
-        item["fingerprint"] = json!(format!("tracker:acme/app#{number}"));
-        item["target"] = json!({ "project_id": "shop", "workflow": workflow });
-        item
+        let in_shop = json!({ "project_id": "shop", "workflow": workflow });
+        with_target(numbered(item(labels), number), in_shop)
     };
     let any = bridge(None);
     let of_shop = bridge(Some("shop"));
@@ -911,20 +944,24 @@ async fn a_label_reaches_every_team_of_the_app_its_bridge_is_for() {
         assert_eq!(server.sends_as(auth, &no_news).await.unwrap(), nothing);
     }
 
-    let mut command = commanded(
-        numbered(4, &["bug"], ""),
-        json!({ "workflow": "review" }),
-        true,
-    );
-    let review = server.sends_as(&of_shop, &command).await.unwrap();
+    let asks = async |asked: Value| {
+        let command = commanded(numbered(4, &["bug"], ""), asked, true);
+        server.sends_as(&of_shop, &command).await
+    };
+    let fix = asks(json!({ "workflow": "fix" })).await.unwrap();
     assert_eq!(
-        places(&review),
-        ["shop review started", "shop review started"],
-        "it names no app, so its teams are those of the rules"
+        places(&fix),
+        ["shop fix started", "shop fix started"],
+        "the rules of both teams start it, and it names no app"
     );
-    command["asked"]["project"] = json!("shop");
-    let which = server.sends_as(&of_shop, &command).await.unwrap_err();
-    assert_eq!(which.rule.as_deref(), Some("workspace_required"));
+    for asked in [
+        json!({ "project": "shop" }),
+        json!({ "project": "shop", "workflow": "review" }),
+        json!({ "workflow": "review" }),
+    ] {
+        let which = asks(asked.clone()).await.unwrap_err();
+        assert_eq!(which.rule.as_deref(), Some("workspace_required"), "{asked}");
+    }
 
     let no_rule = numbered(5, &["docs"], "fix");
     let which = server.sends(&no_rule).await.unwrap_err();
@@ -933,6 +970,321 @@ async fn a_label_reaches_every_team_of_the_app_its_bridge_is_for() {
     assert_eq!(changed, nothing, "the target of the bridge is no news");
     let nowhere = server.sends(&numbered(6, &["docs"], "")).await.unwrap_err();
     assert_eq!(nowhere.rule.as_deref(), Some("workspace_access"));
+}
+
+/// Whoever writes a command can say which of several places they mean, so they are asked. Nobody
+/// answers for an event, so it goes to every place that is clear. An edit asks for nothing by
+/// itself, and to know where work would go is no reason to start any.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/routing.rs`
+#[tokio::test]
+async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
+    let rules = json!([default_for("shop"), default_for("mobile")]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], rules)]).await;
+    let asks = |labels: &[&str], asked| commanded(for_the_teams(item(labels)), asked, true);
+    let event = |labels: &[&str], workflow: &str| {
+        let mut event = for_the_teams(item(labels));
+        event["target"]["workflow"] = json!(workflow);
+        event
+    };
+    let review = || json!({ "workflow": "review" });
+    let both = &["shop", "mobile"];
+
+    let one = server.goes(&asks(&["shop"], review())).await;
+    assert_eq!(one, ["shop review started"]);
+    let which = server.sends(&asks(both, review())).await.unwrap_err();
+    assert_eq!(which.rule.as_deref(), Some("project_required"));
+    assert_eq!(which.data["projects"], json!(["mobile", "shop"]));
+    let told = "Several projects fit this request. Say which one it is for.";
+    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
+    let said = json!({ "project": "mobile", "workflow": "review" });
+    assert_eq!(
+        server.goes(&asks(both, said)).await,
+        ["mobile review started"]
+    );
+
+    let edited = |workflow| changed(event(both, workflow), &["shop"]);
+    let no_news = server.sends(&edited("")).await.unwrap();
+    assert_eq!(no_news, json!({ "runs": [], "refused": [] }));
+    let what_to_run = server.goes(&edited("fix")).await;
+    assert_eq!(what_to_run, ["mobile fix started"]);
+    let everywhere = server.goes(&event(both, "fix")).await;
+    assert_eq!(everywhere, ["shop fix started", "mobile fix joined"]);
+
+    for nothing_to_run in [asks(&["shop"], json!({})), event(&["shop"], "")] {
+        let what = server.sends(&nothing_to_run).await.unwrap_err();
+        assert_eq!(what.rule.as_deref(), Some("workflow_required"));
+    }
+
+    let of_shop = || json!([default_for("shop")]);
+    let two_teams = [
+        ("checkout", &["shop"][..], of_shop()),
+        ("growth", &["shop"], of_shop()),
+    ];
+    let server = Server::managed(&two_teams).await;
+    let whose = server.sends(&asks(&["shop"], review())).await.unwrap_err();
+    assert_eq!(whose.rule.as_deref(), Some("workspace_required"));
+    assert_eq!(whose.data["workspaces"], json!(["checkout", "growth"]));
+    let everywhere = server.goes(&event(&["shop"], "fix")).await;
+    assert_eq!(everywhere, ["shop fix started", "shop fix started"]);
+}
+
+/// A person reads the places they can choose from in the question itself. A bridge can write it
+/// where anybody reads, so it has them only as data.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/routing.rs`
+#[tokio::test]
+async fn whoever_asks_by_themselves_reads_the_places_in_the_question() {
+    let server = Server::with_two_teams_in_shop().await;
+    let ana = AuthContext::remote_principal("ana".into(), Role::Runner, None);
+    let asked = json!({ "workflow": "fix", "request": "Mend it", "idempotency_key": "one" });
+    let mut through_a_bridge = asked.clone();
+    through_a_bridge["on_behalf_of"] = json!({ "account": "ana-t" });
+    let mut told = Vec::new();
+    for (auth, asked) in [(ana, asked), (bridge(None), through_a_bridge)] {
+        let which = server.call(&auth, "work.submit", asked).await.unwrap_err();
+        assert_eq!(which.rule.as_deref(), Some("workspace_required"));
+        assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
+        told.push(which.fix);
+    }
+    let names = |fix: &str| fix.contains("`checkout`, `growth`");
+    assert!(names(&told[0]), "{told:?}");
+    assert!(!told[1].contains("checkout"), "{told:?}");
+}
+
+/// Somebody can change the rules between a request and the moment it is sent again. What it started
+/// stays its own, and it is not asked for twice.
+///
+/// Reached by: `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn a_request_keeps_what_it_got_when_the_rules_change() {
+    let to = |app: &str| automation(app, "bug", app, "fix");
+    let rules = json!([to("shop")]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], rules)]).await;
+    let tracker = bridge(None);
+    let asks = async |key: &str| {
+        let asked = json!({
+            "workflow": "", "request": "The cart is empty", "labels": ["bug"],
+            "idempotency_key": key, "on_behalf_of": { "account": "ana-t" },
+        });
+        server.call(&tracker, "work.submit", asked).await.unwrap()
+    };
+    let asked = asks("one").await;
+    assert_eq!(asked["project"], "shop");
+    let event = for_the_teams(item(&["bug"]));
+    let first = server.sends(&event).await.unwrap();
+    assert_eq!(places(&first), ["shop fix started"]);
+
+    let both = json!([to("shop"), to("mobile")]);
+    server
+        .changes_the_team(|team| team["automations"] = both)
+        .await;
+    let again = server.sends(&event).await.unwrap();
+    assert_eq!(places(&again), ["shop fix started", "mobile fix started"]);
+    assert_eq!(again["runs"][0], first["runs"][0]);
+
+    let elsewhere = json!([to("mobile")]);
+    server
+        .changes_the_team(|team| team["automations"] = elsewhere)
+        .await;
+    let same = asks("one").await;
+    assert_eq!(
+        (&same["id"], &same["project"]),
+        (&asked["id"], &json!("shop"))
+    );
+    assert_eq!(asks("two").await["project"], "mobile");
+}
+
+/// An alert has nobody behind. A team lets in the bridge that brings it as `bridge:<name>`, so a
+/// person of that name is not let in with it, and its runs are the bridge's.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/workspaces.rs`,
+/// `crates/server/src/auth.rs`, `crates/domain/src/organizations.rs`
+#[tokio::test]
+async fn a_bridge_brings_its_own_work_where_it_is_a_member() {
+    let rules = json!([
+        automation("web", "shop", "shop", "fix"),
+        automation("app", "mobile", "mobile", "fix"),
+    ]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], rules)]).await;
+    let alert = |labels: &[&str]| {
+        let mut alert = for_the_teams(item(labels));
+        alert.as_object_mut().unwrap().remove("trigger_actor");
+        alert
+    };
+    let joins = async |subject: &str| {
+        let member = json!({ "subject": subject, "project": "shop", "access": "run" });
+        let joins = |team: &mut Value| team["members"].as_array_mut().unwrap().push(member);
+        server.changes_the_team(joins).await;
+    };
+    for namesake in [None, Some("tracker")] {
+        if let Some(namesake) = namesake {
+            joins(namesake).await;
+        }
+        let stranger = server.sends(&alert(&["shop"])).await.unwrap_err();
+        assert_eq!(stranger.rule.as_deref(), Some("workspace_access"));
+    }
+
+    joins("bridge:tracker").await;
+    let answer = server.sends(&alert(&["shop", "mobile"])).await.unwrap();
+    assert_eq!(places(&answer), ["shop fix started"]);
+    let run = json!({ "run_id": answer["runs"][0]["run_id"] });
+    let log = server.admin("run.events", run).await;
+    let by = &log["items"][0]["actor"];
+    assert_eq!(
+        (&by["kind"], &by["id"], &by["via"]),
+        (&json!("bridge"), &json!("tracker"), &json!("bridge"))
+    );
+
+    // It answers for the words it writes itself. Those of a person can be of anybody.
+    let mut of_nobody_it_knows = numbered(alert(&["shop"]), 8);
+    of_nobody_it_knows
+        .as_object_mut()
+        .unwrap()
+        .remove("content_trust");
+    let of_ana = numbered(for_the_teams(item(&["shop"])), 9);
+    let mut waits = vec![answer["runs"][0]["gated_untrusted"].clone()];
+    for sent in [of_nobody_it_knows, of_ana] {
+        let answer = server.sends(&sent).await.unwrap();
+        waits.push(answer["runs"][0]["gated_untrusted"].clone());
+    }
+    assert_eq!(waits, [false, true, true]);
+}
+
+/// The place a bridge is started with is for the items that no rule of a team knows. A rule knows
+/// better where an item lives, and the workflow of the bridge is for a rule that says none.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn an_item_that_no_rule_knows_goes_where_its_bridge_says() {
+    let rules = json!([
+        automation("mends", "bug", "shop", "fix"),
+        default_for("shop")
+    ]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], rules)]).await;
+    let sent = |number: u8, labels: &[&str]| {
+        let to = json!({ "project_id": "mobile", "workflow": "review" });
+        with_target(numbered(item(labels), number), to)
+    };
+    let asks = |number: u8, asked: Value| commanded(sent(number, &["docs"]), asked, true);
+    for (sent, place) in [
+        (sent(1, &["docs"]), "mobile review started"),
+        (sent(2, &["bug"]), "shop fix started"),
+        (sent(3, &["shop"]), "shop review started"),
+        (asks(4, json!({})), "mobile review started"),
+        (asks(5, json!({ "workflow": "fix" })), "mobile fix started"),
+        (asks(6, json!({ "project": "shop" })), "shop review started"),
+    ] {
+        assert_eq!(server.goes(&sent).await, [place]);
+    }
+
+    // The team it says is the one of its project, and of no other.
+    let teams = [
+        ("checkout", &["shop", "mobile"][..], json!([])),
+        ("growth", &["shop"], json!([])),
+    ];
+    let server = Server::managed(&teams).await;
+    let to = json!({ "workspace": "growth", "project_id": "shop", "workflow": "fix" });
+    let event = with_target(item(&["docs"]), to);
+    let in_mobile = commanded(event.clone(), json!({ "project": "mobile" }), true);
+    for (sent, team, place) in [
+        (event, "growth", "shop fix started"),
+        (in_mobile, "checkout", "mobile fix started"),
+    ] {
+        let answer = server.sends(&sent).await.unwrap();
+        assert_eq!(places(&answer), [place]);
+        assert_eq!(answer["runs"][0]["workspace"], team);
+    }
+}
+
+/// A rule says where an item lives. Somebody who may not start work there gets it started nowhere
+/// else, because nobody would know why it went there.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+#[tokio::test]
+async fn an_item_of_a_project_somebody_may_not_run_goes_to_no_other() {
+    let rules = json!([automation("mends", "bug", "shop", "fix")]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], rules)]).await;
+    let only_mobile = json!([{ "subject": "ana", "project": "mobile", "access": "run" }]);
+    server
+        .changes_the_team(|team| team["members"] = only_mobile)
+        .await;
+    let to_mobile = json!({ "project_id": "mobile", "workflow": "fix" });
+    let event = with_target(item(&["bug"]), to_mobile);
+    let command = commanded(event.clone(), json!({}), true);
+    for sent in [event, command] {
+        let refused = server.sends(&sent).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Forbidden);
+        assert_eq!(refused.rule.as_deref(), Some("workspace_access"));
+    }
+    assert_eq!(server.runs().await, 0);
+}
+
+/// Whoever writes a command says what to run, and a rule for something else still says where the
+/// item lives. It counts when no team knows better, and only where the workflow is.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/routing.rs`
+#[tokio::test]
+async fn a_rule_for_another_workflow_still_says_where_an_item_lives() {
+    let mends = || json!([automation("mends", "bug", "shop", "fix")]);
+    let server = Server::managed(&[("checkout", &["shop", "mobile"], mends())]).await;
+    let of_mobile = server.tmp.path().join("mobile/.yunta/workflows/docs.yaml");
+    std::fs::write(of_mobile, WAITS).unwrap();
+    let asks = |workflow: &str| {
+        let asked = json!({ "workflow": workflow });
+        commanded(for_the_teams(item(&["bug"])), asked, true)
+    };
+    assert_eq!(server.goes(&asks("review")).await, ["shop review started"]);
+    let not_there = server.sends(&asks("docs")).await.unwrap_err();
+    assert_eq!(not_there.rule.as_deref(), Some("workspace_access"));
+
+    let mut takes_anything = default_for("shop");
+    takes_anything["conditions"]["labels"] = json!(["bug"]);
+    let teams = [
+        ("checkout", &["shop"][..], mends()),
+        ("growth", &["shop"], json!([takes_anything])),
+    ];
+    let server = Server::managed(&teams).await;
+    let knows_better = server.sends(&asks("review")).await.unwrap();
+    assert_eq!(places(&knows_better), ["shop review started"]);
+    assert_eq!(knows_better["runs"][0]["workspace"], "growth");
+}
+
+/// The rule that knows the workflow leads where ana may not start work. One for another workflow does
+/// not take the item elsewhere, because nobody would know why it went there.
+///
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/routing.rs`
+#[tokio::test]
+async fn a_rule_for_another_workflow_is_no_way_around_the_one_that_knows() {
+    let reviews = json!([automation("reviews", "bug", "shop", "review")]);
+    let mends = json!([automation("mends", "bug", "mobile", "fix")]);
+    let teams = [
+        ("checkout", &["shop", "mobile"][..], reviews),
+        ("growth", &["mobile"], mends),
+    ];
+    let server = Server::managed(&teams).await;
+    let only_mobile = json!([{ "subject": "ana", "project": "mobile", "access": "run" }]);
+    server
+        .changes_the_team(|team| team["members"] = only_mobile)
+        .await;
+
+    let on_the_item = commanded(
+        for_the_teams(item(&["bug"])),
+        json!({ "workflow": "review" }),
+        true,
+    );
+    let refused = server.sends(&on_the_item).await.unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("workspace_access"));
+    let in_words = json!({
+        "workflow": "review", "request": "Look at the cart", "labels": ["bug"],
+        "idempotency_key": "one", "on_behalf_of": { "account": "ana-t" },
+    });
+    let refused = server.call(&bridge(None), "work.submit", in_words).await;
+    assert_eq!(
+        refused.unwrap_err().rule.as_deref(),
+        Some("workspace_access")
+    );
+    assert_eq!(server.runs().await, 0);
 }
 
 /// Reached by: `crates/server/src/dispatch/ingestion.rs`

@@ -389,8 +389,8 @@ pub(crate) fn classify_jira_trust(
 /// `issue` as `ev` shows it.
 pub(crate) fn issue_now(issue: &Issue, ev: &JiraWebhookEvent) -> WorkItemPayload {
     let mut facts = Facts::from([
-        (PROJECT, issue.project().to_owned()),
-        (SITE, issue.site().to_owned()),
+        (PROJECT, issue.project().into()),
+        (SITE, issue.site().into()),
     ]);
     say_type(&mut facts, ev.issue_type.as_deref().unwrap_or_default());
     WorkItemPayload {
@@ -630,9 +630,9 @@ pub(crate) mod tests {
             ] },
         }));
         let kind = |item: WorkItemPayload| item.facts.get(&TYPE).cloned();
-        assert_eq!(kind(issue_now(&issue, &event)).as_deref(), Some("Bug"));
+        assert_eq!(kind(issue_now(&issue, &event)), Some("Bug".into()));
         let before = |event: &JiraWebhookEvent| issue_before(&config(), &issue, event).unwrap();
-        assert_eq!(kind(before(&event)).as_deref(), Some("Task"));
+        assert_eq!(kind(before(&event)), Some("Task".into()));
         event.changes[0].from.clear();
         assert_eq!(kind(before(&event)), None);
         event.issue_type = None;
