@@ -140,6 +140,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
                 node: on.step.clone(),
                 open: true,
                 about_the_checks: false,
+                limit_reached: None,
                 note_count: 0,
                 resolved_option: None,
                 expires_at: None,
@@ -187,6 +188,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: Some(on.clone()),
+        may_not_fit: None,
     };
     (run, decision)
 }

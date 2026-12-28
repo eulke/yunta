@@ -6,9 +6,9 @@ A team sees more repairs after a change to its review process. Start in **Health
 
 ## Investigate a change
 
-1. Check **Flow** for delivered versus waiting or failed runs across the selected time range.
+1. Open **System snapshot** and check **Flow** for delivered versus waiting or failed runs across the selected time range.
 2. Check **Quality & rework** for reroutes, findings, and flaky tests. Open linked runs in **Work** to inspect their decisions.
-3. Check **Harness health** for confined runs, policy refusals, and engine faults, and **Cost & economics** for token usage and estimated cost. Choose **View as table** to inspect raw rows.
+3. Check **Harness health** for confined runs, policy refusals, and engine faults, and **Cost & economics** for what the runs cost at API prices and the tokens they used. Choose **Table** to inspect raw rows.
 
 ```bash
 yunta metrics summary
@@ -22,7 +22,7 @@ If the same kind of repair keeps appearing, [inspect learning signals and review
 
 - `GET /metrics` requires a valid remote Bearer token (`401 Unauthorized` when missing or invalid) and returns `403 Forbidden` when metrics are disabled by policy or by project opt-out (`metrics.enabled: false` while `policy.metrics_allow_project_opt_out: true`).
 - Setting `metrics_allowed: false` disables collection and hides `Capability::Metrics` from `initialize`. Every `metrics.*` RPC returns `refused` with rule `feature_disabled`, and `GET /metrics` returns HTTP `403 Forbidden`.
-- `metrics_groups_deny` suppresses individual quadrants (for example `economics` or `quality_rework`) across `metrics.summary`, `metrics.flaky`, and the Health view.
+- `metrics_groups_deny` suppresses individual quadrants (for example `economics` or `quality_rework`) across `metrics.summary`, `metrics.flaky`, and the Health view. `economics` also [hides dollars everywhere else](organizations.md#hide-prices), such as in runs and receipts.
 - `actor_attribution_ceiling` caps actor identity visibility (`none`, `team`, `individual`) so metrics never leak individual attribution beyond organization policy.
 
 ## PostgreSQL and S3-compatible storage
@@ -31,7 +31,7 @@ In team and cluster deployments, `PostgresStore` (`tokio-postgres` + `deadpool-p
 
 - Per-run transactional advisory locks (`pg_advisory_xact_lock(hashtextextended(run_id, 0))`) prevent conflicting sequence numbers on the same run without blocking sibling runs.
 - Global `public_events.position` and `learning_events.signal_seq` cursors advance monotonically under leader-serialized advisory locks.
-- Checksummed forward-only migrations run automatically on startup (both `rusqlite_migration` on SQLite with pre-migration `VACUUM INTO` safety backups and `schema_migrations` serialized via `pg_advisory_lock` on PostgreSQL).
+- Checksummed forward-only migrations are serialized with `pg_advisory_lock` and recorded in `schema_migrations`. A server that finds older projections does not start, and says to run [`yunta migrate --apply`](recovery.md#storage-migrations-and-maintenance-mode) once for all of them.
 - PostgreSQL `LISTEN` / `NOTIFY` (`yunta_run_events`, `yunta_voice`, `yunta_worker_control`) fans out run updates, live voice frames, and steer/interrupt signals across stateless API pods.
 - `run_snapshots` and `object_refs` (preserving `run`, `ingestion`, and `merge_queue` GC roots separately) keep replay fast and garbage collection safe across crash/restart boundaries.
 - `daemon.backup` executes `pg_dump --format=custom` on PostgreSQL profiles (passing passwords strictly through `PGPASSWORD`) and `VACUUM INTO` on SQLite profiles.

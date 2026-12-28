@@ -229,7 +229,7 @@ pub async fn execute_run_tasks(
                     mcp_hosts,
                     skills,
                     loads,
-                    max_weighted_tokens: tasks_node.max_weighted_tokens,
+                    limit: tasks_node.limit,
                     spec_protected_files: Vec::new(),
                     closed_task_guards: closed_tasks,
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
@@ -555,38 +555,22 @@ pub async fn execute_run_tasks(
                 let mut remaining = pending_wave.as_slice();
                 while !remaining.is_empty() {
                     // Reprice the next batch only after all earlier judgments and integrations.
-                    let snapshot = engine.fold_run_state(run_id)?;
-                    let room = super::budget::ceiling(engine, &snapshot, true).map(|cap| {
-                        cap.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new()))
-                    });
-                    let width = super::budget::task_width(
-                        room,
-                        max_parallel,
-                        super::budget::session_ceiling(
-                            &snapshot,
-                            &node,
-                            tasks_node.max_weighted_tokens,
-                        ),
-                    );
+                    let room =
+                        (engine.budgets).room(engine, run_id, true, &node, tasks_node.limit)?;
+                    let width = room.tasks(max_parallel);
                     // Local judgment can recover a saved edit even with no
                     // funded turn. Provider entry still checks admission.
-                    if width == 0
-                        && !remaining
-                            .first()
-                            .is_some_and(|t| shared.contains(&t.id) || saved.contains_key(&t.id))
-                    {
+                    let has_a_saved_edit = remaining
+                        .first()
+                        .is_some_and(|t| shared.contains(&t.id) || saved.contains_key(&t.id));
+                    if let Some(failure) = room.refusal(false).filter(|_| !has_a_saved_edit) {
                         engine.append_next_event(
                             run_id,
                             Actor::engine(),
                             EventBody::NodeFailed {
                                 node,
                                 visit,
-                                failure: Failure::Cap {
-                                    cap: yunta_domain::event::CapKind::Tokens,
-                                    used: snapshot.committed_and_reserved(&BTreeMap::new()),
-                                    allowed: super::budget::ceiling(engine, &snapshot, true)
-                                        .unwrap_or_default(),
-                                },
+                                failure,
                                 retry_at: None,
                             },
                         )?;
@@ -1493,18 +1477,21 @@ impl WaveEnd {
         visit: u32,
     ) -> Result<bool, ProtocolError> {
         match self {
-            WaveEnd::Failed(failure) => engine
-                .append_next_event(
-                    run_id,
-                    Actor::engine(),
-                    EventBody::NodeFailed {
-                        node: node.clone(),
-                        visit,
-                        failure,
-                        retry_at: None,
-                    },
-                )
-                .map(|()| false),
+            WaveEnd::Failed(failure) => {
+                let failure = engine.budgets.once_all_ended(engine, run_id, failure)?;
+                engine
+                    .append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node: node.clone(),
+                            visit,
+                            failure,
+                            retry_at: None,
+                        },
+                    )
+                    .map(|()| false)
+            }
             WaveEnd::Parked => Ok(true),
             WaveEnd::Stopped(reason) => emit_run_stopped(engine, run_id, reason).map(|()| true),
             WaveEnd::Aborted(result) => result,
@@ -1935,7 +1922,7 @@ async fn run_single_plan_task(
         mcp_hosts: mcp_hosts.to_vec(),
         skills,
         loads,
-        max_weighted_tokens: tasks_node.max_weighted_tokens,
+        limit: tasks_node.limit,
         spec_protected_files,
         closed_task_guards: local_guards,
         approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),

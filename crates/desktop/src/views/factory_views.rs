@@ -3,6 +3,7 @@
 //! Each view uses the connected actor’s permissions and operational state.
 
 mod initiatives;
+mod plans_and_prices;
 mod provider_models;
 mod settings;
 mod work_items;
@@ -25,21 +26,23 @@ use yunta_domain::merge_queue::{MergeQueueItemState, MergeQueueMode};
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, QualityReworkMetrics,
 };
+use yunta_domain::spend::tokens_reading;
 use yunta_protocol::methods::{Method, ProbeRowTone, ProbeStepState, ProviderProbeResult};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, PendingMigrationView,
 };
 use yunta_render::model_picker::LOOK_FOR_NEW_MODELS;
-use yunta_render::views::checks_failed;
+use yunta_render::views::{checks_failed, what_it_does};
 
 use crate::connection::DaemonConnection;
 use crate::run_window::RunAsk;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::{agent_mark, heading};
+use crate::views::components::{agent_mark, heading, Icon};
 use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::project_setup;
 use crate::views::text_input::{TextInput, TextInputEvent};
+use crate::views::usage_meter::{beside_its_meter, share, ALL_OF_IT};
 use crate::workspace::{
     format_migration_domain, format_migration_risk, format_run_status, ConfigScope, DesktopStore,
     FactorySection, OperationalState, ProviderProbe, WindowOrigin, WorkSubtab,
@@ -48,6 +51,9 @@ use crate::workspace::{
 
 /// GPU bar-chart height in logical pixels inside Health quadrant cards (`64px`).
 const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
+
+/// Room for the state of a run and its two actions, so the meters before them line up.
+const RUN_ACTIONS_WIDTH: f32 = 230.;
 
 /// Maximum highlighted lines displayed in the Settings YAML preview (`300` lines).
 const MAX_SETTINGS_PREVIEW_LINES: usize = 300;
@@ -90,6 +96,7 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
     runners: Entity<settings::RunnersView>,
+    price_form: plans_and_prices::PriceForm,
     last_settings_project: Option<String>,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
@@ -263,6 +270,7 @@ impl FactoryWorkspaceView {
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
                 this.runners.update(cx, |runners, cx| runners.forget(cx));
+                this.price_form = plans_and_prices::PriceForm::new(cx);
                 this.last_settings_project = None;
                 this.last_work_workflow.clear();
                 this.last_work_request.clear();
@@ -282,6 +290,7 @@ impl FactoryWorkspaceView {
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
+            this.price_form.set_theme(theme, cx);
             this.sync_settings_input(cx);
             this.sync_workspace_admin_inputs(cx);
             this.sync_work_inbox_inputs(cx);
@@ -307,6 +316,7 @@ impl FactoryWorkspaceView {
             settings_input,
             settings: settings::Panel::new(theme, cx),
             runners,
+            price_form: plans_and_prices::PriceForm::new(cx),
             last_settings_project: None,
             work_workflow_input,
             work_request_input,
@@ -1107,11 +1117,19 @@ impl FactoryWorkspaceView {
                         d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
                     })
                 });
-                let detail = decision
-                    .and_then(|d| checks_failed(&d.node, d.about_the_checks))
+                let limit = decision.and_then(|d| d.limit_reached.as_ref());
+                let detail = limit
+                    .map(|limit| limit.title.clone())
+                    .or_else(|| decision.and_then(|d| checks_failed(&d.node, d.about_the_checks)))
                     .or_else(|| failure.map(crate::inbox::attempt_summary))
                     .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
-                    .unwrap_or_else(|| crate::workspace::format_run_progress(run));
+                    .unwrap_or_else(|| what_it_does(run));
+                let (reviewed, reviews) = run.review_progress();
+                let detail = if reviews > 0 {
+                    format!("{detail} · Reviews {reviewed}/{reviews}")
+                } else {
+                    detail
+                };
                 let label = decision.map_or("Open", |d| {
                     if self.store.read(cx).can_answer_decision(&d.id)
                         && self.store.read(cx).online()
@@ -1124,9 +1142,7 @@ impl FactoryWorkspaceView {
                 let target = decision
                     .map(|d| crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone()));
                 let open_id = run.id.to_string();
-                use super::components::{
-                    badge, heading, plural, run_identity, run_status, stage_name,
-                };
+                use super::components::{badge, heading, plural, run_identity, run_status};
                 let (icon, fg, bg) = run_status(run.status, theme);
                 let (key, title) = run_identity(run);
                 let mut meta = Vec::new();
@@ -1135,14 +1151,6 @@ impl FactoryWorkspaceView {
                 meta.push(run.workflow.clone());
                 if let Some(target) = &run.target {
                     meta.push(plural(target.changed_paths.len(), "audited path"));
-                }
-                if let Some(step) = run
-                    .route
-                    .nodes
-                    .iter()
-                    .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
-                {
-                    meta.push(stage_name(&step.path));
                 }
                 if let Some(branch) = &run.branch {
                     meta.push(format!("Branch {branch}"));
@@ -1175,11 +1183,13 @@ impl FactoryWorkspaceView {
                             this.connection
                                 .update(cx, |c, cx| c.sync_active_session_data(cx));
                         }))
-                        .child(icon.draw(theme, 17., fg))
-                        .child(
+                        .child(if limit.is_some() {
+                            Icon::Octagon.draw(theme, 17., fg)
+                        } else {
+                            icon.draw(theme, 17., fg)
+                        })
+                        .child(beside_its_meter(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(theme.scaled(4.))
@@ -1200,22 +1210,32 @@ impl FactoryWorkspaceView {
                                         })
                                         .child(detail),
                                 ),
-                        )
-                        .child(badge(
-                            if failure.is_some() && decision.is_some() {
-                                "Failed step"
-                            } else {
-                                format_run_status(run.status)
-                            },
-                            fg,
-                            bg,
+                            format!("usage-of-{}", run.id),
+                            run.usage.meter.as_ref(),
+                            theme.surface_base(),
                             theme,
                         ))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .min_w(theme.scaled(RUN_ACTIONS_WIDTH))
                                 .flex()
-                                .flex_row()
+                                .items_center()
+                                .justify_end()
                                 .gap(theme.space(surco_tokens::Space::Xs))
+                                .child(
+                                    badge(
+                                        if failure.is_some() && decision.is_some() {
+                                            "Failed step"
+                                        } else {
+                                            format_run_status(run.status)
+                                        },
+                                        fg,
+                                        bg,
+                                        theme,
+                                    )
+                                    .mr(theme.scaled(8.)),
+                                )
                                 .when(!is_stopped || decision.is_some(), |r| {
                                     r.child(primary_btn(
                                         &format!("open-run-{}", run.id),
@@ -3193,7 +3213,12 @@ impl FactoryWorkspaceView {
         col.into_any_element()
     }
 
-    fn render_providers(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_providers(
+        &self,
+        width: f32,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let (providers, lists, probes, now) = {
             let s = self.store.read(cx);
             (
@@ -3211,16 +3236,15 @@ impl FactoryWorkspaceView {
             .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(theme.space(surco_tokens::Space::Md))
+            .gap(theme.space(surco_tokens::Space::Lg))
+            .child(self.plans(now, theme, cx))
+            .child(self.prices(width, now, theme, cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_label(
-                        &format!("CONFIGURED PROVIDERS ({})", providers.len()),
-                        theme,
-                    ))
+                    .child(heading("Agents", 15., theme))
                     .child(small_btn(
                         "providers-look-for-new",
                         LOOK_FOR_NEW_MODELS,
@@ -3626,13 +3650,20 @@ impl Render for FactoryWorkspaceView {
             FactorySection::Settings => self.render_settings(&theme, cx),
             FactorySection::Migrations => self.render_migrations(&theme, cx),
             FactorySection::Packs => self.render_packs(&theme, cx),
-            FactorySection::Providers => self.render_providers(&theme, cx),
+            FactorySection::Providers => {
+                let width = super::components::pane_width(self.store.read(cx), self.origin, window);
+                self.render_providers(width, &theme, cx)
+            }
         };
 
+        let has_forms = matches!(
+            self.active_section,
+            FactorySection::Settings | FactorySection::Providers
+        );
         div()
             .id("factory-workspace-view-root")
             .track_focus(&self.focus)
-            .when(self.active_section == FactorySection::Settings, |root| {
+            .when(has_forms, |root| {
                 root.tab_group()
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
                         let stroke = &event.keystroke;
@@ -3791,27 +3822,53 @@ fn render_harness_card(h: &HarnessHealthMetrics, theme: &DesktopTheme) -> gpui::
 }
 
 fn render_economics_card(e: &EconomicsMetrics, theme: &DesktopTheme) -> gpui::Div {
-    let cache_ratio = if e.total_weighted_tokens > 0 {
-        (e.total_cache_read_tokens as f32) / (e.total_weighted_tokens as f32) * 100.0
-    } else {
-        0.0
-    };
     let bars = vec![
-        (e.total_weighted_tokens as f32, theme.tone_accent_fg()),
-        (e.total_cache_read_tokens as f32, theme.tone_success_fg()),
-        (e.avg_weighted_tokens_per_run as f32, theme.tone_info_fg()),
+        (e.tokens as f32, theme.tone_accent_fg()),
+        (e.cache_read_tokens as f32, theme.tone_success_fg()),
     ];
-    let dollars = (e.estimated_cost_cents as f32) / 100.0;
-    quadrant_card(
+    let cached = format!("{} from the cache", tokens_reading(e.cache_read_tokens));
+    let cached = with_its_share_of_the_input(cached, e);
+    let card = quadrant_card(
         "ECONOMICS",
-        &format!("${dollars:.2} est. | {cache_ratio:.0}% cache read"),
-        &format!(
-            "total: {} tok | avg/run: {} tok",
-            e.total_weighted_tokens, e.avg_weighted_tokens_per_run
-        ),
+        &format!("{}, {} per run", cost_of(e), e.avg_cost_per_run.reading()),
+        &format!("{} tokens, {cached}", tokens_reading(e.tokens)),
         bars,
         theme,
-    )
+    );
+    card.children(left_out_of_the_cost(e).map(|note| {
+        div()
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+            .text_color(theme.ink_muted())
+            .child(note)
+    }))
+}
+
+/// `$318.40`, or `at least $318.40` when some of the tokens have no price.
+fn cost_of(e: &EconomicsMetrics) -> String {
+    let cost = e.cost.reading();
+    if e.unpriced_tokens > 0 {
+        format!("at least {cost}")
+    } else {
+        cost
+    }
+}
+
+/// What was `read` from the cache, and how much of what the models were sent it is:
+/// `171M, 83% of input`.
+fn with_its_share_of_the_input(read: String, e: &EconomicsMetrics) -> String {
+    if e.input_tokens == 0 {
+        return read;
+    }
+    let percent = share(e.cache_read_tokens, e.input_tokens) * ALL_OF_IT as f32;
+    format!("{read}, {percent:.0}% of input")
+}
+
+/// Why the cost says less than the tokens beside it.
+fn left_out_of_the_cost(e: &EconomicsMetrics) -> Option<String> {
+    (e.unpriced_tokens > 0).then(|| {
+        let unpriced = tokens_reading(e.unpriced_tokens);
+        format!("{unpriced} tokens have no price, so the cost leaves them out.")
+    })
 }
 
 fn quadrant_card(
@@ -3957,26 +4014,19 @@ fn render_health_table(
         rows.push(("Harness", "Status", "Hidden by policy".to_string()));
     }
     if let Some(ref e) = summary.economics {
+        rows.push(("Economics", "Cost", cost_of(e)));
         rows.push((
             "Economics",
-            "Total weighted tokens",
-            e.total_weighted_tokens.to_string(),
+            "Average cost per run",
+            e.avg_cost_per_run.reading(),
         ));
-        rows.push((
-            "Economics",
-            "Cache read tokens",
-            e.total_cache_read_tokens.to_string(),
-        ));
-        rows.push((
-            "Economics",
-            "Avg weighted tokens/run",
-            e.avg_weighted_tokens_per_run.to_string(),
-        ));
-        rows.push((
-            "Economics",
-            "Estimated cost",
-            format!("${:.2}", (e.estimated_cost_cents as f32) / 100.0),
-        ));
+        rows.push(("Economics", "Tokens", tokens_reading(e.tokens)));
+        if e.unpriced_tokens > 0 {
+            let unpriced = tokens_reading(e.unpriced_tokens);
+            rows.push(("Economics", "Tokens with no price", unpriced));
+        }
+        let cached = with_its_share_of_the_input(tokens_reading(e.cache_read_tokens), e);
+        rows.push(("Economics", "Read from the cache", cached));
     } else {
         rows.push(("Economics", "Status", "Hidden by policy".to_string()));
     }

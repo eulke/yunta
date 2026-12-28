@@ -1,0 +1,51 @@
+== 100 columns, far from the limit of the day
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                     ^[[0;33m! ^[[0;1m$22.31^[[0;90m of $25^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;1mSide chat^[[0m                                                                                ^[[0;94mEsc^[[0m Close
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;90mAsk what it's doing, why, or what comes next. This chat reads the run and can't change it. Only^[[0m
+ ^[[0;90myou see it.^[[0m
+
+ ^[[0;94m› Is it on track?^[[0m
+ Yes. Both agents work.
+ ^[[0;90mCopy^[[0m
+
+
+
+
+
+
+ ^[[0;90m· ^[[0mWhy two agents at once?
+^[[0;96m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0m ^[[0;90mAsk about this run…^[[0m                                                                              ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+ ^[[0;90mHaiku 5.5 · ^[[0m$0.02 of $1 today  ^[[0;94m█^[[0;2m░░░░░░░░░^[[0m
+^[[0;1m  ↑^[[0m Suggestions^[[0;1m  Tab^[[0m To the run^[[0;1m  Esc^[[0m Back to the run
+
+== 100 columns, near the limit of the day
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                     ^[[0;33m! ^[[0;1m$22.31^[[0;90m of $25^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;1mSide chat^[[0m                                                                                ^[[0;94mEsc^[[0m Close
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;90mAsk what it's doing, why, or what comes next. This chat reads the run and can't change it. Only^[[0m
+ ^[[0;90myou see it.^[[0m
+
+ ^[[0;94m› Is it on track?^[[0m
+ Yes. Both agents work.
+ ^[[0;90mCopy^[[0m
+
+
+
+
+
+
+ ^[[0;90m· ^[[0mWhy two agents at once?
+^[[0;96m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m│^[[0m ^[[0;90mAsk about this run…^[[0m                                                                              ^[[0;96m│^[[0m
+^[[0;96m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+ ^[[0;90mHaiku 5.5 · ^[[0;33m! ^[[0m$0.85 of $1 today  ^[[0;33m█████████^[[0;2m░^[[0m
+^[[0;1m  ↑^[[0m Suggestions^[[0;1m  Tab^[[0m To the run^[[0;1m  Esc^[[0m Back to the run

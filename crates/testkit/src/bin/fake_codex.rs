@@ -6,10 +6,12 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use yunta_testkit::models::{codex_config, codex_model_list};
+use yunta_testkit::quota::{codex_account, codex_rate_limits};
 use yunta_testkit::script::{
     codex_model_provider, find_script_arg, hang, home, invoke_bridge_tool, list_refusal,
     load_script, KeptConversation, ModelListAnswer, TurnAction,
 };
+use yunta_testkit::spent::Spent;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,9 +36,7 @@ fn main() -> ExitCode {
     let mut thread_id = script.session_id.clone();
     let mut turn_idx = 0usize;
     let mut server_req_id = 1000u64;
-    let mut cum_input = 0u64;
-    let mut cum_output = 0u64;
-    let mut cum_cached = 0u64;
+    let mut spent = Spent::default();
     let codex_home =
         std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from);
     let keep = |thread: &str, ephemeral: bool| {
@@ -136,6 +136,33 @@ fn main() -> ExitCode {
                             "result": codex_model_list(&script.models),
                         }),
                     );
+                }
+            }
+            "account/read" => {
+                if let Some(req_id) = id {
+                    let result = codex_account(script.on_a_key);
+                    emit(
+                        &mut stdout,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                    );
+                }
+            }
+            "account/rateLimits/read" => {
+                if let Some(req_id) = id {
+                    let mut answer = match script.model_list {
+                        ModelListAnswer::Models => {
+                            json!({ "result": codex_rate_limits(&script.quota) })
+                        }
+                        ModelListAnswer::Refuses => {
+                            json!({ "error": { "code": -32000, "message": list_refusal() } })
+                        }
+                        ModelListAnswer::Hangs => hang(),
+                    };
+                    if let Some(answer) = answer.as_object_mut() {
+                        answer.insert("jsonrpc".into(), json!("2.0"));
+                        answer.insert("id".into(), req_id);
+                    }
+                    emit(&mut stdout, &answer);
                 }
             }
             "config/read" => {
@@ -349,21 +376,23 @@ fn main() -> ExitCode {
                             output,
                             cached,
                         } => {
-                            cum_input = cum_input.saturating_add(input);
-                            cum_output = cum_output.saturating_add(output);
-                            cum_cached = cum_cached.saturating_add(cached);
+                            let request = Spent {
+                                input,
+                                cached,
+                                output,
+                            };
+                            spent = spent.plus(request);
                             emit(
                                 &mut stdout,
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "method": "thread/tokenUsage/updated",
                                     "params": {
+                                        "threadId": thread_id,
+                                        "turnId": server_turn_id,
                                         "tokenUsage": {
-                                            "total": {
-                                                "inputTokens": cum_input.saturating_add(cum_cached),
-                                                "outputTokens": cum_output,
-                                                "cachedInputTokens": cum_cached,
-                                            }
+                                            "last": token_usage(request),
+                                            "total": token_usage(spent),
                                         }
                                     }
                                 }),
@@ -845,6 +874,7 @@ fn main() -> ExitCode {
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
                             "params": {
+                                "threadId": thread_id,
                                 "turn": {
                                     "id": server_turn_id,
                                     "status": "failed",
@@ -860,6 +890,7 @@ fn main() -> ExitCode {
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
                             "params": {
+                                "threadId": thread_id,
                                 "turn": {
                                     "id": server_turn_id,
                                     "status": if interrupted { "interrupted" } else { "completed" }
@@ -944,6 +975,18 @@ fn parse_codex_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {
         }
     }
     Some((bin?, sock?))
+}
+
+/// One count of a thread. Codex counts the cached tokens in the input.
+fn token_usage(spent: Spent) -> Value {
+    json!({
+        "inputTokens": spent.input.saturating_add(spent.cached),
+        "cachedInputTokens": spent.cached,
+        "cacheWriteInputTokens": 0,
+        "outputTokens": spent.output,
+        "reasoningOutputTokens": 0,
+        "totalTokens": spent.total(),
+    })
 }
 
 fn emit(stdout: &mut io::Stdout, val: &Value) {

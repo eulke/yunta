@@ -12,8 +12,8 @@
 //! it has, and what the screen sent to an agent, in [`SentWords`]. From them it answers every read
 //! by itself, at once, the way the daemon would: `run.get`, `run.thread`, `run.voice`, a
 //! `side_chat.get` that waits for nothing, a `decision.get` that carries no words,
-//! `provider.models` and `provider.status`, for which every provider starts. No step mentions
-//! those, except in a case that starts with [`Step::HoldReads`]. `decision.mark_opened` is
+//! `provider.models`, `provider.quotas`, and `provider.status`, for which every provider starts. No
+//! step mentions those, except in a case that starts with [`Step::HoldReads`]. `decision.mark_opened` is
 //! answered and stated by nobody but [`Step::MarkedOpened`].
 //!
 //! Every other request waits for a step. A `*_sent` step takes the oldest one not yet taken, and
@@ -26,7 +26,8 @@
 //! is one the screen shows, and a case that presses one it does not show fails.
 //!
 //! Time stands still but for [`Step::Wait`]. A `shows` step states only the fields it has: one
-//! left out may read anything, and `""` or `[]` states that there is nothing.
+//! left out may read anything, and `""` or `[]` states that there is nothing. A [`ShownNewLimit`]
+//! or a [`ShownPlanFit`] whose `line` is `""` states the same.
 //!
 //! Not a fake daemon: nothing here judges a value. Each moment is one the engine leaves a run at,
 //! in the engine's own words, but for `told_in_full`: its thread has one entry of every kind whose
@@ -40,12 +41,15 @@ use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, Digest, NodePath, ProviderId, RunId, SessionId, Timestamp};
 use yunta_domain::model::{ExactModel, ModelPick};
+use yunta_domain::spend::MeterLevel;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{PartNote, Role};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::usage::ProviderQuotasView;
 use yunta_protocol::views::{
-    DecisionView, NoteDestination, Page, ProviderModelsView, RunView, VoiceMessage, WrittenAmount,
+    DecisionView, GrantProposalView, NoteDestination, Page, ProviderModelsView, RunView,
+    VoiceMessage, WrittenAmount,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +61,8 @@ pub struct RunWindowScript {
     run: Map<String, Value>,
     /// What `provider.models` answers, but for the account a moment says ran out.
     models: Vec<ProviderModelsView>,
+    /// What `provider.quotas` answers.
+    pub quotas: ProviderQuotasView,
     /// The entries of the thread and the addressees, by the names a moment lists them with.
     entries: BTreeMap<String, ThreadEntry>,
     addressees: BTreeMap<String, Addressee>,
@@ -67,6 +73,8 @@ pub struct RunWindowScript {
     voices: BTreeMap<String, Page<VoiceMessage>>,
     /// What the side chat is. The one called `empty` is what a case starts with.
     chats: BTreeMap<String, SideChat>,
+    /// What `run.grant_preview` answers.
+    previews: BTreeMap<String, GrantProposalView>,
     pub cases: Vec<ScriptCase>,
 }
 
@@ -160,7 +168,12 @@ pub enum Step {
         question: String,
         answer: Option<String>,
     },
+    /// Writes the amount that raises a limit.
     SetAmount {
+        amount: String,
+    },
+    /// Taps the amount that reads `amount`.
+    TapAmount {
         amount: String,
     },
     /// Presses the button of the box that reads `button`.
@@ -180,6 +193,13 @@ pub enum Step {
     },
     CloseModels {},
     ResumeFromCheckpoint {},
+    /// Opens the card of the header's meter.
+    OpenUsage {},
+    CloseUsage {},
+    /// `Raise the limit` on the card.
+    RaiseTheLimit {},
+    /// `Open Usage` on the card.
+    OpenUsageInTheRecord {},
     SetLimit {
         cap: CapKind,
         node: Option<NodePath>,
@@ -264,6 +284,10 @@ pub enum Step {
     },
     /// Answers the `decision.get` that carries words with [`Moment::read_with_words`].
     WordsWouldGo(WordsGo),
+    /// Answers a `run.grant_preview` with `preview`.
+    GrantWouldDo {
+        preview: String,
+    },
     AcceptMessage {},
     /// `decision.note` is recorded and leaves the run at `to`. The screen learns that the run
     /// moved from [`Step::RunMoves`], or from what it reads.
@@ -345,6 +369,14 @@ pub enum Step {
         #[serde(default)]
         notes: Vec<PartNote>,
     },
+    /// A `run.grant_preview`, with the amount as the person wrote it.
+    GrantRead {
+        cap: CapKind,
+        #[serde(default)]
+        node: Option<NodePath>,
+        #[serde(default)]
+        text: Option<String>,
+    },
     /// `again` says that it is the message before it, by its key.
     MessageSent {
         session: SessionId,
@@ -403,6 +435,21 @@ pub enum Step {
         places: Vec<String>,
     },
     HeaderShows(ShownHeader),
+    /// The meter of the header.
+    MeterShows(ShownMeter),
+    /// The header has no meter.
+    NoMeter {},
+    UsageCardShows(ShownUsageCard),
+    /// The card is closed.
+    NoUsageCard {},
+    /// What the row of the step `entry` says it cost, beside its time. With `level`, it is what
+    /// its agent used of a limit of its own.
+    StepAmount {
+        entry: String,
+        says: String,
+        #[serde(default)]
+        level: Option<MeterLevel>,
+    },
     /// The box is a box to write in, and shows this.
     BoxShows(ShownBox),
     /// Whether the picker of models is open.
@@ -635,6 +682,89 @@ pub struct ShownHeader {
     pub lines: Option<Vec<String>>,
 }
 
+/// What a meter says, and how close it is to its limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownMeter {
+    /// `$22.31 of $25`.
+    pub amount: String,
+    pub level: MeterLevel,
+    /// What reads beside it with less weight.
+    #[serde(default)]
+    pub aside: Option<String>,
+    #[serde(default)]
+    pub left: Option<String>,
+    /// What who hears it hears.
+    #[serde(default)]
+    pub reader: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownUsageCard {
+    pub meter: Option<ShownMeter>,
+    /// `Spent $16.75`, in the order they stand.
+    pub parts: Option<Vec<String>>,
+    pub models: Option<Vec<ShownModelUse>>,
+    pub plans: Option<Vec<ShownPlan>>,
+    pub who_pays: Option<String>,
+    /// It has the button `Raise the limit`.
+    pub raises_the_limit: Option<bool>,
+}
+
+/// What one model used.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownModelUse {
+    /// `Claude Code`.
+    pub provider: String,
+    pub model: String,
+    pub used: String,
+    #[serde(default)]
+    pub in_progress: String,
+}
+
+/// A window of a plan a person has.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownPlan {
+    pub provider: String,
+    pub name: String,
+    pub used: String,
+    pub level: MeterLevel,
+    #[serde(default)]
+    pub resets_at: Option<Timestamp>,
+}
+
+/// Where a grant leaves the limit it raises.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownNewLimit {
+    /// `New limit $32, $5.55 left`.
+    pub line: String,
+    /// What the meter would read.
+    #[serde(default)]
+    pub amount: String,
+    /// The mark of the limit before it, in the unit of the bar.
+    #[serde(default)]
+    pub was: Option<u64>,
+}
+
+/// The notice that the rest of the plan may not fit in the limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownPlanFit {
+    #[serde(default)]
+    pub title: String,
+    pub line: String,
+    /// What the meter under it reads.
+    #[serde(default)]
+    pub amount: String,
+    /// How long the part that is an estimate is, in the unit of the bar.
+    #[serde(default)]
+    pub expected: u64,
+}
+
 /// What the box shows. The buttons are all of them, in the order they stand.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -653,6 +783,11 @@ pub struct ShownBox {
     pub which: Option<String>,
     /// The amount its field holds.
     pub amount: Option<String>,
+    /// The ones a person can tap, and which of them the field holds.
+    pub amounts: Option<Vec<String>>,
+    pub chosen: Option<String>,
+    pub new_limit: Option<ShownNewLimit>,
+    pub may_not_fit: Option<ShownPlanFit>,
     pub notes: Option<Vec<ShownNote>>,
     pub quote: Option<String>,
     pub text: Option<String>,
@@ -719,6 +854,7 @@ pub struct ShownConfirmation {
     pub notes: Option<Vec<ShownGoing>>,
     pub unopened: Option<Vec<String>>,
     pub accepted: Option<bool>,
+    pub new_limit: Option<ShownNewLimit>,
     pub limit: Option<ShownLimit>,
     pub signs: Option<String>,
     /// The label of the button that signs.
@@ -743,7 +879,17 @@ pub struct ShownGoing {
 #[serde(deny_unknown_fields)]
 pub struct ShownLimit {
     pub cap: CapKind,
+    /// The names of the limits it can raise. One left out may read anything.
+    #[serde(default)]
+    pub caps: Option<Vec<String>>,
     pub amount: String,
+    #[serde(default)]
+    pub amounts: Vec<String>,
+    #[serde(default)]
+    pub chosen: String,
+    /// `""` when nobody said where the amount leaves the limit.
+    #[serde(default)]
+    pub new_limit: ShownNewLimit,
     pub placeholder: String,
     pub nodes: Vec<NodePath>,
 }
@@ -876,7 +1022,21 @@ pub struct ShownChatBox {
     pub off: Option<String>,
     /// `Ask` can be pressed.
     pub can_ask: Option<bool>,
-    pub cost: Option<String>,
+    pub cost: Option<ShownChatCost>,
+}
+
+/// Who answers, and what it used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownChatCost {
+    /// `""` when nobody does, and then nothing stands there.
+    pub answered_by: String,
+    /// `$0.02 of $1 today`.
+    #[serde(default)]
+    pub amount: String,
+    /// Clear when a step leaves it out.
+    #[serde(default)]
+    pub level: MeterLevel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -899,6 +1059,8 @@ pub enum ShownOpens {
     /// New run, holding this request.
     NewRun(String),
     Runs,
+    /// The section of the record that says what the run used.
+    Usage,
 }
 
 impl RunWindowScript {
@@ -973,6 +1135,13 @@ impl RunWindowScript {
     pub fn chat(&self, name: &str) -> Result<SideChat, String> {
         named(&self.chats, name).cloned()
     }
+
+    /// # Errors
+    ///
+    /// Returns that the script has no preview of this name.
+    pub fn preview(&self, name: &str) -> Result<GrantProposalView, String> {
+        named(&self.previews, name).cloned()
+    }
 }
 
 fn named<'a, T>(all: &'a BTreeMap<String, T>, name: &str) -> Result<&'a T, String> {
@@ -1026,6 +1195,7 @@ mod tests {
                 let found = match step {
                     Step::Keeps { voice, .. } => script.voice(voice).map(drop),
                     Step::ChatIs { chat } => script.chat(chat).map(drop),
+                    Step::GrantWouldDo { preview } => script.preview(preview).map(drop),
                     _ => moment_of(step).map_or(Ok(()), |to| script.moment(to).map(drop)),
                 };
                 found.unwrap_or_else(|why| panic!("{at}: {step:?}: {why}"));
@@ -1041,7 +1211,7 @@ mod tests {
 
     /// What nothing uses proves nothing, and a reader takes it for a case that is there.
     #[test]
-    fn a_case_uses_every_moment_and_every_chat() {
+    fn a_case_uses_every_moment_every_chat_and_every_preview() {
         let script = RunWindowScript::load().expect("the script of a run's window parses");
         let steps = || script.cases.iter().flat_map(|case| &case.steps);
         for name in script.moments.keys() {
@@ -1052,6 +1222,11 @@ mod tests {
         for name in script.chats.keys().filter(|name| *name != "empty") {
             let used = |step: &Step| matches!(step, Step::ChatIs { chat } if chat == name);
             assert!(steps().any(used), "no case has the side chat `{name}`");
+        }
+        for name in script.previews.keys() {
+            let used =
+                |step: &Step| matches!(step, Step::GrantWouldDo { preview } if preview == name);
+            assert!(steps().any(used), "no case has the preview `{name}`");
         }
     }
 

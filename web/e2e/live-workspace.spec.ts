@@ -1171,7 +1171,7 @@ nodes:
     );
     const { box, signs } = runWindow(page);
     await expect(
-      box.getByRole("heading", { name: "sort reached a limit. How should the run go on?" }),
+      box.getByRole("heading", { name: "sort reached its limit. How should the run go on?" }),
     ).toBeVisible();
     await expect(box.getByText("3 visits, at its limit of 3.")).toBeVisible();
     await expect(box.getByRole("textbox").first()).toHaveValue(amount);

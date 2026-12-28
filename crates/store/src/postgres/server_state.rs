@@ -6,9 +6,12 @@ use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord};
 use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{RunId, Seq, Timestamp};
+use yunta_domain::project_limit::LimitPeriod;
+use yunta_domain::spend::Used;
 
 use crate::postgres::{get_client, pg_err, PostgresStore};
 use crate::server_state::{APPEND_WORKSPACE_EVENT, WORKSPACE_HEAD, WORKSPACE_ITEMS};
+use crate::spend::{used_in_pg_row, used_to_columns};
 use crate::sqlite::deserialize_event_body;
 use crate::traits::StoreError;
 
@@ -933,85 +936,128 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically increments daily and monthly spend totals for `project_id`.
-    pub fn record_spend_cents(
+    /// Adds `used` to a UTC day and month of `project_id`, and answers what both add up to.
+    pub fn record_spend(
         &self,
         project_id: &str,
         day_key: &str,
         month_key: &str,
-        cents: u64,
-    ) -> Result<(u64, u64), StoreError> {
+        used: &Used,
+    ) -> Result<(Used, Used), StoreError> {
         let pool = self.pool();
         let proj = project_id.to_string();
         let day = day_key.to_string();
         let month = month_key.to_string();
-        let delta = i64::try_from(cents).unwrap_or(i64::MAX);
+        let [cost_micros, tokens, unpriced_tokens] = used_to_columns(used);
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            let add = tx
+                .prepare_cached(
+                    "INSERT INTO spend_totals
+                       (project_id, bucket_kind, bucket_key, cost_micros, tokens, unpriced_tokens)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (project_id, bucket_kind, bucket_key) DO UPDATE SET
+                       cost_micros = spend_totals.cost_micros + EXCLUDED.cost_micros,
+                       tokens = spend_totals.tokens + EXCLUDED.tokens,
+                       unpriced_tokens = spend_totals.unpriced_tokens + EXCLUDED.unpriced_tokens
+                     RETURNING cost_micros, tokens, unpriced_tokens",
+                )
+                .await
+                .map_err(pg_err)?;
             let day_row = tx
                 .query_one(
-                    "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
-                     VALUES ($1, 'day', $2, $3)
-                     ON CONFLICT (project_id, bucket_kind, bucket_key) DO UPDATE SET
-                       cents = spend_totals.cents + EXCLUDED.cents
-                     RETURNING cents",
-                    &[&proj, &day, &delta],
+                    &add,
+                    &[
+                        &proj,
+                        &LimitPeriod::Day.noun(),
+                        &day,
+                        &cost_micros,
+                        &tokens,
+                        &unpriced_tokens,
+                    ],
                 )
                 .await
                 .map_err(pg_err)?;
             let month_row = tx
                 .query_one(
-                    "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
-                     VALUES ($1, 'month', $2, $3)
-                     ON CONFLICT (project_id, bucket_kind, bucket_key) DO UPDATE SET
-                       cents = spend_totals.cents + EXCLUDED.cents
-                     RETURNING cents",
-                    &[&proj, &month, &delta],
+                    &add,
+                    &[
+                        &proj,
+                        &LimitPeriod::Month.noun(),
+                        &month,
+                        &cost_micros,
+                        &tokens,
+                        &unpriced_tokens,
+                    ],
                 )
                 .await
                 .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
-            Ok((
-                u64::try_from(day_row.get::<_, i64>(0)).unwrap_or(0),
-                u64::try_from(month_row.get::<_, i64>(0)).unwrap_or(0),
-            ))
+            Ok((used_in_pg_row(&day_row), used_in_pg_row(&month_row)))
         })
     }
 
-    /// Reads current daily and monthly spend totals for `project_id`.
-    pub fn get_spend_cents(
+    /// What a UTC day and month of `project_id` add up to.
+    pub fn get_spend(
         &self,
         project_id: &str,
         day_key: &str,
         month_key: &str,
-    ) -> Result<(u64, u64), StoreError> {
+    ) -> Result<(Used, Used), StoreError> {
         let pool = self.pool();
         let proj = project_id.to_string();
         let day = day_key.to_string();
         let month = month_key.to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
-            let stmt = client
+            let read = client
                 .prepare_cached(
-                    "SELECT cents FROM spend_totals
+                    "SELECT cost_micros, tokens, unpriced_tokens FROM spend_totals
                      WHERE project_id = $1 AND bucket_kind = $2 AND bucket_key = $3",
                 )
                 .await
                 .map_err(pg_err)?;
-            let day_cents = client
-                .query_opt(&stmt, &[&proj, &"day", &day])
+            let day_row = client
+                .query_opt(&read, &[&proj, &LimitPeriod::Day.noun(), &day])
                 .await
-                .map_err(pg_err)?
-                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
-                .unwrap_or(0);
-            let month_cents = client
-                .query_opt(&stmt, &[&proj, &"month", &month])
+                .map_err(pg_err)?;
+            let month_row = client
+                .query_opt(&read, &[&proj, &LimitPeriod::Month.noun(), &month])
                 .await
-                .map_err(pg_err)?
-                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
-                .unwrap_or(0);
-            Ok((day_cents, month_cents))
+                .map_err(pg_err)?;
+            let used = |row: Option<tokio_postgres::Row>| {
+                row.as_ref().map(used_in_pg_row).unwrap_or_default()
+            };
+            Ok((used(day_row), used(month_row)))
+        })
+    }
+
+    /// What each project that used something in the `period` of `key` used, by its name.
+    pub fn spend_by_project(
+        &self,
+        period: LimitPeriod,
+        key: &str,
+    ) -> Result<Vec<(String, Used)>, StoreError> {
+        let pool = self.pool();
+        let key = key.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let read = client
+                .prepare_cached(
+                    "SELECT cost_micros, tokens, unpriced_tokens, project_id FROM spend_totals
+                     WHERE bucket_kind = $1 AND bucket_key = $2 ORDER BY project_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(&read, &[&period.noun(), &key])
+                .await
+                .map_err(pg_err)?;
+            Ok(rows
+                .iter()
+                .map(|row| (row.get(3), used_in_pg_row(row)))
+                .collect())
         })
     }
 
@@ -1333,15 +1379,15 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms, reserved_tokens)
+                    "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms, reserved_tokens)
                      VALUES ($1, $2::BIGINT, $3::BIGINT, CASE WHEN $4::BIGINT > 0 THEN $2::BIGINT ELSE 0 END)
                      ON CONFLICT (run_id) DO UPDATE SET
                        reserved_tokens = gateway_run_usage.reserved_tokens + EXCLUDED.reserved_tokens,
-                       weighted_tokens = gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens,
+                       tokens = gateway_run_usage.tokens + EXCLUDED.tokens,
                        updated_at_ms = EXCLUDED.updated_at_ms
                      WHERE $4::BIGINT <= 0::BIGINT
-                        OR gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens <= $4::BIGINT
-                     RETURNING weighted_tokens",
+                        OR gateway_run_usage.tokens + EXCLUDED.tokens <= $4::BIGINT
+                     RETURNING tokens",
                 )
                 .await
                 .map_err(pg_err)?;
@@ -1354,7 +1400,7 @@ impl PostgresStore {
                 return Ok((total, true));
             }
             let cur_stmt = client
-                .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1")
+                .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = $1")
                 .await
                 .map_err(pg_err)?;
             let current = client
@@ -1384,13 +1430,13 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                    "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms)
                      VALUES ($1, $3::BIGINT, $4::BIGINT)
                      ON CONFLICT (run_id) DO UPDATE SET
                        reserved_tokens = GREATEST(0::BIGINT, gateway_run_usage.reserved_tokens - $2::BIGINT),
-                       weighted_tokens = GREATEST(0::BIGINT, gateway_run_usage.weighted_tokens - $2::BIGINT) + $3::BIGINT,
+                       tokens = GREATEST(0::BIGINT, gateway_run_usage.tokens - $2::BIGINT) + $3::BIGINT,
                        updated_at_ms = EXCLUDED.updated_at_ms
-                     RETURNING weighted_tokens",
+                     RETURNING tokens",
                 )
                 .await
                 .map_err(pg_err)?;
@@ -1402,14 +1448,14 @@ impl PostgresStore {
         })
     }
 
-    /// Reads the accumulated gateway weighted token count for `run_id`.
+    /// Reads the accumulated gateway token count for `run_id`.
     pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
         let pool = self.pool();
         let rid = run_id.to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
-                .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1")
+                .prepare_cached("SELECT tokens FROM gateway_run_usage WHERE run_id = $1")
                 .await
                 .map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[&rid]).await.map_err(pg_err)?;
@@ -1432,13 +1478,13 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                    "INSERT INTO gateway_run_usage (run_id, tokens, updated_at_ms)
                      VALUES ($1, $2, $3)
                      ON CONFLICT (run_id) DO UPDATE SET
-                       weighted_tokens = GREATEST(gateway_run_usage.weighted_tokens,
-                           EXCLUDED.weighted_tokens + gateway_run_usage.reserved_tokens),
+                       tokens = GREATEST(gateway_run_usage.tokens,
+                           EXCLUDED.tokens + gateway_run_usage.reserved_tokens),
                        updated_at_ms = GREATEST(gateway_run_usage.updated_at_ms, EXCLUDED.updated_at_ms)
-                     RETURNING weighted_tokens",
+                     RETURNING tokens",
                 )
                 .await
                 .map_err(pg_err)?;

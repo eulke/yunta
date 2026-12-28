@@ -14,7 +14,7 @@ export function StartFromPicker({
 }) {
   return (
     <>
-      <h3>Start from</h3>
+      <h2>Start from</h2>
       <PickerList>
         <RadioRows label="Branch">
           {branches.map(({ branch, note, picked }) => (

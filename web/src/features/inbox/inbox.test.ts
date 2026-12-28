@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { DecisionSummaryView, RunView } from "../../protocol/generated";
+import { meterOf } from "../../components/usageCases";
+import type { DecisionSummaryView, LimitReachedView, RunView } from "../../protocol/generated";
 import { caseTitle, inboxFor } from "./inbox";
 
 const gate = (id: string, expires_at?: number): DecisionSummaryView => ({
@@ -24,12 +25,7 @@ const run = (id: string, fields: Partial<RunView> = {}): RunView => ({
   findings: [],
   trees: [],
   delivery: [],
-  usage: {
-    cap: 0,
-    weighted_tokens: 0,
-    cache_hit_rate: 0,
-    tokens: {} as RunView["usage"]["tokens"],
-  },
+  usage: { models: [], steps: [] },
   ...fields,
 });
 
@@ -81,5 +77,25 @@ describe("Inbox", () => {
     const decision = { ...gate("1"), node: "ship", about_the_checks: true };
     const view = run("g", { decisions: [decision] });
     expect(caseTitle({ run: view, decision, key: "g" })).toBe("Checks failed before ship");
+  });
+  it("says who reached the limit a run asks about, or stopped at", () => {
+    const ofSort: LimitReachedView = {
+      title: "sort reached its limit",
+      says: "$0.52, over its limit of $0.50 for one session",
+      meter: meterOf("passed"),
+      room: { kind: "grant", cap: "session_cost", node: "sort", given: false },
+    };
+    const ofProject: LimitReachedView = {
+      title: "The project reached its daily limit",
+      says: "$50.20, over the project's limit of $50 a day",
+      room: { kind: "next_period", starts_at: 5 },
+    };
+    const asks = { ...gate("1"), kind: "cap" as const, limit_reached: ofSort };
+    const other = { ...gate("2"), kind: "gate" as const };
+    const view = run("h", { request: "Sort the list", limit_reached: ofProject });
+    const title = (decision: DecisionSummaryView) => caseTitle({ run: view, decision, key: "h" });
+    expect(title(asks)).toBe("sort reached its limit");
+    expect(title(other)).toBe("Sort the list");
+    expect(caseTitle({ run: view, key: "h" })).toBe("The project reached its daily limit");
   });
 });

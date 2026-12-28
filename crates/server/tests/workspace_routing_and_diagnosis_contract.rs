@@ -1057,7 +1057,7 @@ async fn work_diagnose_enforces_signed_org_policy_and_configured_limits_with_zer
         json!({
             "providers_allow": ["claude"],
             "models_allow": ["claude-sonnet-4-20250514"],
-            "daily_spend_ceiling_cents": 500
+            "max_cost_per_day": "$5"
         }),
         json!({
             "providers_allow": ["claude"],

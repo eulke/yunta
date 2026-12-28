@@ -1,0 +1,63 @@
+.past-usage {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--s-ink-muted);
+}
+.past-usage b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.past-axis {
+  position: relative;
+  height: 58px;
+  margin-inline: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.past-axis::before {
+  content: "";
+  position: absolute;
+  inset: 28px 0 auto;
+  border-top: 1px solid var(--s-border-strong);
+}
+.past-axis > i {
+  position: absolute;
+  top: 23px;
+  width: 11px;
+  height: 11px;
+  margin-left: -5.5px;
+  border-radius: 50%;
+  background: var(--s-dataviz-0);
+  /* A ring of the surface keeps two close ones apart. */
+  box-shadow: 0 0 0 1.5px var(--meter-surface, var(--s-surface-base));
+}
+.past-limit {
+  position: absolute;
+  top: 17px;
+  width: 2px;
+  height: 23px;
+  margin-left: -1px;
+  background: var(--s-ink-primary);
+}
+.past-limit > span {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.past-label {
+  position: absolute;
+  top: 41px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+@media (forced-colors: active) {
+  .past-axis > i,
+  .past-limit {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+}

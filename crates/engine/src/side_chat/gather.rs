@@ -12,6 +12,7 @@ use yunta_domain::event::{Event, EventBody, Failure, RunStatus};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, RunId, SessionId};
 use yunta_domain::outline::Stage;
+use yunta_domain::spend::Prices;
 use yunta_domain::workflow::{Node, NodeKind, PermissionsMode};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
@@ -63,11 +64,15 @@ impl Engine {
         reader: &RunReader,
     ) -> Result<RunRecord, ProtocolError> {
         let Whereabouts {
-            view,
+            mut view,
             mut events,
-            thread,
+            mut thread,
             ..
         } = self.whereabouts(run, reader)?;
+        if reader.prices == Prices::Hidden {
+            view = view.without_prices();
+            thread = thread.without_prices();
+        }
         if reader.remote {
             for event in &mut events {
                 event.body.redact_launch_for_remote();
@@ -84,9 +89,14 @@ impl Engine {
             .iter()
             .map(|decision| {
                 let draft = AnswerDraft::default();
-                self.get_decision_for_reader(run, &decision.id, &draft, reader.remote)
+                let (id, remote, prices) = (&decision.id, reader.remote, reader.prices);
+                let shown = self.get_decision_for_reader(run, id, &draft, remote, prices)?;
+                Ok(match prices {
+                    Prices::Shown => shown,
+                    Prices::Hidden => shown.without_prices(),
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ProtocolError>>()?;
         let said = view
             .sessions
             .iter()
@@ -98,6 +108,7 @@ impl Engine {
             usual: self.usual_times(run)?,
             outputs: self.printed(&events),
             now: self.now(),
+            prices: reader.prices,
             decisions,
             said,
             change,

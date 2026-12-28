@@ -7,7 +7,7 @@
 //! Provider profiles resolve before built-in aliases. The provider catalog
 //! supplies the same CLI facts to offline checks and execution.
 //!
-//! A resolved [`Config`] holds two parts under the same YAML keys. [`RunConfig`] is what the
+//! A resolved [`Config`] holds two parts, grouped as the YAML is. [`RunConfig`] is what the
 //! work is: a run freezes it in `run_created`, and replay and judgment read only it.
 //! [`HostConfig`] is how this machine reaches a provider and what its processes may read: each
 //! launch resolves it again from the live trusted layers and the project file the run started
@@ -36,16 +36,14 @@ use crate::id::{
 use crate::ingestion::{
     IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, WorkItemSource, MAX_ADOPTION_LEVEL,
 };
+use crate::limit_keys::{read_price, refuse_renamed, LimitKeys, Place};
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
 use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
+use crate::spend::{Rate, SpendLimit};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
-/// Default cost-weighted token ceiling per run.
-pub const DEFAULT_WEIGHTED_TOKENS_PER_RUN: u64 = 2_000_000;
-/// Default cost-weighted token ceiling per session.
-pub const DEFAULT_WEIGHTED_TOKENS_PER_SESSION: u64 = 600_000;
 /// Default inline tool/judgment output cap (8 KiB).
 pub const DEFAULT_TOOL_OUTPUT_INLINE_BYTES: u64 = 8 * 1024;
 /// Allow a clean build plus tests on a small runner, with a finite deadline per check.
@@ -82,74 +80,38 @@ pub const DEFAULT_SCOPE_REQUEST_MAX_FILES: u32 = 5;
 pub const DEFAULT_FORGE_POLL_SECS: u64 = 60;
 /// Default hook step timeout in seconds.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
-/// Half of what a run may spend: about a hundred questions a day, which leaves the account to the
-/// runs.
-pub const DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY: u64 = 1_000_000;
-/// Default weighted tokens corresponding to one USD cent when `pricing:` is not configured.
-pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
-/// Scale factor for per-model `pricing.models` rates (USD cents per one million weighted tokens).
-pub const PRICING_MODEL_TOKEN_SCALE: u64 = 1_000_000;
 
-/// Token-to-currency pricing configuration for organization spend ceiling accounting.
+/// What a model costs, for the person who configures this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-pub struct PricingConfig {
-    /// Weighted tokens corresponding to one USD cent when no per-model rate matches.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weighted_tokens_per_cent: Option<u64>,
-    /// Optional per-model USD cents per one million weighted tokens.
+pub struct PricesConfig {
+    #[serde(default)]
+    pub source: PriceSource,
+    /// Rates that hold instead of the published ones, by the ID of a model, the start of several
+    /// IDs, or a family.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub models: BTreeMap<String, u64>,
+    pub models: BTreeMap<String, Rate>,
 }
 
-impl PricingConfig {
-    /// Returns `true` when no custom pricing override is configured.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.weighted_tokens_per_cent.is_none() && self.models.is_empty()
-    }
+/// Where the published prices come from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceSource {
+    /// The public list.
+    #[default]
+    Public,
+    /// The list built in, with nothing downloaded.
+    Off,
+    /// A list at this `https` address, in the format of the public one.
+    Url(String),
+}
 
-    /// Estimates spend in USD cents for `weighted_tokens` using any matching per-model rate
-    /// first, then `weighted_tokens_per_cent`, falling back to [`DEFAULT_WEIGHTED_TOKENS_PER_CENT`].
-    /// A rate is for an ID, for every ID that begins with its key, or for a family, the closest
-    /// first: a runner that follows `opus` runs `claude-opus-5-6`.
+impl PricesConfig {
+    /// The rate the person set for `model`: the one of its ID, or else of the longest start of
+    /// it, or else of its family. So a rate for `opus` is the one of `claude-opus-5-6` until that
+    /// version has its own.
     #[must_use]
-    pub fn estimate_spend_cents(&self, weighted_tokens: u64, model: Option<&str>) -> u64 {
-        if weighted_tokens == 0 {
-            return 0;
-        }
-        if let Some(m) = model {
-            let model_rate = self.models.get(m).copied().or_else(|| {
-                self.models
-                    .iter()
-                    .filter(|(k, _)| !k.is_empty() && m.starts_with(k.as_str()))
-                    .max_by_key(|(k, _)| k.len())
-                    .map(|(_, v)| *v)
-            });
-            let model_rate = model_rate.or_else(|| {
-                let of_family = |family: &str| {
-                    let mut clis = KnownCli::ALL.iter();
-                    clis.any(|cli| crate::model::is_of_family(Some(*cli), m, family))
-                };
-                let mut rates = self.models.iter();
-                rates.find(|(k, _)| of_family(k)).map(|(_, v)| *v)
-            });
-            if let Some(cents_per_million) = model_rate {
-                if cents_per_million == 0 {
-                    return 0;
-                }
-                let scale = u128::from(PRICING_MODEL_TOKEN_SCALE);
-                let num = u128::from(weighted_tokens)
-                    .saturating_mul(u128::from(cents_per_million))
-                    .saturating_add(scale - 1);
-                let cents = num / scale;
-                return u64::try_from(cents).unwrap_or(u64::MAX).max(1);
-            }
-        }
-        let rate = self
-            .weighted_tokens_per_cent
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_WEIGHTED_TOKENS_PER_CENT);
-        weighted_tokens.div_ceil(rate).max(1)
+    pub fn rate_of(&self, model: &str) -> Option<Rate> {
+        crate::prices::own_rate(&self.models, model)
     }
 }
 
@@ -643,14 +605,19 @@ pub struct HooksConfig {
 /// Resource and execution ceilings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LimitsConfig {
-    pub weighted_tokens_per_run: u64,
-    /// Weighted tokens unavailable to task workers, for downstream agents.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub downstream_tokens: Option<u64>,
-    /// Require enforceable weighted limits before calling a provider.
+    /// What one run may use: `cost_per_run`, `tokens_per_run`.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub run: SpendLimit,
+    /// What one session may use: `cost_per_session`, `tokens_per_session`.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub session: SpendLimit,
+    /// What the tasks leave of the run's limit for the steps after them: `downstream_cost`,
+    /// `downstream_tokens`.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub downstream: SpendLimit,
+    /// Refuse to start a run that has a limit no provider holds exactly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub strict_token_budget: bool,
-    pub weighted_tokens_per_session: u64,
+    pub strict_budget: bool,
     pub tool_output_inline: ByteSize,
     pub session_idle: DurationSpec,
     /// Per invocation, including proof against the base, live checks and delivery.
@@ -697,15 +664,22 @@ impl LimitsConfig {
     pub fn judgment_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.judgment_timeout.0)
     }
+
+    /// Takes the limits in dollars out, for who may not see prices.
+    pub(crate) fn redact_prices(&mut self) {
+        for limit in [&mut self.run, &mut self.session, &mut self.downstream] {
+            *limit = limit.without_prices();
+        }
+    }
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            weighted_tokens_per_run: DEFAULT_WEIGHTED_TOKENS_PER_RUN,
-            downstream_tokens: None,
-            strict_token_budget: false,
-            weighted_tokens_per_session: DEFAULT_WEIGHTED_TOKENS_PER_SESSION,
+            run: SpendLimit::NONE,
+            session: SpendLimit::NONE,
+            downstream: SpendLimit::NONE,
+            strict_budget: false,
             tool_output_inline: ByteSize(DEFAULT_TOOL_OUTPUT_INLINE_BYTES),
             session_idle: DurationSpec(DEFAULT_SESSION_IDLE_SECS),
             judgment_timeout: default_judgment_timeout(),
@@ -937,6 +911,16 @@ impl Config {
             host: self.host.redacted_for_remote_wire(),
         }
     }
+
+    /// The same for who may not see prices: no limit in dollars, and no price somebody wrote.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        self.run.limits.redact_prices();
+        let side_chat = &mut self.host.side_chat.per_day;
+        *side_chat = side_chat.without_prices();
+        self.host.prices.models.clear();
+        self
+    }
 }
 
 /// What the work is. Frozen in `run_created`: replay and judgment depend on it.
@@ -980,8 +964,6 @@ pub struct RunConfig {
     pub adoption_level: Option<u8>,
     #[serde(default)]
     pub ingestion_routes: Vec<IngestionRouteRule>,
-    #[serde(default, skip_serializing_if = "PricingConfig::is_empty")]
-    pub pricing: PricingConfig,
 }
 
 impl RunConfig {
@@ -1038,7 +1020,7 @@ impl RunConfig {
 }
 
 /// The side chat, where a person asks about a run: whether it answers, what answers and what a
-/// person may spend on it. Not one of a run's `limits`, which a run freezes and a question never
+/// person may use on it. Not one of a run's `limits`, which a run freezes and a question never
 /// counts in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SideChatConfig {
@@ -1047,8 +1029,10 @@ pub struct SideChatConfig {
     /// choice, so what the run holds reaches no other provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<RunnerName>,
-    /// What one person may spend over the last 24 hours, in all runs. Zero is no ceiling.
-    pub weighted_tokens_per_day: u64,
+    /// What one person may use over the last 24 hours, in all runs: `cost_per_day`,
+    /// `tokens_per_day`.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub per_day: SpendLimit,
 }
 
 impl Default for SideChatConfig {
@@ -1056,7 +1040,7 @@ impl Default for SideChatConfig {
         Self {
             enabled: true,
             runner: None,
-            weighted_tokens_per_day: DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY,
+            per_day: SpendLimit::NONE,
         }
     }
 }
@@ -1087,6 +1071,9 @@ pub struct HostConfig {
     pub sandbox_external: bool,
     #[serde(default)]
     pub side_chat: SideChatConfig,
+    /// Read when a turn is priced, and the event of the turn keeps the rate.
+    #[serde(default)]
+    pub prices: PricesConfig,
 }
 
 impl HostConfig {
@@ -1177,8 +1164,8 @@ impl HostConfig {
         is_one.then_some(id)
     }
 
-    /// Returns a clone safe to expose over RPC, redacting any embedded username/password
-    /// credentials inside `upstream_proxy` or gateway literal URLs.
+    /// Returns a clone safe to expose over RPC, redacting any credential inside `upstream_proxy`,
+    /// the literal URL of a gateway or the address of a price list.
     #[must_use]
     pub fn redacted_for_wire(&self) -> Self {
         let mut out = self.clone();
@@ -1191,8 +1178,11 @@ impl HostConfig {
             .filter_map(|p| p.gateway.as_mut())
         {
             if let GatewayUrl::Literal(ref raw) = gw.url {
-                gw.url = GatewayUrl::Literal(redact_gateway_literal_url(raw));
+                gw.url = GatewayUrl::Literal(redact_url(raw));
             }
+        }
+        if let PriceSource::Url(address) = &mut out.prices.source {
+            *address = redact_url(address);
         }
         out
     }
@@ -1221,15 +1211,15 @@ impl HostConfig {
     }
 }
 
-/// Strips embedded userinfo, query strings, and fragments from a gateway URL defensively.
+/// Strips the userinfo, the query and the fragment of an address, where a credential can be.
 #[must_use]
-fn redact_gateway_literal_url(raw: &str) -> String {
+fn redact_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(mut parsed) = url::Url::parse(trimmed) {
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            // best-effort: clear embedded gateway username before serialization.
+            // best-effort: clear the embedded username before serialization.
             let _ = parsed.set_username("");
-            // best-effort: clear embedded gateway password before serialization.
+            // best-effort: clear the embedded password before serialization.
             let _ = parsed.set_password(None);
         }
         if parsed.query().is_some() {
@@ -1334,7 +1324,6 @@ impl Default for RunConfig {
             merge_queue: MergeQueueConfig::default(),
             adoption_level: None,
             ingestion_routes: Vec::new(),
-            pricing: PricingConfig::default(),
         }
     }
 }
@@ -1363,7 +1352,6 @@ pub struct ConfigLayer {
     pub explicit_workspace_branch_template: bool,
     pub explicit_workspace_edit_branch_template: bool,
     pub explicit_workspace_worktree_template: bool,
-    pub explicit_pricing_weighted_tokens: bool,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -1392,7 +1380,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "workspace",
         "hooks",
         "forge",
-        "pricing",
+        "prices",
         "server",
         "knowledge",
         "merge_queue",
@@ -1400,6 +1388,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "metrics",
         "side_chat",
     ];
+    refuse_renamed(Place::Config, map)?;
     reject_unknown_keys(map, ROOT_KEYS, "config")?;
 
     let mut layer = ConfigLayer {
@@ -1699,8 +1688,8 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         parse_forge(forge, scope, &mut layer)?;
     }
 
-    if let Some((_, pricing)) = map.get("pricing") {
-        parse_pricing_config(pricing, scope, &mut layer)?;
+    if let Some((_, prices)) = map.get("prices") {
+        layer.config.host.prices = parse_prices_config(prices, scope)?;
     }
 
     if let Some((_, knowledge)) = map.get("knowledge") {
@@ -2628,13 +2617,17 @@ fn parse_u32_node(node: &YamlNode, ctx: &str) -> Result<u32, YamlError> {
 
 fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
     let map = node.as_mapping("limits")?;
+    refuse_renamed(Place::Limits, map)?;
     reject_unknown_keys(
         map,
         &[
+            "cost_per_run",
+            "tokens_per_run",
+            "cost_per_session",
+            "tokens_per_session",
+            "downstream_cost",
             "downstream_tokens",
-            "strict_token_budget",
-            "weighted_tokens_per_run",
-            "weighted_tokens_per_session",
+            "strict_budget",
             "tool_output_inline",
             "session_idle",
             "judgment_timeout",
@@ -2661,17 +2654,11 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
         layer.explicit_limits.insert(key.clone());
     }
     let lim = &mut layer.config.run.limits;
-    if let Some((_, v)) = map.get("strict_token_budget") {
-        lim.strict_token_budget = v.as_bool("limits.strict_token_budget")?;
-    }
-    if let Some((_, v)) = map.get("downstream_tokens") {
-        lim.downstream_tokens = Some(v.as_u64("limits.downstream_tokens")?);
-    }
-    if let Some((_, v)) = map.get("weighted_tokens_per_run") {
-        lim.weighted_tokens_per_run = v.as_u64("limits.weighted_tokens_per_run")?;
-    }
-    if let Some((_, v)) = map.get("weighted_tokens_per_session") {
-        lim.weighted_tokens_per_session = v.as_u64("limits.weighted_tokens_per_session")?;
+    lim.run = LimitKeys::RUN.read(map, "limits.")?;
+    lim.session = LimitKeys::SESSION.read(map, "limits.")?;
+    lim.downstream = LimitKeys::DOWNSTREAM.read(map, "limits.")?;
+    if let Some((_, v)) = map.get("strict_budget") {
+        lim.strict_budget = v.as_bool("limits.strict_budget")?;
     }
     if let Some((_, v)) = map.get("tool_output_inline") {
         lim.tool_output_inline = parse_byte_size_node(v, "limits.tool_output_inline")?;
@@ -3211,17 +3198,16 @@ fn parse_metrics_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), 
     Ok(())
 }
 
-const SIDE_CHAT_DAY_KEY: &str = "side_chat.weighted_tokens_per_day";
-
 fn parse_side_chat_config(
     node: &YamlNode,
     scope: ConfigScope,
     layer: &mut ConfigLayer,
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("side_chat")?;
+    refuse_renamed(Place::SideChat, map)?;
     reject_unknown_keys(
         map,
-        &["enabled", "runner", "weighted_tokens_per_day"],
+        &["enabled", "runner", "cost_per_day", "tokens_per_day"],
         "side_chat",
     )?;
     let side_chat = &mut layer.config.host.side_chat;
@@ -3245,10 +3231,7 @@ fn parse_side_chat_config(
                 .map_err(|e| YamlError::at("invalid-id", runner.span, e.to_string(), None))?,
         );
     }
-    if let Some((_, tokens)) = map.get("weighted_tokens_per_day") {
-        side_chat.weighted_tokens_per_day = tokens.as_u64(SIDE_CHAT_DAY_KEY)?;
-        layer.explicit_limits.insert(SIDE_CHAT_DAY_KEY.to_string());
-    }
+    side_chat.per_day = LimitKeys::SIDE_CHAT_DAY.read(map, "side_chat.")?;
     Ok(())
 }
 
@@ -3578,59 +3561,103 @@ fn parse_forge(
     Ok(())
 }
 
-fn parse_pricing_config(
-    node: &YamlNode,
-    scope: ConfigScope,
-    layer: &mut ConfigLayer,
-) -> Result<(), YamlError> {
+fn parse_prices_config(node: &YamlNode, scope: ConfigScope) -> Result<PricesConfig, YamlError> {
     if scope == ConfigScope::Project {
         return Err(YamlError::at(
-            "config_project_pricing",
+            "config_project_prices",
             node.span,
-            "project configuration cannot override `pricing`",
-            Some(
-                "configure `pricing` in machine, organization, or person config instead"
-                    .to_string(),
-            ),
+            "project configuration cannot set `prices`",
+            Some("set `prices` in machine, organization, or person config instead".to_string()),
         ));
     }
-    let map = node.as_mapping("pricing")?;
-    reject_unknown_keys(map, &["weighted_tokens_per_cent", "models"], "pricing")?;
-    if let Some((_, rate_node)) = map.get("weighted_tokens_per_cent") {
-        let rate = rate_node.as_u64("pricing.weighted_tokens_per_cent")?;
-        if rate == 0 {
-            return Err(YamlError::at(
-                "invalid-value",
-                rate_node.span,
-                "`pricing.weighted_tokens_per_cent` must be greater than zero",
-                None,
-            ));
-        }
-        layer.config.run.pricing.weighted_tokens_per_cent = Some(rate);
-        layer.explicit_pricing_weighted_tokens = true;
+    let map = node.as_mapping("prices")?;
+    reject_unknown_keys(map, &["source", "models"], "prices")?;
+    let mut prices = PricesConfig::default();
+    if let Some((_, source)) = map.get("source") {
+        prices.source = parse_price_source(source)?;
     }
-    if let Some((_, models_node)) = map.get("models") {
-        let mmap = models_node.as_mapping("pricing.models")?;
-        for (model_id, (kspan, val_node)) in mmap {
-            let trimmed = model_id.trim();
-            if trimmed.is_empty() {
+    if let Some((_, models)) = map.get("models") {
+        for (model, (kspan, rate)) in models.as_mapping("prices.models")? {
+            let model = model.trim();
+            if model.is_empty() {
                 return Err(YamlError::at(
                     "invalid-value",
                     *kspan,
-                    "pricing model key cannot be empty",
-                    None,
+                    "a price in `prices.models` needs the model it is of",
+                    Some("write the ID of the model, such as `claude-opus-5-6`".to_string()),
                 ));
             }
-            let cents = val_node.as_u64("pricing.models.<model>")?;
-            layer
-                .config
-                .run
-                .pricing
-                .models
-                .insert(trimmed.to_string(), cents);
+            (prices.models).insert(model.to_string(), parse_rate(rate, model)?);
         }
     }
-    Ok(())
+    Ok(prices)
+}
+
+fn parse_price_source(node: &YamlNode) -> Result<PriceSource, YamlError> {
+    let refused = || {
+        YamlError::at(
+            "invalid-value",
+            node.span,
+            "`prices.source` is `off` or an `https` address",
+            Some(
+                "write `source: https://prices.example/list.json`, or remove `source` for the \
+                 public list"
+                    .to_string(),
+            ),
+        )
+    };
+    let YamlValue::String(written) = &node.value else {
+        return Err(refused());
+    };
+    let written = written.trim();
+    if written == "off" {
+        return Ok(PriceSource::Off);
+    }
+    let address = url::Url::parse(written).map_err(|_| refused())?;
+    if address.scheme() != "https" || address.host().is_none() {
+        return Err(refused());
+    }
+    Ok(PriceSource::Url(written.to_string()))
+}
+
+/// Reads the dollars that a million tokens of `model` cost. What is left out of the cache costs
+/// what a provider that has no price for it charges: an input token.
+fn parse_rate(node: &YamlNode, model: &str) -> Result<Rate, YamlError> {
+    let within = format!("prices.models.{model}");
+    let map = node.as_mapping(&within)?;
+    reject_unknown_keys(
+        map,
+        &[
+            "input",
+            "cache_read",
+            "cache_write",
+            "cache_write_1h",
+            "output",
+        ],
+        &within,
+    )?;
+    let price = |key: &str| {
+        let written = map.get(key).map(|(_, node)| node);
+        written
+            .map(|node| read_price(node, &format!("{within}.{key}")))
+            .transpose()
+    };
+    let (Some(input), Some(output)) = (price("input")?, price("output")?) else {
+        return Err(YamlError::at(
+            "missing-key",
+            node.span,
+            format!("`{within}` needs the price of `input` and of `output`"),
+            Some(format!("write `{model}: {{ input: $1, output: $4 }}`")),
+        ));
+    };
+    let cache_write = price("cache_write")?.unwrap_or(input);
+    Ok(Rate {
+        input,
+        cache_read: price("cache_read")?.unwrap_or(input),
+        cache_write,
+        cache_write_1h: price("cache_write_1h")?.unwrap_or(cache_write),
+        output,
+    })
 }
 
 fn parse_knowledge_sources(
@@ -4089,7 +4116,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_scope_requests_mode_ceiling = false;
     let mut had_scope_requests_allow_ceiling = false;
     let mut had_scope_requests_max_files_ceiling = false;
-    let mut had_org_pricing = false;
+    let mut had_org_prices = false;
     let mut secret_ranks: BTreeMap<SecretName, u8> = BTreeMap::new();
     let mut provider_ranks: BTreeMap<ProviderId, u8> = BTreeMap::new();
     let mut cli_binding_ranks: BTreeMap<KnownCli, u8> = BTreeMap::new();
@@ -4409,32 +4436,19 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.run.default_loads = c.run.default_loads;
         }
 
-        out.run.limits.strict_token_budget |= c.run.limits.strict_token_budget;
-        if let Some(tokens) = c.run.limits.downstream_tokens {
-            out.run.limits.downstream_tokens =
-                Some(tokens.max(out.run.limits.downstream_tokens.unwrap_or_default()));
-        }
+        // Every layer that sets a limit on use holds. What is kept for the steps after the tasks
+        // is a reserve, so there the largest one does.
+        let limits = &mut out.run.limits;
+        limits.run = limits.run.tighter(c.run.limits.run);
+        limits.session = limits.session.tighter(c.run.limits.session);
+        limits.downstream = SpendLimit::each(|measure| {
+            let kept = limits.downstream.of(measure);
+            kept.max(c.run.limits.downstream.of(measure))
+        });
+        limits.strict_budget |= c.run.limits.strict_budget;
         // Ceilings: first explicit trusted layer establishes the ceiling; subsequent lower layers
         // and untrusted project layers only shrink (treating built-in defaults as the initial
         // ceiling for project scope when no upper layer set the key).
-        merge_u64_ceiling(
-            &layer.explicit_limits,
-            &mut had_limit_ceiling,
-            "weighted_tokens_per_run",
-            &mut out.run.limits.weighted_tokens_per_run,
-            c.run.limits.weighted_tokens_per_run,
-            ZeroLimitSemantics::ZeroIsUnbounded,
-            is_project_layer,
-        );
-        merge_u64_ceiling(
-            &layer.explicit_limits,
-            &mut had_limit_ceiling,
-            "weighted_tokens_per_session",
-            &mut out.run.limits.weighted_tokens_per_session,
-            c.run.limits.weighted_tokens_per_session,
-            ZeroLimitSemantics::ZeroIsUnbounded,
-            is_project_layer,
-        );
         merge_u32_ceiling(
             &layer.explicit_limits,
             &mut had_limit_ceiling,
@@ -4915,15 +4929,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if !is_project_layer && c.host.side_chat.runner.is_some() {
             out.host.side_chat.runner = c.host.side_chat.runner.clone();
         }
-        merge_u64_ceiling(
-            &layer.explicit_limits,
-            &mut had_limit_ceiling,
-            SIDE_CHAT_DAY_KEY,
-            &mut out.host.side_chat.weighted_tokens_per_day,
-            c.host.side_chat.weighted_tokens_per_day,
-            ZeroLimitSemantics::ZeroIsUnbounded,
-            is_project_layer,
-        );
+        out.host.side_chat.per_day = (out.host.side_chat.per_day).tighter(c.host.side_chat.per_day);
         if layer.explicit_merge_queue_fields.contains("mode") {
             out.run.merge_queue.mode = c.run.merge_queue.mode;
         }
@@ -4944,25 +4950,21 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 .ingestion_routes
                 .extend(c.run.ingestion_routes.iter().cloned());
         }
+        // Prices decide what a limit of the organization counts, so once the machine or the
+        // organization sets one, a person adds none: not even for a model those leave out, since
+        // the closest key of a model is the one that prices it.
         let is_trusted_org_layer = matches!(
             layer.scope,
             Some(ConfigScope::Machine | ConfigScope::Organization)
         );
-        if is_trusted_org_layer {
-            if layer.explicit_pricing_weighted_tokens {
-                out.run.pricing.weighted_tokens_per_cent = c.run.pricing.weighted_tokens_per_cent;
-                had_org_pricing = true;
+        let prices = &c.host.prices;
+        if is_trusted_org_layer || !(is_project_layer || had_org_prices) {
+            if prices.source != PriceSource::Public {
+                out.host.prices.source = prices.source.clone();
             }
-            if !c.run.pricing.models.is_empty() {
-                out.run.pricing.models.extend(c.run.pricing.models.clone());
-                had_org_pricing = true;
-            }
-        } else if layer.scope != Some(ConfigScope::Project) && !had_org_pricing {
-            if layer.explicit_pricing_weighted_tokens {
-                out.run.pricing.weighted_tokens_per_cent = c.run.pricing.weighted_tokens_per_cent;
-            }
-            out.run.pricing.models.extend(c.run.pricing.models.clone());
+            out.host.prices.models.extend(prices.models.clone());
         }
+        had_org_prices |= is_trusted_org_layer && *prices != PricesConfig::default();
 
         if c.host.sandbox_external && layer.scope == Some(ConfigScope::Machine) {
             out.host.sandbox_external = true;
@@ -5315,6 +5317,7 @@ pub fn compile_protected_globs_best_effort(patterns: &[String]) -> Option<globse
 mod tests {
     use super::*;
     use crate::model::RunModels;
+    use crate::spend::{parse_tokens, Measure, Usd};
 
     #[test]
     fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {
@@ -5385,7 +5388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nearer_layer_only_lowers_what_the_side_chat_may_spend_or_turns_it_off() {
+    fn a_nearer_layer_only_lowers_what_the_side_chat_may_use_or_turns_it_off() {
         let resolved = |layers: &[(ConfigScope, &str)]| {
             let layers: Vec<_> = layers
                 .iter()
@@ -5398,20 +5401,15 @@ mod tests {
         use ConfigScope::{Organization, Person, Project};
 
         assert_eq!(resolved(&[]), SideChatConfig::default());
-        let day = |layers: &[(ConfigScope, &str)]| resolved(layers).weighted_tokens_per_day;
-        let (low, high) = (
-            "{weighted_tokens_per_day: 200000}",
-            "{weighted_tokens_per_day: 3000000}",
-        );
-        assert_eq!(day(&[(Organization, low), (Person, high)]), 200_000);
-        assert_eq!(day(&[(Organization, high), (Person, low)]), 200_000);
-        assert_eq!(day(&[(Person, high)]), 3_000_000);
+        let day = |layers: &[(ConfigScope, &str)]| resolved(layers).per_day;
+        let (low, high) = ("{cost_per_day: $1}", "{cost_per_day: $3}");
+        assert_eq!(day(&[(Organization, low), (Person, high)]), limit("$1", ""));
+        assert_eq!(day(&[(Organization, high), (Person, low)]), limit("$1", ""));
+        assert_eq!(day(&[(Project, high)]), limit("$3", ""));
         assert_eq!(
-            day(&[(Project, high)]),
-            DEFAULT_SIDE_CHAT_WEIGHTED_TOKENS_PER_DAY,
-            "a repository cannot raise what a person never raised"
+            day(&[(Person, "{tokens_per_day: 2M}"), (Project, low)]),
+            limit("$1", "2M")
         );
-        assert_eq!(day(&[(Project, low)]), 200_000);
 
         let enabled = |layers: &[(ConfigScope, &str)]| resolved(layers).enabled;
         let (on, off) = ("{enabled: true}", "{enabled: false}");
@@ -5485,10 +5483,6 @@ merge_queue:
 workspace:
   branch: "org/${run.short_id}"
   worktree: "org/${run.short_id}"
-pricing:
-  weighted_tokens_per_cent: 500
-  models:
-    claude-opus-4: 1500
 "#,
             ConfigScope::Organization,
         )
@@ -5521,30 +5515,6 @@ workspace:
             resolved.run.workspace.worktree_template,
             "org/${run.short_id}"
         );
-        assert_eq!(resolved.run.pricing.weighted_tokens_per_cent, Some(500));
-        assert_eq!(resolved.run.pricing.estimate_spend_cents(1_000, None), 2);
-        assert_eq!(
-            resolved
-                .run
-                .pricing
-                .estimate_spend_cents(1_000_000, Some("claude-opus-4")),
-            1500
-        );
-        let by_family = PricingConfig {
-            models: BTreeMap::from([("opus".into(), 700), ("claude-opus-5-5".into(), 900)]),
-            ..PricingConfig::default()
-        };
-        for (model, cents) in [("claude-opus-5-6", 700), ("claude-opus-5-5", 900)] {
-            assert_eq!(
-                by_family.estimate_spend_cents(1_000_000, Some(model)),
-                cents
-            );
-        }
-        assert!(parse_config(
-            "version: 1\npricing:\n  weighted_tokens_per_cent: 999999\n",
-            ConfigScope::Project,
-        )
-        .is_err());
     }
 
     #[test]
@@ -5636,7 +5606,7 @@ permissions:
         let person = parse_config(
             r#"version: 1
 limits:
-  weighted_tokens_per_run: 3000000
+  tokens_per_run: 3M
   visits: 200
   parallel_runs: 8
 permissions:
@@ -5654,7 +5624,7 @@ permissions:
         let proj = parse_config(
             r#"version: 1
 limits:
-  weighted_tokens_per_run: 5000000
+  tokens_per_run: 5M
   visits: 150
 permissions:
   read:
@@ -5670,7 +5640,7 @@ permissions:
         .unwrap();
 
         let resolved = resolve_layers(&[person, proj]);
-        assert_eq!(resolved.run.limits.weighted_tokens_per_run, 3_000_000);
+        assert_eq!(resolved.run.limits.run, limit("", "3M"));
         assert_eq!(resolved.run.limits.visits, 150);
         assert_eq!(resolved.run.limits.parallel_runs, 8);
         assert_eq!(resolved.run.permissions.scope_requests_max_files, 10);
@@ -5745,6 +5715,17 @@ permissions:
             Some("http://proxy.corp:3128/")
         );
         assert!(!wire.upstream_proxy.as_deref().unwrap().contains("s3cr3t"));
+        let own_list = HostConfig {
+            prices: PricesConfig {
+                source: PriceSource::Url("https://u:p@prices.corp/list.json?token=k".to_string()),
+                ..PricesConfig::default()
+            },
+            ..HostConfig::default()
+        };
+        assert_eq!(
+            own_list.redacted_for_wire().prices.source,
+            PriceSource::Url("https://prices.corp/list.json".to_string())
+        );
         let bad_at = redact_proxy_credentials("http://user:p@ss@proxy.corp:badport");
         assert!(
             !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
@@ -6012,28 +5993,212 @@ runners:
             .is_empty());
     }
 
+    /// A limit in dollars and in tokens. An empty text sets none.
+    fn limit(cost: &str, tokens: &str) -> SpendLimit {
+        SpendLimit::each(|measure| match (measure, cost, tokens) {
+            (Measure::Cost, "", _) | (Measure::Tokens, _, "") => None,
+            (Measure::Cost, cost, _) => Some(Usd::parse(cost).unwrap().micros()),
+            (Measure::Tokens, _, tokens) => Some(parse_tokens(tokens).unwrap()),
+        })
+    }
+
     #[test]
-    fn downstream_tokens_survive_replay_and_lower_layers() {
-        let layer = |scope, n| {
-            parse_config(
-                &format!("version: 1\nlimits:\n  downstream_tokens: {n}\n"),
-                scope,
-            )
-            .unwrap()
+    fn every_layer_that_sets_a_limit_holds_and_the_largest_reserve_does() {
+        use ConfigScope::{Organization, Person, Project};
+        let resolved = |layers: &[(ConfigScope, &str)]| {
+            let read = |(scope, keys): &(ConfigScope, &str)| {
+                parse_config(&format!("limits: {{ {keys} }}"), *scope).unwrap()
+            };
+            let layers: Vec<_> = layers.iter().map(read).collect();
+            resolve_layers(&layers).run.limits
         };
-        let config = resolve_layers(&[
-            layer(ConfigScope::Machine, 100),
-            layer(ConfigScope::Project, 10),
+
+        assert_eq!(resolved(&[]).run, SpendLimit::NONE);
+        assert_eq!(resolved(&[]).session, SpendLimit::NONE);
+        assert_eq!(resolved(&[]).downstream, SpendLimit::NONE);
+
+        let run = resolved(&[
+            (Organization, "cost_per_run: $25, tokens_per_run: 60M"),
+            (Person, "cost_per_run: $30, tokens_per_run: 40M"),
+            (Project, "cost_per_run: $10"),
         ]);
-        assert_eq!(config.run.limits.downstream_tokens, Some(100));
-        let bytes = serde_json::to_string(&LimitsConfig::default()).unwrap();
-        assert!(!bytes.contains("downstream_tokens"));
+        assert_eq!(run.run, limit("$10", "40M"));
+        assert_eq!(run.session, SpendLimit::NONE);
+
+        let session = resolved(&[
+            (Organization, "tokens_per_session: 8M"),
+            (Person, "cost_per_session: $5"),
+            (Project, "cost_per_session: $50, tokens_per_session: 80M"),
+        ]);
+        assert_eq!(session.session, limit("$5", "8M"));
+        assert_eq!(session.run, SpendLimit::NONE);
+
+        let kept = resolved(&[
+            (Organization, "downstream_cost: $4, downstream_tokens: 1M"),
+            (Person, "downstream_tokens: 6M"),
+            (Project, "downstream_cost: $1, downstream_tokens: 2M"),
+        ]);
+        assert_eq!(kept.downstream, limit("$4", "6M"));
+
+        assert!(!resolved(&[]).strict_budget);
+        let strict = [
+            (Person, "strict_budget: true"),
+            (Project, "strict_budget: false"),
+        ];
+        assert!(resolved(&strict).strict_budget);
+    }
+
+    /// The configuration a run froze before a limit had two measures has other keys for it. The
+    /// run still opens, with none of them.
+    #[test]
+    fn frozen_limits_keep_what_is_set_and_read_what_an_older_run_froze() {
+        let limits = LimitsConfig {
+            run: limit("$25", "40M"),
+            downstream: limit("", "6M"),
+            ..LimitsConfig::default()
+        };
+        let frozen = serde_json::to_value(&limits).unwrap();
         assert_eq!(
-            serde_json::from_str::<LimitsConfig>(&bytes)
-                .unwrap()
-                .downstream_tokens,
-            None
+            frozen["run"],
+            serde_json::json!({"cost": "25", "tokens": 40_000_000})
         );
+        assert!(frozen.get("session").is_none());
+        assert_eq!(
+            serde_json::from_value::<LimitsConfig>(frozen).unwrap(),
+            limits
+        );
+
+        let mut older = serde_json::to_value(LimitsConfig::default()).unwrap();
+        for (key, value) in [
+            ("weighted_tokens_per_run", 2_000_000),
+            ("weighted_tokens_per_session", 600_000),
+            ("downstream_tokens", 100_000),
+        ] {
+            older[key] = value.into();
+        }
+        assert_eq!(
+            serde_json::from_value::<LimitsConfig>(older).unwrap(),
+            LimitsConfig::default()
+        );
+    }
+
+    fn rate(prices: [&str; 5]) -> Rate {
+        let [input, cache_read, cache_write, cache_write_1h, output] =
+            prices.map(|price| Usd::parse(price).unwrap());
+        Rate {
+            input,
+            cache_read,
+            cache_write,
+            cache_write_1h,
+            output,
+        }
+    }
+
+    #[test]
+    fn prices_say_where_the_list_comes_from_and_what_a_model_costs() {
+        let read = |prices: &str, scope| {
+            parse_config(&format!("prices: {prices}\n"), scope)
+                .map(|layer| layer.config.host.prices)
+        };
+        let person = |prices: &str| read(prices, ConfigScope::Person);
+
+        assert_eq!(person("{}").unwrap(), PricesConfig::default());
+        assert_eq!(person("{source: off}").unwrap().source, PriceSource::Off);
+        assert_eq!(
+            person("{source: 'https://prices.example/list.json'}")
+                .unwrap()
+                .source,
+            PriceSource::Url("https://prices.example/list.json".into())
+        );
+        for refused in [
+            "on",
+            "http://prices.example/list.json",
+            "https://",
+            "list.json",
+            "1",
+        ] {
+            let refused = person(&format!("{{source: '{refused}'}}")).unwrap_err();
+            assert!(refused.message.contains("`prices.source`"), "{refused}");
+        }
+        assert!(person("{source: 1}").is_err());
+
+        let models = person(
+            "{models: {internal-coder-2: {input: $1, cache_read: $0.10, output: $4}, \
+             all-five: {input: 8, cache_read: 0.20, cache_write: 10, cache_write_1h: 16, \
+             output: 40}, on-my-machine: {input: 0, output: 0}}}",
+        )
+        .unwrap()
+        .models;
+        assert_eq!(
+            models["internal-coder-2"],
+            rate(["1", "0.10", "1", "1", "4"])
+        );
+        assert_eq!(models["all-five"], rate(["8", "0.20", "10", "16", "40"]));
+        assert_eq!(models["on-my-machine"], Rate::default());
+        for (model, why) in [
+            ("coder: {input: $1}", "`output`"),
+            ("coder: {output: $4}", "`input`"),
+            (
+                "coder: {input: dear, output: $4}",
+                "`prices.models.coder.input` cannot be `dear`",
+            ),
+            (
+                "coder: {input: $1, output: $4, reasoning: $4}",
+                "`reasoning`",
+            ),
+            ("coder: $4", "expected a mapping for prices.models.coder"),
+            ("'': {input: $1, output: $4}", "needs the model it is of"),
+        ] {
+            let refused = person(&format!("{{models: {{{model}}}}}")).unwrap_err();
+            assert!(refused.message.contains(why), "{model}: {refused}");
+        }
+
+        let refused = read("{source: off}", ConfigScope::Project).unwrap_err();
+        assert_eq!(refused.rule, "config_project_prices");
+        assert!(refused
+            .message
+            .contains("project configuration cannot set `prices`"));
+    }
+
+    #[test]
+    fn prices_of_the_machine_and_the_organization_hold_over_the_ones_of_a_person() {
+        use ConfigScope::{Machine, Organization, Person};
+        let resolved = |layers: &[(ConfigScope, &str)]| {
+            let read = |(scope, prices): &(ConfigScope, &str)| {
+                parse_config(&format!("prices: {prices}\n"), *scope).unwrap()
+            };
+            let layers: Vec<_> = layers.iter().map(read).collect();
+            resolve_layers(&layers).host.prices
+        };
+        let machine = (Machine, "{models: {claude-opus: {input: 5, output: 25}}}");
+        let organization = (
+            Organization,
+            "{models: {claude-sonnet: {input: 2, output: 10}}}",
+        );
+        let person = (
+            Person,
+            "{source: off, models: {claude-opus: {input: 0, output: 0}, claude-opus-5-6: {input: \
+             0, output: 0}}}",
+        );
+
+        let alone = resolved(&[person]);
+        assert_eq!(alone.source, PriceSource::Off);
+        assert_eq!(alone.rate_of("claude-opus-5-6"), Some(Rate::default()));
+
+        let under = resolved(&[machine, organization, person]);
+        assert_eq!(under.source, PriceSource::Public);
+        assert_eq!(
+            under.models.keys().collect::<Vec<_>>(),
+            ["claude-opus", "claude-sonnet"],
+            "a person cannot make a model free by a closer key"
+        );
+        assert_eq!(
+            under.rate_of("claude-opus-5-6"),
+            Some(rate(["5", "5", "5", "5", "25"]))
+        );
+        let source_only = resolved(&[(Organization, "{source: off}"), person]);
+        assert_eq!(source_only.source, PriceSource::Off);
+        assert!(source_only.models.is_empty());
     }
 
     #[test]
@@ -6107,7 +6272,7 @@ runners:
         let upper = parse_config(
             "version: 1\n\
              defaults:\n  loads: run\n\
-             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n  inline_context: 0\n  session_idle: 0s\n\
+             limits:\n  object_size: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n  inline_context: 0\n  session_idle: 0s\n\
              permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  scope_requests:\n    mode: ask\n",
             ConfigScope::Organization,
         )
@@ -6115,7 +6280,7 @@ runners:
         let hostile_project = parse_config(
             "version: 1\n\
              defaults:\n  loads: person\n\
-             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n  inline_context: 65536\n  session_idle: 900s\n\
+             limits:\n  object_size: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n  inline_context: 65536\n  session_idle: 900s\n\
              permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  scope_requests:\n    mode: rules\n    max_files: 99\n    allow: [\"**\"]\n\
              skills:\n  paths: [\"~/.ssh\", \"/etc\", \"../escape\", \".yunta/skills/safe\"]\n",
             ConfigScope::Project,
@@ -6124,7 +6289,7 @@ runners:
         let resolved = resolve_layers(&[upper, hostile_project.clone()]);
         assert_eq!(resolved.run.default_loads, LoadsPolicy::Run);
         // ZeroIsUnbounded: `0` cannot erase upper positive cap `500_000`.
-        assert_eq!(resolved.run.limits.weighted_tokens_per_run, 500_000);
+        assert_eq!(resolved.run.limits.object_size.0, 500_000);
         // ZeroIsStrictest: lower `0` tightens upper `40` down to `0`, and upper `0` blocks lower raises.
         assert_eq!(resolved.run.limits.visits, 0);
         assert_eq!(resolved.run.limits.call_depth, 0);
@@ -6154,12 +6319,12 @@ runners:
 
         // Upper explicit `0` (unbounded) on ZeroIsUnbounded key CAN be tightened by lower positive cap.
         let upper_unbounded = parse_config(
-            "version: 1\nlimits:\n  weighted_tokens_per_run: 0\n",
+            "version: 1\nlimits:\n  object_size: 0\n",
             ConfigScope::Organization,
         )
         .unwrap();
         let proj_tighter = parse_config(
-            "version: 1\nlimits:\n  weighted_tokens_per_run: 120000\n",
+            "version: 1\nlimits:\n  object_size: 120000\n",
             ConfigScope::Project,
         )
         .unwrap();
@@ -6167,7 +6332,8 @@ runners:
             resolve_layers(&[upper_unbounded, proj_tighter])
                 .run
                 .limits
-                .weighted_tokens_per_run,
+                .object_size
+                .0,
             120_000
         );
 
@@ -6177,8 +6343,8 @@ runners:
         let proj_only = resolve_layers(&[hostile_project]);
         assert_eq!(proj_only.run.default_loads, LoadsPolicy::Run);
         assert_eq!(
-            proj_only.run.limits.weighted_tokens_per_run, DEFAULT_WEIGHTED_TOKENS_PER_RUN,
-            "project-only `weighted_tokens_per_run: 0` must not erase positive built-in default"
+            proj_only.run.limits.object_size.0, DEFAULT_OBJECT_SIZE_BYTES,
+            "project-only `object_size: 0` must not erase positive built-in default"
         );
         assert_eq!(proj_only.run.limits.visits, 0);
         assert_eq!(proj_only.run.limits.call_depth, DEFAULT_CALL_DEPTH);
@@ -6207,17 +6373,13 @@ runners:
     }
 
     #[test]
-    fn org_and_machine_paths_deny_stay_non_exemptible_and_pricing_cannot_be_zeroed_by_person() {
+    fn org_and_machine_paths_deny_stay_non_exemptible() {
         let machine = parse_config(
             r#"
 version: 1
 permissions:
   paths:
     deny: ["infra/terraform/**"]
-pricing:
-  weighted_tokens_per_cent: 1000
-  models:
-    claude-opus: 1500
 "#,
             ConfigScope::Machine,
         )
@@ -6228,9 +6390,6 @@ version: 1
 permissions:
   paths:
     deny: ["security/keys/**"]
-pricing:
-  models:
-    claude-sonnet: 300
 "#,
             ConfigScope::Organization,
         )
@@ -6241,11 +6400,6 @@ version: 1
 permissions:
   paths:
     deny: ["personal/notes/**"]
-pricing:
-  weighted_tokens_per_cent: 999999999
-  models:
-    claude-opus-4-7: 0
-    claude-opus: 0
 "#,
             ConfigScope::Person,
         )
@@ -6287,13 +6441,6 @@ permissions:
                 .org_paths_deny
                 .contains(&"generated/**".to_string()),
             "project paths.deny remains exemptible"
-        );
-        assert_eq!(resolved.run.pricing.weighted_tokens_per_cent, Some(1000));
-        assert_eq!(resolved.run.pricing.models.get("claude-opus"), Some(&1500));
-        assert_eq!(resolved.run.pricing.models.get("claude-sonnet"), Some(&300));
-        assert!(
-            !resolved.run.pricing.models.contains_key("claude-opus-4-7"),
-            "person layer must not add zero-cost prefix overrides under org/machine pricing"
         );
     }
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{
     canvas, div, fill, point, prelude::*, px, radians, size, AnyElement, App, Bounds, Context, Div,
-    FontWeight, Pixels, Render, Role, SharedString, Stateful, Transformation, Window,
+    FontWeight, Pixels, Role, SharedString, Stateful, Transformation, Window,
 };
 use surco_tokens::CubicBezier;
 use yunta_domain::relay::{Figure, Joint};
@@ -23,7 +23,7 @@ use super::super::RunWindowView;
 use super::{chevron, LONGEST_LINE};
 use crate::theme::{eased, DesktopTheme};
 use crate::views::arrival::time_gone;
-use crate::views::components::{figure_parts, Icon};
+use crate::views::components::{figure_parts, tip, Icon};
 
 /// The middle of the gutter, which is the middle of the mark of a step.
 const AXIS: f32 = 8.;
@@ -45,9 +45,6 @@ const FADE: f32 = 26.;
 
 /// Under a relay whose model said nothing yet, so there is a line to see fade.
 const ROOM_TO_FADE: f32 = 28.;
-
-/// The widest that what a sign says goes, about forty letters: two names and their joint fit.
-const TIP_WIDTH: f32 = 280.;
 
 /// Between two words of the sentence of a relay: what its letters have, less what each word gains
 /// as it takes whole pixels.
@@ -344,39 +341,7 @@ pub(super) fn changed(key: &SharedString, who: SharedString, t: &DesktopTheme) -
         .debug_selector(move || selector)
         .flex_shrink_0()
         .child(Icon::Swap.draw(t, 13., t.ink_muted()))
-        .tooltip(move |_, cx| {
-            let words = who.clone();
-            cx.new(|_| Tip { words, theme }).into()
-        })
-}
-
-/// What a sign with no words of its own says to whoever stops over it.
-struct Tip {
-    words: SharedString,
-    theme: DesktopTheme,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        div()
-            .id("tip")
-            .role(Role::Tooltip)
-            .aria_label(self.words.clone())
-            .debug_selector(|| "tip".to_string())
-            .max_w(t.scaled(TIP_WIDTH))
-            .px(t.scaled(8.))
-            .py(t.scaled(4.))
-            .rounded(t.scaled(6.))
-            .border_1()
-            .border_color(t.border_default())
-            .bg(t.surface_overlay())
-            .shadow(t.shadow(t.tokens.shadows.md))
-            .text_size(t.scaled(12.))
-            .line_height(t.scaled(18.))
-            .text_color(t.ink_body())
-            .child(self.words.clone())
-    }
+        .tooltip(move |_, cx| tip(who.clone(), theme, cx))
 }
 
 /// The models of a figure in a line of the record.

@@ -3,11 +3,12 @@
 use gpui::SharedString;
 use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
 use yunta_render::run_window::evidence::{earlier_attempts, empty_says};
+use yunta_render::run_window::StepAmount;
 
 use super::talk::{printed, Talks, INSIDE};
 use super::ENTRY;
 use crate::views::run_window::paint::relay::spoken;
-use crate::views::run_window::piece::{Mark, Piece, StepLine, Telling, Voice};
+use crate::views::run_window::piece::{Mark, Piece, StepLine, StepUsed, Telling, Voice};
 
 /// Between two things a step holds.
 const NEXT: f32 = 8.;
@@ -36,6 +37,11 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
     let who = by.as_deref().unwrap_or_default();
     let says_who = summary.is_empty() || (open && by.is_some());
     let says = if says_who { who } else { summary };
+    let amount = tell.screen.window.step_amount(&entry.body);
+    let used = amount.map(|amount| match amount {
+        StepAmount::Cost(cost) => StepUsed::Cost(cost.to_string().into()),
+        StepAmount::OfItsLimit(meter) => StepUsed::OfItsLimit(Box::new(meter.clone())),
+    });
     let line = StepLine {
         label: label.clone().into(),
         says: says.to_string().into(),
@@ -44,6 +50,7 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
         state: *state,
         began: entry.at,
         ended: *ended_at,
+        used,
         open,
     };
     tell.press("", ENTRY, Piece::Step(line));

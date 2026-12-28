@@ -2893,6 +2893,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         env_backend_pref,
         storage_secrets,
         oidc_verifier,
+        price_lists: Some(Arc::new(yunta_engine::prices::HttpsListClient::new(
+            &ca_bundle,
+        ))),
         ca_bundle,
         gateway: gateway_cfg,
         webhook_cfg,

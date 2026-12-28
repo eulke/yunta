@@ -24,7 +24,9 @@ use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId, TaskId, Timestamp}
 use yunta_domain::launch::GatewaySource;
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::session_model::RelayCause;
+use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
 use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
@@ -44,7 +46,7 @@ use yunta_providers::launch::{BuiltinGateway, ModelApi};
 use yunta_providers::port::{
     classify_provider_error, BoxFuture, ModelReport, PermissionDecision, ProviderError,
     ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, TurnUsage,
 };
 use yunta_sandbox::confinement::{wrap_command, Confinement, Network};
 use yunta_sandbox::process::ConfinedChild;
@@ -53,18 +55,21 @@ use yunta_store::blobs::LocalBlobStore;
 use yunta_store::postgres::PostgresConfig;
 use yunta_store::traits::{BlobStore as _, EventStore as _};
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::usage::{request_of, turn_at};
 use yunta_workspace::git::HermeticGit;
 
 /// Reached only by a broken test.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// What a question reserves.
-const RESERVED: u64 = 60_000;
-
 const CONFIG: &str = "version: 1
 runners:
   builder: { provider: claude, model: sonnet }
 ";
+
+/// [`CONFIG`] where the questions of a person use at most `tokens` in a day.
+fn a_day_of(tokens: u64) -> String {
+    format!("{CONFIG}side_chat: {{ tokens_per_day: {tokens} }}\n")
+}
 
 /// Leaves a change, plans, asks for the plan, and then runs a check that fails.
 const WORKFLOW: &str = r#"version: 1
@@ -150,7 +155,7 @@ struct Strings {
     interrupted: AtomicBool,
     closed: AtomicBool,
     /// How the turn ends when it is interrupted, if the CLI says so at all.
-    last_usage: std::sync::Mutex<Option<Usage>>,
+    last_usage: std::sync::Mutex<Option<TurnUsage>>,
 }
 
 struct Control {
@@ -171,7 +176,7 @@ impl SessionControl for Control {
         self.strings.interrupted.store(true, Ordering::SeqCst);
         Box::pin(async move {
             if let Some(events) = self.events.upgrade() {
-                let usage = *self.strings.last_usage.lock().unwrap();
+                let usage = self.strings.last_usage.lock().unwrap().clone();
                 events
                     .send(turn_ended(StopReason::Interrupted, usage))
                     .await
@@ -247,7 +252,7 @@ impl ProviderRuntime for Providers {
     }
 }
 
-fn turn_ended(stop_reason: StopReason, usage: Option<Usage>) -> SessionEvent {
+fn turn_ended(stop_reason: StopReason, usage: Option<TurnUsage>) -> SessionEvent {
     SessionEvent::TurnEnded {
         turn_id: "question".to_string(),
         stop_reason,
@@ -256,9 +261,9 @@ fn turn_ended(stop_reason: StopReason, usage: Option<Usage>) -> SessionEvent {
     }
 }
 
-/// `weighted` tokens, all of them fresh input.
-fn spends(weighted: u64) -> Usage {
-    Usage::from_counters(weighted, 0, 0, 0, Some(0.01))
+/// A whole question of `tokens`, for a cent.
+fn spends(tokens: u64) -> TurnUsage {
+    turn_at(tokens, Usd::CENT)
 }
 
 impl Cli {
@@ -300,7 +305,15 @@ impl Cli {
         self.events.send(moves).await.unwrap();
     }
 
-    async fn ends(&self, usage: Option<Usage>) {
+    /// A request of the turn used `tokens`.
+    async fn uses(&self, tokens: u64) {
+        self.events
+            .send(SessionEvent::Usage(request_of(tokens)))
+            .await
+            .unwrap();
+    }
+
+    async fn ends(&self, usage: Option<TurnUsage>) {
         self.events
             .send(turn_ended(StopReason::EndTurn, usage))
             .await
@@ -502,6 +515,18 @@ impl World {
         &self.run.id
     }
 
+    /// Runs the workflow once more, up to where it waits for a person.
+    async fn starts_another_run(&self) -> RunId {
+        let request = RunRequest {
+            workflow: "ship".into(),
+            request: Some("Cap the retry count.".to_string()),
+            ..RunRequest::default()
+        };
+        let run = self.driver.start_run(&request, alice()).await.unwrap();
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        run.id
+    }
+
     /// Writes `setting` in the configuration of whoever has the daemon's machine.
     fn the_person_sets(&self, setting: &str) {
         let person = self.root.path().join("person/config.yaml");
@@ -566,7 +591,7 @@ impl World {
     async fn resumes(&self) {
         let resume = RunResumeParams {
             run_id: self.id().clone(),
-            grant_tokens: None,
+            grant: None,
             runner_override: None,
             model: None,
             delegated_actor: None,
@@ -635,7 +660,7 @@ impl World {
             "run": self.driver.get_run(self.id()).unwrap(),
             "receipt": self.driver.verify_run(self.id()).unwrap(),
             "decision": decision,
-            "stats": self.driver.stats(Some(self.id()), None).unwrap(),
+            "stats": self.driver.stats(|run| run.run == *self.id()).unwrap(),
         })
     }
 }
@@ -694,6 +719,12 @@ fn within<T>(future: impl std::future::Future<Output = T>) -> impl std::future::
     }
 }
 
+/// The tokens a person's day has used, and how many it allows. `None` when nobody limited it.
+fn used_of(chat: &SideChat) -> Option<(u64, u64)> {
+    let day = chat.day.as_ref()?;
+    Some((day.spent.tokens, day.limit.tokens?))
+}
+
 fn last(chat: &SideChat) -> &SideChatExchange {
     chat.exchanges.last().unwrap()
 }
@@ -740,8 +771,7 @@ async fn a_question_changes_nothing_in_its_run() {
         .map(|cite| cite.label.as_str())
         .collect();
     assert_eq!(cites, ["plan/cap-wait"]);
-    assert_eq!(chat.spent.weighted_tokens, 1_200);
-    assert_eq!(chat.spent.cost_usd, Some(0.01));
+    assert_eq!((chat.spent.tokens, chat.spent.cost), (1_200, Usd::CENT));
     assert_eq!(
         chat.suggestions,
         [
@@ -1013,8 +1043,9 @@ async fn whatever_takes_a_run_away_ends_its_answers_first() {
     assert_eq!(gone.rule.as_deref(), Some("not_found"));
 }
 
-/// A daemon that is killed while it answers writes nothing. Two minutes after the question it
-/// reads as failed, and it can be asked again. What the dead daemon left on disk goes.
+/// A daemon that is killed while it answers writes nothing more. What the answer had used is
+/// charged. Two minutes after the question it reads as failed, and it can be asked again. What the
+/// dead daemon left on disk goes.
 ///
 /// Reached by: `crates/store/src/side_chat.rs`, `crates/store/src/postgres/side_chat.rs`
 #[test]
@@ -1030,6 +1061,14 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
     let mut world = alive.block_on(World::at_the_gate());
     let left_behind = world.root.path().join("data/b/qdead/desk");
     let killed = world.another_daemon();
+    let run = world.id().clone();
+    let spent = |daemon: &Arc<Engine>| {
+        let (daemon, run) = (Arc::clone(daemon), run.clone());
+        async move {
+            let chat = daemon.side_chat(&run, &local(), None).await.unwrap();
+            chat.spent.tokens
+        }
+    };
     dead.block_on(async {
         killed
             .ask_side_chat(world.id(), &local(), "Why?", None)
@@ -1038,9 +1077,16 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
         let cli = world.cli().await;
         // The space after a word: its last letter alone could be the first of a secret.
         cli.says("Because ").await;
+        cli.uses(700).await;
         world
             .sees(&killed, &local(), |exchange| exchange.answer == "Because")
             .await;
+        within(async {
+            while spent(&world.daemon).await != 700 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     });
     dead.shutdown_background();
     std::fs::create_dir_all(&left_behind).unwrap();
@@ -1057,8 +1103,6 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
             last(&chat).state
         );
         assert_eq!(last(&chat).answer, "Because");
-        // What nobody could count stays charged.
-        assert_eq!(chat.spent.weighted_tokens, RESERVED);
 
         world.asks(&local(), "Why?").await;
         assert!(!left_behind.exists());
@@ -1067,40 +1111,32 @@ fn a_question_whose_daemon_was_killed_can_be_asked_again() {
         cli.ends(Some(spends(10))).await;
         let chat = world.sees_the_end(&local()).await;
         assert_eq!(chat.exchanges.len(), 2);
-        assert_eq!(chat.spent.weighted_tokens, RESERVED + 10);
+        assert_eq!(chat.spent.tokens, 710, "what the dead one used is charged");
     });
 }
 
-/// A turn that spends more than its question reserved is cut and charged what it cost. A CLI
-/// that never says what it spent is charged the reservation, and one that never got the question
-/// nothing.
+/// A question is charged what its whole turn used. Of a CLI that never counts the turn, it is
+/// charged what the requests used, and of one that never got the question, nothing.
 #[tokio::test]
-async fn an_answer_is_charged_what_it_cost_or_what_it_reserved() {
+async fn an_answer_is_charged_what_it_used() {
     let mut world = World::at_the_gate().await;
     world.asks(&local(), "Read everything").await;
     let cli = world.cli().await;
-    *cli.strings.last_usage.lock().unwrap() = Some(spends(RESERVED + 900));
-    // The space after a word, as in the test above.
-    cli.says("So far ").await;
-    cli.events
-        .send(SessionEvent::Usage(spends(RESERVED + 1)))
-        .await
-        .unwrap();
+    cli.uses(60_000).await;
+    cli.says("So far so good.").await;
+    cli.ends(Some(spends(60_900))).await;
     let chat = world.sees_the_end(&local()).await;
-    assert!(cli.strings.interrupted.load(Ordering::SeqCst));
-    assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
-    assert_eq!(last(&chat).answer, "So far");
-    assert_eq!(chat.spent.weighted_tokens, RESERVED + 900);
+    assert_eq!(last(&chat).state, ExchangeState::Answered);
+    assert_eq!(chat.spent.tokens, 60_900);
 
     world.asks(&local(), "Say nothing of the cost").await;
     let cli = world.cli().await;
+    cli.uses(300).await;
     cli.says("Fine.").await;
     cli.ends(None).await;
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).state, ExchangeState::Answered);
-    assert_eq!(chat.spent.weighted_tokens, RESERVED + 900 + RESERVED);
-    // One of the two has no price, so the chat has none.
-    assert_eq!(chat.spent.cost_usd, None);
+    assert_eq!(chat.spent.tokens, 61_200);
 
     world
         .daemon
@@ -1108,31 +1144,33 @@ async fn an_answer_is_charged_what_it_cost_or_what_it_reserved() {
     world.asks(&local(), "Is anybody there?").await;
     let chat = world.sees_the_end(&local()).await;
     assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
-    assert_eq!(chat.spent.weighted_tokens, RESERVED + 900 + RESERVED);
+    assert_eq!(chat.spent.tokens, 61_200);
 }
 
-/// A provider that refuses the account or the model ran nothing. Of any other failure nobody knows
-/// what it spent.
+/// A provider that refuses the account or the model ran nothing. A question that fails for any
+/// other cause costs what its requests used.
 #[tokio::test]
 async fn a_question_the_provider_refused_costs_nothing() {
     let mut world = World::at_the_gate().await;
     let fails = |message: &str| {
         let cause = classify_provider_error(message);
-        turn_ended(StopReason::Failed(cause), Some(Usage::default()))
+        turn_ended(StopReason::Failed(cause), None)
     };
     let out_of_quota = SessionFailureCause::QuotaExhausted {
         message: "You've hit your limit".to_string(),
     };
-    for (end, charged) in [
-        (fails("Invalid API key"), 0),
-        (SessionEvent::Ended(SessionEnd::Failed(out_of_quota)), 0),
-        (fails("the stream closed"), RESERVED),
+    for (used, end, charged) in [
+        (0, fails("Invalid API key"), 0),
+        (0, SessionEvent::Ended(SessionEnd::Failed(out_of_quota)), 0),
+        (700, fails("the stream closed"), 700),
     ] {
         world.asks(&local(), "Why?").await;
-        world.cli().await.events.send(end).await.unwrap();
+        let cli = world.cli().await;
+        cli.uses(used).await;
+        cli.events.send(end).await.unwrap();
         let chat = world.sees_the_end(&local()).await;
         assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
-        assert_eq!(chat.spent.weighted_tokens, charged);
+        assert_eq!(chat.spent.tokens, charged);
     }
 }
 
@@ -1140,17 +1178,14 @@ async fn a_question_the_provider_refused_costs_nothing() {
 /// that was cut in the middle of one.
 #[tokio::test]
 async fn an_answer_cut_inside_a_path_does_not_show_its_beginning() {
-    let mut world = World::at_the_gate().await;
+    let mut world = World::with_config(&a_day_of(500)).await;
     let away = named("bob");
     world.asks(&away, "Where is the cap?").await;
     let mut cli = world.cli().await;
     let code = code_in(&cli.message().await).unwrap().display().to_string();
     let (half, _) = code.split_at(code.len() - 6);
     cli.says(&format!("The cap is in {half}")).await;
-    cli.events
-        .send(SessionEvent::Usage(spends(RESERVED + 1)))
-        .await
-        .unwrap();
+    cli.uses(501).await;
     let chat = world.sees_the_end(&away).await;
     assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
     assert_eq!(last(&chat).answer, "The cap is in");
@@ -1266,48 +1301,50 @@ impl ProviderRuntime for NeverOpens {
     }
 }
 
-/// A person's day has a ceiling over all their questions. One that comes with less than a whole
-/// reservation left goes on with that. Once too little is left for an answer the chat closes and
-/// says when it opens, and nobody else's does.
+/// A person's day has a limit over all their questions. The one that reaches it is cut there and
+/// charged what it used. Then the chat closes and says when it opens, and nobody else's does.
 ///
 /// Reached by: `crates/store/src/side_chat.rs`, `crates/store/src/postgres/side_chat.rs`
 #[tokio::test]
-async fn a_day_has_a_ceiling_that_says_when_there_is_room_again() {
-    let mut world = World::with_config(&format!(
-        "{CONFIG}side_chat: {{ weighted_tokens_per_day: 50000 }}\n"
-    ))
-    .await;
+async fn a_day_has_a_limit_that_says_when_there_is_room_again() {
+    let mut world = World::with_config(&a_day_of(50_000)).await;
     let alice = named("alice");
     world.asks(&alice, "Zero").await;
     let cli = world.cli().await;
     cli.says("Yes.").await;
     cli.ends(Some(spends(1_000))).await;
-    assert_eq!(world.sees_the_end(&alice).await.unavailable, None);
+    let chat = world.sees_the_end(&alice).await;
+    assert_eq!(chat.unavailable, None);
+    assert_eq!(used_of(&chat), Some((1_000, 50_000)));
 
     world.asks(&alice, "One").await;
     let cli = world.cli().await;
     *cli.strings.last_usage.lock().unwrap() = Some(spends(49_001));
-    cli.events
-        .send(SessionEvent::Usage(spends(49_001)))
-        .await
-        .unwrap();
+    cli.says("It waits ").await;
+    cli.uses(49_001).await;
     let chat = world.sees_the_end(&alice).await;
     assert!(cli.strings.interrupted.load(Ordering::SeqCst));
-    assert_eq!(chat.spent.weighted_tokens, 50_001);
-    let closed = chat.unavailable.unwrap();
-    assert_eq!(closed.code, "side_chat_day_ceiling");
-    assert!(
-        closed.fix.contains("2025-06-16 at 15:06 UTC"),
-        "{}",
-        closed.fix
+    let ExchangeState::Failed { reason, fix } = last(&chat).state.clone() else {
+        panic!("{:?}", last(&chat).state);
+    };
+    assert_eq!(
+        reason,
+        "The answer stopped where your day reached its limit."
     );
+    assert!(fix.contains("2025-06-16 at 15:06 UTC"), "{fix}");
+    assert_eq!(last(&chat).answer, "It waits");
+    assert_eq!(chat.spent.tokens, 50_001);
+    assert_eq!(used_of(&chat), Some((50_001, 50_000)));
+    let closed = chat.unavailable.unwrap();
+    assert_eq!(closed.code, "side_chat_day_limit");
+    assert_eq!(closed.fix, fix);
     assert_eq!(chat.suggestions, [""; 0]);
     let refused = world
         .daemon
         .ask_side_chat(world.id(), &alice, "Two", None)
         .await
         .unwrap_err();
-    assert_eq!(refused.rule.as_deref(), Some("side_chat_day_ceiling"));
+    assert_eq!(refused.rule.as_deref(), Some("side_chat_day_limit"));
 
     let bob = world
         .daemon
@@ -1317,6 +1354,107 @@ async fn a_day_has_a_ceiling_that_says_when_there_is_room_again() {
     assert_eq!(bob.unavailable, None);
     world.passes(Duration::from_secs(24 * 60 * 60));
     world.asks(&alice, "Two").await;
+}
+
+/// The last request of an answer can be the one that reaches the limit. Nothing of it was cut, so
+/// it reads as an answer, whole, and the chat closes after it.
+#[tokio::test]
+async fn an_answer_that_was_over_when_the_day_reached_its_limit_is_whole() {
+    let mut world = World::with_config(&a_day_of(50_000)).await;
+    world.asks(&local(), "Is it on track?").await;
+    let cli = world.cli().await;
+    cli.says("It waits ").await;
+    cli.uses(50_000).await;
+    cli.says("for you.").await;
+    cli.ends(Some(spends(50_000))).await;
+    let chat = world.sees_the_end(&local()).await;
+    assert_eq!(last(&chat).state, ExchangeState::Answered);
+    assert_eq!(last(&chat).answer, "It waits for you.");
+    assert_eq!(chat.spent.tokens, 50_000);
+    assert_eq!(chat.unavailable.unwrap().code, "side_chat_day_limit");
+}
+
+/// Nothing is set aside for a question. One person asks in two runs at once while their day has
+/// room, both are charged what they had used when the limit was reached, and the third is refused.
+///
+/// Reached by: `crates/store/src/side_chat.rs`, `crates/store/src/postgres/side_chat.rs`
+#[tokio::test]
+async fn questions_asked_at_once_pass_the_day_by_what_was_in_flight() {
+    ask_at_once(Kept::File).await;
+}
+
+/// Reached by: `crates/store/src/postgres/side_chat.rs`
+#[tokio::test]
+async fn postgres_questions_asked_at_once_pass_the_day_by_what_was_in_flight() {
+    if let Some(kept) = Kept::in_postgres() {
+        ask_at_once(kept).await;
+    }
+}
+
+async fn ask_at_once(kept: Kept) {
+    let mut world = World::with(&a_day_of(50_000), kept).await;
+    let second = world.starts_another_run().await;
+    let alice = named("alice");
+    let (asked, asks) = (Arc::clone(&world.daemon), alice.clone());
+    let ask = move |run: RunId, question: &'static str| {
+        let (daemon, alice) = (Arc::clone(&asked), asks.clone());
+        async move { daemon.ask_side_chat(&run, &alice, question, None).await }
+    };
+    let (one_run, two_run) = (world.id().clone(), second.clone());
+    ask(one_run.clone(), "One").await.unwrap();
+    let one = world.cli().await;
+    ask(two_run.clone(), "Two").await.unwrap();
+    let two = world.cli().await;
+    one.uses(30_000).await;
+    let chat = |run: RunId, tokens: u64| {
+        let (daemon, alice) = (Arc::clone(&world.daemon), alice.clone());
+        within(async move {
+            let mut chat = daemon.side_chat(&run, &alice, None).await.unwrap();
+            while chat.spent.tokens != tokens {
+                chat = (daemon.side_chat(&run, &alice, Some(&chat.mark)).await).unwrap();
+            }
+            chat
+        })
+    };
+    // Both are still being written, and the day has what both used.
+    let answering = chat(one_run.clone(), 30_000).await;
+    assert_eq!(used_of(&answering), Some((30_000, 50_000)));
+    two.uses(25_000).await;
+    let cut = chat(two_run, 25_000).await;
+    assert_eq!(used_of(&cut), Some((55_000, 50_000)));
+    one.uses(5_000).await;
+    let cut = chat(one_run.clone(), 35_000).await;
+    assert_eq!(used_of(&cut), Some((60_000, 50_000)));
+    within(async {
+        while !(one.is_closed() && two.is_closed()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let third = ask(one_run, "Three").await.unwrap_err();
+    assert_eq!(third.rule.as_deref(), Some("side_chat_day_limit"));
+}
+
+/// Each question is charged its own turn, so a chat of thirty costs what its thirty turns do. A
+/// day nobody limited takes any of them, and has nothing to measure.
+#[tokio::test]
+async fn a_long_chat_costs_what_its_turns_cost_and_no_limit_refuses_none() {
+    let mut world = World::at_the_gate().await;
+    let mut spent = 0;
+    for turn in 1..=30_u64 {
+        world.asks(&local(), "And then?").await;
+        let cli = world.cli().await;
+        cli.uses(100_000).await;
+        cli.says("Fine.").await;
+        cli.ends(Some(spends(100_000 + turn))).await;
+        spent += 100_000 + turn;
+        let chat = world.sees_the_end(&local()).await;
+        assert_eq!(last(&chat).state, ExchangeState::Answered);
+        assert_eq!(chat.spent.tokens, spent, "after {turn}");
+        assert_eq!(chat.spent.cost.micros(), turn * Usd::CENT.micros());
+        assert_eq!(chat.day, None);
+        assert_eq!(chat.unavailable, None);
+    }
 }
 
 #[tokio::test]
@@ -1707,23 +1845,44 @@ async fn the_organization_and_the_project_decide_who_answers() {
     assert!(closed.fix.contains("`side_chat.runner`"), "{closed:?}");
     world.daemon.set_active_policy(None);
 
-    let spent = Arc::new(AtomicI64::new(0));
-    let counted = Arc::clone(&spent);
-    world.daemon.set_spend_hook(Arc::new(move |_, tokens, _| {
-        counted.fetch_add(i64::try_from(tokens).unwrap(), Ordering::SeqCst);
+    let charges = Arc::new(AtomicI64::new(0));
+    let counted = Arc::clone(&charges);
+    world.daemon.set_spend_hook(Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
     world.asks(&me, "And then?").await;
     let cli = world.cli().await;
     cli.ends(Some(spends(10))).await;
     world.sees_the_end(&me).await;
-    assert_eq!(spent.load(Ordering::SeqCst), 0);
+    assert_eq!(charges.load(Ordering::SeqCst), 0);
 
-    world.daemon.set_spend_hook(Arc::new(|_, _, _| {
-        Err(ProtocolError::refused("spend_ceiling", "Wait."))
-    }));
-    let chat = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
-    assert_eq!(chat.unavailable.unwrap().code, "side_chat_project_ceiling");
+    let day = ProjectLimit {
+        period: LimitPeriod::Day,
+        used: Used {
+            tokens: 10,
+            ..Used::default()
+        },
+        limit: SpendLimit::only(Measure::Tokens, 10),
+        starts_again_at: Timestamp::example(),
+    };
+    let unknown = Err(ProtocolError::refused("store", "Wait."));
+    for (reached, says) in [
+        (Ok(Some(day)), "The project reached its daily limit."),
+        (
+            unknown,
+            "Yunta could not read what the project used of its limit.",
+        ),
+    ] {
+        let answers = move |_: &str| reached.clone();
+        world.daemon.set_spend_limit_hook(Arc::new(answers));
+        let chat = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
+        let closed = chat.unavailable.unwrap();
+        assert_eq!(
+            (closed.code.as_str(), closed.message.as_str()),
+            ("side_chat_project_limit", says)
+        );
+    }
 }
 
 /// An answer has one author. When the CLI moves to another model in the middle, what the first one
@@ -1906,53 +2065,59 @@ async fn a_model_nobody_listed_answers_by_its_rule() {
 }
 
 /// On Yunta's gateway a question gets a token of its own: an id no run has, which the gateway
-/// serves only while the question is open, and a limit of its own. The run's token never
-/// answers, so asking cannot take a run to its ceiling.
+/// serves only while the question is open, and as its limit what the person's day has left. The
+/// run's token never answers, so asking cannot take a run to its limit.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/gateway.rs`
 #[tokio::test]
 async fn a_question_through_the_gateway_spends_under_an_id_of_its_own() {
-    let mut world = World::at_the_gate().await;
-    world.daemon.set_builtin_gateway_info_hook(Arc::new(|| {
-        Some(BuiltinGateway {
-            url: "http://127.0.0.1:43210".to_string(),
-            api: ModelApi::AnthropicMessages,
-        })
-    }));
-    let minted = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mint = Arc::clone(&minted);
-    world
-        .daemon
-        .set_gateway_token_hook(Arc::new(move |wants: &GatewayTokenRequest<'_>| {
-            let asked = (
-                wants.run.clone(),
-                wants.actor.to_string(),
-                wants.max_tokens,
-                wants.ttl_ms,
-            );
-            mint.lock().unwrap().push(asked);
-            let url = "http://127.0.0.1:43210".to_string();
-            Some((
-                url,
-                "Authorization".to_string(),
-                "token-of-a-question".to_string(),
-            ))
+    for (limit, allowed) in [
+        ("", None),
+        ("side_chat: { tokens_per_day: 50000 }\n", Some(50_000)),
+    ] {
+        let mut world = World::with_config(&format!("{CONFIG}{limit}")).await;
+        world.daemon.set_builtin_gateway_info_hook(Arc::new(|| {
+            Some(BuiltinGateway {
+                url: "http://127.0.0.1:43210".to_string(),
+                api: ModelApi::AnthropicMessages,
+            })
         }));
+        let minted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mint = Arc::clone(&minted);
+        world
+            .daemon
+            .set_gateway_token_hook(Arc::new(move |wants: &GatewayTokenRequest<'_>| {
+                let asked = (
+                    wants.run.clone(),
+                    wants.actor.to_string(),
+                    wants.max_tokens,
+                    wants.ttl_ms,
+                );
+                mint.lock().unwrap().push(asked);
+                let url = "http://127.0.0.1:43210".to_string();
+                Some((
+                    url,
+                    "Authorization".to_string(),
+                    "token-of-a-question".to_string(),
+                ))
+            }));
 
-    world.asks(&named("ana"), "Why?").await;
-    let cli = world.cli().await;
-    let (ledger, person, raw_tokens, lives_ms) = minted.lock().unwrap().pop().unwrap();
-    assert_ne!(ledger, *world.id());
-    assert_eq!(person, "ana");
-    assert_eq!((raw_tokens, lives_ms), (RESERVED * 10, 120_000));
-    let env = &cli.spec.launch.confinement.env;
-    assert!(env.values().any(|value| value == "token-of-a-question"));
+        world.asks(&named("ana"), "Why?").await;
+        let cli = world.cli().await;
+        let (ledger, person, max_tokens, lives_ms) = minted.lock().unwrap().pop().unwrap();
+        assert_ne!(ledger, *world.id());
+        assert_eq!(person, "ana");
+        assert_eq!((max_tokens, lives_ms), (allowed, 120_000));
+        let env = &cli.spec.launch.confinement.env;
+        assert!(env.values().any(|value| value == "token-of-a-question"));
 
-    let counts = |id: &RunId| world.daemon.live_gateway_usage(id.as_str()).unwrap();
-    assert_eq!(counts(&ledger), Some(0));
-    cli.ends(Some(spends(10))).await;
-    world.sees_the_end(&named("ana")).await;
-    assert_eq!(counts(&ledger), None);
+        let live = |id: &RunId| world.daemon.live_gateway_usage(id.as_str()).unwrap();
+        let counts = |id: &RunId| live(id).map(|run| run.used);
+        assert_eq!(counts(&ledger), Some(0));
+        cli.ends(Some(spends(10))).await;
+        world.sees_the_end(&named("ana")).await;
+        assert_eq!(counts(&ledger), None);
+    }
 }
 
 /// Somebody who can only read a run asks nothing about it, and reads why. So does everybody

@@ -6,11 +6,11 @@ use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
     at_event, decision_came, failed_attempt, failed_attempts_title, how_it_failed, step_says,
-    steps_in_order, task_says, tasks_title, visits_say,
+    steps_facts, steps_in_order, task_says, tasks_title, visits_say,
 };
 use yunta_render::run_window::{Action, LineTone};
 
-use super::on_the_clock;
+use super::{named, on_the_clock};
 use crate::views::run_window::evidence::entries;
 use crate::views::run_window::paint::relay::heard;
 use crate::views::run_window::piece::{Aside, Does, Piece, Telling, Voice, Who, SECTION};
@@ -19,6 +19,10 @@ pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     let events = &tell.screen.shelf.events.held;
     let map = Does::OpenWorkflow;
     tell.buttons("map", 10., vec![("Open the workflow".into(), map)]);
+    let facts = steps_facts(run);
+    if !facts.is_empty() {
+        tell.values("facts", 10., named(facts));
+    }
     for node in steps_in_order(run) {
         one_step(tell, run, node, events);
     }

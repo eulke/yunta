@@ -380,7 +380,13 @@ fn schema_object_to_ts(obj: &Map<String, Value>, indent: usize) -> String {
             .strip_prefix("#/$defs/")
             .or_else(|| ref_str.strip_prefix("#/definitions/"))
         {
-            return sanitize_type_name(name);
+            let named = sanitize_type_name(name);
+            // The tag of an enum whose variant wraps a named type sits beside the reference.
+            return if obj.contains_key("properties") {
+                format!("{} & {named}", object_schema_to_ts(obj, indent))
+            } else {
+                named
+            };
         }
     }
 
@@ -559,6 +565,22 @@ fn json_literal(val: &Value) -> String {
 mod tests {
     use super::*;
     use yunta_protocol::methods::{methods_document, Method};
+
+    #[test]
+    fn a_variant_that_wraps_a_named_type_keeps_its_tag() {
+        let wraps = serde_json::json!({
+            "type": "object",
+            "$ref": "#/$defs/ProjectLimit",
+            "properties": { "kind": { "type": "string", "const": "project_limit" } },
+            "required": ["kind"],
+        });
+        assert_eq!(
+            schema_to_ts(&wraps, 0),
+            "{\n  kind: \"project_limit\";\n} & ProjectLimit"
+        );
+        let named = serde_json::json!({ "$ref": "#/$defs/Meter", "description": "What it used" });
+        assert_eq!(schema_to_ts(&named, 0), "Meter");
+    }
 
     #[test]
     fn generated_sdk_is_deterministic_covers_all_methods_error_codes_and_notifications() {

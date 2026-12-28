@@ -1,15 +1,18 @@
 //! Compiled Rust Claude Code `stream-json` protocol double for `DriverContract`.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use yunta_testkit::models::{claude_initialize, claude_settings};
+use yunta_testkit::quota::claude_usage;
 use yunta_testkit::script::{
     find_script_arg, hang, home, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
     KeptConversation, ModelListAnswer, TurnAction,
 };
+use yunta_testkit::spent::Spent;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -105,6 +108,8 @@ fn main() -> ExitCode {
 
     let mut turn_idx = 0usize;
     let mut req_counter = 1u64;
+    let mut message_counter = 0u64;
+    let mut spent: BTreeMap<String, Spent> = BTreeMap::new();
 
     while let Some(Ok(line)) = lines.next() {
         let trimmed = line.trim();
@@ -138,6 +143,7 @@ fn main() -> ExitCode {
             "type": "system",
             "subtype": "init",
             "session_id": session_id,
+            "apiKeySource": if script.on_a_key { "ANTHROPIC_API_KEY" } else { "none" },
         });
         name_model(&mut init_frame, session_model.as_deref());
         emit(&mut stdout, &init_frame);
@@ -145,7 +151,7 @@ fn main() -> ExitCode {
         let mut interrupted = false;
         let mut failed_msg: Option<String> = None;
         let mut refused: Option<String> = None;
-        let mut last_usage: Option<Value> = None;
+        let mut of_turn = Spent::default();
 
         for action in actions {
             match action {
@@ -235,12 +241,17 @@ fn main() -> ExitCode {
                     output,
                     cached,
                 } => {
-                    let u = json!({
-                        "input_tokens": input,
-                        "output_tokens": output,
-                        "cache_read_input_tokens": cached,
-                    });
-                    last_usage = Some(u.clone());
+                    let request = Spent {
+                        input,
+                        cached,
+                        output,
+                    };
+                    of_turn = of_turn.plus(request);
+                    if let Some(model) = &answering_model {
+                        let known = spent.entry(model.clone()).or_default();
+                        *known = known.plus(request);
+                    }
+                    message_counter += 1;
                     emit(
                         &mut stdout,
                         &said_by(
@@ -249,9 +260,10 @@ fn main() -> ExitCode {
                                 "type": "assistant",
                                 "session_id": session_id,
                                 "message": {
+                                    "id": format!("msg-{message_counter}"),
                                     "role": "assistant",
                                     "content": [],
-                                    "usage": u,
+                                    "usage": api_usage(request),
                                 }
                             }),
                         ),
@@ -590,47 +602,41 @@ fn main() -> ExitCode {
             }
         }
 
-        let result_usage =
-            last_usage.unwrap_or_else(|| json!({"input_tokens": 0, "output_tokens": 0}));
-        if let Some(words) = refused {
-            emit(
-                &mut stdout,
-                &json!({
-                    "type": "result",
-                    "subtype": "success",
-                    "is_error": true,
-                    "stop_reason": "refusal",
-                    "terminal_reason": "api_error",
-                    "session_id": session_id,
-                    "result": words,
-                    "usage": result_usage,
-                }),
-            );
+        let mut result = if let Some(words) = refused {
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "stop_reason": "refusal",
+                "terminal_reason": "api_error",
+                "session_id": session_id,
+                "result": words,
+            })
         } else if let Some(err_msg) = failed_msg {
-            emit(
-                &mut stdout,
-                &json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "session_id": session_id,
-                    "result": err_msg,
-                    "usage": result_usage,
-                }),
-            );
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "session_id": session_id,
+                "result": err_msg,
+            })
         } else {
-            emit(
-                &mut stdout,
-                &json!({
-                    "type": "result",
-                    "subtype": if interrupted { "interrupted" } else { "success" },
-                    "is_error": false,
-                    "session_id": session_id,
-                    "result": "",
-                    "usage": result_usage,
-                }),
-            );
+            json!({
+                "type": "result",
+                "subtype": if interrupted { "interrupted" } else { "success" },
+                "is_error": false,
+                "session_id": session_id,
+                "result": "",
+            })
+        };
+        if let Some(result) = result.as_object_mut() {
+            result.insert("usage".into(), api_usage(of_turn));
+            // It counts by model, so it says nothing of a model the script does not name.
+            if !spent.is_empty() {
+                result.insert("modelUsage".into(), model_usage(&spent));
+            }
         }
+        emit(&mut stdout, &result);
     }
 
     ExitCode::SUCCESS
@@ -731,11 +737,42 @@ fn wait_for_control_allow<B: BufRead>(lines: &mut io::Lines<B>, req_id: &str) ->
     false
 }
 
+/// The `usage` of the API.
+fn api_usage(spent: Spent) -> Value {
+    json!({
+        "input_tokens": spent.input,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": spent.cached,
+        "output_tokens": spent.output,
+    })
+}
+
+/// What the conversation used until now, by model.
+fn model_usage(spent: &BTreeMap<String, Spent>) -> Value {
+    let by_model = spent.iter().map(|(model, spent)| {
+        let total = json!({
+            "inputTokens": spent.input,
+            "cacheCreationInputTokens": 0,
+            "cacheReadInputTokens": spent.cached,
+            "outputTokens": spent.output,
+            "costUSD": spent.dollars(),
+            "costBasis": "list",
+        });
+        (model.clone(), total)
+    });
+    Value::Object(by_model.collect())
+}
+
 /// What Claude Code answers to a control request, or `None` for one the double does not take.
 fn answer_control_request(request: &Value, script: &DoubleScript) -> Option<Value> {
     let answer = match request.pointer("/request/subtype")?.as_str()? {
         "initialize" => claude_initialize(&script.models),
         "get_settings" => claude_settings(&script.models),
+        "get_usage" if request.pointer("/request/skip_behaviors") == Some(&json!(true)) => {
+            claude_usage(&script.quota)
+        }
+        // It reads the transcripts of the week first, for longer than anybody waits.
+        "get_usage" => hang(),
         _ => return None,
     };
     let id = request.get("request_id")?;

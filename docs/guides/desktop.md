@@ -62,6 +62,7 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 
 [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), [read a change of model](web.md#when-another-model-answers), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
 
+- The status bar shows what the open run used so far, of its limit when it has one.
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
 - **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.
@@ -111,12 +112,13 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
+- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
-- When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it. There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
+- When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it, with your plans and [what each model costs](costs-and-limits.md#where-the-price-comes-from). There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
 - The run takes the place of the screen as soon as the daemon accepts the request, with its box ready to write to its agent. You can leave the screen or switch daemons meanwhile.
 - A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The run says it over the box.
@@ -142,6 +144,8 @@ Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project 
 2. Pick a value or choose **Edit**. Check the inherited value, the effective result, and any restrictions the daemon reports. **Reset** or **Inherit** removes an override. Clearing a number keeps the editor open. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
 3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
+
+Under **Limits**, each limit of cost and tokens is one line with two amounts, such as `$25` and `40M`. **Edit** opens both. An empty amount is no limit. [How limits work](costs-and-limits.md#set-a-limit)
 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 

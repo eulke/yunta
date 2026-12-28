@@ -8,7 +8,7 @@ import { buildIsolatedEnv, makeShortTmpDir, YUNTA_BIN } from "./daemon";
 type WorkRun = {
   initial: RunView;
   status: () => RunView;
-  grant: (tokens: number) => RunView;
+  grant: (visits: number) => RunView;
   checkDeleted: () => void;
 };
 
@@ -39,7 +39,8 @@ const test = base.extend<{ workRun: WorkRun }>({
       await use({
         initial,
         status: () => cli(["status", initial.id]),
-        grant: (tokens) => cli<RunGrantResult>(["grant", initial.id, String(tokens)]).run,
+        grant: (visits) =>
+          cli<RunGrantResult>(["grant", initial.id, "--cap", "visits", String(visits)]).run,
         checkDeleted() {
           const result = invoke("--json", "status", initial.id);
           expect(result.status).toBe(1);
@@ -71,7 +72,7 @@ function workActions(page: Page) {
   return { menu, dialog, open, confirm };
 }
 
-test("Work confirms each action, checks grant units and preserves the run until deletion", async ({
+test("Work confirms each action, raises a limit and preserves the run until deletion", async ({
   page,
   workRun,
 }) => {
@@ -85,29 +86,26 @@ test("Work confirms each action, checks grant units and preserves the run until 
     await confirm("Stop run");
     expect(status().status).toBe("stopped");
   });
-  await test.step("Reject invalid grants and clear the amount on unit changes", async () => {
-    await open(/^Grant cap/);
+  await test.step("Refuse an amount nobody can grant, and raise a limit the run has", async () => {
+    await open(/^Raise a limit/);
     const amount = dialog.getByLabel("Amount to add");
-    const cap = dialog.getByRole("combobox", { name: "Cap" });
-    for (const invalid of ["0", "-1", "2.5", "9007199254740991"]) {
+    const limit = dialog.getByRole("combobox", { name: "Limit" });
+    await expect(limit).toHaveValue("visits");
+    for (const invalid of ["0", "-1", "2.5"]) {
       await amount.fill(invalid);
-      await expect(dialog.getByRole("button", { name: "Grant cap" })).toBeDisabled();
+      await expect(dialog.getByRole("button", { name: "Raise the limit" })).toBeDisabled();
     }
-    for (const [unit, value, label] of [
-      ["visits", "37", "37 visits"],
-      ["wall_time", "10m", "10m"],
-      ["memory", "512MiB", "512MiB"],
-      ["tokens", "37", "37 weighted tokens"],
-    ] as const) {
-      await cap.selectOption(unit);
-      await expect(amount).toHaveValue("");
-      await amount.fill(value);
-      await expect(dialog.getByRole("button", { name: `Add ${label}` })).toBeEnabled();
-    }
-    const next = initial.usage.cap + 37;
-    await expect(dialog.getByText(/→/)).toContainText(next.toLocaleString("en-US"));
-    await confirm("Add 37 weighted tokens");
-    expect(status()).toMatchObject({ status: "stopped", usage: { cap: next } });
+    // The practice run has no limit in dollars, and a grant raises only a limit a run has.
+    await limit.selectOption("cost");
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Raise the limit" })).toBeDisabled();
+    await limit.selectOption("visits");
+    await amount.fill("37");
+    const { revision } = status();
+    await dialog.getByRole("button", { name: /37/ }).last().click();
+    await expect(dialog).toBeHidden();
+    expect(status().status).toBe("stopped");
+    expect(status().revision).toBeGreaterThan(revision);
   });
   await test.step("Resume, close while retaining history, then delete the closed test run", async () => {
     await open(/^Resume$/);
@@ -147,7 +145,7 @@ test("Work blocks confirmations when another client changes the run or the brows
   await open(/^Stop$/);
   await confirm("Stop run");
   await checkStale(/^Resume$/, /Resume run/);
-  await checkStale(/^Grant cap/, /^Add 37 weighted tokens/, "37");
+  await checkStale(/^Raise a limit/, /37/, "37");
   await checkStale(/^Close/, /^Close run/);
   await checkStale(/^Delete/, /Force delete stopped run/);
   await open(/^Resume$/);

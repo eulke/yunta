@@ -1,9 +1,16 @@
-//! In-memory signed organization policy enforcement, spend ceiling tracking,
-//! and per-actor request rate limiting.
+//! In-memory signed organization policy enforcement, what each project may use in a day and in a
+//! month, and per-actor request rate limiting.
 //!
 //! Policy is completely inactive when no policy bundle is configured. Once
 //! installed, every check evaluates directly against the verified in-memory
 //! bundle with zero per-step network calls.
+//!
+//! The limits of a day and of a month hold for each project, never for all of them together, so
+//! one that uses a lot stops nobody else. A project is counted by every turn that ends in it, in
+//! what the turn cost and in its tokens, and one function ([`PolicyManager::project_limit_reached`])
+//! says whether it reached a limit: a start is refused by it, and the engine asks it before each
+//! turn. It counts under each of its names (`project_names`). Days and months are of UTC, because
+//! the servers and the people of an organization are in several places and share one count.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -20,19 +27,26 @@ use governor::middleware::NoOpMiddleware;
 use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use yunta_blocking::Mutex;
-use yunta_domain::config::{Config, PricingConfig};
-use yunta_domain::id::ProviderId;
+use yunta_domain::config::Config;
+use yunta_domain::id::{ProviderId, Timestamp};
+use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::Candidate;
 use yunta_domain::policy::{
     verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
     SignedPolicyBundle,
 };
+use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
+use yunta_domain::spend::{Prices, SpendLimit, Used};
+use yunta_engine::limit_stops::project_stop;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::PolicyStatusView;
+use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
 use yunta_store::backend::ControlStore;
 
 use crate::auth::sha256_hex;
+use crate::project_names::ProjectNames;
 
 /// Default lifetime for newly signed policy bundles (1 hour in milliseconds).
 pub const DEFAULT_POLICY_TTL_MS: i64 = 3_600_000;
@@ -47,9 +61,8 @@ const SIGNING_SEED_BYTES: usize = 32;
 /// Number of hex characters of the SHA-256 public-key fingerprint embedded in generated key ids.
 const KEY_ID_FINGERPRINT_HEX_LEN: usize = 16;
 
-/// Default weighted tokens corresponding to 1 USD cent (`1_000` weighted tokens ≈ $0.01)
-/// when converting realized run token usage into spend ceiling accounting.
-pub use yunta_domain::config::DEFAULT_WEIGHTED_TOKENS_PER_CENT;
+/// The rule that refuses a project which used all the organization lets it use in a day or a month.
+pub(crate) const PROJECT_LIMIT: &str = "project_limit";
 
 /// Restrictive POSIX permission mode (`0600`) applied to persisted Ed25519 signing keys.
 #[cfg(unix)]
@@ -106,8 +119,8 @@ struct PolicyInner {
     /// Optional upper-scope ceiling policy enforced via `OrgPolicy::clamp_lower` on policy updates.
     ceiling: Option<OrgPolicy>,
     store: Option<Arc<ControlStore>>,
-    /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no durable store is attached.
-    spend_buckets: BTreeMap<(String, String, String), u64>,
+    /// The canonical path of the folder the daemon started in, which comes with the store.
+    started_in: PathBuf,
     rate_limiter: Option<PolicyRateLimiter>,
     /// Deferred `(data_dir, seed)` persisted atomically as `<data_dir>/signing.key` (`0600`)
     /// the first time `save_policy` writes a durable `policy_state` bundle.
@@ -171,8 +184,8 @@ pub fn inspect_persisted_policy_bundle(
     let Some(raw) = bundle_json else {
         return Ok(None);
     };
-    let bundle: SignedPolicyBundle =
-        serde_json::from_str(raw).map_err(|err| PolicyAttachError::Corrupt {
+    let bundle =
+        SignedPolicyBundle::from_stored(raw).map_err(|err| PolicyAttachError::Corrupt {
             detail: format!("persisted organization policy bundle is invalid JSON: {err}"),
         })?;
     let Some(kp) = existing_keypair else {
@@ -204,7 +217,7 @@ pub fn inspect_persisted_policy_bundle(
 }
 
 /// Manages the server's Ed25519 signing key, active in-memory policy bundle,
-/// spend ceilings, and per-actor rate limits.
+/// the limits of each project, and per-actor rate limits.
 pub struct PolicyManager {
     keypair: PolicyKeyPair,
     inner: Mutex<PolicyInner>,
@@ -316,10 +329,14 @@ impl PolicyManager {
         self.step_network_calls.load(Ordering::Relaxed)
     }
 
-    /// Attaches a durable [`ControlStore`] and rehydrates any previously persisted signed
-    /// policy bundle, returning a typed [`PolicyAttachError`] distinguishing key mismatch
-    /// from signature tampering.
-    pub fn attach_store_typed(&self, store: Arc<ControlStore>) -> Result<(), PolicyAttachError> {
+    /// Attaches the durable [`ControlStore`] of a daemon that started in `started_in` and
+    /// rehydrates any previously persisted signed policy bundle, returning a typed
+    /// [`PolicyAttachError`] distinguishing key mismatch from signature tampering.
+    pub fn attach_store_typed(
+        &self,
+        store: Arc<ControlStore>,
+        started_in: &Path,
+    ) -> Result<(), PolicyAttachError> {
         let _sync_guard = self
             .sync_lock
             .lock()
@@ -335,16 +352,23 @@ impl PolicyManager {
             .lock()
             .map_err(|_| PolicyAttachError::Store(lock_err()))?;
         guard.store = Some(store);
+        guard.started_in =
+            std::fs::canonicalize(started_in).unwrap_or_else(|_| started_in.to_path_buf());
         if guard.bundle.is_none() {
             guard.bundle = loaded_bundle;
         }
         Ok(())
     }
 
-    /// Attaches a durable [`ControlStore`] and rehydrates any previously persisted signed
-    /// policy bundle after verifying its Ed25519 signature against this server's public key.
-    pub fn attach_store(&self, store: Arc<ControlStore>) -> Result<(), ProtocolError> {
-        self.attach_store_typed(store)
+    /// Attaches the durable [`ControlStore`] of a daemon that started in `started_in` and
+    /// rehydrates any previously persisted signed policy bundle after verifying its Ed25519
+    /// signature against this server's public key.
+    pub fn attach_store(
+        &self,
+        store: Arc<ControlStore>,
+        started_in: &Path,
+    ) -> Result<(), ProtocolError> {
+        self.attach_store_typed(store, started_in)
             .map_err(PolicyAttachError::into_protocol_error)
     }
 
@@ -567,7 +591,8 @@ impl PolicyManager {
         Ok(())
     }
 
-    /// Returns the current [`PolicyStatusView`] for `policy.status`.
+    /// Returns the current [`PolicyStatusView`] for `policy.status`, before
+    /// [`Self::closest_to_a_limit`] says what the projects its reader may see used.
     pub fn status(&self, gateway_enabled: bool) -> Result<PolicyStatusView, ProtocolError> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         Ok(self.build_status_view(&guard, gateway_enabled))
@@ -582,71 +607,115 @@ impl PolicyManager {
             .and_then(|g| g.bundle.as_ref().map(|b| b.policy.clone()))
     }
 
-    /// Converts realized cost-weighted token usage into USD cents using default pricing.
+    /// Whether people may see what things cost, which they may under no policy.
     #[must_use]
-    pub fn estimate_spend_cents(weighted_tokens: u64) -> u64 {
-        Self::estimate_spend_cents_with_pricing(weighted_tokens, None, &PricingConfig::default())
+    pub fn prices(&self) -> Prices {
+        (self.active_policy()).map_or(Prices::Shown, |policy| policy.prices())
     }
 
-    /// Converts realized cost-weighted token usage into USD cents using configured `pricing:`
-    /// (per-model cents-per-1M-weighted-tokens rate when `model` matches, else global
-    /// `weighted_tokens_per_cent`, else default).
-    #[must_use]
-    pub fn estimate_spend_cents_with_pricing(
-        weighted_tokens: u64,
-        model: Option<&str>,
-        pricing: &PricingConfig,
-    ) -> u64 {
-        pricing.estimate_spend_cents(weighted_tokens, model)
-    }
-
-    /// Records realized project spend in USD cents for `"default"` at the current UTC time.
-    pub fn record_spend_cents(&self, cents: u64) {
-        // best-effort: record spend against default project at current wall clock.
-        let _ = self.record_spend_cents_for_project("default", cents, current_epoch_ms());
-    }
-
-    /// Records realized project spend in USD cents into UTC daily (`YYYY-MM-DD`) and monthly
-    /// (`YYYY-MM`) buckets, persisting to SQLite when attached and rolling over automatically
-    /// across UTC midnight and month boundaries.
-    pub fn record_spend_cents_for_project(
+    /// Counts what a turn of `project` used in the day and the month it ended in. A manager with no
+    /// store has nowhere to count it, which no daemon is: it attaches one before it takes requests.
+    pub fn record_spend(
         &self,
-        project_id: &str,
-        cents: u64,
+        project: &str,
+        used: &Used,
         now_ms: i64,
-    ) -> Result<(u64, u64), ProtocolError> {
-        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        if let Some(ref db) = guard.store {
-            return db
-                .record_spend_cents(project_id, &day_key, &month_key, cents)
-                .map_err(store_err);
+    ) -> Result<(), ProtocolError> {
+        let counts = Counts::of(&*self.inner.lock().map_err(|_| lock_err())?);
+        let Some(counts) = counts else {
+            return Ok(());
+        };
+        let names = counts.names()?;
+        let [day, month] = Period::both_at(now_ms);
+        (counts.store)
+            .record_spend(names.counted_as(project), &day.key, &month.key, used)
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// The limit of a day or of a month that `project` reached. With both reached, the month's:
+    /// the next day makes no room.
+    pub fn project_limit_reached(
+        &self,
+        project: &str,
+        now_ms: i64,
+    ) -> Result<Option<ProjectLimit>, ProtocolError> {
+        let Some(limits) = self.project_limits()? else {
+            return Ok(None);
+        };
+        let [day, month] = Period::both_at(now_ms);
+        let (mut today, mut this_month) = (Used::default(), Used::default());
+        for name in limits.counts.names()?.all_of(project) {
+            let (of_day, of_month) = (limits.counts.store)
+                .get_spend(name, &day.key, &month.key)
+                .map_err(store_err)?;
+            (today, this_month) = (today.plus(of_day), this_month.plus(of_month));
         }
-        let day_entry = guard
-            .spend_buckets
-            .entry((project_id.to_string(), "day".to_string(), day_key))
-            .or_insert(0);
-        *day_entry = day_entry.saturating_add(cents);
-        let day_total = *day_entry;
-
-        let month_entry = guard
-            .spend_buckets
-            .entry((project_id.to_string(), "month".to_string(), month_key))
-            .or_insert(0);
-        *month_entry = month_entry.saturating_add(cents);
-        let month_total = *month_entry;
-        Ok((day_total, month_total))
+        let of_month = month.limit_reached(this_month, limits.per_month);
+        Ok(of_month.or_else(|| day.limit_reached(today, limits.per_day)))
     }
 
-    /// Reads current UTC daily and monthly spend totals in USD cents for `project_id` at `now_ms`.
-    pub fn spend_cents_for_project(
+    /// The project closest to its limit of a day, and the one closest to that of a month, of the
+    /// ones `may_see` lets the reader know of, each by a name they may see. `in_progress` is what
+    /// turns that did not end used, by the name their run started under.
+    pub fn closest_to_a_limit(
         &self,
-        project_id: &str,
+        in_progress: BTreeMap<String, Used>,
+        may_see: impl Fn(&str) -> bool,
         now_ms: i64,
-    ) -> Result<(u64, u64), ProtocolError> {
-        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
+    ) -> Result<[Option<ProjectUsageView>; 2], ProtocolError> {
+        let Some(limits) = self.project_limits()? else {
+            return Ok([None, None]);
+        };
+        let names = limits.counts.names()?;
+        let in_progress = names.added_up(in_progress);
+        let closest = |period: &Period, limit: SpendLimit| -> Result<_, ProtocolError> {
+            if limit.is_none() {
+                return Ok(None);
+            }
+            let ended = (limits.counts.store)
+                .spend_by_project(period.of, &period.key)
+                .map_err(store_err)?;
+            let mut used = names.added_up(ended);
+            for project in in_progress.keys() {
+                used.entry(project.clone()).or_default();
+            }
+            let metered = used.into_iter().filter_map(|(project, spent)| {
+                let seen_as = names.all_of(&project).into_iter().find(|it| may_see(it))?;
+                let in_progress = in_progress.get(&project).copied().unwrap_or_default();
+                let percent = limit.percent(&spent.plus(in_progress))?;
+                let meter = Meter::read(Metered {
+                    spent,
+                    in_progress,
+                    limit,
+                    ..Metered::default()
+                })?;
+                let project = seen_as.to_owned();
+                Some((percent, ProjectUsageView { project, meter }))
+            });
+            // Of two as close as each other, the first by name.
+            let closest = metered.reduce(|one, next| if next.0 > one.0 { next } else { one });
+            Ok(closest.map(|(_, usage)| usage))
+        };
+        let [day, month] = Period::both_at(now_ms);
+        Ok([
+            closest(&day, limits.per_day)?,
+            closest(&month, limits.per_month)?,
+        ])
+    }
+
+    /// `None` when the organization limits neither a day nor a month.
+    fn project_limits(&self) -> Result<Option<ProjectLimits>, ProtocolError> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
-        read_spend_totals(&guard, project_id, &day_key, &month_key)
+        let limits = guard.bundle.as_ref().map(|bundle| &bundle.policy);
+        let limits = limits.filter(|it| !(it.per_day.is_none() && it.per_month.is_none()));
+        Ok(limits
+            .zip(Counts::of(&guard))
+            .map(|(policy, counts)| ProjectLimits {
+                per_day: policy.per_day,
+                per_month: policy.per_month,
+                counts,
+            }))
     }
 
     /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured,
@@ -720,41 +789,6 @@ impl PolicyManager {
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
         self.check_run_start_for_project("default", config, is_remote, now_ms)
-    }
-
-    /// Evaluates active organization spend ceilings for `project_id` at `now_ms`.
-    pub fn check_spend_ceiling_for_project(
-        &self,
-        project_id: &str,
-        now_ms: i64,
-    ) -> Result<(), ProtocolError> {
-        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(bundle) = &guard.bundle else {
-            return Ok(());
-        };
-        let policy = &bundle.policy;
-        let (daily_spend, monthly_spend) =
-            read_spend_totals(&guard, project_id, &day_key, &month_key)?;
-        if let Some(daily) = policy.daily_spend_ceiling_cents {
-            if daily_spend >= daily {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_spend_ceiling"),
-                    format!("daily spend ceiling reached ({daily_spend} / {daily} cents)"),
-                ));
-            }
-        }
-        if let Some(monthly) = policy.monthly_spend_ceiling_cents {
-            if monthly_spend >= monthly {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_spend_ceiling"),
-                    format!("monthly spend ceiling reached ({monthly_spend} / {monthly} cents)"),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Refuses permanent run deletion or pruning when an active organization policy
@@ -892,7 +926,6 @@ impl PolicyManager {
         is_remote: bool,
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
-        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(bundle) = &guard.bundle else {
             return Ok(());
@@ -928,30 +961,15 @@ impl PolicyManager {
                 .try_for_each(|runner| judge(&runner.provider, runner.model.as_deref()))?,
         }
 
-        let (daily_spend, monthly_spend) =
-            read_spend_totals(&guard, project_id, &day_key, &month_key)?;
-
-        if let Some(daily) = policy.daily_spend_ceiling_cents {
-            if daily_spend >= daily {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_spend_ceiling"),
-                    format!("daily spend ceiling reached ({daily_spend} / {daily} cents)"),
-                ));
-            }
+        let prices = policy.prices();
+        drop(guard);
+        match self.project_limit_reached(project_id, now_ms)? {
+            Some(limit) => Err(ProtocolError::refused(
+                PROJECT_LIMIT,
+                project_stop(&limit, prices),
+            )),
+            None => Ok(()),
         }
-
-        if let Some(monthly) = policy.monthly_spend_ceiling_cents {
-            if monthly_spend >= monthly {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_spend_ceiling"),
-                    format!("monthly spend ceiling reached ({monthly_spend} / {monthly} cents)"),
-                ));
-            }
-        }
-
-        Ok(())
     }
 
     /// Enforces `approvals.no_self_approval` when resolving a decision gate.
@@ -983,6 +1001,7 @@ impl PolicyManager {
     fn build_status_view(&self, guard: &PolicyInner, gateway_enabled: bool) -> PolicyStatusView {
         if let Some(bundle) = &guard.bundle {
             PolicyStatusView {
+                prices_hidden: false,
                 active: true,
                 policy: bundle.policy.clone(),
                 key_id: Some(bundle.key_id.clone()),
@@ -990,9 +1009,12 @@ impl PolicyManager {
                 expires_at_ms: Some(bundle.expires_at_ms),
                 bundle: Some(bundle.clone()),
                 gateway_enabled,
+                today: None,
+                this_month: None,
             }
         } else {
             PolicyStatusView {
+                prices_hidden: false,
                 active: false,
                 policy: OrgPolicy::default(),
                 key_id: Some(self.keypair.key_id().to_string()),
@@ -1000,56 +1022,74 @@ impl PolicyManager {
                 expires_at_ms: None,
                 bundle: None,
                 gateway_enabled,
+                today: None,
+                this_month: None,
             }
         }
     }
 }
 
-fn read_spend_totals(
-    guard: &PolicyInner,
-    project_id: &str,
-    day_key: &str,
-    month_key: &str,
-) -> Result<(u64, u64), ProtocolError> {
-    if let Some(ref db) = guard.store {
-        return db
-            .get_spend_cents(project_id, day_key, month_key)
-            .map_err(store_err);
+/// Where what the projects use is counted.
+struct Counts {
+    store: Arc<ControlStore>,
+    started_in: PathBuf,
+}
+
+impl Counts {
+    fn of(inner: &PolicyInner) -> Option<Self> {
+        Some(Self {
+            store: inner.store.clone()?,
+            started_in: inner.started_in.clone(),
+        })
     }
-    let day = guard
-        .spend_buckets
-        .get(&(
-            project_id.to_string(),
-            "day".to_string(),
-            day_key.to_string(),
-        ))
-        .copied()
-        .unwrap_or(0);
-    let month = guard
-        .spend_buckets
-        .get(&(
-            project_id.to_string(),
-            "month".to_string(),
-            month_key.to_string(),
-        ))
-        .copied()
-        .unwrap_or(0);
-    Ok((day, month))
+
+    fn names(&self) -> Result<ProjectNames, ProtocolError> {
+        ProjectNames::read(&self.store, &self.started_in)
+    }
 }
 
-/// Computes UTC daily (`YYYY-MM-DD`) and monthly (`YYYY-MM`) bucket keys from Unix epoch milliseconds.
-#[must_use]
-pub fn utc_day_and_month_keys(epoch_ms: i64) -> (String, String) {
-    let ts = jiff::Timestamp::from_millisecond(epoch_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    let date = ts.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
-    (
-        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()),
-        format!("{:04}-{:02}", date.year(), date.month()),
-    )
+/// What the organization lets each project use, and where what it used is counted.
+struct ProjectLimits {
+    per_day: SpendLimit,
+    per_month: SpendLimit,
+    counts: Counts,
 }
 
-fn current_epoch_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
+/// A day or a month of UTC.
+struct Period {
+    of: LimitPeriod,
+    /// What its totals are kept under: `2026-12-27`, `2026-12`.
+    key: String,
+    next_starts_at: Timestamp,
+}
+
+impl Period {
+    /// The day and the month that `now_ms` is in.
+    fn both_at(now_ms: i64) -> [Self; 2] {
+        let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        let today = now.to_zoned_datetime(TimeZone::UTC).date();
+        let starts_after = |last: Date| {
+            let first = last.tomorrow();
+            let start = first.and_then(|first| first.to_zoned_datetime(TimeZone::UTC));
+            // Only the last day the calendar can name has none after it.
+            start.map_or(now, |start| start.timestamp())
+        };
+        let period = |of, key: String, last| Self {
+            of,
+            key,
+            next_starts_at: Timestamp::from_millis(starts_after(last).as_millisecond()),
+        };
+        let month = format!("{:04}-{:02}", today.year(), today.month());
+        let day = format!("{month}-{:02}", today.day());
+        [
+            period(LimitPeriod::Day, day, today),
+            period(LimitPeriod::Month, month, today.last_of_month()),
+        ]
+    }
+
+    fn limit_reached(&self, used: Used, limit: SpendLimit) -> Option<ProjectLimit> {
+        ProjectLimit::reached(self.of, used, limit, self.next_starts_at)
+    }
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
@@ -1301,6 +1341,7 @@ fn parse_signing_seed_file(raw: &[u8]) -> Option<[u8; SIGNING_SEED_BYTES]> {
 #[cfg(test)]
 mod tests {
     use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
+    use yunta_domain::spend::Measure;
 
     use super::*;
 
@@ -1398,6 +1439,153 @@ mod tests {
         }
     }
 
+    /// A manager that signed `policy`, with a store to count in.
+    fn under(policy: OrgPolicy) -> (tempfile::TempDir, PolicyManager) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ControlStore::open_sqlite(tmp.path().join("yunta.db")).unwrap();
+        let mgr = PolicyManager::new("kid-limits", [5u8; 32]);
+        mgr.attach_store(Arc::new(store), tmp.path()).unwrap();
+        mgr.save_policy(policy, 1_000, Some(i64::MAX / 2), false)
+            .unwrap();
+        (tmp, mgr)
+    }
+
+    fn at(moment: &str) -> i64 {
+        moment.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+
+    fn used(cost: &str, tokens: u64) -> Used {
+        Used {
+            cost: cost.parse().unwrap(),
+            tokens,
+            unpriced_tokens: 0,
+        }
+    }
+
+    fn fifty_a_day_and_80m_a_month() -> OrgPolicy {
+        OrgPolicy {
+            per_day: SpendLimit::only(Measure::Cost, 50_000_000),
+            per_month: SpendLimit::only(Measure::Tokens, 80_000_000),
+            ..OrgPolicy::default()
+        }
+    }
+
+    #[test]
+    fn a_project_at_a_limit_starts_nothing_until_the_next_day_or_month_and_stops_no_other() {
+        let (_tmp, mgr) = under(fifty_a_day_and_80m_a_month());
+        let config = resolve_layers(&[]);
+        let refusal = |project: &str, moment: &str| {
+            let checked = mgr.check_run_start_for_project(project, &config, false, at(moment));
+            let refused = checked.err()?;
+            assert_eq!(refused.rule.as_deref(), Some(PROJECT_LIMIT));
+            Some(refused.fix)
+        };
+        let evening = "2026-12-30T21:30:00Z";
+        mgr.record_spend("shop", &used("49.99", 30_000_000), at(evening))
+            .unwrap();
+        assert_eq!(refusal("shop", evening), None);
+        mgr.record_spend("shop", &used("0.21", 0), at(evening))
+            .unwrap();
+        assert_eq!(
+            refusal("shop", evening).unwrap(),
+            "The project reached its daily limit: $50.20, over the project's limit of $50 a day. It starts again 2026-12-31 00:00 UTC."
+        );
+        assert_eq!(refusal("billing", evening), None);
+
+        // The day is new. The month counts both, and reaches its own limit of tokens with a day
+        // that has dollars left.
+        let last_day = "2026-12-31T00:00:00Z";
+        assert_eq!(refusal("shop", last_day), None);
+        mgr.record_spend("shop", &used("1", 50_000_000), at(last_day))
+            .unwrap();
+        assert_eq!(
+            refusal("shop", last_day).unwrap(),
+            "The project reached its monthly limit: 80.0M tokens, at the project's limit of 80M a month. It starts again 2027-01-01 00:00 UTC."
+        );
+        // At both, the month's: the next day makes no room.
+        mgr.record_spend("shop", &used("90", 0), at(last_day))
+            .unwrap();
+        assert!(refusal("shop", last_day).unwrap().contains("monthly"));
+        assert_eq!(refusal("shop", "2027-01-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn who_may_not_see_prices_is_refused_without_an_amount_of_dollars() {
+        let (_tmp, mgr) = under(OrgPolicy {
+            metrics_groups_deny: vec!["economics".into()],
+            ..fifty_a_day_and_80m_a_month()
+        });
+        let now = at("2026-12-30T21:30:00Z");
+        mgr.record_spend("shop", &used("60", 9), now).unwrap();
+        let config = resolve_layers(&[]);
+        let refused = mgr.check_run_start_for_project("shop", &config, false, now);
+        let says = refused.unwrap_err().fix;
+        assert_eq!(
+            says,
+            "The project reached its daily limit: 120% of the project's limit for a day. It starts again 2026-12-31 00:00 UTC."
+        );
+    }
+
+    #[test]
+    fn the_status_has_the_project_closest_to_each_limit_that_its_reader_may_see() {
+        let (_tmp, mgr) = under(fifty_a_day_and_80m_a_month());
+        let now = at("2026-12-30T21:30:00Z");
+        let closest = |in_progress: &[(&str, Used)], hidden: &str| {
+            let in_progress = in_progress.iter();
+            let in_progress = in_progress.map(|(project, used)| (project.to_string(), *used));
+            let may_see = |project: &str| project != hidden;
+            mgr.closest_to_a_limit(in_progress.collect(), may_see, now)
+                .unwrap()
+                .map(|closest| closest.map(|it| (it.project, it.meter.amount)))
+        };
+        let says = |project: &str, amount: &str| Some((project.to_string(), amount.to_string()));
+        assert_eq!(closest(&[], ""), [None, None]);
+
+        mgr.record_spend("shop", &used("20", 1_000_000), now)
+            .unwrap();
+        mgr.record_spend("billing", &used("10", 40_000_000), now)
+            .unwrap();
+        assert_eq!(
+            closest(&[], ""),
+            [
+                says("shop", "$20.00 of $50"),
+                says("billing", "40.0M of 80M tokens")
+            ]
+        );
+        // A turn under way counts, also in a project where none ended yet.
+        let going = [("docs", used("21", 0))];
+        assert_eq!(closest(&going, "")[0], says("docs", "$21.00 of $50"));
+        assert_eq!(
+            closest(&going, "docs")[0],
+            says("shop", "$20.00 of $50"),
+            "a project its reader may not see is never named"
+        );
+    }
+
+    /// What the daemon's own folder used before somebody registered it is of the project it has
+    /// been since, and a reader who may see only one of its names reads all of it under that one.
+    #[test]
+    fn the_status_has_the_folder_of_the_daemon_once_by_a_name_its_reader_may_see() {
+        let (tmp, mgr) = under(fifty_a_day_and_80m_a_month());
+        let now = at("2026-12-30T21:30:00Z");
+        mgr.record_spend("default", &used("20", 0), now).unwrap();
+        let folder = tmp.path().display().to_string();
+        let store = mgr.inner.lock().unwrap().store.clone().unwrap();
+        store.upsert_project("shop", &folder).unwrap();
+        mgr.record_spend("shop", &used("5", 0), now).unwrap();
+        mgr.record_spend("default", &used("5", 0), now).unwrap();
+        let today = |hidden: &str| {
+            let going = BTreeMap::from([("default".to_owned(), used("1", 0))]);
+            let may_see = |name: &str| name != hidden;
+            let [today, _] = mgr.closest_to_a_limit(going, may_see, now).unwrap();
+            let today = today.unwrap();
+            (today.project, today.meter.amount)
+        };
+        let all = || "$31.00 of $50".to_owned();
+        assert_eq!(today(""), ("shop".to_owned(), all()));
+        assert_eq!(today("shop"), ("default".to_owned(), all()));
+    }
+
     #[test]
     fn load_or_ephemeral_defers_signing_key_until_policy_save_and_preserves_recovery() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1414,7 +1602,7 @@ mod tests {
         let kid = pm.keypair().key_id().to_string();
 
         let store = Arc::new(ControlStore::open_sqlite(data_dir.join("yunta.db")).unwrap());
-        pm.attach_store(Arc::clone(&store)).unwrap();
+        pm.attach_store(Arc::clone(&store), tmp.path()).unwrap();
         assert!(
             !key_path.exists(),
             "attaching store with no policy_state must not create signing.key"
@@ -1441,7 +1629,9 @@ mod tests {
         let reloaded = PolicyManager::load_or_ephemeral(&data_dir).unwrap();
         assert_eq!(reloaded.keypair().public_key_bytes(), pub_bytes);
         assert_eq!(reloaded.keypair().key_id(), kid);
-        reloaded.attach_store(Arc::clone(&store)).unwrap();
+        reloaded
+            .attach_store(Arc::clone(&store), tmp.path())
+            .unwrap();
         assert!(reloaded.active_policy().is_some());
 
         // 4. Deleting signing.key while policy_state exists still triggers PolicyAttachError::KeyMismatch.

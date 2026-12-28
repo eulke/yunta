@@ -18,7 +18,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 | `yunta-exec` | Output distillation, confined commands, 4-phase judging, prompt compilation | `domain`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | `ForgePort`, `GitHubForge` (HTTP/ETag), `UnconfiguredForge`, `InMemoryForge` double | `blocking` |
 | `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
-| `yunta-engine` | Run engine, run thread, kept words, side chat, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `blocking`, `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
+| `yunta-engine` | Run engine, run thread, kept words, side chat, `PriceFeed`, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `blocking`, `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/ws`+`/blobs`+`/healthz`+`/metrics`+gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `blocking`, `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Unix worker fenced by `lease_epoch`, presigned checkpoints, no DB/forge/engine links | `domain`, `sandbox`, `workspace`, `exec`, `protocol`, `client` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`), Unix (`socket`), HTTP/WSS and bridge helpers (`https`) | `domain`, `protocol` |
@@ -31,7 +31,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 | `yunta-bridge-slack` | Slack Events, Slash Commands, Block Kit, `events.since` bridge (`X-Slack-Signature`, `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-testkit` | Compiled doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `DriverContract` | `domain`, `protocol`, `sandbox`, `providers` |
 | `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, Unix bridges, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `tui`, `mcp` |
-| `xtask` | `deps`, `smells`, `docs`, `schema`, `sdk`, `tokens`, `web`, `packs`, `quick`, `phase`, `canary`, `ci.yml` | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
+| `xtask` | `deps`, `smells`, `docs`, `schema`, `sdk`, `tokens`, `web`, `packs`, `prices`, `quick`, `phase`, `canary`, `ci.yml` | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
 

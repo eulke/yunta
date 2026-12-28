@@ -1,4 +1,4 @@
-import { decodeUlidTimestampMs, formatTokens } from "../../lib/format";
+import { decodeUlidTimestampMs, formatDollars, formatTokens, microsOf } from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { formatDurationMs, isDeliveredRun, isFinishedRun } from "./healthData";
 
@@ -11,14 +11,14 @@ export type Report = Exclude<View, "System snapshot">;
 export const metrics = {
   rate: ["Delivery rate", "Delivered ÷ finished", 1],
   median: ["Median duration", "Finished runs only", -1],
-  unit: ["Est. cost / delivery", "Token baseline ÷ deliveries", -1],
+  unit: ["Cost / delivery", "Cost ÷ deliveries", -1],
   repeat: ["Runs with rework", "Extra node visits", -1],
   total: ["Runs", "Runs started", 0],
   delivered: ["Deliveries", "Delivered runs", 0],
   closed: ["Closed runs", "Closed without outcome", 0],
-  tokens: ["Weighted tokens", "All runs", 0],
-  cost: ["Estimated cost", "Token baseline", 0],
-  avg: ["Tokens / run", "Weighted tokens", -1],
+  tokens: ["Tokens", "All runs", 0],
+  cost: ["Cost", "All runs", 0],
+  avg: ["Tokens / run", "Tokens ÷ runs", -1],
   extra: ["Extra visits", "Visits beyond the first", -1],
 } as const;
 
@@ -34,9 +34,43 @@ export function extraVisits(run: RunView) {
   return run.route.nodes.reduce((sum, node) => sum + Math.max(0, node.visits - 1), 0);
 }
 
-// Run views expose token totals but no invoice. Keep a single baseline across all dates.
-export function baselineCents(tokens: number) {
-  return (tokens * 300) / 1_000_000;
+/** What some runs used. The cost is in millionths of a dollar and leaves `unpriced` tokens out. */
+interface UsedByRuns {
+  cost: number;
+  tokens: number;
+  unpriced: number;
+  /** Every kind of input, what came from a cache included. */
+  input: number;
+  cached: number;
+}
+
+export function usedBy(runs: readonly RunView[]): UsedByRuns {
+  const used = { cost: 0, tokens: 0, unpriced: 0, input: 0, cached: 0 };
+  for (const { usage } of runs) {
+    for (const part of usage.meter ? [usage.meter.spent, usage.meter.in_progress] : []) {
+      used.cost += microsOf(part.cost);
+      used.tokens += part.tokens;
+      used.unpriced += part.unpriced_tokens ?? 0;
+    }
+    for (const { tokens } of usage.models) {
+      used.input += tokens.uncached_input + tokens.cache_write + tokens.cache_read;
+      used.cached += tokens.cache_read;
+    }
+  }
+  return used;
+}
+
+/** Why a cost says less than the tokens beside it. `null` when every token has a price. */
+export function unpricedNote(tokens: number | null | undefined): string | null {
+  return tokens
+    ? `${formatTokens(tokens)} tokens have no price, so the cost leaves them out.`
+    : null;
+}
+
+/** `8.68M, 88% of input`. */
+export function cacheSays(cached: number, input: number): string {
+  const share = input > 0 ? `, ${Math.round((100 * cached) / input)}% of input` : "";
+  return `${formatTokens(cached)}${share}`;
 }
 
 export function totals(
@@ -51,10 +85,9 @@ export function totals(
   const quality = !denied.has("quality_rework");
   const visits = quality ? runs.map(extraVisits) : [];
   const repeated = quality ? visits.filter(Boolean).length : null;
-  const tokens = denied.has("economics")
-    ? null
-    : runs.reduce((sum, r) => sum + r.usage.weighted_tokens, 0);
-  const cost = tokens === null ? null : baselineCents(tokens);
+  const used = denied.has("economics") ? null : usedBy(runs);
+  const tokens = used?.tokens ?? null;
+  const cost = used?.cost ?? null;
   return {
     total,
     finished,
@@ -76,29 +109,17 @@ export function totals(
       : null,
     avg: tokens !== null && total ? tokens / total : null,
     unit: cost !== null && delivered ? cost / delivered : null,
-    cache: tokens !== null ? runs.reduce((sum, r) => sum + r.usage.tokens.cache_read, 0) : null,
+    used,
   };
 }
 export type Totals = ReturnType<typeof totals>;
 
-export function display(key: Metric, n: number | null, other?: number | null) {
+export function display(key: Metric, n: number | null) {
   if (n == null) return "—";
   if (key === "rate" || key === "repeat") return `${n.toFixed(1)}%`;
   if (key === "median") return formatDurationMs(n);
-  if (key === "unit" || key === "cost") {
-    let digits = 2;
-    while (
-      digits < 6 &&
-      n > 0 &&
-      ((n / 100).toFixed(digits) === (0).toFixed(digits) ||
-        (other != null &&
-          n !== other &&
-          (n / 100).toFixed(digits) === (other / 100).toFixed(digits)))
-    )
-      digits++;
-    return `$${(n / 100).toFixed(digits)}`;
-  }
-  return key === "avg" || key === "tokens" ? formatTokens(Math.round(n)) : n.toLocaleString();
+  if (key === "unit" || key === "cost") return formatDollars(n);
+  return key === "avg" || key === "tokens" ? formatTokens(n) : n.toLocaleString();
 }
 
 export function delta(metric: Metric, value: number | null, previous: number | null) {

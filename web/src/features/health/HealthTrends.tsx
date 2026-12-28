@@ -47,6 +47,8 @@ export function TableButton({ table, onToggle }: { table: boolean; onToggle: () 
 
 // The range control shares the plot bounds so its stops line up with the chart symbols.
 const plotBounds = { left: 64, right: 25, top: 12, bottom: 34 };
+/** A cent, in the unit of a cost: an axis keeps a height even when nothing was spent. */
+const ONE_CENT = 10_000;
 
 export function HealthTrends({
   runs,
@@ -116,7 +118,7 @@ export function HealthTrends({
     const ceiling = isPercent
       ? Math.max(10, Math.ceil(max / 10) * 10)
       : metric === "cost" || metric === "unit"
-        ? Math.max(0.01, max)
+        ? Math.max(ONE_CENT, max)
         : Math.max(2, Math.ceil(max / 2) * 2);
     return {
       animation: false,
@@ -242,8 +244,8 @@ export function HealthTrends({
                       {base && <small>{base.date}</small>}
                     </th>
                     <td>
-                      {display(metric, point.value, base?.value)}
-                      {base && <small>{display(metric, base.value, point.value)}</small>}
+                      {display(metric, point.value)}
+                      {base && <small>{display(metric, base.value)}</small>}
                     </td>
                     {base && (
                       <td>
@@ -323,14 +325,14 @@ export function HealthTrends({
             <span>
               <i />
               {item.date}
-              <b>{display(metric, item.value, before?.value)}</b>
+              <b>{display(metric, item.value)}</b>
             </span>
             {before && (
               <>
                 <span>
                   <i className="prior" />
                   {before.date}
-                  <b>{display(metric, before.value, item.value)}</b>
+                  <b>{display(metric, before.value)}</b>
                 </span>
                 <Change metric={metric} value={item.value} previous={before.value} />
               </>

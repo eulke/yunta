@@ -9,6 +9,7 @@ use gpui::{
 use super::{MainWindow, STATUS_BAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
 use crate::theme::{DesktopTheme, ThemeMode};
 use crate::views::components::{badge, icon_button, Icon};
+use crate::views::usage_meter::{usage_meter, MeterSize};
 use crate::windows::tearoff::execute_canonical_tear_off;
 use crate::workspace::{ConnectionState, DesktopStore, FactorySection, TabKind, WindowOrigin};
 
@@ -456,13 +457,25 @@ impl MainWindow {
                     row.when_some(run.branch.clone(), |r, b| {
                         r.child(div().min_w_0().truncate().child(b))
                     })
-                    .child(format!(
-                        "Revision {} · {} weighted tokens",
-                        run.revision, run.usage.weighted_tokens
-                    ))
+                    .child(format!("Revision {}", run.revision))
                 },
             )
             .child(div().flex_1())
+            .children(
+                active
+                    .filter(|_| s.status_notice.is_none())
+                    .and_then(|run| run.usage.meter.as_ref())
+                    .map(|meter| {
+                        usage_meter(
+                            "status-usage",
+                            "Used",
+                            meter,
+                            MeterSize::Line,
+                            t.surface_subtle(),
+                            t,
+                        )
+                    }),
+            )
             .when(file, |row| {
                 row.when_some(s.active_session(), |r, session| {
                     r.child(format!(

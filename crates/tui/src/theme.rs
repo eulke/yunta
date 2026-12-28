@@ -424,8 +424,8 @@ impl TuiTheme {
     /// has.
     #[must_use]
     pub fn words(&self, text: &str) -> String {
-        const IN_ASCII: [(char, &str); 13] = [
-            ('·', "|"),
+        const IN_ASCII: [(char, &str); 14] = [
+            ('·', "-"),
             ('…', "..."),
             ('→', "->"),
             ('←', "<-"),
@@ -438,6 +438,7 @@ impl TuiTheme {
             ('↓', "Down"),
             ('“', "\""),
             ('”', "\""),
+            ('’', "'"),
         ];
         if self.glyphs == GlyphSet::Unicode || text.is_ascii() {
             return text.to_string();
@@ -513,12 +514,12 @@ impl TuiTheme {
         }
     }
 
-    /// Separator middle dot (`·` or `|`).
+    /// What goes between two facts of a row. Its plain form is no bar, which marks a limit.
     #[must_use]
     pub const fn sep(&self) -> &'static str {
         match self.glyphs {
             GlyphSet::Unicode => "·",
-            GlyphSet::Ascii => "|",
+            GlyphSet::Ascii => "-",
         }
     }
 

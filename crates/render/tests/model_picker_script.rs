@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Timestamp;
 use yunta_domain::settings::{form, ConfigEdit};
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::ProviderModelsView;
 use yunta_render::model_picker::{About, Dock, EffortView, ModelsView, PickerAction, Section};
 use yunta_render::next_model::NextModel;
@@ -70,17 +70,13 @@ fn run(script: &ModelPickerScript, case: &ScriptCase) -> Outcome {
 /// The model of a place, as a screen drives it.
 trait Model {
     /// The place comes on screen. Gives the `provider.models` to send, as every other method that
-    /// gives a [`ModelRefresh`].
-    fn shown(&mut self) -> Option<ModelRefresh>;
+    /// gives a [`Refresh`].
+    fn shown(&mut self) -> Option<Refresh>;
 
-    fn models_listed(
-        &mut self,
-        asked: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh>;
+    fn models_listed(&mut self, asked: Refresh, lists: Vec<ProviderModelsView>) -> Option<Refresh>;
 
     /// Does what the person does.
-    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<ModelRefresh>, String>;
+    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<Refresh>, String>;
 
     fn observe(&mut self, step: &Step, now: Timestamp) -> Outcome;
 
@@ -94,9 +90,9 @@ struct Screen<'a, M> {
     case: &'a ScriptCase,
     model: M,
     /// The `provider.models` no `models_asked` step took yet, oldest first.
-    asked: VecDeque<ModelRefresh>,
+    asked: VecDeque<Refresh>,
     /// The newest one, until it is answered.
-    listing: Option<ModelRefresh>,
+    listing: Option<Refresh>,
 }
 
 impl<'a, M: Model> Screen<'a, M> {
@@ -122,7 +118,7 @@ impl<'a, M: Model> Screen<'a, M> {
             .map_err(|why| format!("at the end, not taken: {why}"))
     }
 
-    fn ask(&mut self, ask: Option<ModelRefresh>) {
+    fn ask(&mut self, ask: Option<Refresh>) {
         let Some(refresh) = ask else {
             return;
         };
@@ -192,19 +188,15 @@ fn picker_of(model: &NextModel, now: Timestamp) -> Result<ModelsView, String> {
 }
 
 impl Model for NextModel {
-    fn shown(&mut self) -> Option<ModelRefresh> {
+    fn shown(&mut self) -> Option<Refresh> {
         self.shown()
     }
 
-    fn models_listed(
-        &mut self,
-        asked: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    fn models_listed(&mut self, asked: Refresh, lists: Vec<ProviderModelsView>) -> Option<Refresh> {
         self.models_listed(asked, lists)
     }
 
-    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<ModelRefresh>, String> {
+    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<Refresh>, String> {
         match step {
             Step::OpenModels { .. } => return Ok(self.open()),
             Step::CloseModels {} => {
@@ -402,19 +394,15 @@ impl<'a> Settings<'a> {
 }
 
 impl Model for Settings<'_> {
-    fn shown(&mut self) -> Option<ModelRefresh> {
+    fn shown(&mut self) -> Option<Refresh> {
         self.model.shown()
     }
 
-    fn models_listed(
-        &mut self,
-        asked: ModelRefresh,
-        lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    fn models_listed(&mut self, asked: Refresh, lists: Vec<ProviderModelsView>) -> Option<Refresh> {
         self.model.models_listed(asked, lists)
     }
 
-    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<ModelRefresh>, String> {
+    fn act(&mut self, step: &Step, now: Timestamp) -> Result<Option<Refresh>, String> {
         let action = self.action(step, now)?;
         let in_a_rule = self.rule(now).is_ok();
         let reaction = self.model.act(action);

@@ -4,12 +4,13 @@
 use super::*;
 use yunta_domain::id::{ByteSize, DurationSpec};
 use yunta_domain::settings::ConfigQuantity;
+use yunta_domain::spend::{parse_tokens, Usd};
 
 pub(super) fn cycle_unit(field: &ConfigField, text: &str) -> Result<String, String> {
     let units: &[&str] = match field.rules.as_ref().and_then(|r| r.quantity) {
         Some(ConfigQuantity::Duration) => &["s", "m", "h", "d"],
         Some(ConfigQuantity::Bytes) => &["B", "KiB", "MiB", "GiB"],
-        None => return Ok(text.into()),
+        Some(ConfigQuantity::Money | ConfigQuantity::Tokens) | None => return Ok(text.into()),
     };
     let amount = text
         .trim()
@@ -35,6 +36,18 @@ pub(super) fn cycle_unit(field: &ConfigField, text: &str) -> Result<String, Stri
     ))
 }
 
+/// The price of a model from what its input and its output cost, `$2 $10`. The cache costs what
+/// the input does until a person says otherwise in its own fields.
+pub(super) fn typed_price(text: &str) -> Result<Value, String> {
+    let mut amounts = text.split_whitespace().map(Usd::parse);
+    match (amounts.next(), amounts.next(), amounts.next()) {
+        (Some(Ok(input)), Some(Ok(output)), None) => {
+            Ok(json!({"input": input.write(), "output": output.write()}))
+        }
+        _ => Err("Enter what the input and the output cost, such as $2 $10.".into()),
+    }
+}
+
 pub(super) fn typed_value(field: &ConfigField, text: &str) -> Result<Value, String> {
     let rules = field.rules.as_ref();
     let number = match rules.and_then(|r| r.quantity) {
@@ -48,6 +61,14 @@ pub(super) fn typed_value(field: &ConfigField, text: &str) -> Result<Value, Stri
                 .map_err(|_| "Enter a duration such as 30s or 1h 30m.")?
                 .as_secs(),
         ),
+        Some(ConfigQuantity::Money) => Some(
+            Usd::parse(text)
+                .map_err(|_| "Enter dollars such as $25 or 0.50.")?
+                .micros(),
+        ),
+        Some(ConfigQuantity::Tokens) => {
+            Some(parse_tokens(text).map_err(|_| "Enter tokens such as 40M or 600,000.")?)
+        }
         None if field.kind == "number" => Some(
             text.trim()
                 .parse::<u64>()
@@ -56,6 +77,13 @@ pub(super) fn typed_value(field: &ConfigField, text: &str) -> Result<Value, Stri
         None => None,
     };
     if let Some(n) = number {
+        let is_amount = matches!(
+            rules.and_then(|r| r.quantity),
+            Some(ConfigQuantity::Money | ConfigQuantity::Tokens)
+        );
+        if is_amount && n == 0 && rules.and_then(|r| r.min).is_some() {
+            return Err("Enter more than 0. Use x outside the editor for no amount.".into());
+        }
         if let Some(min) = rules.and_then(|r| r.min).filter(|min| *min > n) {
             return Err(format!("Enter at least {min}."));
         }
@@ -87,7 +115,7 @@ pub(super) fn typed_value(field: &ConfigField, text: &str) -> Result<Value, Stri
                 .collect::<Vec<_>>(),
         )),
         "json" => json_value(text),
-        _ => Ok(Value::String(text.to_owned())),
+        _ => Ok(Value::String(text.trim().to_owned())),
     }
 }
 

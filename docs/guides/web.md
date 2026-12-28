@@ -38,7 +38,7 @@ In **Fields**, pick a category or search for a setting, runner name, or model ID
 
 - In **Runners**, [choose the model of each runner](#choose-the-model-of-each-runner) and what takes over when it cannot run.
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
-- In **Limits**, check what zero means for each limit. Enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
+- In **Limits**, the first lines say what a run, a session, the steps after the tasks and the side chat may use. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
 - In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
 - **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
@@ -55,7 +55,7 @@ Under **Runners**, each row says what a runner uses, the version it stands for a
 
 ### Set the organization's limits
 
-In **Organization**, choose the highest adoption level projects can use. Enter whole numbers for weighted tokens and daily spending in cents. A daily ceiling of zero blocks new runs. Choose **Remove daily spend ceiling** to lift it. Under **Allowed models**, choose **All**, **Some** or **None** for each provider. **Some** lists its versions, so a new one stays off until you check it ([how a policy names models](organizations.md#allow-models)). Review the policy before you choose **Save signed policy** and confirm activation.
+In **Organization**, choose the highest adoption level projects can use. Under **Limits**, write what each run, each day and each month of a project may use, as a cost, tokens, or both. An empty field is no limit. The bar shows the project closest to it ([what happens at the limit](organizations.md#limit-what-projects-spend)). Under **Allowed models**, choose **All**, **Some** or **None** for each provider. **Some** lists its versions, so a new one stays off until you check it ([how a policy names models](organizations.md#allow-models)). Review the policy before you choose **Save signed policy** and confirm activation.
 
 ## Start a run
 
@@ -66,9 +66,10 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
+- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. The start checks again, and the page of the run says any warning this screen had not shown. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. The start checks again, and the page of the run says any warning this screen had not shown. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
@@ -98,6 +99,7 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 
 - The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
+- The header says what the run cost so far, of its limit when it has one. Press it to see each model, what is still in progress, your plans, and **Raise the limit**. Each step has its cost beside its time.
 - Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
@@ -131,7 +133,7 @@ When a run needs an answer, the box holds the question, what to know before you 
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
 3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
 4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where each note goes, and what you have not opened. Notes from other people go with your answer too, and each one says who wrote it.
-5. Read to the end and confirm. If you left something unopened, open it or check that you go on without it.
+5. Read to the end and confirm. When some tasks already ran and the rest may not fit in what the run has left, the box says so. It is an estimate from the average of the tasks that ran. If you left something unopened, open it or check that you go on without it.
 
 If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer, and what you had written stays at its end as not sent.
 
@@ -150,12 +152,13 @@ A step that failed stays open in the thread with its output, its attempts and it
 | --- | --- |
 | **Retry step** or **Retry as it was** | Runs the step again from the same commit. |
 | **Apply the new runner from here** | Goes on with the runner that your edited configuration names. The box lists it once you change that runner. |
-| **Grant 1 more visit** | Raises the limit that stopped the step and goes on. |
+| **Grant the run $7 more** or **Grant 1 more visit** | Raises the limit that stopped the run or the step, and goes on. |
 | **Stop run** | Stops the run and keeps its branch and its record. |
 
 - An option that is not available says why beside its name. Edit the configuration in another window and come back: the box reads it again.
 - When your configuration changed since the run started, the box lists what changed, such as `runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex`.
-- A grant has a field for the amount, with the proposal in it. Write another amount as `yunta grant` takes it, such as `10m` or `20,000`: the button then reads **Grant this amount**, and the confirmation says what it adds or why it is refused. A grant carries only the amount, so a note stays in the box.
+- A limit of cost or tokens offers several amounts, and the bar shows where the chosen one leaves the run. You can also write another amount, such as `$12`, `10M` or `10m`. The button says what it grants, or the box says why the amount is refused. A grant carries only the amount, so a note stays in the box.
+- When the project reached its limit of a day or a month, there is no amount to grant. The box says when the project can go on, and you resume the run then.
 - What you write with a retry goes to the agent that runs the step again.
 - When the engine refuses an answer, its reason shows in the box and your text stays.
 
@@ -184,7 +187,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 - To ask about a passage, choose its lines and then **Ask about this**.
 - The chat can draft a note, a message to an agent or a follow-up request. A button such as **Add to my note** puts the draft in the box. You send it.
 - If you write a question in the box, **Ask in side chat** takes its place as the main button.
-- Only you see your questions. The line under an answer says which model wrote it and what it cost. That spending is outside the run's budget.
+- Only you see your questions. The line under an answer says which model wrote it and what it cost. That cost is yours and never counts for the run. When you have a limit for the day, the chat shows how much of it you used.
 
 [Choose who answers and how much a day can cost](configure.md#set-up-the-side-chat) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
 
@@ -193,7 +196,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 **⋯** in the header of a run holds the acts that no question asks for. Each one says what it does before you confirm.
 
 - **Stop run…** interrupts the work. A decision that is open stays open. You can answer it with **Answer** in the thread, and the run goes on when you resume it.
-- **Raise a limit…** grants more of a limit to a step or to the whole run. A stopped run stays stopped after a grant.
+- **Raise a limit…** adds to a limit of a step or of the whole run. A stopped run stays stopped after a grant. For the cost or the tokens of the run, **Raise the limit** in the header does the same.
 - **Close run…** ends its sessions and removes its worktree and the local branch that is only its own. The record stays.
 - **Delete run…** also removes the record. It needs administrator access.
 
@@ -203,7 +206,7 @@ The box of a stopped run says why it stopped and offers the ways to go on:
 - **Continue** goes on with another model. [Pick it](#go-on-with-another-model) beside the button.
 - **Start over** begins another run with what you write. Commit your fix first. The box says where the new run starts, such as **From a fresh base**, and the stopped run stays as it is.
 
-The rows under **Runs** offer the same acts without opening the run. There, **Grant cap…** raises a limit of a stopped run. Choose the limit, a step or **the whole run**, and the amount.
+The rows under **Runs** offer the same acts without opening the run. There, **Raise a limit…** raises a limit of a stopped run. Choose the limit, a step or **The whole run**, and the amount.
 
 If the process that runs the steps is lost, the header offers **Resume from checkpoint**.
 
@@ -219,7 +222,7 @@ Choose **Record** for everything the run wrote down. Questions in the side chat 
 
 - **Events** lists each recorded event. Filter it by step or type, and open an event to read it whole.
 - **Receipt** checks the evidence when you open it, and lets you download it. A mismatch can also mean that another version of Yunta wrote the run. Keep the original and choose **Copy diagnostic** for the owner of the project.
-- **Usage** shows the tokens, the limit and the cost of each session.
+- **Usage** shows what the run cost, by model, by step and by session, with the tokens of each kind: read from the cache, written to it, new input and output.
 - **Steps** lists every step, including those the run left out, with its visits and decisions. **Show the map** draws them.
 - **Details** says where the run works, what it can read and write, and which commit it started from.
 
@@ -244,7 +247,7 @@ Choose a project and period. Open a contributing run and use the browser Back bu
 
 Choose a workflow and select a metric to chart it. In **Volume**, switch between daily and weekly counts for longer periods. Use the arrow keys on the chart or choose **Table**, then open a date to inspect the runs behind the value. **Previous period** toggles the comparison. **Needs intervention** narrows the list to waiting and stopped runs.
 
-Delivery rate and median duration use finished runs. The daemon reports median duration for a whole project period. Rework counts runs that visit a step more than once. Cost trends use $3 per million weighted tokens and include every start in the cost per delivery. **System snapshot** shows the daemon’s totals and pricing for all workflows, along with safety and flaky test data. Retention, permissions and missing run details can limit trends. A change in pricing basis can prevent a comparison of the daemon’s cost figures.
+Delivery rate and median duration use finished runs. The daemon reports median duration for a whole project period. Rework counts runs that visit a step more than once. Cost is what the tokens are worth [at API prices](costs-and-limits.md#where-the-price-comes-from). It leaves out the tokens of models with no price, and says how many they are. Cost per delivery includes every run. **System snapshot** shows the daemon’s totals for all workflows, with how much of the input came from a cache, along with safety and flaky test data. Retention, permissions and missing run details can limit trends.
 
 ## Edit a workflow in Studio
 
@@ -259,6 +262,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 - Select a step on the canvas or in the node menu. Gray edges show `after` ordering. Blue branches show revision routes to standby steps. Turn on **Focus connections** and choose **Fit related** to frame the step and its neighbors. Open the link count to follow a connection. **Canvas only** and **Expand inspector** give either pane more space.
 - Use **Add node** to insert a step. In **Properties**, choose **Runs after** or **Runs before**, select another step and choose **Connect**. Edit gate options and failure routes on the same panel.
 - In an agent's **Properties**, **Runner** lists the runners of the project with what each one uses, and **Workflow default** leaves the choice to the workflow's **Default runner**. A workflow names a runner and never a model, so each project runs it with its own models. A step that does not write can take several **Reviewers**. A runner the project does not declare stays marked until you choose one or declare it.
+- **Cost limit** and **Tokens limit** say what each session of the step may use, or one run of the workflow when no step is selected. The dots show what the last ones used, so you can see if a limit is reasonable.
 - **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
 - **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
 - Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
@@ -272,7 +276,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 | Check rework, waiting runs, and spend | [Health](metrics-rag-and-learning.md) |
 | Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
 | Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect providers, gateway status, or installed packs | **More → Providers** for the models of each provider, when they were checked, gateway origin, access class and policy state, or **More → Packs** for installed packs |
+| See your plans and the prices of your models, or inspect providers, gateway status and installed packs | **More → Providers** for how much of each plan is used, [what each model costs](costs-and-limits.md#where-the-price-comes-from), the models of each provider, when they were checked, gateway origin, access class and policy state, or **More → Packs** for installed packs |
 | Follow queued PRs or multi-repo rollouts | **Delivery → Merge Queue** or **Delivery → Initiatives** |
 
 ## Local loopback access and troubleshooting

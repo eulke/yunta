@@ -208,18 +208,7 @@ describe("format & grouping utilities", () => {
       decisions: [],
       findings: [],
       sessions: [],
-      usage: {
-        cache_hit_rate: 0,
-        cap: 100_000,
-        tokens: {
-          uncached_input: 0,
-          output: 0,
-          cache_read: 0,
-          cache_write: 0,
-          weighted_tokens: 0,
-        },
-        weighted_tokens: 0,
-      },
+      usage: { models: [], steps: [] },
       trees: [],
       delivery: [],
     });

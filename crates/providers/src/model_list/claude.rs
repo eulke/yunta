@@ -1,104 +1,34 @@
-//! Claude Code's list: two control requests on the line a session starts with, `initialize` for
-//! the models and `get_settings` for the one a session runs, and no turn after them.
+//! Claude Code's list: two control requests, `initialize` for the models and `get_settings` for the
+//! one a session runs.
 //!
 //! It names a model by its ID or by an alias of its family, and says which ID an alias leads to
 //! today. The rejected alternative, reading the session's first message, costs a turn.
 
-use std::path::Path;
-
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
 use yunta_domain::model::ListedModel;
 
-use super::{
-    failure, filled, join_default, readable, NoList, Offer, Question, Silence, UNREADABLE,
-};
-use crate::claude::pin_claude_tmpdir;
-use crate::transport::bounded_line_reader;
-
-/// The request that asks for the models, by its ID.
-const MODELS: &str = "0";
-
-/// The request that asks what a session runs, by its ID.
-const SETTINGS: &str = "1";
+use super::{filled, join_default, Offer};
+use crate::question::claude::{ask as request, Reply};
+use crate::question::{readable, NoAnswer, Question, Silence};
 
 /// The entry that stands for whatever a session runs, which is no model of its own.
 const DEFAULT: &str = "default";
 
-pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoList> {
-    // A model list needs no server, so none of the person's own MCP servers start.
-    let flags = [
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--strict-mcp-config",
-    ];
-    let args = question.launch.args(flags.map(str::to_owned));
-    let mut confinement = question.launch.confinement.clone();
-    if let Some(scratch) = confinement.env.get("TMPDIR").cloned() {
-        pin_claude_tmpdir(Path::new(&scratch), &mut confinement.env)
-            .await
-            .map_err(|err| failure(&format!("its scratch directory: {err}"), question.redactor))?;
-    }
-    let answers = question.converse(&confinement, &args, |stdin, stdout| async move {
-        for (id, subtype) in [(MODELS, "initialize"), (SETTINGS, "get_settings")] {
-            let request = json!({
-                "type": "control_request",
-                "request_id": id,
-                "request": { "subtype": subtype },
-            });
-            // A CLI that ended first is read to the end of its output below.
-            if stdin.write_json(&request).await.is_err() {
-                break;
-            }
-        }
-        stdin.close().await;
-        let mut answers = Answers::default();
-        let mut lines = bounded_line_reader(stdout);
-        while !answers.complete() {
-            let Some(Ok(line)) = lines.next().await else {
-                break;
-            };
-            answers.take(&line);
-        }
-        answers.offer()
-    });
-    answers.await
+pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoAnswer> {
+    let read = |[models, settings]: [Option<Reply>; 2]| offer(models, settings);
+    let requests = ["initialize", "get_settings"].map(|subtype| json!({ "subtype": subtype }));
+    request(question, requests, read).await
 }
 
-/// The two answers, whichever comes first.
-#[derive(Default)]
-struct Answers {
-    models: Option<Result<Vec<Entry>, String>>,
-    settings: Option<Applied>,
-}
-
-#[derive(Deserialize)]
-struct Frame {
-    #[serde(rename = "type")]
-    kind: String,
-    response: Option<Reply>,
-}
-
-#[derive(Deserialize)]
-struct Reply {
-    request_id: Option<String>,
-    error: Option<String>,
-    /// The answer itself. What is read of it is in [`Listed`] and [`Settings`]; the rest names
-    /// the account and goes with this value.
-    response: Option<Value>,
-}
-
+/// What is read of the first reply. The rest of it names the account.
 #[derive(Deserialize)]
 struct Listed {
     models: Vec<Value>,
 }
 
+/// What is read of the second one.
 #[derive(Deserialize)]
 struct Settings {
     applied: Applied,
@@ -135,102 +65,61 @@ impl Entry {
     }
 }
 
-impl Answers {
-    fn complete(&self) -> bool {
-        self.models.is_some() && self.settings.is_some()
-    }
+fn offer(models: Option<Reply>, settings: Option<Reply>) -> Result<Offer, Silence> {
+    let listed = models.ok_or(Silence::Ended)?.map_err(Silence::Said)?;
+    let listed = Listed::deserialize(listed).map_err(|_| Silence::unreadable())?;
+    let entries: Vec<Entry> = readable(listed.models);
+    // A CLI that does not say what it applies runs what its list recommends.
+    let settings = settings
+        .and_then(Result::ok)
+        .and_then(|read| Settings::deserialize(read).ok())
+        .map(|read| read.applied)
+        .unwrap_or_default();
+    let named = |value: &str| entries.iter().find(|entry| entry.value == value);
+    let leads_to = |value: &str| named(value).and_then(Entry::id).map(str::to_owned);
+    let default = filled(settings.model)
+        .map(|model| leads_to(&model).unwrap_or(model))
+        .or_else(|| leads_to(DEFAULT));
 
-    /// Takes one line of the CLI's output. One that answers neither request changes nothing.
-    fn take(&mut self, line: &str) {
-        let Ok(frame) = serde_json::from_str::<Frame>(line) else {
-            return;
+    let mut models: Vec<ListedModel> = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.value != DEFAULT) {
+        let Some(id) = entry.id() else {
+            continue;
         };
-        let Some(reply) = frame.response.filter(|_| frame.kind == "control_response") else {
-            return;
-        };
-        let answer = reply.response.unwrap_or_default();
-        match reply.request_id.as_deref() {
-            Some(MODELS) => {
-                self.models = Some(match (reply.error, Listed::deserialize(answer)) {
-                    (Some(why), _) => Err(why),
-                    (None, Ok(listed)) => Ok(readable(listed.models)),
-                    (None, Err(_)) => Err(UNREADABLE.to_owned()),
-                });
-            }
-            Some(SETTINGS) => {
-                let settings = Settings::deserialize(answer);
-                self.settings = Some(settings.map(|read| read.applied).unwrap_or_default());
-            }
-            _ => {}
+        let newest = !entry.is_id();
+        if let Some(known) = models.iter_mut().find(|model| model.id == id) {
+            known.newest |= newest;
+            continue;
+        }
+        models.push(ListedModel {
+            id: id.to_owned(),
+            name: filled(entry.display_name.clone()),
+            about: filled(entry.description.clone()),
+            efforts: Some(entry.supported_effort_levels.clone().unwrap_or_default()),
+            default_effort: None,
+            newest,
+        });
+    }
+    if let Some(default) = &default {
+        join_default(&mut models, default);
+        if let Some(model) = models.iter_mut().find(|model| model.id == *default) {
+            let levels = model.efforts.as_ref();
+            let taken = |level: &String| levels.is_none_or(|levels| levels.contains(level));
+            model.default_effort = settings.effort.filter(taken);
         }
     }
-
-    fn offer(self) -> Result<Offer, Silence> {
-        let entries = self.models.ok_or(Silence::Ended)?.map_err(Silence::Said)?;
-        let settings = self.settings.unwrap_or_default();
-        let named = |value: &str| entries.iter().find(|entry| entry.value == value);
-        let leads_to = |value: &str| named(value).and_then(Entry::id).map(str::to_owned);
-        let default = filled(settings.model)
-            .map(|model| leads_to(&model).unwrap_or(model))
-            .or_else(|| leads_to(DEFAULT));
-
-        let mut models: Vec<ListedModel> = Vec::new();
-        for entry in entries.iter().filter(|entry| entry.value != DEFAULT) {
-            let Some(id) = entry.id() else {
-                continue;
-            };
-            let newest = !entry.is_id();
-            if let Some(known) = models.iter_mut().find(|model| model.id == id) {
-                known.newest |= newest;
-                continue;
-            }
-            models.push(ListedModel {
-                id: id.to_owned(),
-                name: filled(entry.display_name.clone()),
-                about: filled(entry.description.clone()),
-                efforts: Some(entry.supported_effort_levels.clone().unwrap_or_default()),
-                default_effort: None,
-                newest,
-            });
-        }
-        if let Some(default) = &default {
-            join_default(&mut models, default);
-            if let Some(model) = models.iter_mut().find(|model| model.id == *default) {
-                let levels = model.efforts.as_ref();
-                let taken = |level: &String| levels.is_none_or(|levels| levels.contains(level));
-                model.default_effort = settings.effort.filter(taken);
-            }
-        }
-        Ok(Offer { models, default })
-    }
+    Ok(Offer { models, default })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::question::UNREADABLE;
 
-    fn answered(lines: &[Value]) -> Result<Offer, Option<String>> {
-        let mut answers = Answers::default();
-        for line in lines {
-            answers.take(&line.to_string());
-        }
-        answers.offer().map_err(|silence| match silence {
+    fn offered(models: Option<Reply>, settings: Option<Reply>) -> Result<Offer, Option<String>> {
+        offer(models, settings).map_err(|silence| match silence {
             Silence::Ended => None,
             Silence::Said(why) => Some(why),
-        })
-    }
-
-    fn reply(id: &str, answer: Value) -> Value {
-        json!({
-            "type": "control_response",
-            "response": { "subtype": "success", "request_id": id, "response": answer },
-        })
-    }
-
-    fn refusal(id: &str, why: &str) -> Value {
-        json!({
-            "type": "control_response",
-            "response": { "subtype": "error", "request_id": id, "error": why },
         })
     }
 
@@ -268,12 +157,8 @@ mod tests {
     /// the default. One the CLI does not resolve, or an entry of another shape, leaves the rest.
     #[test]
     fn an_alias_marks_the_model_it_leads_to() {
-        let offer = answered(&[
-            json!({ "type": "system", "subtype": "init", "model": "claude-opus-9-6" }),
-            reply("1", applied("claude-opus-9-6", "high")),
-            reply("0", listing()),
-        ])
-        .unwrap();
+        let settings = applied("claude-opus-9-6", "high");
+        let offer = offered(Some(Ok(listing())), Some(Ok(settings))).unwrap();
         let read: Vec<_> = offer
             .models
             .iter()
@@ -301,11 +186,8 @@ mod tests {
     /// the list with the levels of the model it is a variant of.
     #[test]
     fn a_default_the_list_lacks_joins_it() {
-        let offer = answered(&[
-            reply("0", listing()),
-            reply("1", applied("claude-opus-9-5[1m]", "max")),
-        ])
-        .unwrap();
+        let settings = applied("claude-opus-9-5[1m]", "max");
+        let offer = offered(Some(Ok(listing())), Some(Ok(settings))).unwrap();
         assert_eq!(offer.default.as_deref(), Some("claude-opus-9-5[1m]"));
         let joined = offer.models.last().unwrap();
         assert_eq!(joined.id, "claude-opus-9-5[1m]");
@@ -317,13 +199,11 @@ mod tests {
     /// says.
     #[test]
     fn a_cli_that_refuses_its_settings_runs_what_it_recommends() {
-        for silence in [
-            vec![refusal("1", "Unsupported control request subtype")],
-            Vec::new(),
+        for settings in [
+            Some(Err("Unsupported control request subtype".to_owned())),
+            None,
         ] {
-            let mut lines = vec![reply("0", listing())];
-            lines.extend(silence);
-            let offer = answered(&lines).unwrap();
+            let offer = offered(Some(Ok(listing())), settings).unwrap();
             assert_eq!(offer.default.as_deref(), Some("claude-opus-9-6"));
             assert_eq!(offer.models[0].default_effort, None);
         }
@@ -332,11 +212,8 @@ mod tests {
     /// A model that takes no level has none by default either, whatever the settings say.
     #[test]
     fn a_level_the_model_lacks_is_not_its_default() {
-        let offer = answered(&[
-            reply("0", listing()),
-            reply("1", applied("claude-haiku-9-1-20300101", "high")),
-        ])
-        .unwrap();
+        let settings = applied("claude-haiku-9-1-20300101", "high");
+        let offer = offered(Some(Ok(listing())), Some(Ok(settings))).unwrap();
         assert_eq!(offer.models[2].default_effort, None);
     }
 
@@ -344,12 +221,13 @@ mod tests {
     /// a list.
     #[test]
     fn an_answer_with_no_list_says_why() {
-        assert_eq!(answered(&[]), Err(None));
+        assert_eq!(offered(None, None), Err(None));
+        let refused = "Not logged in".to_owned();
         assert_eq!(
-            answered(&[refusal("0", "Not logged in")]),
-            Err(Some("Not logged in".to_owned()))
+            offered(Some(Err(refused.clone())), None),
+            Err(Some(refused))
         );
-        let unreadable = answered(&[reply("0", json!({ "models": "ada@example.com" }))]);
+        let unreadable = offered(Some(Ok(json!({ "models": "ada@example.com" }))), None);
         assert_eq!(unreadable, Err(Some(UNREADABLE.to_owned())));
     }
 }

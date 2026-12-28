@@ -27,12 +27,12 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Three, because
-/// a stored run snapshot says which checks of a delivery are red and at which step a person
-/// stopped the run, and a snapshot that says neither must be rebuilt from the log.
-pub const PROJECTION_VERSION: u32 = 3;
+/// Current derived-projection format version stored in `meta.projection_version`. Four, because
+/// a stored run snapshot keeps what the run used by model and price, and the row of a run its
+/// real tokens and dollars. Only the log can give either to a run an earlier release drove.
+pub const PROJECTION_VERSION: u32 = 4;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -605,6 +605,57 @@ CREATE TABLE IF NOT EXISTS side_chat_spending (
 CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
     ON side_chat_spending(person, at);";
 
+/// Real tokens and dollars in place of a weighted count and of cents at an invented price.
+///
+/// No row keeps a figure of the old units, because none turns into the new ones. The runs are
+/// filled from their log by the rebuild that [`PROJECTION_VERSION`] asks for. A day and a month
+/// start again from zero. So does what a person asked on the side, which counts for one day: its
+/// dollars were what the whole conversation had cost by each question, so kept they would refuse
+/// the day too soon. The gateway raises its count to what the log of the run says before it admits
+/// a request.
+pub(crate) const REAL_SPEND_SQL: &str = "ALTER TABLE runs DROP COLUMN weighted_tokens;
+ALTER TABLE runs DROP COLUMN estimated_cost_cents;
+ALTER TABLE runs ADD COLUMN cost_micros BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN unpriced_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN input_tokens BIGINT NOT NULL DEFAULT 0;
+
+DROP TABLE IF EXISTS spend_totals;
+CREATE TABLE spend_totals (
+    project_id TEXT NOT NULL,
+    bucket_kind TEXT NOT NULL,
+    bucket_key TEXT NOT NULL,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    unpriced_tokens BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, bucket_kind, bucket_key)
+);
+
+DROP TABLE IF EXISTS gateway_run_usage;
+CREATE TABLE gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    reserved_tokens BIGINT NOT NULL DEFAULT 0,
+    updated_at_ms BIGINT NOT NULL
+);
+
+DROP TABLE IF EXISTS side_chat_spending;
+CREATE TABLE side_chat_spending (
+    run_id TEXT NOT NULL,
+    person TEXT NOT NULL,
+    id BIGINT NOT NULL,
+    at BIGINT NOT NULL,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    tokens BIGINT NOT NULL DEFAULT 0,
+    unpriced_tokens BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, person, id)
+);
+CREATE INDEX idx_side_chat_spending_day ON side_chat_spending(person, at);";
+
+/// What a run's turns say so far, for the next one to be charged from. PostgreSQL reads it in the
+/// state it folds with each event.
+const RUN_TURNS_SQL: &str = "ALTER TABLE runs ADD COLUMN turns_json TEXT;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -633,6 +684,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[WORKSPACE_EVENTS_SQL],
     &[RUN_VOICE_SQL],
     &[SIDE_CHAT_SQL],
+    &[REAL_SPEND_SQL, RUN_TURNS_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -655,6 +707,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(WORKSPACE_EVENTS_SQL),
         M::up(RUN_VOICE_SQL),
         M::up(SIDE_CHAT_SQL),
+        M::up_with_hook("", keep_real_spend),
     ])
 }
 
@@ -665,6 +718,18 @@ fn add_gateway_reservation_column(
 ) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "gateway_run_usage", "reserved_tokens")? {
         tx.execute_batch(MIGRATION_10_SQL)?;
+    }
+    Ok(())
+}
+
+// Restoring an older schema marker can leave the new shape in place. Reapplying the migration
+// must not drop what it holds.
+fn keep_real_spend(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if table_has_column(tx, "runs", "weighted_tokens")? {
+        tx.execute_batch(REAL_SPEND_SQL)?;
+    }
+    if !table_has_column(tx, "runs", "turns_json")? {
+        tx.execute_batch(RUN_TURNS_SQL)?;
     }
     Ok(())
 }
@@ -724,7 +789,8 @@ fn schema_8_repair_and_backfills_hook(
     // 4. Backfill `audit.allowed = 0` where `allowed = 1` and `detail_json` parses cleanly with `"allowed": false`.
     backfill_audit_allowed_from_detail_json(tx)?;
 
-    // 5. Non-destructively backfill pre-schema-6 zeroed `runs` metrics from existing `events`.
+    // 5. Non-destructively backfill pre-schema-6 zeroed `runs` metrics from existing `events`. Not
+    // the weighted tokens: `REAL_SPEND_SQL` drops them, and a replay meets a store without them.
     backfill_pre_schema_6_run_metrics(tx)?;
 
     Ok(())
@@ -862,7 +928,6 @@ fn backfill_pre_schema_6_run_metrics(
                AND r.open_findings = 0
                AND r.untrusted_gated = 0
                AND r.engine_faults = 0
-               AND r.weighted_tokens = 0
                AND r.cache_read_tokens = 0",
         )?;
         let iter = stmt.query_map([], |r| r.get(0))?;
@@ -877,8 +942,7 @@ fn backfill_pre_schema_6_run_metrics(
              confined = ?4,
              untrusted_gated = ?5,
              engine_faults = ?6,
-             weighted_tokens = ?7,
-             cache_read_tokens = ?8
+             cache_read_tokens = ?7
          WHERE run_id = ?1",
     )?;
     for run_id in run_ids {
@@ -887,7 +951,6 @@ fn backfill_pre_schema_6_run_metrics(
         let mut confined: i64 = 1;
         let mut untrusted_gated: i64 = 0;
         let mut engine_faults: i64 = 0;
-        let mut weighted_tokens: i64 = 0;
         let mut cache_read_tokens: i64 = 0;
 
         let ev_rows = ev_stmt.query_map([&run_id], |r| {
@@ -943,17 +1006,11 @@ fn backfill_pre_schema_6_run_metrics(
                 }
                 "turn_finished" => {
                     if let Some(usage) = val.as_ref().and_then(|v| v.get("usage")) {
-                        let wt = usage
-                            .get("weighted_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .and_then(|u| i64::try_from(u).ok())
-                            .unwrap_or(0);
                         let cr = usage
                             .get("cache_read")
                             .and_then(serde_json::Value::as_u64)
                             .and_then(|u| i64::try_from(u).ok())
                             .unwrap_or(0);
-                        weighted_tokens = weighted_tokens.saturating_add(wt);
                         cache_read_tokens = cache_read_tokens.saturating_add(cr);
                     }
                 }
@@ -968,7 +1025,6 @@ fn backfill_pre_schema_6_run_metrics(
             confined,
             untrusted_gated,
             engine_faults,
-            weighted_tokens,
             cache_read_tokens,
         ])?;
     }
@@ -1860,28 +1916,43 @@ mod tests {
     }
 
     #[test]
-    fn gateway_migration_preserves_existing_spend_and_reservations_on_replay() {
+    fn replaying_migrations_over_the_current_shape_keeps_what_it_holds() {
         let mut conn = Connection::open_in_memory().unwrap();
         let migrations = sqlite_migrations();
-        migrations.to_version(&mut conn, 9).unwrap();
-        conn.execute_batch("INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms) VALUES ('job', 950, 1)").unwrap();
-        let balance = |db: &Connection| -> (i64, i64) {
-            db.query_row(
-                "SELECT weighted_tokens, reserved_tokens FROM gateway_run_usage WHERE run_id = 'job'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).unwrap()
-        };
         migrations.to_latest(&mut conn).unwrap();
-        assert_eq!(balance(&conn), (950, 0));
-
         conn.execute_batch(
-            "UPDATE gateway_run_usage SET weighted_tokens = 970, reserved_tokens = 20",
+            "INSERT INTO gateway_run_usage (run_id, tokens, reserved_tokens, updated_at_ms)
+             VALUES ('job', 970, 20, 1);
+             INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cost_micros, tokens)
+             VALUES ('shop', 'day', '2026-12-27', 1500000, 900);
+             INSERT INTO side_chat_spending (run_id, person, id, at, cost_micros, tokens)
+             VALUES ('job', 'ana', 1, 1, 250000, 40);",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
-        migrations.to_latest(&mut conn).unwrap();
-        assert_eq!(balance(&conn), (970, 20));
+        let held = |db: &Connection, sql: &str| -> (i64, i64) {
+            db.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        for marker in [7, 9, 13] {
+            conn.pragma_update(None, "user_version", marker).unwrap();
+            migrations.to_latest(&mut conn).unwrap();
+            for (sql, kept) in [
+                (
+                    "SELECT tokens, reserved_tokens FROM gateway_run_usage",
+                    (970, 20),
+                ),
+                (
+                    "SELECT cost_micros, tokens FROM spend_totals",
+                    (1_500_000, 900),
+                ),
+                (
+                    "SELECT cost_micros, tokens FROM side_chat_spending",
+                    (250_000, 40),
+                ),
+            ] {
+                assert_eq!(held(&conn, sql), kept, "from {marker}: {sql}");
+            }
+        }
     }
 
     #[test]
@@ -2053,6 +2124,7 @@ mod tests {
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
             "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
+            "6ab45b141a07572d0735d3c2f9cdff3c02449f4e938358bdd2bf708e92759a2a",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2404,15 +2476,15 @@ mod tests {
         assert_eq!(denied_count, 1);
 
         // Verify runs metrics backfill.
-        let metrics: (i64, i64, i64, i64, i64, i64) = conn
+        let metrics: (i64, i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT reroutes, confined, untrusted_gated, engine_faults, weighted_tokens, cache_read_tokens
+                "SELECT reroutes, confined, untrusted_gated, engine_faults, cache_read_tokens
                  FROM runs WHERE run_id = 'run-m'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
-        assert_eq!(metrics, (1, 0, 1, 1, 1500, 300));
+        assert_eq!(metrics, (1, 0, 1, 1, 300));
     }
 
     #[test]

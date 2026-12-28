@@ -20,6 +20,9 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_undeclared` | This machine's managed settings send the CLI's model traffic to a base URL the launch does not open. A launch opens its gateway's origin (a declared gateway or Yunta's built-in one) and, on the port the egress proxy lets the scheme use (443 for `https`, 80 for `http`), each host the provider opens: its CLI's own hosts while no gateway serves it, and `providers.<id>.hosts`. A host that only `network.hosts` names does not count. Declare the URL as the provider's gateway, as the fix shows, with `access: private` for a loopback or private address. When Yunta's built-in gateway serves that CLI it takes the place of a declared gateway, and the fix says so: point the managed setting at the built-in gateway or remove it; or add the URL's host to `providers.<id>.hosts`, which the fix offers for a public URL on that port; or run the server without its built-in gateway, with neither `--gateway-upstream` nor `YUNTA_GATEWAY_UPSTREAM`, and then declare the gateway. |
 | Preflight, a provider probe, or a failure decision reports `machine_base_url_unusable` | This machine's managed settings impose a base URL Yunta cannot open. Ask the administrator to set it to an `http://` or `https://` URL with no user name, password, or query, then declare a gateway that opens it. |
 | A runner's account runs out of quota or refuses its credential | The run waits on the node's failure decision. Restore access and answer `retry`, or change the runner in your configuration and answer `rebind` (see [Change a live run](#change-a-live-run)). |
+| `The run reached its limit` | Answer with the amount to add, or stop the run ([when a run reaches its limit](costs-and-limits.md#when-a-run-reaches-its-limit)). |
+| `The project reached its daily limit` or `monthly limit` | Wait for the time the message gives, or ask an administrator to raise the [limit of the organization](organizations.md#limit-what-projects-spend). Then resume the runs you still want. |
+| A file is refused with `is not read: write …` | The key has another name. Write what the message says in its place. |
 | Gate waits on review | Run `yunta decide <run-id>` (resuming does not answer an open gate). |
 | Old runs consume disk space | Preview cleanup with `yunta prune --dry-run` and `yunta gc --dry-run`. |
 
@@ -53,9 +56,12 @@ yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --check
 yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
 ```
 
+- **What happens by itself:** A daemon with a local SQLite store upgrades it when it starts. It first writes a copy beside the database, such as `yunta.pre-migrate-13.db`, that only your account can read.
+- **What waits for you:** A local store with more than 50,000 events, and every PostgreSQL store, ask for `yunta migrate --apply`. For PostgreSQL, stop every server first. One that finds older data does not start and changes nothing.
 - **Local Maintenance Mode:** If a local SQLite daemon detects repairable schema drift, a large pending projection rebuild, or an orphaned `policy_state` row after key rotation, it enters Maintenance Mode with zero open SQLite handles. Diagnostic and migration commands (`yunta doctor`, `yunta diagnose`, `yunta open`, `yunta migrate`) stay available while new runs return `unavailable` (`migration_required`).
 - **Safe apply:** `yunta migrate --apply` creates a `0600` `VACUUM INTO` backup, verifies `PRAGMA integrity_check` (rolling back on error), and transitions back to normal operation without dropping active browser sessions.
 - **Offline & PostgreSQL:** `--offline --check` reads strictly read-only without starting a daemon; PostgreSQL migrations serialize under `pg_advisory_lock`.
+- **Runs of an earlier release:** [CHANGELOG.md](../../CHANGELOG.md) says under **What you change** what a release does with them. A run recorded before Yunta kept prices shows its tokens and no cost, and its receipt does not verify.
 
 ## Rebuild projections from the event log
 
@@ -67,18 +73,15 @@ yunta doctor --rebuild
 
 ## Resume, close, delete, and prune runs
 
-Every run command accepts either a full 26-character ULID or any unique trailing suffix of 4–26 characters (ambiguous suffixes fail closed listing all matches). Runs stopped by a person or a cap remain resumable over their existing worktree and local branch:
+Every run command accepts either a full 26-character ULID or any unique trailing suffix of 4–26 characters (ambiguous suffixes fail closed listing all matches). Runs stopped by a person or a limit remain resumable over their existing worktree and local branch:
 
 ```sh
 yunta stop <run-id>
-yunta grant <run-id> 500000
+yunta grant <run-id> '$10'
 yunta resume <run-id>
 ```
 
-`yunta grant` raises the run's token budget. `--cap` names another cap, and `--node <node>` raises it at that node only: `yunta grant <run-id> 20000 --cap session_tokens --node sort`. The run's token budget belongs to the run and takes no node.
-
-- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 2 --cap visits --node sort` prints `Granted sort 2 more visits`. `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
-- **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
+`yunta grant <run-id> '$10'` raises what the run may cost, and `yunta grant <run-id> 10M` the tokens it may use ([limits of a run](costs-and-limits.md#raise-a-limit-before-a-run-reaches-it)). To raise a limit and go on in one command, use `yunta resume <run-id> --grant '$10'`.
 
 `yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the tasks that are done stay done.
 
@@ -122,7 +125,7 @@ yunta gc
 
 ## Change a live run
 
-A run keeps the configuration it started with. When a node stops on a cap, or its runner's account stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
+A run keeps the configuration it started with. When a node stops at a limit, or its runner's account stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
 
 ### Go on with another model
 
@@ -163,9 +166,9 @@ The builder step was using Opus 5.6, and builder has no fallback. Wait and retry
 - **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. In a step of a call that the run started with `--runner <call>/<step>=<runner>`, that is the runner you gave it. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
 - **Edits in another window:** The web app, the desktop app and `yunta tui` read the decision again when you come back to their window, so an edit made elsewhere shows there. [What each option does](web.md#answer-a-failure-or-a-limit)
 
-### Grant more on a cap decision
+### Raise another limit
 
-A node that reaches a cap opens a decision that proposes a grant:
+A step can also stop at a limit of time, visits, memory, processes or disk. The run then waits on a decision that proposes an amount:
 
 ```text
 sort stopped: 3 visits, at its limit of 3
@@ -173,11 +176,20 @@ sort stopped: 3 visits, at its limit of 3
   2. Stop run (stop)
 ```
 
-`yunta decide <run-id> grant` grants the proposed amount: a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap. `yunta decide <run-id> grant --text 2` grants another amount, written in the same notation as `yunta grant` takes. The proposals read in that notation too, such as `Grant 7m 30s more`, `Grant 20,000 more tokens`, or `Grant 512MiB more`. The answer prints the grant the engine recorded, such as `Granted sort 2 more visits`.
+`yunta decide <run-id> grant` grants what the decision proposes, and `--text 2` another amount. To raise a limit before a step reaches it, name it with `--cap`:
 
-- **Where a grant goes:** A grant of the run's token budget goes to the run. A grant of `session_tokens`, `wall_time`, `memory`, `processes`, `disk`, or `visits` goes to the node that stopped, and the retry runs under the raised limit.
-- **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `Grant the run 10,000 more tokens`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
-- **A grant raises a limit:** A grant adds to a limit and never sets one, so a grant of a cap the run does not limit where the grant applies is refused with `grant_no_limit`.
+```sh
+yunta grant <run-id> 10m --cap wall_time --node sort
+yunta grant <run-id> '$2' --cap session_cost --node sort
+yunta grant <run-id> 2 --cap visits --preview
+```
+
+- **Limits you can name:** `cost` and `tokens` of the run, and `session_cost`, `session_tokens`, `wall_time`, `visits`, `memory`, `processes` and `disk` of a step. `--node` names the step. Without it, the grant raises the limit at every step.
+- **Amounts:** Write what your configuration takes for the same limit: `$2`, `600K`, a whole number of visits or processes, a time such as `10m` or `'1h 30m'`, or a size such as `512MiB`. A time or a size needs its unit, except that a bare number of memory or disk is bytes.
+- **What is proposed:** A quarter of the limit, and at least what lets the step go on.
+- **What the answer says:** The grant that was recorded, such as `Granted sort 2 more visits`.
+- **Only limits that exist:** A grant adds to a limit and never sets one. Where there is none, it is refused with `grant_no_limit`.
+- **The organization's limit holds:** A run with a limit of $20 under one of $25 is offered at most `$5` more. A larger amount is refused, and at the organization's limit nothing can be granted.
 
 ## Live backups, restore, and diagnostics
 

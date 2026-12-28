@@ -1,27 +1,44 @@
 //! What the run wrote down: its events, its receipt, what it spent, its steps and where it works.
 //! The thread is one reading of this. Here is all of it, for whoever checks one against the other.
 
+use surco_core::{Bars, BarsPart, BarsRow};
 use surco_tokens::Tone;
 use yunta_domain::id::Timestamp;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::method_views::format_utc_timestamp_ms;
 use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    accepted_says, at_event, decision_came, details_facts, diagnostic_of, failed_attempt,
-    failed_attempts_title, how_it_failed, receipt_covers, spent_by_session, step_says,
-    steps_in_order, task_says, tasks_title, usage_facts, visits_say, Fact, ReceiptStanding,
-    NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING, RECEIPT_COMES, RECORD, UNCERTAIN, VERIFYING,
+    accepted_says, at_event, by_session, decision_came, details_facts, diagnostic_of,
+    failed_attempt, failed_attempts_title, how_it_failed, receipt_covers, show_all, step_says,
+    steps_facts, steps_in_order, task_says, tasks_title, visits_say, Fact, ReceiptStanding,
+    NOTHING_USED, NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING, RECEIPT_COMES, RECORD,
+    SESSIONS_SHOWN, VERIFYING,
 };
 use yunta_render::run_window::{reading_says, unread_says, WritingBox};
+use yunta_render::usage::{
+    by_model, by_step, notes, surco_row, ModelRow, StepRow, TokenKind, BY_PROVIDER, BY_SESSION,
+    BY_STEP,
+};
 
 use super::super::render_canonical_dag_lines;
+use super::super::usage::{self, BarColumns};
 use super::evidence::{Around, Tells};
 use super::writing_box::line_tone;
 use crate::state::run::evidence::{ItemAct, Recorded, Section};
 use crate::state::run::laid::Stop;
 
-/// The cells of the names of what a section lists: the longest is `Weighted tokens`.
+/// The cells of the names of what a section lists: the longest is `Review reports`.
 const NAMES: usize = 17;
+
+/// The widest a row with a bar gets: in a longer one the eye loses the name on its way to the
+/// figure.
+const BARS_CELLS: usize = 72;
+
+/// The cells what a row opens into starts at.
+const INSIDE: usize = 2;
+
+/// The name of the sessions after the first ones, among what a person opened.
+const EVERY_SESSION: &str = "every session";
 
 /// The cells what an event says starts at, after its number.
 const EVENT_NUMBER: usize = 6;
@@ -41,7 +58,7 @@ pub(super) fn tell(tells: &mut Tells<'_>, section: Section, around: Around<'_>) 
     match section {
         Section::Events => tells.events(),
         Section::Receipt => tells.receipt(run),
-        Section::Usage => tells.usage(run, around.prices),
+        Section::Usage => tells.usage(run),
         Section::Steps => tells.steps(run, around),
         Section::Details => tells.details(run),
     }
@@ -251,27 +268,143 @@ impl Tells<'_> {
 
     // What it spent.
 
-    fn usage(&mut self, run: &RunView, prices: Option<bool>) {
-        self.facts(&usage_facts(run, prices));
-        let spent = spent_by_session(run);
-        if spent.iter().any(|spent| spent.is_uncertain()) {
-            self.toned(UNCERTAIN, Tone::Warning);
+    fn usage(&mut self, run: &RunView) {
+        let theme = self.pen.theme;
+        let cells = self.pen.cells.min(BARS_CELLS);
+        match &run.usage.meter {
+            Some(meter) => {
+                for line in usage::whole(meter, cells, theme) {
+                    self.still(line);
+                }
+            }
+            None => self.quiet(NOTHING_USED),
+        }
+        for note in notes(&run.usage) {
+            self.quiet(&note);
         }
         self.space();
         self.act("Compare in Health", ItemAct::CompareInHealth);
-        if spent.is_empty() {
+        self.by_provider(run, cells);
+        self.by_step(run, cells);
+        self.by_session(run);
+    }
+
+    /// What each model used, on a bar for its tokens and another for its cost. Each has a scale of
+    /// its own, and one legend says what a mark is in all of them.
+    fn by_provider(&mut self, run: &RunView, cells: usize) {
+        let theme = self.pen.theme;
+        let models = by_model(&run.usage.models);
+        let Some(first) = models.first() else {
             return;
-        }
-        self.heading("By session");
-        self.quiet(OUTPUT_COUNTS_REASONING);
-        // In lines: a table of so many columns would not fit beside a thread.
-        for session in spent {
-            self.space();
-            self.lines(self.pen.bold(&session.title()), None);
-            for line in session.lines() {
-                self.quiet(&line);
+        };
+        let bars_of = |model: &ModelRow| -> Vec<BarsRow> {
+            let count = model.tokens.says.trim_end_matches(" tokens");
+            let tokens = BarsRow {
+                value: count.to_string(),
+                ..surco_row("  tokens", &model.tokens)
+            };
+            let cost = model.cost.as_ref().map(|cost| surco_row("  cost", cost));
+            [tokens].into_iter().chain(cost).collect()
+        };
+        let rows: Vec<Vec<BarsRow>> = models.iter().map(bars_of).collect();
+        let kinds = kinds_in(rows.iter().flatten());
+        let of_cost = models.iter().find_map(|model| model.cost.as_ref());
+        // In the order each model has them.
+        let scales = [
+            Bars::new(first.tokens.of).row(kinds.clone()),
+            Bars::new(of_cost.map_or(0, |cost| cost.of)).row(kinds),
+        ];
+        let columns = BarColumns::of(rows.iter().flatten(), cells);
+
+        self.heading(BY_PROVIDER);
+        if columns.draws_bars() {
+            let [of_tokens, _] = &scales;
+            for line in usage::legend(of_tokens, cells, theme) {
+                self.still(line);
             }
         }
+        for (model, rows) in models.iter().zip(&rows) {
+            let name = format!("{}  {}", model.provider_name, model.model_name);
+            let goes_on = model.in_progress.as_ref();
+            let goes_on = goes_on.map_or_else(String::new, |says| format!(" · {says}"));
+            let about = self.pen.clean(&format!("  {}{goes_on}", model.sessions));
+            let name = (self.pen.row())
+                .say(self.pen.clean(&name), theme.body())
+                .say(about, theme.muted());
+            self.still(self.pen.end(name).line);
+            for (row, bars) in rows.iter().zip(&scales) {
+                self.still(columns.line(bars, row, cells, theme));
+            }
+        }
+    }
+
+    /// What each step used. One the run came to more than once opens into its visits.
+    fn by_step(&mut self, run: &RunView, cells: usize) {
+        let theme = self.pen.theme;
+        let steps = by_step(run);
+        let Some(first) = steps.first() else {
+            return;
+        };
+        let row = |step: &StepRow| surco_row(self.pen.clean(step.node.as_str()), &step.bar);
+        let rows: Vec<BarsRow> = steps.iter().map(row).collect();
+        let columns = BarColumns::of(&rows, cells);
+        let bars = Bars::new(first.bar.of);
+        self.heading(BY_STEP);
+        for (step, row) in steps.iter().zip(&rows) {
+            let line = columns.line(&bars, row, cells, theme);
+            if step.bar.parts.len() < 2 {
+                self.still(line);
+                continue;
+            }
+            let name = format!("step {}", step.node);
+            let open = self.open.unfolded.contains(&name);
+            self.press(vec![line], ItemAct::Fold(name));
+            for visit in step.bar.parts.iter().filter(|_| open) {
+                self.inside(&visit.says);
+            }
+        }
+    }
+
+    /// The sessions that cost most, each opening into what it used and did, and the way to the
+    /// rest of them.
+    fn by_session(&mut self, run: &RunView) {
+        let theme = self.pen.theme;
+        let sessions = by_session(run);
+        if sessions.is_empty() {
+            return;
+        }
+        self.heading(BY_SESSION);
+        self.quiet(OUTPUT_COUNTS_REASONING);
+        let every = self.open.unfolded.contains(EVERY_SESSION);
+        let shown = if every {
+            sessions.len()
+        } else {
+            SESSIONS_SHOWN
+        };
+        for spent in sessions.iter().take(shown) {
+            let left = self.pen.row();
+            let left = left.say(self.pen.clean(&spent.title()), theme.body());
+            let cost = self.pen.clean(&spent.cost().unwrap_or_default());
+            let right = self.pen.row().say(cost, theme.tone(Tone::Strong));
+            let row = self.pen.between(left, right).line;
+            let name = format!("session {}", spent.session.id);
+            let open = self.open.unfolded.contains(&name);
+            self.press(vec![row], ItemAct::Fold(name));
+            for line in spent.lines().iter().filter(|_| open) {
+                self.inside(line);
+            }
+        }
+        if let Some(all) = show_all(sessions.len()) {
+            let words = if every { "Show fewer" } else { &all };
+            self.act(words, ItemAct::Fold(EVERY_SESSION.to_string()));
+        }
+    }
+
+    /// What a row opens into, under it.
+    fn inside(&mut self, words: &str) {
+        let said = self.pen.narrower(INSIDE).muted(words);
+        let said = super::pen::indented(INSIDE, said);
+        self.lines(said.into_iter().map(|row| row.line).collect(), None);
     }
 
     // Its steps.
@@ -288,6 +421,7 @@ impl Tells<'_> {
             self.quiet(&reading_says("the map of the workflow"));
             self.space();
         }
+        self.facts(&steps_facts(run));
         for node in steps_in_order(run) {
             self.one_step(run, node);
         }
@@ -374,6 +508,26 @@ impl Tells<'_> {
         }
         self.audited(run);
     }
+}
+
+/// A row that shows nothing and has every kind of token of `rows`, from the cheapest to the
+/// dearest, so a kind has one mark in every bar whatever the first one has.
+fn kinds_in<'a>(rows: impl Iterator<Item = &'a BarsRow>) -> BarsRow {
+    let mut kinds: Vec<BarsPart> = Vec::new();
+    for part in rows.flat_map(|row| &row.parts) {
+        if part.label.is_some() && kinds.iter().all(|kind| kind.label != part.label) {
+            kinds.push(BarsPart {
+                amount: 0,
+                ..part.clone()
+            });
+        }
+    }
+    kinds.sort_by_key(|kind| {
+        let mut all = TokenKind::ALL.into_iter();
+        all.position(|it| kind.label.as_deref() == Some(it.name()))
+    });
+    let row = BarsRow::new("", "");
+    kinds.into_iter().fold(row, BarsRow::part)
 }
 
 const fn tone_of(standing: ReceiptStanding) -> Tone {

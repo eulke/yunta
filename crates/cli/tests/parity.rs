@@ -38,6 +38,7 @@ nodes:
   plan:
     kind: agent
     prompt: Write plan.
+    max_tokens: 2M
     outputs: { tasks: tasks }
   approve:
     kind: gate
@@ -575,7 +576,7 @@ nodes:
         assert_eq!(cli_receipt.delivered_commit, cli_commit);
         assert_eq!(mcp_receipt.delivered_commit, mcp_commit);
         assert_eq!(cli_receipt.sessions, mcp_receipt.sessions);
-        assert_eq!(cli_receipt.tokens, mcp_receipt.tokens);
+        assert_eq!(cli_receipt.spent, mcp_receipt.spent);
         assert_eq!(
             cli_receipt.cited_objects.len(),
             mcp_receipt.cited_objects.len()
@@ -780,8 +781,21 @@ nodes:
         ));
         let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
 
-        let started =
-            run_cli_with_transport(&argv(&["--json", "run", "parity", "Grant test"]), &tx).await;
+        let started = run_cli_with_transport(
+            // A grant raises the limits a run has, and sets none.
+            &argv(&[
+                "--json",
+                "run",
+                "parity",
+                "Grant test",
+                "--max-cost",
+                "$25",
+                "--max-tokens",
+                "600,000",
+            ]),
+            &tx,
+        )
+        .await;
         assert_eq!(
             started.exit_code, 3,
             "attached run settling on the question of its failure must exit 3: {}",
@@ -790,6 +804,10 @@ nodes:
         let run_json: Value = serde_json::from_str(&started.stdout).unwrap();
         let run_id_str = run_json["id"].as_str().unwrap().to_string();
         let run_id = RunId::parse(&run_id_str).unwrap();
+        assert_eq!(
+            run_json["usage"]["meter"]["limit"],
+            json!({ "cost": "25", "tokens": 600_000 })
+        );
 
         // Check `yunta status <run> --node plan` and missing node error on real daemon.
         let node_status =
@@ -804,7 +822,7 @@ nodes:
             run_cli_with_transport(&argv(&["status", &run_id_str, "--node", "missing"]), &tx).await;
         assert_eq!(bad_node.exit_code, 1);
 
-        // Stop run, then resume with `--grant 50000` (default tokens).
+        // Stop run, then resume with `--grant 50000`, which is in tokens.
         let stop1 = run_cli_with_transport(&argv(&["stop", &run_id_str]), &tx).await;
         assert_eq!(stop1.exit_code, 0, "stop failed: {}", stop1.stderr);
 
@@ -876,7 +894,24 @@ nodes:
         });
         assert!(resumed_with_reviewer, "expected runner_override=reviewer");
 
-        // `yunta grant --node` raises one node's cap; the run's token budget takes no node, and
+        let grant = |more: &'static [&'static str]| {
+            let mut line = argv(&["--json", "grant", &run_id_str]);
+            line.extend(argv(more));
+            line
+        };
+        let before = engine.events_for_run(&run_id).unwrap().len();
+        let shown = run_cli_with_transport(&grant(&["$7", "--preview"]), &tx).await;
+        assert_eq!(shown.exit_code, 0, "preview failed: {}", shown.stderr);
+        let shown: Value = serde_json::from_str(&shown.stdout).unwrap();
+        assert_eq!(shown["cap"], "cost");
+        assert_eq!(shown["written"]["kind"], "grants", "{shown}");
+        assert_eq!(engine.events_for_run(&run_id).unwrap().len(), before);
+        let signed = run_cli_with_transport(&grant(&["$7"]), &tx).await;
+        assert_eq!(signed.exit_code, 0, "grant failed: {}", signed.stderr);
+        let signed: Value = serde_json::from_str(&signed.stdout).unwrap();
+        assert_eq!(signed["run"]["usage"]["meter"]["limit"]["cost"], "32");
+
+        // `yunta grant --node` raises one node's cap; what the whole run may use takes no node, and
         // the refusal names the cap that a node does take.
         let node_grant = run_cli_with_transport(
             &argv(&[

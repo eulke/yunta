@@ -33,14 +33,14 @@ impl Catalog {
             };
         }
         let rpc = Method::parse(method).ok_or_else(denied)?;
-        let level = match access_of(rpc) {
-            Access::Run
-                if rpc == Method::RunResume
-                    && !params.get("grant_tokens").is_none_or(Value::is_null) =>
-            {
-                Access::Approve
-            }
-            level => level,
+        let grants = rpc == Method::RunResume && {
+            let submitted: ResumeSubmission = parse_params(params.clone())?;
+            submitted.resume.grant.is_some()
+        };
+        let level = if grants {
+            access_of(Method::RunGrant)
+        } else {
+            access_of(rpc)
         };
         let run_id = params.get("run_id").and_then(Value::as_str);
         match method {
@@ -48,6 +48,11 @@ impl Catalog {
             | "initiative.list" | "daemon.status" | "policy.status" | "provider.list"
             | "provider.models" | "provider.status" => return Ok(None),
             "decision.list" if run_id.is_none() => return Ok(None),
+            "provider.prices" | "provider.quotas"
+                if params.get("project").is_none_or(Value::is_null) =>
+            {
+                return Ok(None);
+            }
             "initiative.define" | "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params.clone())?;
                 if p.spec
@@ -207,6 +212,7 @@ impl Dispatcher {
             names: self.names_of(auth),
             groups: auth.groups.clone(),
             remote: auth.remote,
+            prices: self.policy.prices(),
             may_answer: self.may_answer(c, auth, run),
             may_message: self.may(c, auth, run, Method::SessionSteer),
             may_start: self.may(c, auth, run, Method::RunStart),
@@ -228,16 +234,17 @@ impl Dispatcher {
     }
 
     /// A decision as whoever calls reads it: projected again from events redacted for somebody on
-    /// another machine.
+    /// another machine, and in words with no dollars for somebody who may not see prices.
     pub(super) fn decision_for_reader(
         &self,
         auth: &AuthContext,
         eng: &Engine,
         mut view: DecisionView,
     ) -> Result<DecisionView, ProtocolError> {
-        if auth.remote {
-            let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
-            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)?;
+        let (remote, prices) = (auth.remote, self.policy.prices());
+        if remote || prices == Prices::Hidden {
+            let draft = yunta_engine::notes::AnswerDraft::default();
+            view = eng.get_decision_for_reader(&view.run, &view.id, &draft, remote, prices)?;
         }
         self.mark_own_notes(auth, &mut view);
         Ok(view)

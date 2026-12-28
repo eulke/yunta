@@ -204,6 +204,7 @@ pub fn outcome_rows(entry: &ThreadEntryBody) -> Vec<(&'static str, String)> {
     let ThreadEntryBody::Outcome {
         delivery,
         took_ms,
+        cost,
         decisions_by_reader,
         branch,
         pull_request,
@@ -236,5 +237,6 @@ pub fn outcome_rows(entry: &ThreadEntryBody) -> Vec<(&'static str, String)> {
         decided => format!(", {decided} decisions by you"),
     };
     rows.push(("Took", format!("{}{decided}", span(*took_ms))));
+    rows.extend(cost.clone().map(|cost| ("Cost", cost)));
     rows
 }

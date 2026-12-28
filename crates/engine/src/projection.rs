@@ -1,5 +1,5 @@
 //! Pure projection builders folding run events and blobs into [`RunView`],
-//! [`DecisionView`], [`StatsView`], and [`VerifyReport`].
+//! [`DecisionView`] and [`VerifyReport`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,18 +16,22 @@ use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, SessionId, TaskId,
 };
-use yunta_domain::workflow::{NodeKind, Workflow};
+use yunta_domain::meter::Meter;
+use yunta_domain::spend::{Prices, SpendLimit};
+use yunta_domain::workflow::{Node, NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::RunPlan;
+use yunta_protocol::usage::{session_metered, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionSummaryView, DecisionView,
     DeliveryView, DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView,
     NoteAnswerView, NoteView, PartDiffState, PullRequestView, RecommendationView,
-    RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView, TreeView, UsageView,
-    VerifyReport,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
+use crate::exec_loop::budget::LiveSpends;
+use crate::limit_stops::{LimitStops, Now};
 use crate::model_views::{
     models_run, nobody_left, reviews_done, seat_views, sessions_that_went_on,
 };
@@ -191,7 +195,18 @@ pub(crate) fn contest_asks(criterion: &str, who: &str) -> String {
     format!("Accept {criterion} without proof for {who}?")
 }
 
-/// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
+/// What the log of a run does not say of its spending.
+pub(crate) struct Spending<'a> {
+    /// What each turn under way used so far.
+    pub(crate) live: &'a LiveSpends,
+    /// What the organization lets any run use.
+    pub(crate) organization: SpendLimit,
+    /// What each session of a step may use, by the workflow alone.
+    pub(crate) session_limit: &'a dyn Fn(&NodePath) -> SpendLimit,
+}
+
+/// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata, with what the
+/// log says of its spending.
 pub fn project_run_view(
     run_id: &RunId,
     events: &[Event],
@@ -199,9 +214,32 @@ pub fn project_run_view(
     request_text: Option<String>,
     read: ReadBlob<'_>,
 ) -> RunView {
+    let session_limit = |node: &NodePath| {
+        let step = workflow.and_then(|workflow| workflow.nodes.get(&node.leaf()));
+        let step = step.filter(|_| node.parent().is_none());
+        step.map_or(SpendLimit::NONE, Node::session_limit)
+    };
+    let spending = Spending {
+        live: &LiveSpends::new(),
+        organization: SpendLimit::NONE,
+        session_limit: &session_limit,
+    };
+    project_run_view_spending(run_id, events, workflow, request_text, read, &spending)
+}
+
+/// [`project_run_view`] of a run whose turns under way, and whose organization, the engine knows.
+pub(crate) fn project_run_view_spending(
+    run_id: &RunId,
+    events: &[Event],
+    workflow: Option<&Workflow>,
+    request_text: Option<String>,
+    read: ReadBlob<'_>,
+    spending: &Spending<'_>,
+) -> RunView {
     let mut state = RunState::default();
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
+    let mut limits = LimitStops::default();
     let mut findings = Findings::default();
     let mut plans = TaskPlans::default();
     let mut session_tasks = BTreeMap::new();
@@ -240,6 +278,7 @@ pub fn project_run_view(
         }
         findings.hear(&ev.body, read);
         plans.hear(&ev.body);
+        limits.hear(&ev.body, &state);
         match &ev.body {
             EventBody::SessionOpened {
                 session,
@@ -292,18 +331,6 @@ pub fn project_run_view(
                     },
                 );
             }
-            EventBody::TurnStarted {
-                session,
-                allocation: Some(grant),
-                ..
-            } => {
-                if let Some(a) = sessions_map
-                    .get_mut(session)
-                    .and_then(|s| s.accounting.as_mut())
-                {
-                    a.reserved_weighted = grant.tokens;
-                }
-            }
             EventBody::ReviewCompleted {
                 session, candidate, ..
             } => {
@@ -316,7 +343,7 @@ pub fn project_run_view(
             }
             EventBody::TurnFinished {
                 session,
-                usage,
+                spent,
                 metrics,
                 ..
             } => {
@@ -325,18 +352,12 @@ pub fn project_run_view(
                     .and_then(|s| s.accounting.as_mut())
                 {
                     if metrics.as_ref().is_some_and(|m| m.unsettled) {
-                        let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
-                        a.in_flight_weighted = a.in_flight_weighted.max(usage.weighted_tokens);
-                        a.reserved_weighted = held.saturating_sub(a.in_flight_weighted);
                         continue;
                     }
-                    a.reserved_weighted = 0;
-                    a.in_flight_weighted = 0;
                     a.turns = a.turns.saturating_add(1);
-                    a.tokens.add_assign(*usage);
+                    a.tokens = a.tokens.plus(spent.tokens());
                     if let Some(m) = metrics {
                         a.uncertain |= m.uncertain;
-                        a.reconciled_turns += u64::from(m.provisional.is_some());
                         for (source, bytes) in &m.prompt_parts {
                             let count = a.prompt_parts.entry(source.clone()).or_default();
                             *count = count.saturating_add(*bytes);
@@ -369,6 +390,7 @@ pub fn project_run_view(
                         open: true,
                         about_the_checks: *decision_kind == DecisionKind::Failure
                             && red_checks(events, node, ev.seq.get()).is_some(),
+                        limit_reached: None,
                         note_count: 0,
                         resolved_option: None,
                         expires_at: *expires_at,
@@ -655,23 +677,23 @@ pub fn project_run_view(
         }
     }
 
-    let total_in = state
-        .tokens
-        .uncached_input
-        .saturating_add(state.tokens.cache_read)
-        .saturating_add(state.tokens.cache_write);
-    let cache_hit_rate = if total_in > 0 {
-        state.tokens.cache_read as f64 / total_in as f64
-    } else {
-        0.0
+    for (id, view) in &mut sessions_map {
+        if let Some(accounting) = &mut view.accounting {
+            let own = (spending.session_limit)(&view.node);
+            accounting.meter = Meter::read(session_metered(&state, id, spending.live.get(id), own));
+        }
+    }
+    let usage = UsageView::of(&state, spending.live, spending.organization);
+    let sessions: Vec<SessionView> = sessions_map.into_values().collect();
+    let now = Now {
+        state: &state,
+        usage: &usage,
+        sessions: &sessions,
     };
-
-    let usage = UsageView {
-        tokens: state.tokens,
-        weighted_tokens: state.tokens.weighted_tokens,
-        cap: state.effective_token_cap(),
-        cache_hit_rate,
-    };
+    for summary in decision_summaries.values_mut().filter(|it| it.open) {
+        summary.limit_reached = limits.asked_by(&summary.id, &now);
+    }
+    let limit_reached = limits.stopped_the_run(&now);
 
     let tasks = tasks_map.into_values().collect();
 
@@ -686,6 +708,7 @@ pub fn project_run_view(
             .unwrap_or_default(),
         status: state.status,
         stop_reason: state.stop_reason,
+        limit_reached,
         outcome: state.outcome,
         request: request_text,
         base_sha: state.base_sha,
@@ -700,7 +723,7 @@ pub fn project_run_view(
         failures,
         follows: state.follows,
         findings: findings.listed(),
-        sessions: sessions_map.into_values().collect(),
+        sessions,
         usage,
         trees: trees_map.into_values().collect(),
         delivery: deliveries,
@@ -997,7 +1020,7 @@ pub(crate) fn resolve_part_docs<'a>(
 }
 
 /// Hydrates a complete [`DecisionView`] for `decision_id` by folding `events` and
-/// reading referenced documents and notes from `blobs`.
+/// reading referenced documents and notes from `blobs`, as who may see prices reads it.
 pub fn project_decision_view<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -1012,13 +1035,15 @@ pub fn project_decision_view<B: BlobStore>(
         workflow,
         blobs,
         &AnswerDraft::default(),
+        Prices::Shown,
     )
     .map(|(view, _)| view)
 }
 
 /// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
 /// `shows:` list so note validation, passage quoting, and note routing share one resolver. The
-/// menu says where the notes left so far go, and what `draft` holds with them.
+/// menu says where the notes left so far go, and what `draft` holds with them. The question and
+/// the names of the options are worded for who sees `prices`.
 pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -1026,6 +1051,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
     draft: &AnswerDraft,
+    prices: Prices,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut last_failures = BTreeMap::new();
@@ -1144,8 +1170,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 failure,
                 ..
             } => {
-                if let Failure::Cap { cap, used, allowed } = failure {
-                    caps.insert(node, (*cap, *used, *allowed));
+                if let Failure::Cap(stop) = failure {
+                    caps.insert(node, stop);
                 }
                 last_failures.insert(node, failure);
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {
@@ -1248,51 +1274,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         .map_or_else(|| node.to_string(), ToString::to_string);
                     match decision_kind {
                         DecisionKind::Cap => {
-                            if let Some((cap, used, allowed)) = caps.get(node) {
-                                let needed = workflow
-                                    .and_then(|workflow| {
-                                        workflow.nodes.get(
-                                            &yunta_domain::id::NodeId::parse(node.as_str()).ok()?,
-                                        )
-                                    })
-                                    .and_then(|n| match &n.kind {
-                                        NodeKind::Agent(a)
-                                            if a.runners.len() > 1
-                                                && *cap == yunta_domain::event::CapKind::Tokens =>
-                                        {
-                                            let ceiling =
-                                                events.iter().find_map(|e| match &e.body {
-                                                    EventBody::RunCreated { config, .. } => Some(
-                                                        config.limits.weighted_tokens_per_session,
-                                                    ),
-                                                    _ => None,
-                                                });
-                                            ceiling
-                                                .into_iter()
-                                                .chain(a.max_weighted_tokens)
-                                                .filter(|v| *v > 0)
-                                                .min()
-                                        }
-                                        _ => None,
-                                    });
-                                let gap = needed
-                                    .map(|n| {
-                                        format!(
-                                            " The next review needs {}. Shortfall is {}.",
-                                            yunta_domain::grant::grouped(n),
-                                            yunta_domain::grant::grouped(
-                                                used.saturating_add(n).saturating_sub(*allowed)
-                                            )
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                let stopped =
-                                    yunta_domain::grant::cap_stop(node, *cap, *used, *allowed);
-                                request_question = Some(if gap.is_empty() {
-                                    stopped
-                                } else {
-                                    format!("{stopped}.{gap}")
-                                });
+                            if let Some(stop) = caps.get(node) {
+                                request_question =
+                                    Some(yunta_domain::grant::cap_stop(node, stop, prices));
                             }
                         }
                         DecisionKind::Failure => match last_failures.get(node) {
@@ -2701,8 +2685,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         let grant = (opt.id.as_str() == "grant")
             .then(|| caps.get(&node))
             .flatten()
-            .map(|(cap, used, allowed)| GrantProposal::for_cap(*cap, *used, *allowed, &node));
-        let label = grant.as_ref().map(GrantProposal::label);
+            .map(|stop| GrantProposal::for_cap(stop, &node));
+        let label = grant.as_ref().map(|grant| grant.label(prices));
         let label = option_name(kind, label.as_deref().unwrap_or(&opt.label));
         menu_entries.push(DecisionMenuEntry {
             option: opt.id.clone(),
@@ -2720,7 +2704,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
             label,
-            grant: grant.as_ref().map(GrantProposalView::from),
+            grant: grant
+                .as_ref()
+                .map(|grant| GrantProposalView::of(grant, None, None)),
         });
     }
 
@@ -3007,6 +2993,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             kind,
             node: node.clone(),
             open,
+            may_not_fit: None,
             question,
             menu: menu_entries,
             recommendation,
@@ -3306,41 +3293,6 @@ pub fn verify_run_receipt<B: BlobStore>(
         reasons,
         receipt: Some(receipt),
     }
-}
-
-/// Computes aggregate token and session statistics across `runs`.
-pub fn compute_stats(runs: &[RunView]) -> StatsView {
-    let mut stats = StatsView {
-        runs: runs.len(),
-        ..StatsView::default()
-    };
-    for r in runs {
-        stats.sessions = stats.sessions.saturating_add(r.sessions.len());
-        stats.tokens.uncached_input = stats
-            .tokens
-            .uncached_input
-            .saturating_add(r.usage.tokens.uncached_input);
-        stats.tokens.cache_write = stats
-            .tokens
-            .cache_write
-            .saturating_add(r.usage.tokens.cache_write);
-        stats.tokens.cache_read = stats
-            .tokens
-            .cache_read
-            .saturating_add(r.usage.tokens.cache_read);
-        stats.tokens.output = stats.tokens.output.saturating_add(r.usage.tokens.output);
-        stats.weighted_tokens = stats
-            .weighted_tokens
-            .saturating_add(r.usage.weighted_tokens);
-    }
-    stats.tokens.weighted_tokens = stats.weighted_tokens;
-    let total_in = stats.tokens.uncached_input + stats.tokens.cache_read + stats.tokens.cache_write;
-    stats.cache_hit_rate = if total_in > 0 {
-        stats.tokens.cache_read as f64 / total_in as f64
-    } else {
-        0.0
-    };
-    stats
 }
 
 #[cfg(test)]
@@ -4302,13 +4254,14 @@ nodes:
         let receipt = Receipt {
             target: None,
             pending_usage: Default::default(),
+            at_least: false,
             run: run_id.clone(),
             through: Seq::new(1).unwrap(),
             log_digest: log_digest.clone(),
             delivered_commit: None,
             accepted_without_evidence: Vec::new(),
             sessions: Vec::new(),
-            tokens: yunta_domain::document::TokenTotals::default(),
+            spent: yunta_domain::spend::Spend::default(),
             cited_objects: vec![wf_digest.clone(), prompt_digest.clone()],
             knowledge_pins: Vec::new(),
             workflow_outputs: BTreeMap::new(),
@@ -4640,6 +4593,7 @@ nodes:
             Some(&wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
 
@@ -4934,6 +4888,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         let approve = view_unqual
@@ -5051,6 +5006,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         let revise = view_sub
@@ -5173,6 +5129,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
+            Prices::Shown,
         )
         .unwrap();
         assert!(

@@ -5,24 +5,32 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    div, prelude::*, relative, App, ClipboardItem, Div, Entity, FontWeight, ScrollAnchor,
+    div, prelude::*, relative, App, ClipboardItem, Div, Entity, FontWeight, Hsla, ScrollAnchor,
     ScrollHandle, SharedString, Stateful, Window,
 };
 use surco_tokens::Space;
 use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::id::RunId;
 use yunta_protocol::methods::Method;
+use yunta_protocol::usage::LimitReachedView;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, PartDiffState, RunView};
 use yunta_render::views::checks_failed;
 
 use super::components::{badge, heading, plural, run_identity, stage_name, stages, Icon};
 use super::factory_views::{run_destination, small_btn};
+use super::usage_meter::{beside_its_meter, measured, LimitBar, MeterSize};
 use crate::connection::DaemonConnection;
-use crate::inbox::{attempt_summary, stop_summary, Case, Group, InboxTarget, ReceiptCheck};
+use crate::inbox::{
+    attempt_summary, limit_summary, stop_summary, Case, Group, InboxTarget, ReceiptCheck,
+};
 use crate::theme::DesktopTheme;
 use crate::workspace::{role_label, short_decision_id, DesktopStore, FactorySection, StatusNotice};
 
 /// Enough of a request to tell it from another, with its question and its actions still in sight.
 const TITLE_ROWS: usize = 3;
+
+/// The bar of a limit is read beside its sentence, so it is no wider than one.
+const LIMIT_BAR_WIDTH: f32 = 260.;
 
 #[derive(Default)]
 pub(crate) struct InboxScroll {
@@ -646,6 +654,7 @@ impl Desk<'_> {
         let run = case.run;
         let mut meta = vec![context(run)];
         let (_, mut title) = run_identity(run);
+        let limit = case.limit();
         let (icon, label, color, bg) = match case.group {
             Group::Intervention => (
                 Icon::Alert,
@@ -697,7 +706,7 @@ impl Desk<'_> {
                 .get(&summary.id)
                 .filter(|_| !self.state.stale_decisions.contains(&summary.id))
             {
-                title = d.question.clone();
+                title.clone_from(&d.question);
             }
             if summary.kind == DecisionKind::Failure {
                 let checks = checks_failed(&summary.node, summary.about_the_checks);
@@ -714,11 +723,10 @@ impl Desk<'_> {
             if drafts > 0 {
                 meta.push(plural(drafts, "unsent draft"));
             }
-            if summary.kind == DecisionKind::Cap {
-                meta.push("Limit reached".into());
-            }
         } else if run.status == RunStatus::Stopped {
-            meta.push(stop_summary(run.stop_reason.as_ref()));
+            if limit.is_none() {
+                meta.push(stop_summary(run));
+            }
             if let Some(f) = run.failures.last() {
                 meta.push(attempt_summary(f));
             }
@@ -746,6 +754,26 @@ impl Desk<'_> {
                 meta.push(format!("Last failure · {}", attempt_summary(f)));
             }
         }
+        let (icon, title) = match limit {
+            Some(limit) => (Icon::Octagon, limit.title.clone()),
+            None => (icon, title),
+        };
+        let words = column(t, 2.).child(heading(title, 13., t)).child(
+            div()
+                .text_size(t.scaled(12.))
+                .text_color(t.ink_muted())
+                .child(meta.join(" · ")),
+        );
+        let surface = t.surface_base();
+        let words = match limit {
+            Some(limit) => words
+                .flex_1()
+                .children(self.where_it_stands(&run.id, limit, surface)),
+            None => {
+                let id = format!("inbox-usage-{}", run.id);
+                beside_its_meter(words, id, run.usage.meter.as_ref(), surface, t)
+            }
+        };
         div()
             .flex()
             .items_center()
@@ -754,18 +782,29 @@ impl Desk<'_> {
             .px(t.scaled(15.))
             .py(t.scaled(12.))
             .child(icon.draw(t, 17., color))
-            .child(
-                column(t, 2.).flex_1().child(heading(title, 13., t)).child(
-                    div()
-                        .text_size(t.scaled(12.))
-                        .text_color(t.ink_muted())
-                        .child(meta.join(" · ")),
-                ),
-            )
+            .child(words)
             .when(!label.is_empty(), |row| {
                 row.child(badge(label, color, bg, t))
             })
             .child(Icon::Next.draw(t, 15., t.ink_primary()))
+    }
+
+    /// How far a run got in the limit it reached, in words and as a bar that says nothing else.
+    fn where_it_stands(&self, run: &RunId, limit: &LimitReachedView, surface: Hsla) -> [Div; 2] {
+        let t = self.theme;
+        let says = div()
+            .text_color(t.ink_body())
+            .child(limit_summary(limit, self.state.clock.now()));
+        let bar = limit.meter.as_ref().and_then(|meter| {
+            let id = format!("inbox-limit-{run}");
+            let bar = LimitBar::of(meter)?.draw_of(&id, MeterSize::Cell, surface, t);
+            Some(measured(id, "Used", meter).child(bar))
+        });
+        let bar = div()
+            .max_w(t.scaled(LIMIT_BAR_WIDTH))
+            .when(bar.is_some(), |room| room.py(t.scaled(6.)))
+            .children(bar);
+        [says, bar]
     }
 
     fn card(&self, case: &Case<'_>, priority: bool, anchor: ScrollAnchor) -> Stateful<Div> {

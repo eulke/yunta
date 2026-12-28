@@ -130,7 +130,7 @@
 .run-window :is(.run-foot, .run-chat, .run-confirmation):focus-visible {
   outline: 0;
 }
-.run-window :is(.run-scroll, .run-chat-log, .run-table, .run-to-sign):focus-visible {
+.run-window :is(.run-scroll, .run-chat-log, .run-to-sign):focus-visible {
   outline-offset: -3px;
 }
 .run-window :is(code, pre) {
@@ -586,8 +586,9 @@
 }
 .run-step > button {
   display: grid;
-  grid-template-columns: 16px auto minmax(0, 1fr) auto 14px;
-  gap: 8px;
+  /* The time is as wide as most of them are, so what each step cost is one column down the run. */
+  grid-template-columns: 16px auto minmax(0, 1fr) auto minmax(62px, auto) 14px;
+  gap: 0 8px;
   align-items: center;
   width: calc(100% + 12px);
   min-height: 36px;
@@ -610,10 +611,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.run-step-when {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.run-step > button > .run-time {
+  grid-column: 5;
+  text-align: right;
+}
+.run-step > button > .run-chevron {
+  grid-column: 6;
 }
 .run-model-changed > svg {
   width: 14px;
@@ -1150,7 +1153,7 @@
 }
 .run-question > input,
 .run-amount > input,
-.run-limit > :is(input, select),
+.run-limit > select,
 .run-filters select,
 .run-by-hand > textarea {
   width: 100%;
@@ -1268,18 +1271,6 @@
 .run-done {
   padding: 9px 14px;
   border-bottom: 1px solid var(--line);
-}
-.run-amount {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px 0;
-  font-size: 13px;
-}
-.run-amount > label {
-  flex: none;
-  max-width: 50%;
-  color: var(--s-ink-muted);
 }
 .run-note {
   display: flex;
@@ -1554,7 +1545,7 @@
   overscroll-behavior: contain;
 }
 .run-side-body > p,
-.run-side-body section:not(.run-table) > p {
+.run-side-body section > p {
   padding: 0 16px 10px;
   font-size: 13px;
   color: var(--s-ink-muted);
@@ -1787,33 +1778,6 @@
   padding-block: 8px;
   font-family: var(--s-font-mono);
   font-size: 12px;
-}
-.run-table {
-  margin-inline: 16px;
-  overflow-x: auto;
-}
-.run-table table {
-  border-collapse: collapse;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.run-table :is(th, td) {
-  padding: 6px 14px 6px 0;
-  border-top: 1px solid var(--line);
-  text-align: right;
-  white-space: nowrap;
-}
-.run-table thead th {
-  border-top: 0;
-  font-weight: 500;
-  color: var(--s-ink-muted);
-}
-.run-table :is(th:first-child, td:nth-child(2), thead th:nth-child(2)) {
-  text-align: left;
-}
-.run-table tbody th {
-  font-weight: 500;
-  color: var(--s-ink-primary);
 }
 .run-steps {
   margin: 4px 16px 12px;
@@ -2096,15 +2060,6 @@
   .run-foot .run-col {
     padding-inline: 10px;
   }
-  .run-meta > .run-status {
-    flex: 1;
-    min-width: 0;
-    white-space: normal;
-  }
-  .run-meta > .run-calm {
-    flex: 1 0 100%;
-    order: 9;
-  }
   .run-head .route-rail {
     margin-right: -14px;
     padding-right: 24px;
@@ -2209,7 +2164,7 @@
   .run-filters select,
   .run-question > input,
   .run-amount > input,
-  .run-limit > :is(input, select),
+  .run-limit > select,
   .run-unopened > label,
   .run-filters > label {
     min-height: 44px;

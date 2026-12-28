@@ -6674,8 +6674,8 @@ dependencies = [
 
 [[package]]
 name = "surco-core"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 dependencies = [
  "surco-tokens",
  "unicode-width",
@@ -6683,8 +6683,8 @@ dependencies = [
 
 [[package]]
 name = "surco-tokens"
-version = "1.0.0"
-source = "git+https://github.com/eulke/surco?tag=v1.0.0#151e2007c742085d4407856f047f6dbc513a6d90"
+version = "2.0.1"
+source = "git+https://github.com/eulke/surco?tag=v2.0.1#44c4e13d06210fbd1bfe7faf20e1cc3c830c6e7f"
 
 [[package]]
 name = "svg_fmt"
@@ -8882,6 +8882,7 @@ dependencies = [
  "const-hex",
  "futures-util",
  "globset",
+ "jiff 1.1.1",
  "jsonrpsee-types",
  "semver",
  "serde",

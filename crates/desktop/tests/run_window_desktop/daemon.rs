@@ -18,6 +18,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{ConfigEditParams, Method, Role, RunPreflightParams};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::RunThread;
+use yunta_protocol::usage::ProviderPricesView;
 use yunta_protocol::views::{
     DaemonStatusView, MigrationPlanView, Page, RunChange, RunView, SubscriptionEvent, VoiceMessage,
 };
@@ -61,6 +62,7 @@ pub struct Served {
     /// The session at work on the first task of the plan. Nobody is at the tasks without it.
     pub at_the_task: Option<SessionId>,
     pub receipt: Value,
+    pub prices: ProviderPricesView,
     /// Every read waits for [`ScriptDaemon::answer_reads`].
     pub holds: bool,
     held: Vec<Waits>,
@@ -124,6 +126,7 @@ fn is_a_read(sent: &Sent) -> bool {
         | Method::RunThread
         | Method::RunVoice
         | Method::ProviderModels
+        | Method::ProviderQuotas
         | Method::ProviderStatus => true,
         Method::DecisionGet => !has("text") && !has("notes"),
         Method::SideChatGet => !has("after"),
@@ -146,6 +149,7 @@ fn is_an_act(method: Method) -> bool {
             | Method::RunSync
             | Method::RunDelete
             | Method::RunGrant
+            | Method::RunGrantPreview
             | Method::RunStart
             | Method::SideChatAsk
             | Method::SideChatStop
@@ -167,6 +171,7 @@ impl ScriptDaemon {
             said: None,
             at_the_task: None,
             receipt: Value::Null,
+            prices: ProviderPricesView::default(),
             holds: false,
             held: Vec::new(),
             reads: Vec::new(),
@@ -228,6 +233,23 @@ impl ScriptDaemon {
             .position(|waits| is(waits.sent.method));
         let at = at.ok_or("no request waits for it")?;
         Ok(served.unanswered.remove(at))
+    }
+
+    /// Lets go of the requests of `method` at the front that are `on_the_way` to what the person is
+    /// after, as every letter of an amount asks about what is written so far.
+    pub fn lets_go(&self, method: Method, on_the_way: impl Fn(&Value) -> bool) {
+        let served = &mut *self.served();
+        while let Some(sent) = served.sent.front() {
+            if sent.method != method || !on_the_way(&sent.params) {
+                break;
+            }
+            let is_it =
+                |waits: &Waits| waits.sent.method == method && waits.sent.params == sent.params;
+            if let Some(at) = served.unanswered.iter().rposition(is_it) {
+                served.unanswered.remove(at);
+            }
+            served.sent.pop_front();
+        }
     }
 
     /// Answers the oldest request of one of `methods`, with what `answer` makes of its params.
@@ -325,9 +347,9 @@ impl ScriptDaemon {
         }
     }
 
-    /// The side chat says `chat`, to each request about it that has no answer. A window that asked
-    /// for nothing hears nothing.
-    pub fn chat_is(&self, chat: &str) -> Result<(), String> {
+    /// The side chat says `chat`, to each request about it that has no answer, and whether there was
+    /// one: a window that asked for nothing hears nothing.
+    pub fn chat_is(&self, chat: &str) -> Result<bool, String> {
         let chat = self.script.chat(chat)?;
         let mut served = self.served();
         served.chat = chat.clone();
@@ -347,10 +369,25 @@ impl ScriptDaemon {
         }
         answers.extend(served.chat_opens.take());
         drop(served);
+        let is_heard = !answers.is_empty();
         for answer in answers {
             tell(answer, Ok(json!(chat)));
         }
-        Ok(())
+        Ok(is_heard)
+    }
+
+    /// The run goes to `moment`, so the questions its side chat suggests are other ones. Gives the
+    /// one it was at.
+    pub fn moves_to(&self, moment: &str) -> Result<String, String> {
+        let (run, before) = {
+            let at = &mut self.served().at;
+            at.run.revision += 1;
+            at.thread.revision += 1;
+            let before = std::mem::replace(&mut at.thread.moment, moment.to_owned());
+            (at.run.clone(), before)
+        };
+        self.push_run(&run)?;
+        Ok(before)
     }
 
     // What the daemon says by itself.
@@ -451,6 +488,7 @@ impl ScriptDaemon {
             }
             Method::SideChatGet => Ok(json!(served.chat)),
             Method::ProviderModels => Ok(json!(served.at.models)),
+            Method::ProviderQuotas => Ok(json!(self.script.quotas)),
             // None of them says that it does not start.
             Method::ProviderStatus => Ok(json!([])),
             other => Err(refusal(ErrorCode::Internal, other.name())),
@@ -525,6 +563,7 @@ impl ScriptDaemon {
             }
             Method::RunPlan => Ok(plan()),
             Method::RunReceipt => Ok(self.served().receipt.clone()),
+            Method::ProviderPrices => Ok(json!(self.served().prices)),
             Method::RunChanges => Ok(changes()),
             Method::RunEvents | Method::DecisionList | Method::InitiativeList => listed(json!([])),
             _ => Ok(json!({ "ok": true })),

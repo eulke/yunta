@@ -16,6 +16,7 @@ use crate::id::{
     PackRef, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
 };
 use crate::session_model::{StandInView, TookOverView};
+use crate::spend::{Spend, SpendLimit};
 
 /// Closed set of typed document kinds understood by the engine.
 #[derive(
@@ -1008,10 +1009,16 @@ pub struct Receipt {
     pub accepted_without_evidence: Vec<AcceptedDeviation>,
     #[serde(default)]
     pub sessions: Vec<ReceiptSession>,
-    /// Pending usage indexed by turn start. These counters remain outside settled tokens.
+    /// Pending usage indexed by turn start. It stays outside `spent`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_usage: BTreeMap<String, PendingUsage>,
-    pub tokens: TokenTotals,
+    /// What the turns that ended used, by model and price. An older receipt has the counts of the
+    /// whole run, under another name.
+    #[serde(alias = "tokens")]
+    pub spent: Spend,
+    /// A turn that ended did not say all it used, so `spent` is the least it can be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
     #[serde(default)]
     pub cited_objects: Vec<Digest>,
     #[serde(default)]
@@ -1033,6 +1040,37 @@ pub struct KnowledgePin {
 }
 
 impl Receipt {
+    /// The same for who may not see prices. It is not what `log_digest` or the digest of a stored
+    /// receipt vouches for.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        self.spent = self.spent.without_prices();
+        for pending in self.pending_usage.values_mut() {
+            *pending = PendingUsage {
+                reported: pending.reported.without_prices(),
+                reserved: pending.reserved.without_prices(),
+            };
+        }
+        self
+    }
+
+    /// All that the run is known to have used, by model and price: `spent`, and the last that each
+    /// turn nobody heard the end of said.
+    #[must_use]
+    pub fn known_use(&self) -> Spend {
+        let mut known = self.spent.clone();
+        for pending in self.pending_usage.values() {
+            known.merge(&pending.reported);
+        }
+        known
+    }
+
+    /// Whether the run may have used more than [`Self::known_use`].
+    #[must_use]
+    pub fn used_at_least(&self) -> bool {
+        self.at_least || !self.pending_usage.is_empty()
+    }
+
     /// Deterministic example receipt.
     pub fn example() -> Self {
         Self {
@@ -1044,7 +1082,8 @@ impl Receipt {
             accepted_without_evidence: Vec::new(),
             sessions: Vec::new(),
             pending_usage: BTreeMap::new(),
-            tokens: TokenTotals::default(),
+            spent: Spend::default(),
+            at_least: false,
             cited_objects: vec![Digest::example()],
             knowledge_pins: Vec::new(),
             workflow_outputs: BTreeMap::new(),
@@ -1103,59 +1142,14 @@ pub struct ReceiptSession {
     pub launch: crate::launch::SessionLaunch,
 }
 
-/// Exposure unresolved when a receipt is issued. A missing observation is unknown.
+/// What is known of a turn that never said what it used in all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingUsage {
-    pub reported: Option<TokenTotals>,
-    /// Only the unused portion remains reserved in addition to the observation.
-    pub reserved_weighted: u64,
-}
-
-/// Four-counter raw token usage plus cost-weighted normalized total.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-pub struct TokenTotals {
-    pub uncached_input: u64,
-    pub cache_write: u64,
-    pub cache_read: u64,
-    pub output: u64,
-    pub weighted_tokens: u64,
-}
-
-impl TokenTotals {
-    /// Computes cost-weighted normalized tokens (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
-    pub fn compute_weighted(
-        uncached_input: u64,
-        cache_write: u64,
-        cache_read: u64,
-        output: u64,
-    ) -> u64 {
-        /// Multiplier denominator for quarter-unit integer weights (`x100`).
-        const SCALE: u128 = 100;
-        /// Weight for uncached input tokens (`1.00 * 100`).
-        const W_UNCACHED: u128 = 100;
-        /// Weight for cache write tokens (`1.25 * 100`).
-        const W_CACHE_WRITE: u128 = 125;
-        /// Weight for cache read tokens (`0.10 * 100`).
-        const W_CACHE_READ: u128 = 10;
-        /// Weight for output tokens (`5.00 * 100`).
-        const W_OUTPUT: u128 = 500;
-
-        let num = u128::from(uncached_input) * W_UNCACHED
-            + u128::from(cache_write) * W_CACHE_WRITE
-            + u128::from(cache_read) * W_CACHE_READ
-            + u128::from(output) * W_OUTPUT;
-        let scaled = num / SCALE;
-        u64::try_from(scaled).unwrap_or(u64::MAX)
-    }
-
-    /// Accumulates another [`TokenTotals`] saturating on overflow.
-    pub fn add_assign(&mut self, other: Self) {
-        self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
-        self.cache_write = self.cache_write.saturating_add(other.cache_write);
-        self.cache_read = self.cache_read.saturating_add(other.cache_read);
-        self.output = self.output.saturating_add(other.output);
-        self.weighted_tokens = self.weighted_tokens.saturating_add(other.weighted_tokens);
-    }
+    /// The last it said. Empty when it said nothing, which is no proof that it used nothing.
+    pub reported: Spend,
+    /// What it set aside beyond `reported`.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub reserved: SpendLimit,
 }
 
 /// Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.
@@ -1170,6 +1164,7 @@ pub struct RejudgmentReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spend::{Cost, ModelSpend, TokenTotals, Usd};
 
     #[test]
     fn part_and_passage_roundtrip_and_rules() {
@@ -1197,9 +1192,126 @@ mod tests {
     }
 
     #[test]
-    fn weighted_token_formula_matches_weights() {
-        let w = TokenTotals::compute_weighted(1000, 400, 1000, 100);
-        // 1000 + 500 + 100 + 500 = 2100
-        assert_eq!(w, 2100);
+    fn a_receipt_without_prices_keeps_its_tokens() {
+        let priced = |micros| -> Spend {
+            let tokens = TokenTotals {
+                output: 40,
+                ..TokenTotals::default()
+            };
+            let cost = Cost::Reported {
+                amount: Usd::from_micros(micros),
+                rate: None,
+            };
+            [ModelSpend {
+                model: None,
+                tokens,
+                cost,
+            }]
+            .into_iter()
+            .collect()
+        };
+        let mut receipt = Receipt::example();
+        receipt.spent = priced(7_770_000);
+        let pending = PendingUsage {
+            reported: priced(880_000),
+            reserved: SpendLimit::only(crate::spend::Measure::Cost, 990_000),
+        };
+        receipt.pending_usage.insert("7".to_string(), pending);
+        let hidden = receipt.without_prices();
+        let wire = serde_json::to_string(&hidden).unwrap();
+        for dollars in ["7.77", "0.88", "0.99"] {
+            assert!(!wire.contains(dollars), "{dollars} in {wire}");
+        }
+        assert_eq!(hidden.spent.used().tokens, 40);
+        assert_eq!(hidden.pending_usage["7"].reported.used().tokens, 40);
+    }
+
+    /// It says what the meter of its run says, so nobody reads two costs of one run.
+    #[test]
+    fn a_receipt_counts_what_the_turns_nobody_heard_the_end_of_said() {
+        let of = |tokens, dollars| -> Spend {
+            let tokens = TokenTotals {
+                output: tokens,
+                ..TokenTotals::default()
+            };
+            let cost = Cost::Reported {
+                amount: Usd::parse(dollars).unwrap(),
+                rate: None,
+            };
+            let model = Some("claude-fable-5-2".to_string());
+            std::iter::once(ModelSpend {
+                model,
+                tokens,
+                cost,
+            })
+            .collect()
+        };
+        let pending = |reported| PendingUsage {
+            reported,
+            reserved: SpendLimit::only(crate::spend::Measure::Cost, 990_000),
+        };
+        let mut receipt = Receipt::example();
+        receipt.spent = of(50_000, "$0.50");
+        assert_eq!(receipt.known_use(), receipt.spent);
+        assert!(!receipt.used_at_least());
+
+        receipt
+            .pending_usage
+            .insert("6".into(), pending(of(40_000, "$0.16")));
+        receipt
+            .pending_usage
+            .insert("9".into(), pending(Spend::default()));
+        let known = receipt.known_use();
+        assert_eq!((known.used().tokens, known.iter().count()), (90_000, 1));
+        assert_eq!(known.used().cost, Usd::parse("$0.66").unwrap());
+        assert!(receipt.used_at_least());
+
+        receipt.pending_usage.clear();
+        receipt.at_least = true;
+        assert!(receipt.used_at_least(), "a turn that ended said a part");
+    }
+
+    /// A receipt written before prices holds the counts of the whole run and of each open turn.
+    /// They read as tokens of a model nobody named, with no price, and never as nothing.
+    #[test]
+    fn a_receipt_written_before_prices_opens_with_its_tokens() {
+        let mut old = serde_json::to_value(Receipt::example()).unwrap();
+        let receipt = old.as_object_mut().unwrap();
+        receipt.remove("spent").unwrap();
+        receipt.insert(
+            "tokens".into(),
+            serde_json::json!({
+                "uncached_input": 100, "cache_write": 20, "cache_read": 3_000, "output": 40,
+                "weighted_tokens": 625,
+            }),
+        );
+        receipt.insert(
+            "pending_usage".into(),
+            serde_json::json!({
+                "7": { "reported": null, "reserved_weighted": 600_000 },
+                "9": {
+                    "reported": {
+                        "uncached_input": 5, "cache_write": 0, "cache_read": 0, "output": 1,
+                        "weighted_tokens": 10,
+                    },
+                    "reserved_weighted": 599_990,
+                },
+            }),
+        );
+
+        let read: Receipt = serde_json::from_value(old).unwrap();
+        let used = read.spent.used();
+        assert_eq!((used.tokens, used.unpriced_tokens), (3_160, 3_160));
+        assert!(used.cost.is_zero());
+        let entry = read.spent.iter().next().unwrap();
+        assert_eq!((&entry.model, entry.cost), (&None, Cost::Unpriced));
+        assert_eq!(entry.tokens.cache_read, 3_000);
+        assert!(read.pending_usage["7"].reported.is_empty());
+        assert_eq!(read.pending_usage["9"].reported.used().tokens, 6);
+        assert!(read.pending_usage["9"].reserved.is_none());
+
+        let written = serde_json::to_string(&read).unwrap();
+        assert!(written.contains(r#""spent":[{"#), "{written}");
+        assert_eq!(serde_json::from_str::<Receipt>(&written).unwrap(), read);
     }
 }

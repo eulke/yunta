@@ -12,6 +12,7 @@ use yunta_domain::event::{
 use yunta_domain::grant::at_cap;
 use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_domain::outline::{self, step_name};
+use yunta_domain::spend::Prices;
 
 use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
 
@@ -229,8 +230,9 @@ const fn severity_name(severity: FindingSeverity) -> &'static str {
     }
 }
 
-/// A remote reader is not told what only this machine may see.
-pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
+/// A remote reader is not told what only this machine may see, and one who may not see `prices`
+/// reads no dollars.
+pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool, prices: Prices) -> String {
     match failure {
         Failure::Command {
             exit_code: Some(code),
@@ -280,7 +282,7 @@ pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
         Failure::Session { cause } => session_failure(cause),
         Failure::Independence { reason } => reason.clone(),
         Failure::Contested { criterion, reason } => format!("Contests {criterion}: {reason}"),
-        Failure::Cap { cap, used, allowed } => at_cap(*cap, *used, *allowed),
+        Failure::Cap(stop) => at_cap(stop, prices),
         Failure::Checkout { expected, found } => {
             format!("Expected commit {expected} and found {found}")
         }
@@ -559,8 +561,8 @@ mod tests {
                 },
             }],
         };
-        assert!(failure(&refused, 1, false).contains("models.internal"));
-        assert!(!failure(&refused, 1, true).contains("models.internal"));
+        assert!(failure(&refused, 1, false, Prices::Shown).contains("models.internal"));
+        assert!(!failure(&refused, 1, true, Prices::Shown).contains("models.internal"));
     }
 
     #[test]
@@ -576,7 +578,7 @@ mod tests {
             issues: vec![one.clone(), other.clone()],
         };
         assert_eq!(
-            failure(&refused, 1, false),
+            failure(&refused, 1, false, Prices::Shown),
             format!("Could not start: {}", one.message(false))
         );
         let said = [one.fix(false), other.message(false), other.fix(false)];

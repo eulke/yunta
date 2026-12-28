@@ -3951,8 +3951,8 @@ mod scripted_note_provider {
     use yunta_domain::launch::SandboxBackend;
     use yunta_providers::declaration::{CapabilitySet, ProviderKind};
     use yunta_providers::port::{
-        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
-        SessionEvent, SessionSpec, StopReason, Turn, Usage,
+        BoxFuture, ProviderError, ProviderRuntime, RequestUsage, Session, SessionControl,
+        SessionEnd, SessionEvent, SessionSpec, StopReason, Turn,
     };
 
     pub type TurnSubmitFn = Arc<dyn Fn(&Path, &str) -> Vec<(String, Value)> + Send + Sync>;
@@ -4104,9 +4104,14 @@ mod scripted_note_provider {
                             }
                         }
                         let _ = events_tx
-                            .send(SessionEvent::Usage(Usage::from_counters(
-                                10, 0, 0, 10, None,
-                            )))
+                            .send(SessionEvent::Usage(RequestUsage {
+                                tokens: yunta_domain::spend::TokenTotals {
+                                    uncached_input: 10,
+                                    output: 10,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }))
                             .await;
                         let _ = events_tx
                             .send(SessionEvent::TurnEnded {

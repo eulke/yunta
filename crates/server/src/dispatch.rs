@@ -22,9 +22,12 @@
 mod access;
 mod initiative_ops;
 mod organizations;
+mod prices;
 mod routing;
 mod work;
 mod workspaces;
+
+use self::prices::{to_val, Answer, ReadBy as _, Reader, Shape};
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -45,6 +48,7 @@ use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
+use yunta_domain::spend::{Prices, Used, WrittenLimit};
 use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
@@ -60,30 +64,31 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
-    ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams,
-    RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams,
-    RunPruneParams, RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunSyncParams,
-    RunVoiceParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
-    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
-    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
-    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
-    PROTOCOL_VERSION,
+    MetricsSummaryParams, PackParams, PolicySaveParams, PolicyStatusView, PreflightMode,
+    ProjectInitParams, ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams,
+    RunDeleteParams, RunEventsParams, RunGrantParams, RunGrantPreviewParams, RunIdParams,
+    RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams, RunRequest, RunStartParams,
+    RunStartResult, RunStatsParams, RunSyncParams, RunVoiceParams, ScheduleCatchup,
+    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
+    ScheduleSetParams, SessionMessageParams, SideChatAskParams, SideChatGetParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    daemon_notices, AppliedMigrationView, ConfigSourceView, DaemonStatusView, ExpectedRevision,
-    MigrationApplyParams, MigrationApplyResult, MigrationDomain, MigrationPlanParams,
-    MigrationPlanView, MigrationRisk, MigrationSeverity, Page, PendingMigrationView,
-    PreflightIssue, PreflightIssueKind, PreflightReport, RunChange, VoiceMessage,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
+    daemon_notices, AppliedMigrationView, ConfigGetResult, ConfigSourceView, DaemonStatusView,
+    ExpectedRevision, MigrationApplyParams, MigrationApplyResult, MigrationDomain,
+    MigrationPlanParams, MigrationPlanView, MigrationRisk, MigrationSeverity, Page,
+    PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport, RunChange,
+    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::postgres::pubsub::PG_CHANNEL_CONTROL_SYNC;
 use yunta_store::postgres::{PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL};
+use yunta_store::traits::RunSummary;
 
 use crate::audit::AuditLog;
 use crate::auth::{
@@ -101,7 +106,8 @@ use crate::maintenance::{
 };
 use crate::oidc::OidcVerifier;
 use crate::outbox::{redact_json_value, OutboxHub, WebhookWorkerConfig};
-use crate::policy::PolicyManager;
+use crate::policy::{PolicyManager, PROJECT_LIMIT};
+use crate::project_names::name_of_folder;
 use crate::schedules::ScheduleStore;
 use crate::topic::Topic;
 use crate::voice::VoiceRing;
@@ -442,7 +448,7 @@ impl Dispatcher {
     ) -> Result<Self, ProtocolError> {
         let store = engine.store_arc();
         store.set_pg_dump_executor(pg_dump_executor(engine.host_paths().path_var.clone()));
-        policy.attach_store(Arc::clone(&store))?;
+        policy.attach_store(Arc::clone(&store), engine.project_root())?;
         engine.set_active_policy(policy.active_policy());
 
         let tokens = Arc::new(TokenStore::with_store(Arc::clone(&store))?);
@@ -501,6 +507,8 @@ impl Dispatcher {
                 redactor: Arc<SecretRedactor>,
             }
             let compiled_cache: Mutex<Option<OutboxRedactorCache>> = Mutex::new(None);
+            let prices_policy = Arc::clone(&policy);
+            outbox.set_prices_fn(Arc::new(move || prices_policy.prices()));
             outbox.set_redactor_fn(Arc::new(move || {
                 let patterns = redactor_policy
                     .active_policy()
@@ -563,27 +571,14 @@ impl Dispatcher {
         }
         {
             let spend_policy = Arc::clone(&policy);
-            let spend_engine = Arc::downgrade(&engine);
-            let spend_proj_engines = Arc::clone(&project_engines);
-            engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens, model| {
-                let bucket = canonical_spend_project(project_id);
-                let now = now_epoch_ms();
-                if delta_weighted_tokens > 0 {
-                    let pricing = spend_proj_engines
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.get(bucket).cloned())
-                        .or_else(|| spend_engine.upgrade())
-                        .map(|eng| eng.load_config().run.pricing.clone())
-                        .unwrap_or_default();
-                    let cents = PolicyManager::estimate_spend_cents_with_pricing(
-                        delta_weighted_tokens,
-                        model,
-                        &pricing,
-                    );
-                    spend_policy.record_spend_cents_for_project(bucket, cents, now)?;
-                }
-                spend_policy.check_spend_ceiling_for_project(bucket, now)
+            engine.set_spend_hook(Arc::new(move |project, used| {
+                spend_policy.record_spend(canonical_spend_project(project), &used, now_epoch_ms())
+            }));
+        }
+        {
+            let limit_policy = Arc::clone(&policy);
+            engine.set_spend_limit_hook(Arc::new(move |project| {
+                limit_policy.project_limit_reached(canonical_spend_project(project), now_epoch_ms())
             }));
         }
 
@@ -613,6 +608,7 @@ impl Dispatcher {
         let run_rev_tracker = Arc::clone(&last_published_rev);
         let outbox_cb = Arc::clone(&outbox);
         let gateway_cb = Arc::clone(&gateway);
+        let policy_cb = Arc::clone(&policy);
         engine.set_run_event_sink(Arc::new(move |run_id| {
             outbox_cb.notify_deliveries();
             if run_events_tx.receiver_count() == 0 {
@@ -633,7 +629,13 @@ impl Dispatcher {
                     if run.status.is_final() {
                         gateway_cb.evict_run(run.id.as_str());
                     }
-                    broadcast_run_change(&run_events_tx, &run_rev_tracker, &run, false);
+                    broadcast_run_change(
+                        &run_events_tx,
+                        &run_rev_tracker,
+                        &run,
+                        false,
+                        policy_cb.prices(),
+                    );
                 }
             }
         }));
@@ -762,8 +764,6 @@ impl Dispatcher {
         const MIN_GATEWAY_SESSION_TOKEN_TTL_MS: i64 = 60 * 60 * 1_000;
         /// Maximum gateway session JWT lifetime (24 hours in milliseconds).
         const MAX_GATEWAY_SESSION_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
-        /// Fallback per-run gateway token ceiling when neither run config nor org policy sets a cap (`2,000,000` tokens).
-        const DEFAULT_GATEWAY_RUN_TOKEN_CAP: u64 = 2_000_000;
 
         let gateway = Arc::clone(&self.gateway);
         let policy = Arc::clone(&self.policy);
@@ -795,17 +795,12 @@ impl Dispatcher {
                     MIN_GATEWAY_SESSION_TOKEN_TTL_MS,
                     MAX_GATEWAY_SESSION_TOKEN_TTL_MS,
                 );
-                let effective_max_tokens = if asked.max_tokens > 0 {
-                    asked.max_tokens
-                } else {
-                    DEFAULT_GATEWAY_RUN_TOKEN_CAP
-                };
                 let claims = crate::gateway::RunTokenClaims {
                     run_id: asked.run.as_str().to_string(),
                     actor_id: asked.actor.to_string(),
                     project: asked.project.to_string(),
                     allowed_models,
-                    max_tokens: effective_max_tokens,
+                    max_tokens: asked.max_tokens,
                     expires_at_ms: now_epoch_ms().saturating_add(clamped_ttl_ms),
                     key_id: keypair.key_id().to_string(),
                 };
@@ -1662,9 +1657,7 @@ impl Dispatcher {
     }
 
     fn is_registered_project_path(&self, canonical: &Path) -> Result<bool, ProtocolError> {
-        Ok(self
-            .find_registered_project_id_for_root(canonical)?
-            .is_some())
+        Ok(name_of_folder(&self.engine.store_arc(), canonical)?.is_some())
     }
 
     fn config_write_lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -1843,11 +1836,11 @@ impl Dispatcher {
                 &req.method,
             );
             let audited = audit_row.is_some();
-            match Box::pin(
+            let answer = Box::pin(
                 self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
             )
-            .await
-            {
+            .await;
+            match self.say(answer, auth.role) {
                 Ok(val) => {
                     if !audited {
                         self.record_audit(
@@ -1880,7 +1873,7 @@ impl Dispatcher {
                 }
             }
         }
-        match Box::pin(self.dispatch(
+        let answer = Box::pin(self.dispatch(
             &req.method,
             req.params,
             surface,
@@ -1888,8 +1881,8 @@ impl Dispatcher {
             local_ctx,
             allow_local_project_root,
         ))
-        .await
-        {
+        .await;
+        match self.say(answer, auth.role) {
             Ok(val) => {
                 self.record_audit(
                     now_ms,
@@ -1930,6 +1923,19 @@ impl Dispatcher {
         }
     }
 
+    /// What a caller of `role` gets of `answer`: with no price when the organization keeps them, a
+    /// refusal too.
+    fn say(
+        &self,
+        answer: Result<Answer, ProtocolError>,
+        role: yunta_protocol::methods::Role,
+    ) -> Result<Value, ProtocolError> {
+        let prices = self.policy.prices();
+        answer
+            .and_then(|answer| answer.read_by(Reader { prices, role }))
+            .map_err(|err| err.for_prices(prices))
+    }
+
     fn method_accepts_run_ref(method: &str) -> bool {
         matches!(
             method,
@@ -1939,6 +1945,7 @@ impl Dispatcher {
                 | "run.close"
                 | "run.delete"
                 | "run.grant"
+                | "run.grant_preview"
                 | "run.sync"
                 | "run.events"
                 | "run.receipt"
@@ -2025,7 +2032,7 @@ impl Dispatcher {
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,
         allow_local_project_root: bool,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         match method {
             "organization.list" | "organization.save" | "organization.remove" => {
                 return self.organization_method(method, params, auth)
@@ -2380,6 +2387,18 @@ impl Dispatcher {
                     next_cursor: None,
                 })
             }
+            "workflow.usage" => {
+                let p: yunta_protocol::methods::WorkflowUsageParams = parse_params(params)?;
+                let (project, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    false,
+                    "read what the runs of a workflow used in project",
+                )?;
+                let counts = self.runs_of_project(&catalog, auth, project, &target_engine)?;
+                to_val(target_engine.workflow_usage(&p.workflow, counts)?)
+            }
             "workflow.get" => {
                 let p: WorkflowGetParams = parse_params(params)?;
                 if auth.remote && matches!(p.place, Some(WorkflowPlace::Person)) {
@@ -2693,13 +2712,10 @@ impl Dispatcher {
                         .find(|(k, _)| *k == kind)
                         .map(|(_, v)| v)
                         .ok_or_else(|| ProtocolError::not_found("document", &kind))?;
-                    Ok(found)
+                    to_val(Shape(found))
                 } else {
-                    let map: BTreeMap<String, Value> = schemas
-                        .into_iter()
-                        .map(|(k, v)| (k.to_string(), v))
-                        .collect();
-                    to_val(map)
+                    let map = schemas.into_iter().map(|(k, v)| (k.to_string(), v));
+                    to_val(Shape(map.collect()))
                 }
             }
             "run.preflight" => {
@@ -2732,6 +2748,12 @@ impl Dispatcher {
                         auth,
                     )
                     .await?;
+                if !auth.remote {
+                    // Whoever checks a run does not wait for what is left of its plans: the next
+                    // check has it.
+                    let (engine, execution) = (target_engine, report.execution.clone());
+                    tokio::spawn(async move { engine.ask_for_quotas_of(&execution).await });
+                }
                 to_val(report)
             }
             "run.start" => {
@@ -2874,7 +2896,7 @@ impl Dispatcher {
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
-                if p.grant_tokens.is_some() {
+                if p.grant.is_some() {
                     auth.authorize(yunta_protocol::methods::Method::RunGrant)?;
                     let starter = self.resolve_run_starter(&p.run_id)?;
                     self.policy
@@ -3004,9 +3026,19 @@ impl Dispatcher {
                     eng.validate_grant_run(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let granted = eng.grant_run(&p, effective_actor)?;
+                let granted = eng.grant_run(&p, effective_actor, self.policy.prices())?;
                 self.publish_run_change(&granted.run);
                 to_val(granted)
+            }
+            // The amounts of a grant are for whoever could sign it.
+            "run.grant_preview" => {
+                let p: RunGrantPreviewParams = parse_params(params)?;
+                let (_, approver_id, _) = self.prepare_delegated_bridge_actor(auth, actor, None)?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "grant run")?;
+                let starter = self.resolve_run_starter(&p.run_id)?;
+                self.policy
+                    .check_decision_approver(starter.as_deref(), &approver_id)?;
+                to_val(eng.preview_grant(&p, self.policy.prices())?)
             }
             "run.sync" => {
                 let p: RunSyncParams = parse_params(params)?;
@@ -3089,9 +3121,9 @@ impl Dispatcher {
                     &p.run_id,
                     "read plan of run",
                 )?;
-                let mut plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
-                redact_json_value(&mut plan, &self.redactor());
-                Ok(plan)
+                let plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                let redactor = self.redactor();
+                Ok(plan.and_then(move |plan| redact_json_value(plan, &redactor)))
             }
             "run.changes" => {
                 let p: RunChangesParams = parse_params(params)?;
@@ -3174,20 +3206,14 @@ impl Dispatcher {
                         rid,
                         "read stats for run",
                     )?;
-                    to_val(eng.stats(Some(rid), p.workflow.as_deref())?)
-                } else if let Some(scoped) = auth.project.as_deref() {
-                    let runs: Vec<yunta_protocol::views::RunView> = self
-                        .engine
-                        .list_runs()?
-                        .into_iter()
-                        .filter(|r| {
-                            self.run_belongs_to_project(&r.id, scoped)
-                                && p.workflow.as_deref().is_none_or(|w| r.workflow == w)
-                        })
-                        .collect();
-                    to_val(self.engine.stats_for_runs(&runs)?)
+                    to_val(eng.stats(|run| run.run == *rid)?)
                 } else {
-                    to_val(self.engine.stats(None, p.workflow.as_deref())?)
+                    let scoped = auth.project.as_deref();
+                    to_val(self.engine.stats(|run| {
+                        (p.workflow.as_deref()).is_none_or(|it| run.workflow.as_str() == it)
+                            && self.run_visible(&catalog, auth, &run.run)
+                            && scoped.is_none_or(|it| self.run_belongs_to_project(&run.run, it))
+                    })?)
                 }
             }
             "run.verify" => {
@@ -3249,8 +3275,13 @@ impl Dispatcher {
                     text: p.text,
                     notes: p.notes,
                 };
-                let mut decision =
-                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, &draft, auth.remote)?;
+                let mut decision = eng.get_decision_for_reader(
+                    &p.run_id,
+                    &p.decision_id,
+                    &draft,
+                    auth.remote,
+                    self.policy.prices(),
+                )?;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -3417,7 +3448,8 @@ impl Dispatcher {
                     replay.map(|r| r.replay_key),
                     auth.remote,
                 )?;
-                let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
+                let applied =
+                    eng.decision_applied(&p.run_id, &p.decision_id, self.policy.prices())?;
                 let answered = eng.get_run(&p.run_id)?;
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&answered);
@@ -4045,19 +4077,43 @@ impl Dispatcher {
             }
             "provider.models" => {
                 let p: yunta_protocol::methods::ProviderModelsParams = parse_params(params)?;
-                // A CLI starts on this machine for its own people and for an administrator of the
-                // whole server. Everyone else reads the lists it has.
-                let may_ask = !auth.remote
-                    || (auth.role == yunta_protocol::methods::Role::Admin
-                        && auth.project.is_none());
-                let refresh = if may_ask {
-                    p.refresh
-                } else {
-                    yunta_protocol::methods::ModelRefresh::Never
-                };
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                let refresh = refresh_allowed(auth, p.refresh);
                 to_val(target_engine.provider_models(refresh, auth.remote).await)
+            }
+            "provider.quotas" => {
+                let p: yunta_protocol::methods::ProviderQuotasParams = parse_params(params)?;
+                let (_, target_engine) = if p.project.is_some() {
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "read plans in project",
+                    )?
+                } else {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                };
+                to_val(target_engine.provider_quotas(p.refresh, auth.remote).await)
+            }
+            "provider.prices" => {
+                let p: yunta_protocol::methods::ProviderPricesParams = parse_params(params)?;
+                let (project, target_engine) = if p.project.is_some() {
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "read the prices of the models of project",
+                    )?
+                } else {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                };
+                let refresh = refresh_allowed(auth, p.refresh);
+                let counts = self.runs_of_project(&catalog, auth, project, &target_engine)?;
+                let prices = target_engine.provider_prices(refresh, auth.remote, counts);
+                to_val(prices.await?)
             }
             "provider.probe" => {
                 let p: yunta_protocol::methods::ProviderProbeParams = parse_params(params)?;
@@ -4133,11 +4189,11 @@ impl Dispatcher {
                                 target_engine.person_root(),
                                 &target_engine.host_paths().home,
                             ) {
-                                return to_val(ConfigSourceView {
+                                return to_val(ConfigGetResult::Source(ConfigSourceView {
                                     scope: scope_name,
                                     source: String::new(),
                                     revision: None,
-                                });
+                                }));
                             }
                             yunta_engine::workflows::ensure_no_symlink_escape_under(
                                 target_engine.project_root(),
@@ -4170,11 +4226,11 @@ impl Dispatcher {
                     } else {
                         (String::new(), None)
                     };
-                    to_val(ConfigSourceView {
+                    to_val(ConfigGetResult::Source(ConfigSourceView {
                         scope: scope_name,
                         source,
                         revision,
-                    })
+                    }))
                 } else {
                     let cfg = target_engine.load_config_scoped(!auth.remote);
                     let redacted = if auth.remote {
@@ -4182,7 +4238,7 @@ impl Dispatcher {
                     } else {
                         cfg.redacted_for_wire()
                     };
-                    to_val(redacted)
+                    to_val(ConfigGetResult::Resolved(Box::new(redacted)))
                 }
             }
             "config.edit" => {
@@ -4574,6 +4630,7 @@ impl Dispatcher {
                 // Evict cached peer engines so updated `forge.repo` / `forge.token` take effect immediately.
                 if scope == yunta_domain::config::ConfigScope::Person {
                     self.evict_all_cached_peer_engines();
+                    self.engine.follow_price_source();
                 } else {
                     self.evict_cached_engines_for_root(target_engine.project_root());
                 }
@@ -5323,7 +5380,10 @@ impl Dispatcher {
                     detail: Some(p.name),
                 })
             }
-            "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
+            "policy.status" => {
+                let status = self.policy.status(self.gateway.is_enabled())?;
+                to_val(self.with_closest_projects(auth, status)?)
+            }
             "policy.save" => {
                 let p: PolicySaveParams = parse_params(params)?;
                 let notify_payload = serde_json::to_string(&ControlSyncNotify {
@@ -5349,7 +5409,7 @@ impl Dispatcher {
                         );
                     },
                 )?;
-                to_val(view)
+                to_val(self.with_closest_projects(auth, view)?)
             }
             "audit.export" => {
                 let p: AuditExportParams = parse_params(params)?;
@@ -6829,7 +6889,7 @@ impl Dispatcher {
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,
         audit_row: Option<(i64, String, String, String)>,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let mut p: IngestionSubmitParams = parse_params(params)?;
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
@@ -7274,6 +7334,36 @@ impl Dispatcher {
         })
     }
 
+    /// `status` with the project closest to each limit of the organization, of the ones `auth` may
+    /// see. What is in progress counts the turns of this server alone.
+    fn with_closest_projects(
+        &self,
+        auth: &AuthContext,
+        status: PolicyStatusView,
+    ) -> Result<PolicyStatusView, ProtocolError> {
+        let catalog = self.catalog()?;
+        let may_see = |project: &str| {
+            let is_own = auth.project.as_deref().is_none_or(|own| own == project);
+            is_own
+                && (!catalog.restricted(auth)
+                    || catalog.accessible(auth, project, yunta_domain::workspaces::Access::Read))
+        };
+        let mut in_progress = BTreeMap::<String, Used>::new();
+        for (run, used) in self.engine.used_by_open_turns() {
+            if let Some(project) = self.resolve_run_spend_project(&run) {
+                let all = in_progress.entry(project).or_default();
+                *all = all.plus(used);
+            }
+        }
+        let now_ms = now_epoch_ms();
+        let [today, this_month] = (self.policy).closest_to_a_limit(in_progress, may_see, now_ms)?;
+        Ok(PolicyStatusView {
+            today,
+            this_month,
+            ..status
+        })
+    }
+
     /// Inspects project (when `include_project` is true) and person (when `allow_person` is true)
     /// configuration files for prior starter pinned models so `migration.plan` / `migration.apply`
     /// can offer lossless upgrades.
@@ -7398,11 +7488,15 @@ impl Dispatcher {
                 matches!(&issue.kind, PreflightIssueKind::PolicyDenied { rule: said } if said == &rule)
             });
             if !already_reported {
+                let fix = if rule == PROJECT_LIMIT {
+                    "wait until it starts again, or ask an organization administrator for a higher limit"
+                } else {
+                    "update runner/provider configuration or contact an organization administrator"
+                };
                 report.issues.push(PreflightIssue {
                     kind: PreflightIssueKind::PolicyDenied { rule },
                     message: err.fix,
-                    fix: "update runner/provider configuration or contact an organization administrator"
-                        .to_string(),
+                    fix: fix.to_string(),
                     remediation: None,
                 });
             }
@@ -7583,6 +7677,7 @@ impl Dispatcher {
                 entry.name
             )),
             project: Some(project_id.to_string()),
+            limit: WrittenLimit::default(),
         };
         let cfg = target_eng.load_config();
         if let Err(err) = self
@@ -7758,7 +7853,8 @@ impl Dispatcher {
     /// the cron schedules, the deadlines of open gates, the forge's answers, the PR-only merge
     /// queue and the multi-repository initiatives. All of it is bound cleanly to
     /// [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so Standby Control
-    /// Plane replicas never duplicate side effects.
+    /// Plane replicas never duplicate side effects. The prices of the models are kept fresh by each
+    /// daemon for itself, whether it leads or not.
     pub fn spawn_background_workers(
         self: &Arc<Self>,
         webhook_cfg: WebhookWorkerConfig,
@@ -7797,6 +7893,13 @@ impl Dispatcher {
                 daemon.tick_initiatives().await;
             }),
         ]);
+        let (prices, mut shutdown_rx) = (self.engine.price_feed(), self.subscribe_shutdown());
+        handles.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {}
+                () = prices.keep_fresh() => {}
+            }
+        }));
         Ok(handles)
     }
 
@@ -8522,26 +8625,6 @@ impl Dispatcher {
         Ok(spawned)
     }
 
-    fn find_registered_project_id_for_root(
-        &self,
-        canonical_root: &Path,
-    ) -> Result<Option<String>, ProtocolError> {
-        let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
-        for (id, root) in rows {
-            if id == "default" {
-                continue;
-            }
-            let p = Path::new(&root);
-            if p.is_dir() {
-                let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                if c == canonical_root {
-                    return Ok(Some(id));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     /// Computes the deterministic project slug for `canonical_root` without mutating the store:
     /// returns `(existing_id, true)` when already registered, otherwise `(candidate_slug, false)`
     /// matching what [`Self::ensure_local_project_registered`] assigns.
@@ -8549,7 +8632,7 @@ impl Dispatcher {
         &self,
         canonical_root: &Path,
     ) -> Result<(String, bool), ProtocolError> {
-        if let Some(existing_id) = self.find_registered_project_id_for_root(canonical_root)? {
+        if let Some(existing_id) = name_of_folder(&self.engine.store_arc(), canonical_root)? {
             return Ok((existing_id, true));
         }
         let base_slug = sanitize_local_project_slug(canonical_root);
@@ -8843,6 +8926,30 @@ self.engine.person_root(),
 
     fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
+    }
+
+    /// Which runs count for what `auth` asks about the past of `project`, whose folder `engine`
+    /// serves: the ones that started under any name of that folder, of the names `auth` may read.
+    fn runs_of_project<'a>(
+        &'a self,
+        catalog: &'a workspaces::Catalog,
+        auth: &'a AuthContext,
+        project: String,
+        engine: &yunta_engine::engine::Engine,
+    ) -> Result<impl Fn(&RunSummary) -> bool + 'a, ProtocolError> {
+        let folder =
+            |root: &Path| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let served = folder(engine.project_root());
+        let known = self.engine.store_arc().list_projects().map_err(store_err)?;
+        let its_own = known.into_iter().filter(|(name, root)| {
+            require_project_access(auth, name, "read the runs of project").is_ok()
+                && folder(Path::new(root)) == served
+        });
+        let names: BTreeSet<String> = its_own.map(|(name, _)| name).chain([project]).collect();
+        Ok(move |run: &RunSummary| {
+            let of = self.resolve_run_spend_project(&run.run);
+            of.is_some_and(|of| names.contains(&of)) && self.run_visible(catalog, auth, &run.run)
+        })
     }
 
     /// Refuses a start that follows a run of another project as if that run did not exist: the
@@ -9193,6 +9300,7 @@ self.engine.person_root(),
             with_changes: false,
             idempotency_key: Some(idem_key),
             project: Some(stage_spec.project_id.clone()),
+            limit: WrittenLimit::default(),
         };
         self.check_unattended_start(
             &stage_spec.project_id,
@@ -9339,11 +9447,23 @@ self.engine.person_root(),
     }
 
     pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
-        broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, false);
+        broadcast_run_change(
+            &self.shared.events_tx,
+            &self.last_published_rev,
+            run,
+            false,
+            self.policy.prices(),
+        );
     }
 
     pub(crate) fn publish_decisions_change(&self, run: &yunta_protocol::views::RunView) {
-        broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, true);
+        broadcast_run_change(
+            &self.shared.events_tx,
+            &self.last_published_rev,
+            run,
+            true,
+            self.policy.prices(),
+        );
     }
 }
 
@@ -9422,13 +9542,13 @@ fn finds_no_place_yet(error: &ProtocolError) -> bool {
 }
 
 /// Whether a stage is refused for what it asks, so that asking again gets the same answer. Not for
-/// a lack of place, nor for a spend ceiling, which counts anew the next day or month, nor for a
-/// policy that expired or a grant that was taken away, which somebody may give back.
+/// a lack of place, nor for the limit of its project, which counts anew the next day or month, nor
+/// for a policy that expired or a grant that was taken away, which somebody may give back.
 fn is_refused_for_good(error: &ProtocolError) -> bool {
     let waits = finds_no_place_yet(error)
         || matches!(
             error.rule.as_deref(),
-            Some("policy_spend_ceiling" | "policy_expired")
+            Some(PROJECT_LIMIT | "policy_expired")
         );
     !waits
         && matches!(
@@ -9530,13 +9650,14 @@ fn broadcast_run_change(
     last_published_rev: &Mutex<PublishedRunState>,
     run: &yunta_protocol::views::RunView,
     force_decisions: bool,
+    prices: Prices,
 ) {
     let open_decisions: Vec<yunta_protocol::views::DecisionSummaryView> =
         run.decisions.iter().filter(|d| d.open).cloned().collect();
     let Ok(mut tracker) = last_published_rev.lock() else {
-        send_run_changed(events_tx, run);
+        send_run_changed(events_tx, run, prices);
         if !open_decisions.is_empty() || force_decisions {
-            send_decisions_changed(events_tx, &run.id, run.revision, open_decisions);
+            send_decisions_changed(events_tx, &run.id, run.revision, open_decisions, prices);
         }
         return;
     };
@@ -9550,7 +9671,7 @@ fn broadcast_run_change(
             if let Some(entry) = tracker.entries.get_mut(&run.id) {
                 entry.decisions_rev = Some(revision);
             }
-            send_decisions_changed(events_tx, &run.id, revision, decisions);
+            send_decisions_changed(events_tx, &run.id, revision, decisions, prices);
         }
         return;
     }
@@ -9589,28 +9710,28 @@ fn broadcast_run_change(
         tracker.evict_finished_if_over_cap();
     }
     if emit_run {
-        send_run_changed(events_tx, run);
+        send_run_changed(events_tx, run, prices);
     }
     if emit_decisions {
-        send_decisions_changed(events_tx, &run.id, run.revision, open_decisions);
+        send_decisions_changed(events_tx, &run.id, run.revision, open_decisions, prices);
     }
 }
 
 fn send_run_changed(
     events_tx: &broadcast::Sender<RpcNotification>,
     run: &yunta_protocol::views::RunView,
+    prices: Prices,
 ) {
-    let notif = yunta_protocol::views::SubscriptionEvent::RunChanged {
+    let told = yunta_protocol::views::SubscriptionEvent::RunChanged {
         topic: format!("run:{}", run.id),
         change: Box::new(RunChange {
             run_id: run.id.clone(),
             revision: run.revision,
             snapshot: run.clone(),
         }),
-    }
-    .into_notification();
+    };
     // best-effort: no subscribers may be attached.
-    let _ = events_tx.send(notif);
+    let _ = events_tx.send(told.read_by(Reader::subscribed(prices)).into_notification());
 }
 
 fn send_decisions_changed(
@@ -9618,16 +9739,16 @@ fn send_decisions_changed(
     run_id: &RunId,
     revision: u64,
     decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
+    prices: Prices,
 ) {
-    let notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+    let told = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
         topic: "decisions".to_string(),
         run_id: run_id.clone(),
         revision,
         decisions,
-    }
-    .into_notification();
+    };
     // best-effort: no subscribers may be attached.
-    let _ = events_tx.send(notif);
+    let _ = events_tx.send(told.read_by(Reader::subscribed(prices)).into_notification());
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
@@ -9708,15 +9829,16 @@ pub(crate) fn build_initial_subscription_frames(
             .and_then(|eng| eng.get_run(&run_id).ok())
             .filter(|run| sub.since_revision.is_none_or(|since| run.revision > since))
             .map(|run| {
-                SubscriptionEvent::RunChanged {
+                let told = SubscriptionEvent::RunChanged {
                     topic: sub.topic.clone(),
                     change: Box::new(RunChange {
                         run_id: run.id.clone(),
                         revision: run.revision,
                         snapshot: run,
                     }),
-                }
-                .into_notification()
+                };
+                let reader = Reader::subscribed(dispatcher.policy.prices());
+                told.read_by(reader).into_notification()
             })
             .into_iter()
             .collect(),
@@ -9805,6 +9927,22 @@ pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, Pro
         ));
     }
     Ok(canon)
+}
+
+/// What a caller who asks for `refresh` gets. A CLI starts on this machine, and a list is
+/// downloaded, for its own people and for an administrator of the whole server. Everyone else reads
+/// what the daemon has.
+fn refresh_allowed(
+    auth: &AuthContext,
+    refresh: yunta_protocol::methods::Refresh,
+) -> yunta_protocol::methods::Refresh {
+    let may_ask = !auth.remote
+        || (auth.role == yunta_protocol::methods::Role::Admin && auth.project.is_none());
+    if may_ask {
+        refresh
+    } else {
+        yunta_protocol::methods::Refresh::Never
+    }
 }
 
 fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
@@ -10351,11 +10489,6 @@ fn redact_receipt_launches_for_remote(receipt: &mut yunta_domain::document::Rece
     }
 }
 
-fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {
-    serde_json::to_value(v)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
-}
-
 #[cfg(test)]
 mod outbox_redactor_tests {
     use super::*;
@@ -10455,6 +10588,7 @@ mod outbox_redactor_tests {
                 None,
                 false,
             ))
+            .and_then(|answer| answer.read_by(Reader::subscribed(Prices::Shown)))
             .expect("daemon.diagnose");
         let diag_json = serde_json::to_string(&diag_val).expect("serialize diagnose");
         assert!(
@@ -10479,6 +10613,7 @@ mod outbox_redactor_tests {
                 None,
                 false,
             ))
+            .and_then(|answer| answer.read_by(Reader::subscribed(Prices::Shown)))
             .expect("daemon.diagnose rolling");
         let rolling_json = serde_json::to_string(&rolling_diag_val).expect("serialize rolling");
         assert!(
@@ -10497,8 +10632,9 @@ mod run_change_tests {
     use super::*;
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
+    use yunta_protocol::usage::UsageView;
     use yunta_protocol::views::{
-        DecisionSummaryView, PullRequestView, RouteView, RunView, SubscriptionEvent, UsageView,
+        DecisionSummaryView, PullRequestView, RouteView, RunView, SubscriptionEvent,
     };
 
     fn run_at(revision: u64, gate_open: bool) -> RunView {
@@ -10508,6 +10644,7 @@ mod run_change_tests {
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             can_resolve: None,
             note_count: 0,
             resolved_option: None,
@@ -10519,6 +10656,7 @@ mod run_change_tests {
             workflow: "demo".into(),
             status: RunStatus::Running,
             stop_reason: None,
+            limit_reached: None,
             outcome: None,
             request: None,
             base_sha: "abc123".into(),
@@ -10570,14 +10708,14 @@ mod run_change_tests {
         let (tx, mut rx) = broadcast::channel(16);
         let tracker = Mutex::new(PublishedRunState::default());
 
-        broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
+        broadcast_run_change(&tx, &tracker, &run_at(3, true), false, Prices::Shown);
         assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
 
-        broadcast_run_change(&tx, &tracker, &run_at(2, false), false);
-        broadcast_run_change(&tx, &tracker, &run_at(2, false), true);
+        broadcast_run_change(&tx, &tracker, &run_at(2, false), false, Prices::Shown);
+        broadcast_run_change(&tx, &tracker, &run_at(2, false), true, Prices::Shown);
         assert_eq!(told(&mut rx), Vec::<String>::new());
 
-        broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), false, Prices::Shown);
         assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
     }
 
@@ -10611,7 +10749,7 @@ mod run_change_tests {
             ("merged", false, vec![]),
             ("open", false, vec![]),
         ] {
-            broadcast_run_change(&tx, &tracker, &finished(state, stale), false);
+            broadcast_run_change(&tx, &tracker, &finished(state, stale), false, Prices::Shown);
             assert_eq!(told(&mut rx), tells, "{state} {stale}");
         }
     }
@@ -10623,7 +10761,7 @@ mod run_change_tests {
     fn a_deleted_run_is_not_told_of_again() {
         let (tx, mut rx) = broadcast::channel(16);
         let tracker = Mutex::new(PublishedRunState::default());
-        broadcast_run_change(&tx, &tracker, &run_at(3, true), false);
+        broadcast_run_change(&tx, &tracker, &run_at(3, true), false, Prices::Shown);
         assert_eq!(told(&mut rx), ["run at 3", "1 open at 3"]);
 
         let mut state = tracker.lock().unwrap();
@@ -10633,8 +10771,8 @@ mod run_change_tests {
         }
         state.remove(&RunId::example());
         drop(state);
-        broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
-        broadcast_run_change(&tx, &tracker, &run_at(4, false), true);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), false, Prices::Shown);
+        broadcast_run_change(&tx, &tracker, &run_at(4, false), true, Prices::Shown);
         assert_eq!(told(&mut rx), Vec::<String>::new());
     }
 
@@ -10665,13 +10803,13 @@ mod run_change_tests {
         let (tx, mut rx) = broadcast::channel(16);
         let tracker = Mutex::new(PublishedRunState::default());
 
-        broadcast_run_change(&tx, &tracker, &run_at(3, false), false);
+        broadcast_run_change(&tx, &tracker, &run_at(3, false), false, Prices::Shown);
         assert_eq!(told(&mut rx), ["run at 3"]);
 
-        broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
+        broadcast_run_change(&tx, &tracker, &run_at(2, true), true, Prices::Shown);
         assert_eq!(told(&mut rx), ["0 open at 3"]);
 
-        broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
+        broadcast_run_change(&tx, &tracker, &run_at(2, true), true, Prices::Shown);
         assert_eq!(told(&mut rx), Vec::<String>::new());
     }
 }

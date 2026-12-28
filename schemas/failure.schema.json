@@ -4,13 +4,23 @@
       "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
       "oneOf": [
         {
+          "const": "cost",
+          "description": "Millionths of a dollar the run may cost.",
+          "type": "string"
+        },
+        {
           "const": "tokens",
-          "description": "The run's weighted token budget.",
+          "description": "Tokens the run may use.",
+          "type": "string"
+        },
+        {
+          "const": "session_cost",
+          "description": "Millionths of a dollar one session may cost, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
           "const": "session_tokens",
-          "description": "A per-session allowance of weighted tokens, including a tighter ceiling supplied by the\nnode.",
+          "description": "Tokens one session may use, by the run's limit or by its step's own.",
           "type": "string"
         },
         {
@@ -353,6 +363,46 @@
           "type": "object"
         }
       ]
+    },
+    "LimitStop": {
+      "description": "The limit a step stopped at, its own or the run's, in the unit of `cap`.",
+      "properties": {
+        "allowed": {
+          "description": "The whole limit, also for a step that could not use all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap": {
+          "$ref": "#/$defs/CapKind"
+        },
+        "kept": {
+          "description": "What of `allowed` the run keeps for the steps after its tasks, when it was a task that\nstopped: it had that much less.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wanted": {
+          "description": "What the turn that could not start would have set aside. Absent when the cap stopped\nsomething under way.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cap",
+        "used",
+        "allowed"
+      ],
+      "type": "object"
     },
     "NetworkCeilingIssue": {
       "description": "What an organization's `network.ceiling` forbids a launch to reach. The policy is read at every\nlaunch, so a run that started under a wider ceiling meets a narrower one at its next launch,\nand the person repairs the step or the policy and retries.",
@@ -2203,30 +2253,15 @@
       "type": "object"
     },
     {
+      "$ref": "#/$defs/LimitStop",
       "properties": {
-        "allowed": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "cap": {
-          "$ref": "#/$defs/CapKind"
-        },
         "kind": {
           "const": "cap",
           "type": "string"
-        },
-        "used": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
-        "kind",
-        "cap",
-        "used",
-        "allowed"
+        "kind"
       ],
       "type": "object"
     },

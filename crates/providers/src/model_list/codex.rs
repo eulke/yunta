@@ -2,82 +2,40 @@
 //! model and the level the person configured, which a session runs before the ones the list
 //! recommends. An older CLI refuses `config/read`, and then the list's own default counts.
 
-use std::future;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use yunta_domain::model::ListedModel;
 
-use super::{filled, join_default, readable, NoList, Offer, Question, Silence, UNREADABLE};
-use crate::port::ProviderError;
-use crate::transport::{bounded_line_reader, parse_jsonrpc_line, IncomingJsonRpc, JsonRpcClient};
+use super::{filled, join_default, Offer};
+use crate::question::codex::{ask as call, AppServer};
+use crate::question::{readable, NoAnswer, Question, Silence};
 
-pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoList> {
-    let args = question
-        .launch
-        .args(["app-server".to_owned(), "--stdio".to_owned()]);
-    let confinement = &question.launch.confinement;
-    // The question's own bound ends the talk before any call reaches this one.
-    let unreached = question.bound.saturating_mul(2);
-    let answers = question.converse(confinement, &args, |stdin, stdout| async move {
-        let rpc = JsonRpcClient::new(stdin, "codex");
-        let ended = AtomicBool::new(false);
-        let call = |method: &'static str, params: Value| {
-            let (rpc, ended) = (&rpc, &ended);
-            async move {
-                let answer = rpc.call(method, params, unreached).await;
-                answer.map_err(|err| match err {
-                    ProviderError::Protocol(why) if !ended.load(Ordering::Acquire) => {
-                        Silence::Said(why)
-                    }
-                    _ => Silence::Ended,
-                })
+pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoAnswer> {
+    call(question, |server| async move {
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        loop {
+            let params = cursor.map_or_else(|| json!({}), |at| json!({ "cursor": at }));
+            let page = server.call("model/list", params).await?;
+            let page = Page::deserialize(page).map_err(|_| Silence::unreadable())?;
+            let more = !page.data.is_empty();
+            entries.extend(readable(page.data));
+            cursor = filled(page.next_cursor).filter(|_| more);
+            if cursor.is_none() {
+                break;
             }
-        };
-        let talk = async {
-            let client = json!({ "name": "yunta", "version": env!("CARGO_PKG_VERSION") });
-            call("initialize", json!({ "clientInfo": client })).await?;
-            let told = rpc.notify("initialized", json!({})).await;
-            told.map_err(|_| Silence::Ended)?;
-            let mut entries = Vec::new();
-            let mut cursor = None;
-            loop {
-                let params = cursor.map_or_else(|| json!({}), |at| json!({ "cursor": at }));
-                let page = call("model/list", params).await?;
-                let page =
-                    Page::deserialize(page).map_err(|_| Silence::Said(UNREADABLE.to_owned()))?;
-                let more = !page.data.is_empty();
-                entries.extend(readable(page.data));
-                cursor = filled(page.next_cursor).filter(|_| more);
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            let settings = call("config/read", json!({ "includeLayers": false })).await;
-            let settings = settings
-                .ok()
-                .and_then(|read| Settings::deserialize(read).ok());
-            Ok(offer(entries, settings.unwrap_or_default().config))
-        };
-        let read = async {
-            let mut lines = bounded_line_reader(stdout);
-            while let Some(Ok(line)) = lines.next().await {
-                if let Some(IncomingJsonRpc::Response { id, outcome }) = parse_jsonrpc_line(&line) {
-                    rpc.resolve_response(&id, outcome);
-                }
-            }
-            ended.store(true, Ordering::Release);
-            rpc.fail_all_pending("its output closed");
-            future::pending::<()>().await;
-        };
-        tokio::select! {
-            told = talk => told,
-            () = read => Err(Silence::Ended),
         }
-    });
-    answers.await
+        Ok(offer(entries, configured(&server).await))
+    })
+    .await
+}
+
+/// What the person's configuration asks for. An older CLI refuses to say it.
+async fn configured(server: &AppServer) -> Configured {
+    let settings = server.call("config/read", json!({ "includeLayers": false }));
+    let settings = settings.await.ok();
+    let settings = settings.and_then(|read| Settings::deserialize(read).ok());
+    settings.unwrap_or_default().config
 }
 
 #[derive(Deserialize)]

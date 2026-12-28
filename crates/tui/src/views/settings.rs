@@ -12,13 +12,18 @@ use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
 use crate::state::settings::runners::{runner_line, RunnerLine};
-use crate::state::settings::{local_value, value_text, Edit, Selection};
+use crate::state::settings::{line_at, local_value, value_text, Edit, Selection};
 use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
+use crate::views::amount_lines::{self, Amount};
+use crate::views::popup::flow;
 use crate::views::text_box::wrapped;
-use crate::views::{cell_at, render_cockpit_header, render_status_bar, runners};
-use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
+use crate::views::{cell_at, render_cockpit_header, render_status_bar, runners, usage};
+use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
+use yunta_domain::spend::Prices;
+use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
 use yunta_render::runner_settings::{RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
+use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
 pub(crate) fn render_settings(
@@ -116,6 +121,10 @@ pub(crate) fn render_settings(
         }
         selected = render_fields(&mut lines, app, inner_w, inner_h, theme);
     } else {
+        let is_shown = scope == SettingsScope::Organization && cfg.loaded;
+        if let Some(status) = app.org_policy.as_deref().filter(|_| is_shown) {
+            organization_limits(&mut lines, status, inner_w, theme);
+        }
         if is_uninit_project {
             for chunk in hard_wrap_tokens(
                 "Project config (.yunta/config.yaml) is not initialized.",
@@ -365,12 +374,130 @@ pub(crate) fn render_settings(
     }
 }
 
+/// What the organization lets each project use, a line for each limit with its cost and its tokens,
+/// and under the ones with a clock the project closest to each.
+fn organization_limits(
+    lines: &mut Vec<Line<'static>>,
+    status: &PolicyStatusView,
+    width: usize,
+    theme: &TuiTheme,
+) {
+    let prices = if status.prices_hidden {
+        Prices::Hidden
+    } else {
+        Prices::Shown
+    };
+    let fields = policy_fields(&status.policy, prices);
+    let says = |field: &ConfigField| match &field.effective {
+        Some(limit) => Amount {
+            words: readable(field, limit),
+            ink: theme.body(),
+        },
+        None => Amount {
+            words: empty_means(field).to_owned(),
+            ink: theme.muted(),
+        },
+    };
+    let limits: Vec<&[ConfigField]> = fields.chunk_by(|a, b| a.row == b.row).collect();
+    let columns = amount_lines::Columns::of(limits.iter().copied(), says, width);
+    lines.push(Line::styled("Limits", theme.primary()));
+    if status.prices_hidden {
+        lines.push(Line::styled(PRICES_HIDDEN, theme.muted()));
+    }
+    let closest = [
+        None,
+        status.today.as_ref().map(|used| (used, "today")),
+        status.this_month.as_ref().map(|used| (used, "this month")),
+    ];
+    for (limit, closest) in limits.into_iter().zip(closest) {
+        lines.extend(columns.paint(limit, says, None, width, theme));
+        if let Some((used, period)) = closest {
+            closest_project(lines, used, period, width, theme);
+        }
+    }
+    lines.push(Line::default());
+}
+
+/// `shop used $47.50 of $100 today, $9.10 of it in progress`, over its bar.
+fn closest_project(
+    lines: &mut Vec<Line<'static>>,
+    used: &ProjectUsageView,
+    period: &str,
+    width: usize,
+    theme: &TuiTheme,
+) {
+    let ProjectUsageView { project, meter } = used;
+    let indent = Span::raw(" ".repeat(usage::GAP));
+    let room = width.saturating_sub(usage::GAP);
+    let working = parts(meter);
+    let working = working.iter().find(|it| it.name == PartName::InProgress);
+    let ink = theme.muted();
+    let mut amount = usage::unsigned_amount(meter, theme);
+    let after = if working.is_some() { "," } else { "" };
+    amount.push(Span::styled(format!(" {period}{after}"), ink));
+    let who = usage::signed(meter.level, &format!("{project} used"), ink, theme);
+    let working =
+        working.map(|it| vec![Span::styled(format!("{} of it in progress", it.says), ink)]);
+    let says = [who, amount].into_iter().chain(working);
+    let says = flow(says.map(|words| (words, false)), 1, room).lines;
+    let bar = usage::bar(meter, room.min(usage::WIDEST_BAR), theme);
+    let bar = Some(Line::from(bar)).filter(|bar| bar.width() > 0);
+    lines.extend(says.into_iter().chain(bar).map(|mut line| {
+        line.spans.insert(0, indent.clone());
+        line
+    }));
+}
+
 /// `hints` with the names of the arrow keys that `theme` has.
 fn with_keys(hints: &str, theme: &TuiTheme) -> String {
     hints
         .replace("↑↓", theme.up_down_keys())
         .replace("←→", theme.left_right_keys())
 }
+
+/// The lines of `section` that hold several amounts.
+fn lines_of<'a>(form: &'a ConfigForm, section: &str) -> Vec<&'a [ConfigField]> {
+    let fields = form.fields.iter().enumerate();
+    let first = fields.filter(|(at, field)| {
+        field.section == section && field.row.is_some() && line_at(&form.fields, *at).start == *at
+    });
+    let lines = first.filter_map(|(at, _)| form.fields.get(line_at(&form.fields, at)));
+    lines.collect()
+}
+
+/// What `field` says on the line it shares: the amount of this layer, else the one that holds here
+/// without it.
+fn amount_of(form: &ConfigForm, field: &ConfigField, theme: &TuiTheme) -> Amount {
+    if let Some(value) = local_value(form, &field.path) {
+        return Amount {
+            words: readable(field, &value_text(value)),
+            ink: theme.body(),
+        };
+    }
+    let words = match &field.effective {
+        Some(inherited) => format!("{} · inherited", readable(field, inherited)),
+        // Until the daemon says what the other layers have, nobody knows.
+        None if form.catalog.is_none() => "Inherited".to_owned(),
+        None => empty_means(field).to_owned(),
+    };
+    Amount {
+        words,
+        ink: theme.muted(),
+    }
+}
+
+/// What a limit or a price nobody set is.
+fn empty_means(field: &ConfigField) -> &'static str {
+    match field.path.as_slice() {
+        [root, ..] if root == "prices" => "Not set",
+        [_, key] if key.starts_with("downstream_") => "Nothing",
+        _ => "No limit",
+    }
+}
+
+/// The rows of what a field is for: a limit says what it stops, how it is set and what an empty
+/// one is.
+const HELP_ROWS: usize = 3;
 
 /// Six entries leave room for the current setting, input, help and error at 60×24.
 const MENU_ROWS: usize = 6;
@@ -588,6 +715,8 @@ fn render_fields(
                     Some(ConfigQuantity::Duration) => {
                         "Tab cycles s, m, h, d. Or type a value like 1h 30m."
                     }
+                    Some(ConfigQuantity::Money) => "Dollars, such as $25 or 0.50.",
+                    Some(ConfigQuantity::Tokens) => "Tokens, such as 40M or 600,000.",
                     None if f.kind == "list" => "Comma-separated values or JSON list",
                     _ => &f.description,
                 };
@@ -618,21 +747,21 @@ fn render_fields(
             } else {
                 &field.description
             };
-            bottom.push(Line::styled(
-                truncate_to_width(help, width, theme.ellipsis()),
-                theme.muted(),
-            ));
+            // What a limit does takes more than one line to say.
+            let help = wrapped(help, width).into_iter().take(HELP_ROWS);
+            bottom.extend(help.map(|row| Line::styled(row, theme.muted())));
         }
         if let Some(warning) = reference_warning(form, field) {
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
         if app.is_admin() {
+            let keys = if app.settings_scope == SettingsScope::Person {
+                "/ find   + runner   c command   p price   a field   y YAML"
+            } else {
+                "/ find   + runner   c command   a field   y YAML"
+            };
             bottom.push(Line::styled(
-                truncate_to_width(
-                    "/ find   + runner   c command   a field   y YAML",
-                    width,
-                    theme.ellipsis(),
-                ),
+                truncate_to_width(keys, width, theme.ellipsis()),
                 theme.tone(Tone::Accent),
             ));
         }
@@ -650,8 +779,14 @@ fn render_fields(
     let mut rows = Vec::new();
     let mut section = "";
     let mut selected = 0..1;
+    let says = |field: &ConfigField| amount_of(form, field, theme);
     for (index, item) in form.fields.iter().enumerate() {
         let is_runner = runner_line(item).is_some();
+        let line = line_at(&form.fields, index);
+        // The first of the amounts paints the line of all of them.
+        if index > line.start {
+            continue;
+        }
         if item.section != section {
             section = &item.section;
             rows.push(if is_runner {
@@ -664,6 +799,19 @@ fn render_fields(
             });
         }
         let active = index == fields.cursor;
+        if item.row.is_some() {
+            let on = line
+                .contains(&fields.cursor)
+                .then(|| fields.cursor - line.start);
+            let columns = amount_lines::Columns::of(lines_of(form, section), says, width);
+            let amounts = form.fields.get(line).unwrap_or_default();
+            let painted = columns.paint(amounts, says, on, width, theme);
+            if on.is_some() {
+                selected = rows.len()..rows.len() + painted.len();
+            }
+            rows.extend(painted);
+            continue;
+        }
         if let Some(row) = row_of(item) {
             let on = active.then(|| fields.runners.part_of(&row.runner));
             let lines = runners::lines(row, on, &columns, theme);

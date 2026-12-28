@@ -1,0 +1,51 @@
+== 80 columns, far from the limit of the day
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m  ^[[0;1m! $22.31^[[0;2m of $25^[[0m [#########===.]   ^[[0;1mr^[[0m Record
+--------------------------------------------------------------------------------
+ ^[[0;1mSide chat^[[0m                                                            Esc Close
+--------------------------------------------------------------------------------
+ ^[[0;2mAsk what it's doing, why, or what comes next. This chat reads the run and^[[0m
+ ^[[0;2mcan't change it. Only you see it.^[[0m
+
+ > Is it on track?
+ Yes. Both agents work.
+ ^[[0;2mCopy^[[0m
+
+
+
+
+
+
+ ^[[0;2m- ^[[0mWhy two agents at once?
+^[[0;1m+------------------------------------------------------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mAsk about this run...^[[0m                                                        ^[[0;1m|^[[0m
+^[[0;1m+------------------------------------------------------------------------------+^[[0m
+ ^[[0;2mHaiku 5.5 - ^[[0m$0.02 of $1 today  [#.......]
+^[[0;1m  Up^[[0m Suggestions^[[0;1m  Tab^[[0m To the run^[[0;1m  Esc^[[0m Back to the run
+
+== 80 columns, near the limit of the day
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m  ^[[0;1m! $22.31^[[0;2m of $25^[[0m [#########===.]   ^[[0;1mr^[[0m Record
+--------------------------------------------------------------------------------
+ ^[[0;1mSide chat^[[0m                                                            Esc Close
+--------------------------------------------------------------------------------
+ ^[[0;2mAsk what it's doing, why, or what comes next. This chat reads the run and^[[0m
+ ^[[0;2mcan't change it. Only you see it.^[[0m
+
+ > Is it on track?
+ Yes. Both agents work.
+ ^[[0;2mCopy^[[0m
+
+
+
+
+
+
+ ^[[0;2m- ^[[0mWhy two agents at once?
+^[[0;1m+------------------------------------------------------------------------------+^[[0m
+^[[0;1m|^[[0m ^[[0;2mAsk about this run...^[[0m                                                        ^[[0;1m|^[[0m
+^[[0;1m+------------------------------------------------------------------------------+^[[0m
+ ^[[0;2mHaiku 5.5 - ^[[0;1m! ^[[0m$0.85 of $1 today  [#######.]
+^[[0;1m  Up^[[0m Suggestions^[[0;1m  Tab^[[0m To the run^[[0;1m  Esc^[[0m Back to the run

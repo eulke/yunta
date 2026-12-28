@@ -3,8 +3,9 @@
 //!
 //! `cast` is the agents, `project` where they work, `stories` the workflows and what each agent
 //! does in them. `rows` is what each kind of row says; `models` is what they say when a model cannot
-//! go on; `choices` is what each answer to a decision is called and leads to; `recording` is the
-//! runs the screens are built with.
+//! go on; `choices` is what each answer to a decision is called and leads to; `costs` is what they
+//! say that a run costs, and everything else that tells it; `recording` is the runs the screens are
+//! built with.
 
 #![cfg(unix)]
 #![allow(
@@ -16,6 +17,7 @@
 
 mod cast;
 mod choices;
+mod costs;
 mod models;
 mod project;
 mod recording;

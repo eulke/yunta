@@ -18,7 +18,8 @@ use yunta_domain::id::Digest;
 use yunta_protocol::methods::{DecisionResolveParams, RunRequest, RunStartResult};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::DecisionDeadline;
-use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView};
+use yunta_protocol::usage::PlanFitView;
+use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, GrantProposalView};
 
 use super::deciding::Keeping;
 use super::*;
@@ -368,13 +369,110 @@ pub struct Recipient {
     pub chosen: bool,
 }
 
-/// The amount of a decision about a limit, filled with what the engine proposes.
+/// The amount that raises a limit, filled with what the engine proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmountField {
     pub label: &'static str,
     pub text: String,
     /// What the engine proposes, which an empty field sends.
     pub proposed: String,
+    /// The amounts to tap, each with [`Action::SetAmount`], which signs nothing. Empty for a limit
+    /// that counts neither dollars nor tokens.
+    pub choices: Vec<AmountChoice>,
+    /// Where the amount of the field leaves the limit. Absent while nobody said it: the daemon
+    /// words it for the amounts to tap, and for another one when it reads it.
+    pub granted: Option<Granted>,
+}
+
+impl AmountField {
+    /// The field of `grant`, with `text` as the person left it.
+    pub(super) fn of(grant: &GrantProposalView, text: Option<&str>) -> Self {
+        let text = text.unwrap_or(&grant.amount);
+        let goes = Self::sends(text, &grant.amount);
+        let choices = grant.choices.iter().map(|choice| AmountChoice {
+            amount: choice.amount.clone(),
+            chosen: choice.amount == goes,
+        });
+        let tapped = grant.choices.iter().find(|choice| choice.amount == goes);
+        Self {
+            label: "Amount to add",
+            text: text.to_string(),
+            proposed: grant.amount.clone(),
+            choices: choices.collect(),
+            granted: tapped.map(|choice| Granted::of(grant, &choice.line, choice.then.as_ref())),
+        }
+    }
+
+    /// The amount that goes with what is in the field: one left empty sends what is `proposed`.
+    pub(super) fn sends<'a>(text: &'a str, proposed: &'a str) -> &'a str {
+        match text.trim() {
+            "" => proposed,
+            text => text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmountChoice {
+    /// `$7`.
+    pub amount: String,
+    pub chosen: bool,
+}
+
+/// Where a grant leaves the limit it raises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Granted {
+    /// `New limit $32, $5.55 left`.
+    pub line: String,
+    /// The meter as it would be. Absent for a limit of every session, which no meter shows.
+    pub meter: Option<Meter>,
+    /// Where the limit stands before it, in the unit of the meter's bar, for the mark that shows
+    /// how far it moves.
+    pub was: Option<u64>,
+}
+
+impl Granted {
+    /// `line` and `meter` are the daemon's words for one amount of `grant`.
+    pub(super) fn of(grant: &GrantProposalView, line: &str, meter: Option<&Meter>) -> Self {
+        // For who may not see prices the bar is a share, and says nothing of where it was.
+        let was = meter
+            .filter(|meter| Some(meter.measure) == grant.cap.measure())
+            .and_then(|meter| meter.bar)
+            .filter(|bar| (1..bar.limit).contains(&grant.allowed))
+            .map(|_| grant.allowed);
+        Self {
+            line: line.to_string(),
+            meter: meter.cloned(),
+            was,
+        }
+    }
+}
+
+/// The plan a person is about to approve, or the one the run is at, may not fit in its limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFit {
+    pub title: &'static str,
+    /// `$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.`
+    pub line: String,
+    /// What the run used of that limit.
+    pub meter: Meter,
+    /// What the rest of the plan may use, after what the run used and in the unit of the meter's
+    /// bar: the one length that is an estimate.
+    pub expected: u64,
+}
+
+/// What a [`PlanFit`] says over its line.
+const MAY_NOT_FIT: &str = "The rest of the plan may not fit in the limit";
+
+impl PlanFit {
+    pub(super) fn of(fit: &PlanFitView) -> Self {
+        Self {
+            title: MAY_NOT_FIT,
+            line: fit.line.clone(),
+            meter: fit.meter.clone(),
+            expected: fit.expected,
+        }
+    }
 }
 
 /// The place at the bottom of the window.
@@ -410,6 +508,7 @@ pub struct Writing {
     pub unchecked_inputs: BTreeMap<String, String>,
     /// `1 of 2 decisions`, and the one that switching brings.
     pub which: Option<(String, DecisionId)>,
+    pub may_not_fit: Option<PlanFit>,
     pub amount: Option<AmountField>,
     pub notes: Vec<KeptNote>,
     /// The chip above the text.
@@ -541,6 +640,7 @@ impl RunWindow {
             details: Vec::new(),
             unchecked_inputs: BTreeMap::new(),
             which: None,
+            may_not_fit: None,
             amount: None,
             notes: Vec::new(),
             quote: draft.and_then(|draft| draft.quote.as_ref().map(Quoted::place)),
@@ -568,19 +668,20 @@ impl RunWindow {
                     _ => Asks::Decision,
                 };
                 writing.heading = Some(self.question_of(decision));
-                writing.details = self.decision_details(run, decision, now);
+                writing.details = self.decision_details(decision, now);
                 let view = self.desks.get(decision).and_then(|desk| desk.view.as_ref());
                 writing.unchecked_inputs = view
                     .map(|view| view.operation_inputs.clone())
                     .unwrap_or_default();
                 writing.which = self.which_decision(decision);
+                let fit = view.and_then(|view| view.may_not_fit.as_ref());
+                writing.may_not_fit = fit.map(PlanFit::of);
                 writing.amount = self.amount_field(decision);
                 writing.notes = self.kept_notes(decision);
             }
             AddresseeKind::NextRun { .. } if run.status == RunStatus::Stopped => {
                 writing.heading = Some("This run is stopped.".to_string());
-                let why = run.stop_reason.as_ref();
-                let why = why.and_then(|reason| stop_words(reason, now));
+                let why = stop_words(run, now).into_iter();
                 writing.details.extend(why.map(TonedLine::plain));
                 if self.retry_waits(run) {
                     writing.details.push(TonedLine::plain(super::RETRY_WAITS));

@@ -79,6 +79,9 @@ export function RouteRail({ stops, way }: { stops: readonly RouteStop[]; way?: R
       const left = row.scrollLeft > 2 ? "l" : "";
       const right = row.scrollLeft + row.clientWidth < row.scrollWidth - 2 ? "r" : "";
       row.dataset.more = left + right;
+      // The arrows scroll a row they can reach: through a stop that leads somewhere, or by itself.
+      if (left + right && !row.querySelector("button")) row.tabIndex = 0;
+      else row.removeAttribute("tabindex");
     };
     fade();
     row.addEventListener("scroll", fade, { passive: true });

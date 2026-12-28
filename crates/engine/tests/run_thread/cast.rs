@@ -17,14 +17,24 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch, Notify};
 use yunta_domain::id::Timestamp;
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::spend::TokenTotals;
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
-    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
-    Usage,
+    BoxFuture, ModelReport, ModelUsage, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase,
+    Turn, TurnUsage,
 };
 use yunta_testkit::agent_double::says_model;
+
+/// What every turn of an agent uses, by the model that answers.
+const TURN_USED: TokenTotals = TokenTotals {
+    uncached_input: 3_200,
+    cache_write: 0,
+    cache_write_1h: 0,
+    cache_read: 21_000,
+    output: 700,
+};
 
 pub enum Act {
     Says(String),
@@ -366,7 +376,13 @@ async fn acts(
             .shows(SessionEvent::TurnEnded {
                 turn_id: turn.id,
                 stop_reason,
-                usage: Some(Usage::from_counters(3_200, 0, 21_000, 700, None)),
+                usage: Some(TurnUsage {
+                    models: vec![ModelUsage {
+                        tokens: TURN_USED,
+                        ..ModelUsage::default()
+                    }],
+                    ..TurnUsage::default()
+                }),
                 response_text: String::new(),
             })
             .await;

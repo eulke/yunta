@@ -59,6 +59,86 @@
         }
       ]
     },
+    "Cost": {
+      "description": "Who puts a price on the tokens of a model.",
+      "oneOf": [
+        {
+          "description": "The tool that ran it said what it cost.",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/Usd"
+            },
+            "from": {
+              "const": "reported",
+              "type": "string"
+            },
+            "rate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What its provider publishes for it, which only tells its kinds of token apart."
+            }
+          },
+          "required": [
+            "from",
+            "amount"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The person who configures this machine set the rate.",
+          "properties": {
+            "from": {
+              "const": "yours",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Its provider publishes the rate.",
+          "properties": {
+            "from": {
+              "const": "published",
+              "type": "string"
+            },
+            "rate": {
+              "$ref": "#/$defs/Rate"
+            }
+          },
+          "required": [
+            "from",
+            "rate"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Nobody publishes one, so it is never read in dollars.",
+          "properties": {
+            "from": {
+              "const": "unpriced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CredentialSource": {
       "description": "Who holds the credential a session authenticates with.",
       "oneOf": [
@@ -190,32 +270,47 @@
       ],
       "type": "string"
     },
+    "ModelSpend": {
+      "description": "What one model used at one price.",
+      "properties": {
+        "cost": {
+          "$ref": "#/$defs/Cost"
+        },
+        "model": {
+          "description": "The ID its provider gives it. Absent when nobody said which model it was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/$defs/TokenTotals"
+        }
+      },
+      "required": [
+        "tokens",
+        "cost"
+      ],
+      "type": "object"
+    },
     "NodePath": {
       "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
       "type": "string"
     },
     "PendingUsage": {
-      "description": "Exposure unresolved when a receipt is issued. A missing observation is unknown.",
+      "description": "What is known of a turn that never said what it used in all.",
       "properties": {
         "reported": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TokenTotals"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Spend",
+          "description": "The last it said. Empty when it said nothing, which is no proof that it used nothing."
         },
-        "reserved_weighted": {
-          "description": "Only the unused portion remains reserved in addition to the observation.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+        "reserved": {
+          "$ref": "#/$defs/SpendLimit",
+          "description": "What it set aside beyond `reported`."
         }
       },
       "required": [
-        "reserved_weighted"
+        "reported"
       ],
       "type": "object"
     },
@@ -226,6 +321,35 @@
     "ProviderId": {
       "description": "Identifier of a configured provider.",
       "type": "string"
+    },
+    "Rate": {
+      "description": "Dollars for a million tokens of each kind, as providers publish them.",
+      "properties": {
+        "cache_read": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write": {
+          "$ref": "#/$defs/Usd"
+        },
+        "cache_write_1h": {
+          "$ref": "#/$defs/Usd",
+          "description": "For what the cache keeps an hour."
+        },
+        "input": {
+          "$ref": "#/$defs/Usd"
+        },
+        "output": {
+          "$ref": "#/$defs/Usd"
+        }
+      },
+      "required": [
+        "input",
+        "cache_read",
+        "cache_write",
+        "cache_write_1h",
+        "output"
+      ],
+      "type": "object"
     },
     "ReadMode": {
       "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
@@ -585,6 +709,37 @@
       ],
       "type": "object"
     },
+    "Spend": {
+      "description": "What a turn, a session or a run used: one entry for each model at each price, in the order\nthey were first used.",
+      "items": {
+        "$ref": "#/$defs/ModelSpend"
+      },
+      "type": "array"
+    },
+    "SpendLimit": {
+      "description": "How much may be used: a cost, a number of tokens, or both, and then whichever is reached first\nholds. One that names neither is no limit.",
+      "properties": {
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "StandInView": {
       "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
       "properties": {
@@ -631,29 +786,34 @@
       "type": "integer"
     },
     "TokenTotals": {
-      "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+      "description": "Tokens, by the kinds a provider prices apart.",
       "properties": {
         "cache_read": {
+          "description": "Sent and read from the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "cache_write": {
+          "description": "Sent and kept in the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_1h": {
+          "description": "The part of `cache_write` kept for an hour, which costs more.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "output": {
+          "description": "Written by the model, its reasoning included.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "uncached_input": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "weighted_tokens": {
+          "description": "Sent and not in the cache.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -663,8 +823,7 @@
         "uncached_input",
         "cache_write",
         "cache_read",
-        "output",
-        "weighted_tokens"
+        "output"
       ],
       "type": "object"
     },
@@ -684,6 +843,10 @@
         "because"
       ],
       "type": "object"
+    },
+    "Usd": {
+      "description": "An amount of dollars, in millionths: whole numbers, so every replay adds up to the same.\nNot cents, because one request to a small model costs less than one.\n\nWritten as the dollars it is, with every decimal it has and no more: `26.445347`, `32`.",
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -695,6 +858,10 @@
         "$ref": "#/$defs/AcceptedDeviation"
       },
       "type": "array"
+    },
+    "at_least": {
+      "description": "A turn that ended did not say all it used, so `spent` is the least it can be.",
+      "type": "boolean"
     },
     "cited_objects": {
       "default": [],
@@ -727,7 +894,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/PendingUsage"
       },
-      "description": "Pending usage indexed by turn start. These counters remain outside settled tokens.",
+      "description": "Pending usage indexed by turn start. It stays outside `spent`.",
       "type": "object"
     },
     "run": {
@@ -739,6 +906,10 @@
         "$ref": "#/$defs/ReceiptSession"
       },
       "type": "array"
+    },
+    "spent": {
+      "$ref": "#/$defs/Spend",
+      "description": "What the turns that ended used, by model and price. An older receipt has the counts of the\nwhole run, under another name."
     },
     "target": {
       "anyOf": [
@@ -754,9 +925,6 @@
     "through": {
       "$ref": "#/$defs/Seq"
     },
-    "tokens": {
-      "$ref": "#/$defs/TokenTotals"
-    },
     "workflow_outputs": {
       "additionalProperties": true,
       "type": "object"
@@ -766,7 +934,7 @@
     "run",
     "through",
     "log_digest",
-    "tokens",
+    "spent",
     "created_at"
   ],
   "title": "Receipt",

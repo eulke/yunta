@@ -28,7 +28,7 @@ use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::event::StopReason;
 use yunta_domain::id::{ProviderId, Timestamp};
 use yunta_domain::model::ModelPick;
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, StoppedSessionView};
 
 use crate::model_picker::{
@@ -110,13 +110,13 @@ impl NextModel {
     /// The way on comes on screen, which has to know who ran out of quota to say a model that can
     /// run. Gives the `provider.models` to send.
     #[must_use]
-    pub fn shown(&mut self) -> Option<ModelRefresh> {
+    pub fn shown(&mut self) -> Option<Refresh> {
         self.lists.opened()
     }
 
     /// Opens the picker. Gives the `provider.models` to send.
     #[must_use]
-    pub fn open(&mut self) -> Option<ModelRefresh> {
+    pub fn open(&mut self) -> Option<Refresh> {
         // The effort of a proposal is its model's, which nobody asked for.
         let settled = self.picked.as_ref().and_then(|own| own.effort.clone());
         self.picker = Some(OpenPicker::at(settled.or_else(|| self.effort_in_use())));
@@ -126,7 +126,7 @@ impl NextModel {
     /// Takes a step inside the picker, which does nothing while it is closed. Gives the
     /// `provider.models` to send.
     #[must_use]
-    pub fn act(&mut self, action: PickerAction) -> Option<ModelRefresh> {
+    pub fn act(&mut self, action: PickerAction) -> Option<Refresh> {
         match action {
             PickerAction::Search(text) => self.picker.as_mut()?.search(text),
             PickerAction::FoldOlder(provider) => self.picker.as_mut()?.fold_older(&provider),
@@ -163,14 +163,14 @@ impl NextModel {
     #[must_use]
     pub fn models_listed(
         &mut self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    ) -> Option<Refresh> {
         self.lists.listed(refresh, lists)
     }
 
     /// The `provider.models` sent with `refresh` got an error. The picker keeps what it has.
-    pub fn models_unlisted(&mut self, refresh: ModelRefresh) {
+    pub fn models_unlisted(&mut self, refresh: Refresh) {
         self.lists.unanswered(refresh);
     }
 
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn before_the_first_lists_the_picker_has_the_model_in_use_alone() {
         let mut model = stopped();
-        assert_eq!(model.open(), Some(ModelRefresh::Never));
+        assert_eq!(model.open(), Some(Refresh::Never));
         let view = model.view(Timestamp::example()).expect("it is open");
         let [claude] = view.sections.as_slice() else {
             panic!("one provider: {:?}", view.sections);
@@ -548,9 +548,9 @@ mod tests {
     #[test]
     fn a_question_with_no_answer_is_asked_again() {
         let mut model = stopped();
-        assert_eq!(model.shown(), Some(ModelRefresh::Never));
+        assert_eq!(model.shown(), Some(Refresh::Never));
         assert_eq!(model.open(), None, "it is on its way");
-        model.models_unlisted(ModelRefresh::Never);
-        assert_eq!(model.open(), Some(ModelRefresh::Never));
+        model.models_unlisted(Refresh::Never);
+        assert_eq!(model.open(), Some(Refresh::Never));
     }
 }

@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::LazyLock;
 
 use yunta_domain::id::Timestamp;
+use yunta_domain::spend::{Spend, Usd, Used};
 use yunta_protocol::side_chat::{
-    ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange, SideChatSpent,
+    ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
 };
 use yunta_protocol::thread::{RunChanges, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView};
@@ -314,7 +315,7 @@ fn receipt_of(run: &RecordedRun) -> Value {
         "through": run.run.revision,
         "log_digest": run.run.receipt,
         "delivered_commit": run.run.head_commit,
-        "tokens": run.run.usage.tokens,
+        "spent": Spend::default(),
         "created_at": run.thread.entries.last().map(|last| last.at),
     })
 }
@@ -329,7 +330,8 @@ fn nothing_asked(run: &RecordedRun) -> SideChat {
             "What did it decide on its own?".to_string(),
             "What should I look at first?".to_string(),
         ],
-        spent: SideChatSpent::default(),
+        spent: Used::default(),
+        day: None,
         unavailable: None,
         mark: "0".to_string(),
     }
@@ -363,9 +365,10 @@ pub(super) fn one_answer(run: &RecordedRun) -> SideChat {
             }],
             draft: Some("Say in the guide why the cap is 30 seconds.".to_string()),
         }],
-        spent: SideChatSpent {
-            weighted_tokens: 2_100,
-            cost_usd: Some(0.01),
+        spent: Used {
+            cost: Usd::from_micros(10_000),
+            tokens: 21_000,
+            unpriced_tokens: 0,
         },
         mark: "1".to_string(),
         ..nothing_asked(run)

@@ -171,6 +171,9 @@ pub enum BridgeCommand {
         text: String,
         decision: Option<DecisionId>,
     },
+    /// `/yunta status`, which only a surface that answers in private takes: what a run used is not
+    /// for everybody who reads a comment.
+    Status,
     /// `/yunta stop`
     Stop,
     /// `/yunta resume [--runner <name>] [--model <pick>]`
@@ -182,7 +185,8 @@ pub enum BridgeCommand {
     },
     /// `/yunta close`
     Close,
-    /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`
+    /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`, where the amount says the cap of the
+    /// run it raises when none is named: `$7` its cost, and `7M` its tokens.
     Grant {
         /// As the person wrote it, in the cap's notation; the engine reads it.
         amount: String,
@@ -239,6 +243,7 @@ enum RawBridgeSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
+    Status,
     Stop,
     Resume {
         #[arg(long)]
@@ -249,8 +254,8 @@ enum RawBridgeSubcommand {
     Close,
     Grant {
         amount: String,
-        #[arg(long, default_value = "tokens")]
-        cap: String,
+        #[arg(long)]
+        cap: Option<String>,
         #[arg(long)]
         node: Option<String>,
     },
@@ -312,7 +317,7 @@ pub fn parse_bridge_command_args_with_run(
     if trimmed.is_empty() {
         return Err(ProtocolError::invalid(
             "invalid_bridge_command",
-            "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
+            "missing subcommand after `/yunta` (expected run, status, say, decide, note, stop, resume, close, or grant)",
         ));
     }
     let tokens = shlex::split(trimmed).ok_or_else(|| {
@@ -480,10 +485,14 @@ pub fn parse_bridge_command_args_with_run(
             })
         }
         RawBridgeSubcommand::Close => Ok(BridgeCommand::Close),
+        RawBridgeSubcommand::Status => Ok(BridgeCommand::Status),
         RawBridgeSubcommand::Grant { amount, cap, node } => {
-            let cap = cap
-                .parse::<CapKind>()
-                .map_err(|message| ProtocolError::invalid("invalid_cap", message))?;
+            let cap = match cap {
+                Some(named) => named
+                    .parse()
+                    .map_err(|message: String| ProtocolError::invalid("invalid_cap", message))?,
+                None => CapKind::of_amount(&amount),
+            };
             let node = node
                 .map(|raw| {
                     NodePath::parse(&raw).map_err(|err| {
@@ -640,6 +649,10 @@ pub async fn execute_bridge_command(
             "run_command_requires_ingestion",
             "`/yunta run` starts a new run through bridge ingestion rather than mutating an existing run",
         )),
+        BridgeCommand::Status => Err(ProtocolError::refused(
+            "status_is_private",
+            "`/yunta status` answers in Slack, where only you read it. Open the run in Yunta instead.",
+        )),
         BridgeCommand::Decide {
             option,
             text,
@@ -751,7 +764,7 @@ pub async fn execute_bridge_command(
                     &ResumeSubmission {
                         resume: RunResumeParams {
                             run_id: run_id.clone(),
-                            grant_tokens: None,
+                            grant: None,
                             runner_override: runner,
                             model,
                             delegated_actor,
@@ -948,8 +961,15 @@ pub fn build_run_link(
 ) -> Result<String, ProtocolError> {
     let mut url = public_run_url(public_url, run_id)?;
     if receipt {
-        url.set_query(Some("tab=receipt"));
+        url.set_query(Some("record=receipt"));
     }
+    Ok(url.to_string())
+}
+
+/// Opens the run with the window that raises its limit, where the person signs it.
+pub fn build_raise_limit_link(public_url: &str, run_id: &RunId) -> Result<String, ProtocolError> {
+    let mut url = public_run_url(public_url, run_id)?;
+    url.set_query(Some("raise=limit"));
     Ok(url.to_string())
 }
 
@@ -1228,7 +1248,11 @@ mod tests {
         assert_eq!(build_run_link(base, &run, false).unwrap(), prefix);
         assert_eq!(
             build_run_link(base, &run, true).unwrap(),
-            format!("{prefix}?tab=receipt")
+            format!("{prefix}?record=receipt")
+        );
+        assert_eq!(
+            build_raise_limit_link(base, &run).unwrap(),
+            format!("{prefix}?raise=limit")
         );
         assert!(build_run_link("file:///home/reviewer", &run, false).is_err());
         assert!(build_decision_link(
@@ -1374,6 +1398,10 @@ mod tests {
             Some(BridgeCommand::Close)
         );
         assert_eq!(
+            parse_bridge_command("/yunta status").unwrap(),
+            Some(BridgeCommand::Status)
+        );
+        assert_eq!(
             parse_bridge_command("/yunta grant 50000 --cap visits").unwrap(),
             Some(BridgeCommand::Grant {
                 amount: "50000".into(),
@@ -1406,6 +1434,27 @@ mod tests {
             }),
             "the engine reads the amount with its cap, so the bridge forwards what was written"
         );
+        for (written, amount, cap) in [
+            ("/yunta grant $7", "$7", CapKind::Cost),
+            ("/yunta grant '$ 7'", "$ 7", CapKind::Cost),
+            ("/yunta grant 2.5M", "2.5M", CapKind::Tokens),
+            ("/yunta grant 7 --cap cost", "7", CapKind::Cost),
+            (
+                "/yunta grant $2 --cap session-cost",
+                "$2",
+                CapKind::SessionCost,
+            ),
+        ] {
+            assert_eq!(
+                parse_bridge_command(written).unwrap(),
+                Some(BridgeCommand::Grant {
+                    amount: amount.into(),
+                    cap,
+                    node: None,
+                }),
+                "{written}"
+            );
+        }
         assert_eq!(
             parse_bridge_command("/yunta say fix --strict mode").unwrap(),
             Some(BridgeCommand::Say {
@@ -1441,7 +1490,7 @@ mod tests {
         let fenced = "Example:\n```\n/yunta stop\n```\nNormal discussion.";
         assert_eq!(parse_bridge_command(fenced).unwrap(), None);
         assert!(parse_bridge_command("/yunta say \"unclosed quote").is_err());
-        assert!(parse_bridge_command("/yunta grant 10 --cap cost").is_err());
+        assert!(parse_bridge_command("/yunta grant 10 --cap dollars").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap time").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap bananas").is_err());
         assert!(parse_bridge_command("/yunta note plan").is_err());

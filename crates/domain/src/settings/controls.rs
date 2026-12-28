@@ -32,11 +32,16 @@ pub(super) fn explain_limit(
         "side_chat.enabled" => {
             "Another layer turned the side chat off. This layer cannot turn it on.".into()
         }
-        name if name.starts_with("limits.") || name == "side_chat.weighted_tokens_per_day" => {
-            match origin {
-                Some(name) => format!("{name} limits this setting to {value}."),
-                None => format!("The inherited limit is {value}. This layer cannot raise it."),
-            }
+        "limits.downstream_cost" | "limits.downstream_tokens" => {
+            let who = origin.unwrap_or("Another layer");
+            format!("{who} keeps {value}. This layer can keep more, not less.")
+        }
+        name if name.starts_with("limits.") || name.starts_with("side_chat.") => match origin {
+            Some(name) => format!("{name} limits this setting to {value}."),
+            None => format!("The inherited limit is {value}. This layer cannot raise it."),
+        },
+        name if name.starts_with("prices.") => {
+            "The machine or the organization sets prices, and those hold.".into()
         }
         _ => "The effective value includes constraints from other layers.".into(),
     }
@@ -111,21 +116,14 @@ impl FieldRules {
         }
         let max = match key {
             "adoption.level" => Some(u64::from(MAX_ADOPTION_LEVEL)),
-            "limits.weighted_tokens_per_run"
-            | "limits.weighted_tokens_per_session"
-            | "limits.downstream_tokens"
-            | "side_chat.weighted_tokens_per_day" => None,
             _ if quantity.is_some() => None,
             _ => Some(u64::from(u32::MAX)),
         };
         let zero = match key {
-            "limits.weighted_tokens_per_run"
-            | "limits.weighted_tokens_per_session"
-            | "limits.disk"
+            "limits.disk"
             | "limits.object_size"
             | "limits.artifact_size"
-            | "limits.checkpoint_size"
-            | "side_chat.weighted_tokens_per_day" => {
+            | "limits.checkpoint_size" => {
                 Some("Zero requests no limit. An inherited ceiling still applies.")
             }
             "limits.visits" => Some("Zero prevents any visits to a step."),
@@ -146,14 +144,21 @@ impl FieldRules {
             "limits.session_processes" | "limits.session_memory" => {
                 Some("Zero requests a zero resource allowance. Reset to inherit the session limit.")
             }
-            "limits.downstream_tokens" => Some("Zero reserves no tokens."),
+            _ if key.starts_with("prices.") => Some("Zero is a model that costs nothing."),
             "limits.call_depth" => Some("Zero prevents nested workflow calls."),
             "limits.knowledge_calls_per_session" => Some("Zero prevents knowledge lookups."),
             "merge_queue.max_repairs" => Some("Zero disables repair attempts."),
             _ => None,
         };
+        let above_zero = match quantity {
+            // Leaving a limit out is what says there is none.
+            Some(ConfigQuantity::Money | ConfigQuantity::Tokens) => !key.starts_with("prices."),
+            Some(ConfigQuantity::Duration | ConfigQuantity::Bytes) | None => {
+                key == "limits.judgment_timeout"
+            }
+        };
         Some(Self {
-            min: Some(u64::from(key == "limits.judgment_timeout")),
+            min: Some(u64::from(above_zero)),
             max,
             quantity,
             zero: zero.map(String::from),
@@ -180,8 +185,8 @@ pub(super) fn restrict_choices(
         "defaults.loads" if project => block("person", "Only a trusted layer can load personal settings. Inherit its choice or isolate this run."),
         "defaults.ask" if base.run.default_ask == AskPolicy::Always =>
             block("when_needed", "The inherited policy requires a decision every time."),
-        "limits.strict_token_budget" if base.run.limits.strict_token_budget =>
-            block("false", "A parent layer requires enforceable token budgets."),
+        "limits.strict_budget" if base.run.limits.strict_budget =>
+            block("false", "A parent layer allows only limits a provider holds exactly."),
         "side_chat.enabled" if !base.host.side_chat.enabled =>
             block("true", "A parent layer turned the side chat off."),
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {

@@ -1,5 +1,6 @@
 import type { MetricsSummaryView } from "../../protocol/generated";
 import { comparePeriods, type HealthDerivedData } from "./healthData";
+import { unpricedNote } from "./healthHistory";
 
 export function PeriodComparison({
   data,
@@ -28,7 +29,9 @@ export function PeriodComparison({
       day: "numeric",
       year: "numeric",
     });
-  const basis = summary.economics?.cost_basis;
+  const unpriced = unpricedNote(
+    Math.max(summary.economics?.unpriced_tokens ?? 0, previous?.economics?.unpriced_tokens ?? 0),
+  );
   const partial = summary.window?.since_ms != null && summary.window.since_ms > split;
   const limited = previous?.window?.since_ms != null && previous.window.since_ms > from;
   const metricsOnly = !summary.window || !previous?.window;
@@ -109,16 +112,7 @@ export function PeriodComparison({
           ) : null}
         </p>
       )}
-      {basis ? (
-        <p className="mt-1 text-caption text-ink-muted">
-          {basis === "weighted_tokens"
-            ? "Cost uses an estimate of $3 per million weighted tokens."
-            : "Cost includes only recorded amounts. Unpriced usage can make this a partial estimate."}
-          {previous?.economics && previous.economics.cost_basis !== basis
-            ? " The pricing basis differs between periods."
-            : null}
-        </p>
-      ) : null}
+      {unpriced ? <p className="mt-1 text-caption text-ink-muted">{unpriced}</p> : null}
     </section>
   );
 }

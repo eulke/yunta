@@ -45,6 +45,7 @@ impl Picker {
             Self::Pill(PillKind::Workflow) => "Choose a workflow",
             Self::Pill(PillKind::Model) => "Models",
             Self::Pill(PillKind::Decisions) => "Decisions",
+            Self::Pill(PillKind::Limit) => "Limit for this run",
             Self::Pill(PillKind::Options) => "Options",
         }
     }
@@ -84,7 +85,7 @@ enum Models {
 
 /// The rows of a panel, and what a person can walk to in them.
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     painted: Vec<AnyElement>,
     /// What stays in sight under the rows that scroll.
     under: Vec<AnyElement>,
@@ -94,7 +95,7 @@ struct Rows {
 }
 
 impl Rows {
-    fn push(&mut self, row: impl IntoElement) {
+    pub(super) fn push(&mut self, row: impl IntoElement) {
         self.painted.push(row.into_any_element());
     }
 
@@ -117,7 +118,7 @@ impl Rows {
     }
 
     /// Lets a person walk to the control `id`, which the next row pushed holds.
-    fn stop(&mut self, id: &SharedString, handle: &FocusHandle, picked: bool) {
+    pub(super) fn stop(&mut self, id: &SharedString, handle: &FocusHandle, picked: bool) {
         self.stops.push(Stop {
             id: id.clone(),
             handle: handle.clone(),
@@ -183,6 +184,7 @@ impl NewRunView {
                 }
             }
             Picker::Pill(PillKind::Decisions) => self.decisions(run, &mut rows, &t, cx),
+            Picker::Pill(PillKind::Limit) => self.limit(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Options) => self.options(run, &mut rows, &t, cx),
         }
         let searches = picker == Picker::Pill(PillKind::Workflow);

@@ -657,6 +657,35 @@ async fn studio_reads_and_saves_the_selected_project_for_multi_project_members()
     );
 }
 
+/// Whoever is in several projects opens the page of the providers with none of them selected, and
+/// reads what is left of each plan and what the models cost. The runs of a workflow are of one
+/// project, so what they used has to name it, and only its people read it.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`
+#[tokio::test]
+async fn plans_and_prices_need_no_project_and_past_runs_do() {
+    let (_tmp, d, _) = fixture().await;
+    let mut alice = user("alice", Role::Runner);
+    alice.groups.push("web".into());
+    let of = |project: &str| json!({ "workflow": "review", "project": project });
+    for method in ["provider.quotas", "provider.prices"] {
+        rpc_ok(&d, &alice, method, json!({})).await;
+        rpc_ok(&d, &alice, method, of("mobile")).await;
+        let elsewhere = rpc(&d, &alice, method, of("vault")).await;
+        assert_eq!(elsewhere, Err(ErrorCode::Forbidden), "{method}");
+    }
+
+    let run = rpc_ok(&d, &alice, "run.start", of("shop")).await;
+    let past = rpc_ok(&d, &alice, "workflow.usage", of("shop")).await;
+    assert_eq!(past["runs"][0]["run"], run["id"]);
+    let past = rpc_ok(&d, &alice, "workflow.usage", of("mobile")).await;
+    assert_eq!(past["runs"], json!([]));
+    for of_nobody in [json!({ "workflow": "review" }), of("vault")] {
+        let refused = rpc(&d, &alice, "workflow.usage", of_nobody).await;
+        assert_eq!(refused, Err(ErrorCode::Forbidden));
+    }
+}
+
 /// A correction starts fresh work at the original destination. Retrying a key cannot
 /// swap or drop its source, even after restart, and the end of the source's ID names it as well
 /// as the whole.

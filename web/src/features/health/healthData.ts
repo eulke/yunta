@@ -1,4 +1,4 @@
-import { decodeUlidTimestampMs } from "../../lib/format";
+import { decodeUlidTimestampMs, formatDollars, formatTokens, microsOf } from "../../lib/format";
 import type {
   EconomicsMetrics,
   FlakyTestRecord,
@@ -29,7 +29,6 @@ export interface RepoDeliveryBreakdown {
   noChanges: number;
   failed: number;
   reroutes: number;
-  weightedTokens: number;
 }
 
 export interface OutcomeCounts {
@@ -162,7 +161,6 @@ export function buildHealthData(args: {
         noChanges: 0,
         failed: 0,
         reroutes: 0,
-        weightedTokens: 0,
       };
       repoMap.set(name, entry);
     }
@@ -189,7 +187,6 @@ export function buildHealthData(args: {
     } else {
       bucket.failed += 1;
     }
-    if (!denied.has("economics")) bucket.weightedTokens += run.usage.weighted_tokens;
     if (denied.has("quality_rework")) continue;
     for (const node of run.route.nodes) {
       if (node.visits > 1) {
@@ -336,10 +333,6 @@ export function formatDurationMs(ms: number): string {
   return `${(mins / 60).toFixed(1)} h`;
 }
 
-export function formatUsdFromCents(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
-
 interface PeriodRow {
   name: string;
   current: string;
@@ -408,19 +401,9 @@ export function comparePeriods(
   const x = current.economics,
     y = previous.economics;
   if (x && y) {
-    add("Weighted tokens per run", x.avg_weighted_tokens_per_run, y.avg_weighted_tokens_per_run);
-    if (
-      x.cost_basis &&
-      x.cost_basis === y.cost_basis &&
-      x.estimated_cost_cents > 0 &&
-      y.estimated_cost_cents > 0
-    )
-      add(
-        "Cost per run",
-        x.estimated_cost_cents / a.total_runs,
-        y.estimated_cost_cents / b.total_runs,
-        formatUsdFromCents,
-      );
+    add("Tokens per run", x.tokens / a.total_runs, y.tokens / b.total_runs, formatTokens);
+    const [cost, before] = [microsOf(x.avg_cost_per_run), microsOf(y.avg_cost_per_run)];
+    if (cost > 0 && before > 0) add("Cost per run", cost, before, formatDollars);
   }
   return rows;
 }

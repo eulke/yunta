@@ -26,8 +26,9 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta check <workflow> [--profile untrusted-safe]` | Validate workflow references, routes, permissions, and expressions statically |
 | `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |
 | `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
-| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`, `--follows RUN` to [start after a stopped or finished run](../guides/cli.md#follow-a-finished-run)); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A start can warn of what that check did not know, as when it is the first to ask a provider for its models, and those warnings print on stderr before the command follows the run. `--json` keeps them in `warnings`. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
-| `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node; `--follow` waits until the run settles and exits as `yunta run` and `yunta resume` do: `3` when it waits for a decision, `1` when the engine failed to drive it |
+| `yunta workflow usage <workflow> [--project NAME]` | Show what the last six runs of a workflow used, and the last six sessions of each of its steps |
+| `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--model PICK`, `--runner PATH=RUNNER`, `--follows RUN` to [start after a stopped or finished run](../guides/cli.md#follow-a-finished-run), and `--max-cost AMOUNT` and `--max-tokens AMOUNT` to [limit this run](../guides/costs-and-limits.md#set-a-limit)); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the model of each step. A start can warn of what that check did not know, as when it is the first to ask a provider for its models, and those warnings print on stderr before the command follows the run. `--json` keeps them in `warnings`. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
+| `yunta status <run-id> [--follow] [--full] [--node <path>]` | Show run status with what it used, live map, or a specific node; `--full` adds the cost of each step and session; `--follow` waits until the run settles and exits as `yunta run` and `yunta resume` do: `3` when it waits for a decision, `1` when the engine failed to drive it |
 | `yunta read <run-id> [--step <node>\|--plan] [--visit <n>]` | Read a run from top to bottom: what was asked, what each agent did, the plans, checks, decisions and the change. `--step` reads what the agents of one step said and did in its last visit, and `--plan` the plan the run follows with its proofs. `--visit` reads an earlier visit of the step, or the plan written in it, counted from 1 |
 | `yunta changes <run-id> [path]` | List the files a run changed with how many lines each, or show the changed lines of one file |
 | `yunta ask <run-id> [question]` | Ask what a run is doing, why, or what comes next, without touching it. The answer grows on a terminal and names what it read. Ctrl-C stops it and exits `130`, and an answer that failed exits `1`. Without a question, show what you asked before and what you could ask |
@@ -43,10 +44,11 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | --- | --- |
 | `yunta receipt <run-id>` | Print the recorded evidence receipt for a run |
 | `yunta verify <run-id> \| --queue-item <id>` | Verify receipt integrity against recorded events without re-running code |
+| `yunta stats [run-id] [--workflow <workflow>]` | Show what your runs cost in total, with their tokens, sessions and time, and the part of each model |
 | `yunta events <run-id>` / `yunta events --public --reader <name>` | Inspect raw run events or poll the public event stream (`yunta events ack <reader> <cursor>`) |
 | `yunta stop <run-id>` | Pause a live run |
-| `yunta resume <run-id> [--model PICK \| --runner <name>]` | Resume a stopped run over its intact worktree, with another model or another configured runner when you say so. It prints on stderr what a start would warn about in either, then follows the run as `yunta run` does, with the same `Ctrl+C` and exit codes, and says the model the run goes on with. `--json` prints `run` as it settled, `model` and `warnings` |
-| `yunta grant <run-id> <amount> [--cap <cap>] [--node <path>]` | Raise a cap on a live or stopped run: `tokens` (the default, the run's budget, which takes no node), `session_tokens`, `wall_time`, `visits`, `memory`, `processes`, or `disk`, at the node `--node` names or, without it, at every node. The amount takes the notation the configuration takes for that limit (`20000`, `10m`, `512MiB`) |
+| `yunta resume <run-id> [--model PICK \| --runner <name>] [--grant <amount> [--cap <cap>]]` | Resume a stopped run over its intact worktree, with another model or another configured runner when you say so. `--grant` raises a limit of the whole run first, in the notation of `yunta grant`. It prints on stderr what a start would warn about in either, then follows the run as `yunta run` does, with the same `Ctrl+C` and exit codes, and says the model the run goes on with. `--json` prints `run` as it settled, `model` and `warnings` |
+| `yunta grant <run-id> <amount> [--cap <cap>] [--node <path>] [--preview]` | Raise a limit on a live or stopped run. `'$10'` raises its cost and `10M` its tokens. `--cap` names another limit: `session_cost`, `session_tokens`, `wall_time`, `visits`, `memory`, `processes`, or `disk`, at the node `--node` names or, without it, at every node. `cost` and `tokens` belong to the run and take no node. The amount takes the notation the configuration takes for that limit (`10m`, `512MiB`). `--preview` shows the amounts to choose from and grants nothing |
 | `yunta sync <run-id>` | Ask the forge about a run's pull request. The answer settles the gate that waits for it, and the command then waits until the run finishes, stops, or needs a decision. A finished run shows what became of its pull request |
 | `yunta close <run-id>` / `yunta delete <run-id> [--force]` | End a run and drop its worktree (`close`) or permanently delete its record (`delete`) |
 | `yunta prune --dry-run \| --apply [--finished]` | Bulk-delete closed (and optionally finished) runs and unreferenced worktrees |
@@ -66,13 +68,13 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta project <list\|add\|remove>` | Manage registered repositories on a daemon |
 | `yunta project show [name]` | Show where a project lives and what its runs can start from: its base, the branch checked out, its branches, and how many files are uncommitted. It also says so when the project has no configuration yet. Without a name, the project of the current directory |
 | `yunta pack <list\|add\|update\|remove\|audit\|new>` | Install, update, and verify SHA-256 locked workflow packs |
-| `yunta provider <list\|status\|models\|probe>` | Inspect installed provider CLIs, allowed hosts, and what each runner stands for, list the models of each provider (`models [--refresh]`), or show how a provider would launch and prove each step (`probe <id> [--loads run\|person] [--turn]`) |
+| `yunta provider <list\|status\|models\|prices\|plans\|probe>` | Inspect installed provider CLIs, allowed hosts, and what each runner stands for, list the models of each provider (`models [--refresh]`), show what each model costs and who sets its price (`prices [--refresh]`), show how much of each plan is used (`plans [--refresh]`), or show how a provider would launch and prove each step (`probe <id> [--loads run\|person] [--turn]`) |
 | `yunta run <workflow> --preflight` | Check the exact target, inputs, issues and the model of each step without starting |
 | `yunta config get <key>` | Inspect a dotted key in one layer and its effective value when available |
 | `yunta config set <key> <value> [--literal] [--dry-run]` | Set a JSON value or plain text. Use `--literal` to keep JSON-looking text as a string |
 | `yunta config unset <key> [--dry-run]` | Remove the local override. Field commands use project scope by default and accept `--project NAME` or local `--scope person` |
 | `yunta config [show\|save <file>]` | View merged configuration or save with compare-and-swap validation |
-| `yunta policy [status\|save <file>]` | Inspect or update signed organization policy ceilings |
+| `yunta policy [status\|save <file>]` | Inspect or update signed organization policy ceilings, with the project closest to its limit of the day and of the month |
 | `yunta schedule <list\|set\|fire\|remove>` | Manage restart-idempotent UTC cron schedules |
 | `yunta webhook <list\|set\|remove>` | Manage HMAC-SHA256 signed outbound webhooks |
 | `yunta bridge <github\|jira\|slack>` | Run an optional webhook relay bridge for issues, tickets, or chat |
@@ -92,12 +94,12 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 Yunta merges up to four YAML layers from highest trust to lowest. Lower layers can tighten ceilings (shorter timeouts, narrower host allowlists) and never widen upper ceilings:
 
 1. **Machine layer** — host-wide defaults set by the operator (such as `sandbox: external` inside a dedicated VM or corporate `network.upstream_proxy`).
-2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — signed policy ceilings, `providers_allow`, `models_allow`, and spend limits. An entry of `models_allow` is `[<provider>/]<family, ID or *>`, where what stands before the first slash is always the provider ([allow models](../guides/organizations.md#allow-models)).
+2. **Organization layer** (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`) — what the projects of an organization share, such as `limits`, `prices` and gateways. The [signed policy](../guides/organizations.md#policy-ceilings-and-monotonic-clamping) is another document and holds over every layer. An entry of its `models_allow` is `[<provider>/]<family, ID or *>`, where what stands before the first slash is always the provider ([allow models](../guides/organizations.md#allow-models)).
 3. **Person layer** (`~/.yunta/config.yaml`, mode `0600`) — developer runner preferences, personal credentials, and forge tokens.
 4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
 
 > [!WARNING]
-> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `prices:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
 
 ### Common `.yunta/config.yaml` keys
 
@@ -116,8 +118,40 @@ workspace:
     template: "fix/${work_item.key?}-${slug(work_item.title)}"
 limits:
   judgment_timeout: 10m
-  downstream_tokens: 100000
+  cost_per_run: $25
+  downstream_cost: $4
 ```
+
+### Limit keys
+
+Each limit has a key for its cost and one for its tokens. Write either, both or none. With both, the first one reached stops. No key has a default: leave both out for no limit. [How limits work](../guides/costs-and-limits.md#set-a-limit)
+
+| Key | What it limits |
+| --- | --- |
+| `limits.cost_per_run`, `limits.tokens_per_run` | One run. The lower of this and the limit of the workflow holds, and what a person sets for one run replaces both. |
+| `limits.cost_per_session`, `limits.tokens_per_session` | One session of an agent. The lower of this and the limit of its step holds. |
+| `limits.downstream_cost`, `limits.downstream_tokens` | What the tasks of a plan leave of the run's limit for the steps after them, such as a review. |
+| `side_chat.cost_per_day`, `side_chat.tokens_per_day` | The questions of one person in the last 24 hours, in all runs. |
+
+- **Amounts:** a cost is `$25`, `25` or `0.50`, with up to six decimals. Tokens are `600000`, `600,000`, `600K`, `1.5M` or `1.5B`. Quote an amount with a comma inside `{ }`. Zero is refused.
+- **Layers:** the lowest amount of all layers holds, for each key. For `downstream_*` it is the highest.
+- **`limits.strict_budget`** (default `false`) refuses to start a run that has a limit of cost or tokens, because no provider stops exactly at one. One layer that says `true` decides for all.
+
+### Price keys
+
+`prices` says what your models cost. A project file cannot set it. A change applies from the next request, and a run keeps the prices it was charged at. [Where prices come from](../guides/costs-and-limits.md#where-the-price-comes-from)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `prices.source` | the public list | `off` downloads nothing. An `https` address downloads your own list, in the format of LiteLLM. |
+| `prices.models.<name>.input` | required | Dollars for a million tokens of new input. |
+| `prices.models.<name>.output` | required | Dollars for a million tokens of output, reasoning included. |
+| `prices.models.<name>.cache_read` | as `input` | Dollars for a million tokens read from the cache. |
+| `prices.models.<name>.cache_write` | as `input` | Dollars for a million tokens written to the cache. |
+| `prices.models.<name>.cache_write_1h` | as `cache_write` | The same for what the cache keeps one hour. |
+
+- **`<name>`** is an exact ID, the start of several IDs, or a family. An exact ID wins, then the longest start, then the family.
+- **Layers:** when the machine or the organization sets anything under `prices`, the whole `prices` of the person is left out.
 
 ### Side chat keys
 
@@ -127,7 +161,7 @@ limits:
 | --- | --- | --- |
 | `side_chat.enabled` | `true` | Whether questions are answered. A layer that says `false` decides for every layer under it. |
 | `side_chat.runner` | the provider the run already uses, on its light choice | The runner that answers. A project file cannot set it, because it would send what a run holds to a provider of its choice. |
-| `side_chat.weighted_tokens_per_day` | `1000000` | What one person may spend on questions in any 24 hours, in all runs. A question counts as 60,000, or as what is left of the day, until its cost is known. It keeps that count when the provider never tells the cost. Deleting a run gives nothing back. A lower layer can only reduce the ceiling. `0` sets none. |
+| `side_chat.cost_per_day`, `side_chat.tokens_per_day` | no limit | What one person may use on questions in any 24 hours, in all runs. At the limit, only the answer to that person stops. Deleting a run gives nothing back. A lower layer can only lower it. |
 
 ### Pick the models of one run
 

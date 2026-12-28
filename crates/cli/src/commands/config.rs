@@ -7,7 +7,7 @@ use yunta_domain::model::{adapts, effort_name, ADAPTIVE};
 use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, ModelRefresh,
+    ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, Refresh,
 };
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
 use yunta_tui::geometry::sanitize_terminal_text as clean;
@@ -90,7 +90,7 @@ async fn preview(
         let original = local_form(&layer.source, layer_scope, &[], None).ok();
         let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
         let lists = if yunta_mcp::touches_runners(&form, before) {
-            models::lists(ctx, ModelRefresh::Never).await
+            models::lists(ctx, Refresh::Never).await
         } else {
             Vec::new()
         };
@@ -325,7 +325,7 @@ async fn options(
     let of_a_model = matches!(path, [group, _, key]
         if group == "runners" && matches!(key.as_str(), "model" | "effort" | "fallback"));
     let lists = if of_a_model {
-        models::lists(ctx, ModelRefresh::WhenOld).await
+        models::lists(ctx, Refresh::WhenOld).await
     } else {
         Vec::new()
     };

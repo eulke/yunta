@@ -10,15 +10,18 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../../components/usageCases";
 import { shortRunId } from "../../lib/format";
 import { ActiveProjectProvider } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import {
   CAP_KINDS,
   type DaemonStatusView,
+  type GrantProposalView,
   type InitializeResult,
   PROTOCOL_VERSION,
   type RunGrantParams,
+  type RunGrantPreviewParams,
   type RunGrantResult,
   type RunView,
 } from "../../protocol/generated";
@@ -44,12 +47,7 @@ const STOPPED_RUN: RunView = {
   sessions: [],
   tasks: [],
   trees: [],
-  usage: {
-    cache_hit_rate: 0,
-    cap: 100,
-    weighted_tokens: 1,
-    tokens: { uncached_input: 1, output: 0, cache_read: 0, cache_write: 0, weighted_tokens: 1 },
-  },
+  usage: { models: [], steps: [], meter: meterOf("working") },
 };
 
 beforeAll(() => {
@@ -68,10 +66,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function proposal({ cap, node, text }: RunGrantPreviewParams): GrantProposalView {
+  const then = meterOf("no_limit");
+  const rises = (amount: string) => ({
+    label: `Raise it by ${amount}`,
+    line: `${node ?? "The run"} has ${amount} more`,
+    then,
+  });
+  return {
+    allowed: 25_000_000,
+    amount: "$10",
+    cap,
+    choices: ["$5", "$10"].map((amount) => ({ amount, ...rises(amount) })),
+    ...(node ? { node } : {}),
+    used: 25_400_000,
+    ...(text ? { written: { kind: "grants", ...rises(text) } } : {}),
+  };
+}
+
 /** Renders the work page listing `runs` against a daemon whose `run.grant` answers with `grant`. */
 function renderWork(
   grant: (params: RunGrantParams) => RunGrantResult,
   runs: RunView[] = [STOPPED_RUN],
+  answers: (method: string) => unknown = () => ({}),
 ) {
   const init: InitializeResult = {
     protocol_version: PROTOCOL_VERSION,
@@ -101,7 +118,8 @@ function renderWork(
       grants.push(asked);
       return grant(asked) as never;
     }
-    return {} as never;
+    if (method === "run.grant_preview") return proposal(params as RunGrantPreviewParams) as never;
+    return answers(method) as never;
   });
 
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -130,12 +148,11 @@ function renderWork(
   return { grants };
 }
 
-/** Opens the grant dialog from the context menu of the run whose workflow is `workflow`. */
-async function openGrant(workflow = "sorting") {
+async function openRaise(workflow = "sorting") {
   // The workflow filter lists the same name once several workflows show.
   const row = await screen.findByText(workflow, { selector: "li span" });
   fireEvent.contextMenu(row);
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Grant cap…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Raise a limit…" }));
   return screen.findByRole("dialog");
 }
 
@@ -204,55 +221,115 @@ describe("the menu of a stopped run on the work page", () => {
   });
 });
 
-describe("the grant dialog on the work page", () => {
-  it("offers every cap, a node of the run where a node's cap can rise, and sends the amount as text", async () => {
+describe("raising a limit from the work page", () => {
+  const raise = (dialog: HTMLElement, name: string) =>
+    within(dialog).findByRole("button", { name }) as Promise<HTMLButtonElement>;
+
+  it("offers every limit, a step where a step's can rise, and sends the amount as text", async () => {
     const { grants } = renderWork((asked) => ({
-      granted: `granted node ${asked.node} 10m more of wall time`,
+      granted: `granted ${asked.node} 10m more of wall time`,
       run: STOPPED_RUN,
     }));
-    const dialog = await openGrant();
-    const cap = within(dialog).getByLabelText("Cap");
-    expect(options(cap)).toEqual([...CAP_KINDS]);
-    expect((cap as HTMLSelectElement).value).toBe("tokens");
-    expect(within(dialog).queryByLabelText("Node")).toBeNull();
-    const amount = within(dialog).getByLabelText("Amount to add") as HTMLInputElement;
-    expect(amount.value).toBe("");
-    const grant = within(dialog).getByRole("button", { name: "Grant cap" }) as HTMLButtonElement;
-    expect(grant.disabled).toBe(true);
+    const dialog = await openRaise();
+    const limit = within(dialog).getByLabelText("Limit");
+    expect(options(limit)).toEqual([...CAP_KINDS]);
+    expect((limit as HTMLSelectElement).value).toBe("cost");
+    expect(within(dialog).queryByLabelText("Step")).toBeNull();
 
-    fireEvent.change(cap, { target: { value: "wall_time" } });
-    const node = within(dialog).getByLabelText("Node");
-    expect(options(node)).toEqual(["", "sort", "ship"]);
-    fireEvent.change(node, { target: { value: "sort" } });
-    fireEvent.change(amount, { target: { value: " 10m " } });
-    fireEvent.click(grant);
+    fireEvent.change(limit, { target: { value: "wall_time" } });
+    const step = within(dialog).getByLabelText("Step");
+    expect(options(step)).toEqual(["", "sort", "ship"]);
+    fireEvent.change(step, { target: { value: "sort" } });
+    fireEvent.change(within(dialog).getByLabelText("Amount to add"), {
+      target: { value: " 10m " },
+    });
+    fireEvent.click(await raise(dialog, "Raise it by 10m"));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(grants).toEqual([
       { run_id: STOPPED_RUN.id, cap: "wall_time", amount: "10m", node: "sort" },
     ]);
-    expect(screen.getByText("granted node sort 10m more of wall time")).toBeTruthy();
+    expect(screen.getByText("granted sort 10m more of wall time")).toBeTruthy();
   });
 
-  it("names no node for the whole run or for a cap that is the run's alone", async () => {
+  it("starts at the amount the daemon proposes and says what each one leaves", async () => {
+    const { grants } = renderWork(() => ({ granted: "granted the run $5 more", run: STOPPED_RUN }));
+    const dialog = await openRaise();
+    await raise(dialog, "Raise it by $10");
+    expect((within(dialog).getByLabelText("Amount to add") as HTMLInputElement).value).toBe("$10");
+    expect(within(dialog).getByRole("button", { name: "$10" }).ariaPressed).toBe("true");
+    expect(within(dialog).getByText("The run has $10 more")).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "$5" }));
+    expect(within(dialog).getByText("The run has $5 more")).toBeTruthy();
+    fireEvent.click(await raise(dialog, "Raise it by $5"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(grants).toEqual([{ run_id: STOPPED_RUN.id, cap: "cost", amount: "$5" }]);
+  });
+
+  it("gives the keyboard back to the button of the menu that opened it", async () => {
+    renderWork(() => ({ granted: "", run: STOPPED_RUN }));
+    const menu = await screen.findByRole("button", { name: /Actions for run/ });
+    menu.focus();
+    fireEvent.keyDown(menu, { key: "Enter" });
+    const raiseItem = await screen.findByRole("menuitem", { name: "Raise a limit…" });
+    raiseItem.focus();
+    fireEvent.click(raiseItem);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement).toBe(menu));
+  });
+
+  it("starts at the limit that stopped the run", async () => {
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [
+      {
+        ...STOPPED_RUN,
+        limit_reached: {
+          title: "sort reached its limit",
+          says: "$0.52, over its limit of $0.50 for one session",
+          room: { kind: "grant", cap: "session_cost", node: "sort", given: false },
+        },
+      },
+    ]);
+    const dialog = await openRaise();
+    const chosen = (label: string) =>
+      (within(dialog).getByLabelText(label) as HTMLSelectElement).value;
+    expect([chosen("Limit"), chosen("Step")]).toEqual(["session_cost", "sort"]);
+  });
+
+  it.each([
+    ["tokens", "of only tokens", meterOf("tokens")],
+    ["cost", "in dollars it may not see", meterOf("hidden")],
+    ["cost", "in dollars nobody counts", { ...meterOf("unpriced"), limit: { cost: "25" } }],
+    ["visits", "no person set", meterOf("no_limit")],
+  ] as const)("starts at the %s of a run whose limit is %s", async (limit, _, meter) => {
+    const run = { ...STOPPED_RUN, usage: { models: [], steps: [], meter } };
+    renderWork(() => ({ granted: "", run }), [run]);
+    const dialog = await openRaise();
+    expect((within(dialog).getByLabelText("Limit") as HTMLSelectElement).value).toBe(limit);
+  });
+
+  it("names no step for the whole run or for a limit that is the run's alone", async () => {
     const { grants } = renderWork(() => ({
-      granted: "granted the run 5 more node visits",
+      granted: "granted the run 5 more visits",
       run: STOPPED_RUN,
     }));
-    let dialog = await openGrant();
-    fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "visits" } });
+    let dialog = await openRaise();
+    fireEvent.change(within(dialog).getByLabelText("Limit"), { target: { value: "visits" } });
     fireEvent.change(within(dialog).getByLabelText("Amount to add"), { target: { value: "5" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add 5 visits" }));
+    fireEvent.click(await raise(dialog, "Raise it by 5"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    dialog = await openGrant();
-    fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "memory" } });
-    fireEvent.change(within(dialog).getByLabelText("Node"), { target: { value: "sort" } });
-    fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "tokens" } });
+    dialog = await openRaise();
+    fireEvent.change(within(dialog).getByLabelText("Limit"), { target: { value: "memory" } });
+    fireEvent.change(within(dialog).getByLabelText("Step"), { target: { value: "sort" } });
+    fireEvent.change(within(dialog).getByLabelText("Limit"), { target: { value: "tokens" } });
     fireEvent.change(within(dialog).getByLabelText("Amount to add"), {
       target: { value: "20,000" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add 20,000 weighted tokens" }));
+    fireEvent.click(await raise(dialog, "Raise it by 20,000"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     expect(grants).toEqual([
@@ -261,7 +338,7 @@ describe("the grant dialog on the work page", () => {
     ]);
   });
 
-  it("names the run beside the engine's sentence until the dialog opens again", async () => {
+  it("names the run beside the daemon's sentence until the dialog opens again", async () => {
     const merging: RunView = {
       ...STOPPED_RUN,
       id: "01JRUN00000000000000MERGED",
@@ -269,41 +346,104 @@ describe("the grant dialog on the work page", () => {
     };
     renderWork(
       (asked) => ({
-        granted: "granted the run 5 more node visits",
+        granted: "granted the run $10 more",
         run: asked.run_id === merging.id ? merging : STOPPED_RUN,
       }),
       [STOPPED_RUN, merging],
     );
-    const dialog = await openGrant("merging");
-    fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "visits" } });
-    fireEvent.change(within(dialog).getByLabelText("Amount to add"), { target: { value: "5" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add 5 visits" }));
+    const dialog = await openRaise("merging");
+    fireEvent.click(await raise(dialog, "Raise it by $10"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     const status = screen.getByRole("status");
-    expect(within(status).getByText("granted the run 5 more node visits")).toBeTruthy();
+    expect(within(status).getByText("granted the run $10 more")).toBeTruthy();
     expect(within(status).getByText(shortRunId(merging.id))).toBeTruthy();
     expect(within(status).queryByText(shortRunId(STOPPED_RUN.id))).toBeNull();
 
-    fireEvent.click(within(await openGrant("merging")).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(await openRaise("merging")).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(screen.queryByText("granted the run 5 more node visits")).toBeNull();
+    expect(screen.queryByText("granted the run $10 more")).toBeNull();
   });
 
-  it("shows the engine's refusal at the amount and keeps what the person typed", async () => {
-    const words = "zq `lots` is not a duration; give a duration such as 10m";
+  it("says why an amount cannot be read, and keeps what the person typed", async () => {
+    const reason = "zq `lots` is not a duration; give a duration such as 10m";
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    });
+    const answered = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      const text = method === "run.grant_preview" && (params as RunGrantPreviewParams).text;
+      return text === "lots"
+        ? ({
+            ...proposal(params as RunGrantPreviewParams),
+            written: { kind: "refused", reason },
+          } as never)
+        : (answered?.(method, params) as never);
+    });
+    const dialog = await openRaise();
+    fireEvent.change(within(dialog).getByLabelText("Limit"), { target: { value: "wall_time" } });
+    const amount = within(dialog).getByLabelText("Amount to add") as HTMLInputElement;
+    fireEvent.change(amount, { target: { value: "lots" } });
+
+    const refusal = await within(dialog).findByText(reason);
+    expect(amount.compareDocumentPosition(refusal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(amount.value).toBe("lots");
+    expect(amount.ariaInvalid ?? amount.getAttribute("aria-invalid")).toBe("true");
+    const button = within(dialog).getByRole("button", { name: "Raise the limit" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows a refused grant in the dialog and keeps it open", async () => {
+    const words = "zq the run went on by itself; stop it first";
     renderWork(() => {
       throw new YuntaRpcError({ code: "invalid", rule: "grant_amount", fix: words });
     });
-    const dialog = await openGrant();
-    fireEvent.change(within(dialog).getByLabelText("Cap"), { target: { value: "wall_time" } });
-    const amount = within(dialog).getByLabelText("Amount to add") as HTMLInputElement;
-    fireEvent.change(amount, { target: { value: "lots" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add lots" }));
-
-    const refusal = await within(dialog).findByText(words);
-    expect(amount.compareDocumentPosition(refusal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(amount.value).toBe("lots");
+    const dialog = await openRaise();
+    fireEvent.click(await raise(dialog, "Raise it by $10"));
+    expect(await within(dialog).findByText(words)).toBeTruthy();
     expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+});
+
+describe("what each run used, on the work page", () => {
+  const none = () => {
+    throw new Error("Unexpected grant");
+  };
+
+  it("draws a meter for a run and leaves the tokens out of its line of facts", async () => {
+    renderWork(none);
+    const meter = await screen.findByRole("meter", { name: "Used" });
+    expect(meter.getAttribute("aria-valuetext")).toBe(meterOf("working").reader);
+    expect(meter.closest("li")?.textContent).toContain("$11.14 of $25");
+    expect(screen.queryByText(/tokens/)).toBeNull();
+  });
+
+  it("says who reached a limit instead of a failed step", async () => {
+    const decision = {
+      id: "limit",
+      node: "sort",
+      kind: "cap" as const,
+      open: true,
+      note_count: 0,
+      can_resolve: true,
+      limit_reached: {
+        title: "The run reached its limit",
+        says: "$26.45, over the run's limit of $25",
+        room: { kind: "grant" as const, cap: "cost" as const, given: false },
+      },
+    };
+    renderWork(none, [
+      {
+        ...STOPPED_RUN,
+        status: "waiting",
+        decisions: [decision],
+        failures: [{ kind: "cap", visit: 1, node: "sort", at: 4 }],
+        usage: { ...STOPPED_RUN.usage, meter: meterOf("passed") },
+      },
+    ]);
+    const says = await screen.findByText("Needs you");
+    expect(says.parentElement?.textContent).toBe("Needs you · The run reached its limit");
+    expect(screen.getByRole("link", { name: "Review limit" })).toBeTruthy();
+    expect(screen.queryByText("Step failed")).toBeNull();
   });
 });

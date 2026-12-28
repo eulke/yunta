@@ -7,6 +7,8 @@
 pub(crate) mod model_lists;
 pub(crate) mod model_picker;
 pub(crate) mod new_run;
+pub mod plans_and_prices;
+mod quick_grant;
 pub(crate) mod run;
 pub(crate) mod settings;
 
@@ -19,8 +21,9 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    MergeQueueStatusView, Method, ProviderProbeResult, Role, RunPruneResult,
+    MergeQueueStatusView, Method, PolicyStatusView, ProviderProbeResult, Role, RunPruneResult,
 };
+use yunta_protocol::usage::{ProviderPricesView, ProviderQuotasView};
 use yunta_protocol::views::{
     DaemonStatusView, MigrationDomain, MigrationSeverity, PackSummary, PendingMigrationView,
     ProjectInitView, ProviderStatusView, RunView, WorkflowGraphView, WorkflowSummaryView,
@@ -35,6 +38,7 @@ use crate::editor::{
     EditorRequest, EditorTarget,
 };
 use crate::intent::{fuzzy_rank, fuzzy_rank_fields, Effect, News, SettingsScope, TextEditBuffer};
+use plans_and_prices::Latest;
 use run::opened::StartsAt;
 
 pub use crate::secondary_state::{
@@ -47,32 +51,6 @@ pub(crate) const MIN_FULL_COLS: u16 = 60;
 
 /// The fewest rows every screen shows whole: the height a terminal opens with.
 pub(crate) const MIN_FULL_ROWS: u16 = 24;
-
-/// The weighted tokens `Space g` adds to the budget of a listed run: a fixed step that lets a
-/// stopped run go on without a decision, and that a person raises again with another press. The
-/// window of a run raises any limit by any amount.
-const QUICK_TOKEN_GRANT: u64 = 500_000;
-
-/// The quick grant `Space g` sends for `run`, in the notation the engine reads.
-fn quick_grant(run_id: RunId) -> Effect {
-    Effect::GrantRun {
-        run_id,
-        cap: yunta_domain::event::CapKind::Tokens,
-        amount: yunta_domain::event::CapKind::Tokens
-            .notation()
-            .write(QUICK_TOKEN_GRANT),
-    }
-}
-
-/// What the quick grant raises, in the words the engine answers it with, for its key hints.
-#[must_use]
-pub fn quick_grant_hint() -> String {
-    yunta_domain::grant::offer(
-        yunta_domain::event::CapKind::Tokens,
-        QUICK_TOKEN_GRANT,
-        None,
-    )
-}
 
 /// Default viewport columns assumed before the first terminal resize event.
 const DEFAULT_VIEWPORT_COLS: u16 = 120;
@@ -286,6 +264,7 @@ pub struct TuiApp {
     prior_selection: (Option<crate::inbox::Selection>, Option<RunId>),
     pub pending_g_prefix: bool,
     pub space_chord: bool,
+    quick_grant: Option<quick_grant::QuickGrant>,
 
     /// The workflows of the project the terminal was opened in.
     pub workflows: Vec<WorkflowSummaryView>,
@@ -313,6 +292,10 @@ pub struct TuiApp {
     pub model_lists: ModelLists,
     /// Why the last question about them got no answer.
     pub model_lists_error: Option<String>,
+    /// What is left of each plan.
+    pub quotas: Latest<ProviderQuotasView>,
+    /// What each model costs.
+    pub prices: Latest<ProviderPricesView>,
     pub selected_provider: usize,
     pub providers_detail_scroll: usize,
     /// The last probe asked for each provider, painted in the provider's detail pane.
@@ -357,6 +340,8 @@ pub struct TuiApp {
     pub person_config: ScopeConfigState,
     pub project_config: ScopeConfigState,
     pub org_config: ScopeConfigState,
+    /// What the organization lets each project use, and what they used of it.
+    pub org_policy: Option<Box<PolicyStatusView>>,
     pub settings_edit_line: TextEditBuffer,
     pub editing_settings: bool,
     pub(crate) editing_field: Option<settings::Edit>,
@@ -410,6 +395,7 @@ impl TuiApp {
             prior_selection: (None, None),
             pending_g_prefix: false,
             space_chord: false,
+            quick_grant: None,
             workflows: Vec::new(),
             run_graphs: BTreeMap::new(),
             run_graph_revisions: BTreeMap::new(),
@@ -427,6 +413,8 @@ impl TuiApp {
             providers: Vec::new(),
             model_lists: ModelLists::default(),
             model_lists_error: None,
+            quotas: Latest::default(),
+            prices: Latest::default(),
             selected_provider: 0,
             providers_detail_scroll: 0,
             provider_probes: BTreeMap::new(),
@@ -462,6 +450,7 @@ impl TuiApp {
             person_config: ScopeConfigState::default(),
             project_config: ScopeConfigState::default(),
             org_config: ScopeConfigState::default(),
+            org_policy: None,
             settings_edit_line: TextEditBuffer::new(),
             editing_settings: false,
             editing_field: None,
@@ -1170,16 +1159,7 @@ impl TuiApp {
                     include_finished: false,
                     dry_run: true,
                 }]),
-                KeyCode::Char('g') => {
-                    if let Some(run) = self.selected_run().cloned() {
-                        if !matches!(run.status, RunStatus::Finished | RunStatus::Closed) {
-                            return UpdateOutcome::handled(vec![quick_grant(run.id)]);
-                        }
-                        self.notice =
-                            Some("Cannot grant tokens to a finished or closed run.".to_string());
-                    }
-                    UpdateOutcome::handled(Vec::new())
-                }
+                KeyCode::Char('g') => self.grant_or_choose(),
                 _ => {
                     self.notice = Some("Cancelled Space chord.".to_string());
                     UpdateOutcome::handled(Vec::new())
@@ -1202,10 +1182,7 @@ impl TuiApp {
                 exit: Some(TuiExit::Normal),
                 foreground: None,
             },
-            KeyCode::Char(' ') | KeyCode::Char('.') => {
-                self.space_chord = true;
-                UpdateOutcome::handled(Vec::new())
-            }
+            KeyCode::Char(' ') | KeyCode::Char('.') => self.open_space_menu(),
             KeyCode::Esc if !self.run_filter.is_empty() && self.work_tab == WorkTab::Runs => {
                 self.run_filter.clear();
                 self.sync_selected_run_after_filter();
@@ -1750,6 +1727,11 @@ impl TuiApp {
                 }
                 effects.extend(self.settle_new_run());
             }
+            News::WorkflowUsageRead {
+                screen,
+                workflow,
+                answer,
+            } => self.take_workflow_usage(&screen, &workflow, answer),
             News::PreflightLoaded {
                 screen,
                 question,
@@ -1884,6 +1866,12 @@ impl TuiApp {
                     self.model_lists_error = Some(error.fix.clone());
                     self.last_error = Some(error);
                 }
+            }
+            News::ProviderQuotasRead { refresh, answer } => {
+                effects.extend(self.take_quotas(refresh, answer));
+            }
+            News::ProviderPricesRead { refresh, answer } => {
+                effects.extend(self.take_prices(refresh, answer));
             }
             News::ProviderProbed { provider, result } => {
                 self.provider_probes
@@ -2089,6 +2077,12 @@ impl TuiApp {
                     self.tell_about_run(&run_id, goes_on.join("\n"));
                 }
             }
+            News::GrantPreviewed { run_id, answer } => {
+                // A refusal leaves the menu on the dialog, which says why it cannot grant.
+                if let Ok(proposal) = answer {
+                    self.quick_grant_proposed(run_id, *proposal);
+                }
+            }
             News::RunGranted(granted) => {
                 let run_id = granted.run.id.clone();
                 effects.extend(self.apply_news(News::RunUpdated(granted.run)));
@@ -2100,12 +2094,15 @@ impl TuiApp {
                 mut decisions,
             } => {
                 self.connection.last_revision = self.connection.last_revision.max(revision);
-                if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
-                    if revision >= run.revision {
-                        crate::inbox::carry_permissions(&run.decisions, &mut decisions);
-                        run.decisions = decisions.clone();
-                        run.revision = revision;
-                    }
+                let held = self.runs.iter().find(|run| run.id == run_id);
+                if let Some(held) = held.filter(|run| revision >= run.revision) {
+                    crate::inbox::carry_permissions(&held.decisions, &mut decisions);
+                    let run = RunView {
+                        decisions,
+                        revision,
+                        ..held.clone()
+                    };
+                    self.replace_run(run);
                 }
             }
             News::VoiceReceived(msg) => effects.extend(self.tell_the_run_heard(msg)),
@@ -2313,12 +2310,19 @@ impl TuiApp {
                 }
             }
             News::PolicyStatusLoaded(policy_status) => {
-                let summary = serde_json::to_string_pretty(&policy_status)
+                // What the projects used is painted over the document of the policy.
+                let document = PolicyStatusView {
+                    today: None,
+                    this_month: None,
+                    ..(*policy_status).clone()
+                };
+                let summary = serde_json::to_string_pretty(&document)
                     .unwrap_or_else(|_| format!("active: {}", policy_status.active));
                 self.org_config.loaded = true;
                 self.org_config.dirty = false;
                 self.org_config.revision = policy_status.key_id.clone();
                 self.org_config.source = summary;
+                self.org_policy = Some(policy_status);
             }
             News::ConfigSaved {
                 scope,
@@ -2712,18 +2716,32 @@ impl TuiApp {
         effects
     }
 
+    /// Puts `run` in the place of what the list had of it, and tells a person who is elsewhere of
+    /// a limit it reached.
+    fn replace_run(&mut self, run: RunView) {
+        let Some(slot) = self.runs.iter_mut().find(|held| held.id == run.id) else {
+            return;
+        };
+        // The window of the run says it itself.
+        if self.screen != ScreenId::Run || !self.run_screens.shows(&run.id) {
+            let reached = crate::inbox::limit_notice(slot, &run, self.now);
+            self.notice = reached.or(self.notice.take());
+        }
+        *slot = run;
+    }
+
     /// Puts `run` on the list. One older than the one there changes nothing, says so and returns
     /// `false`.
     fn upsert_run(&mut self, mut run: RunView) -> bool {
         self.connection.last_revision = self.connection.last_revision.max(run.revision);
-        if let Some(slot) = self.runs.iter_mut().find(|r| r.id == run.id) {
+        if let Some(slot) = self.runs.iter().find(|r| r.id == run.id) {
             if run.progress() < slot.progress() {
                 self.connection.stale_notice =
                     Some(format!("Ignored stale snapshot for {}.", run.id.short_id()));
                 return false;
             }
             crate::inbox::carry_permissions(&slot.decisions, &mut run.decisions);
-            *slot = run;
+            self.replace_run(run);
         } else {
             self.runs.push(run);
         }
@@ -3950,6 +3968,7 @@ impl TuiApp {
                 }
                 let mut effs = vec![Effect::GetProviderStatus];
                 effs.extend(self.look_for_new_models());
+                effs.extend(self.refresh_plans_and_prices());
                 if self.connection.resyncing || !self.connection.connected {
                     effs.push(Effect::ListRuns { all: true });
                 }
@@ -4430,11 +4449,13 @@ impl TuiApp {
 /// geometry, rendering, and navigation tests.
 #[must_use]
 pub fn seeded_app() -> TuiApp {
-    use yunta_domain::document::TokenTotals;
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
+    use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
+    use yunta_protocol::usage::UsageView;
     use yunta_protocol::views::{
-        DecisionSummaryView, GraphEdgeView, GraphNodeView, NodeRouteView, RouteView, UsageView,
+        DecisionSummaryView, GraphEdgeView, GraphNodeView, NodeRouteView, RouteView,
         WorkflowInputKind, WorkflowInputView, WorkflowPlace,
     };
 
@@ -4454,6 +4475,7 @@ pub fn seeded_app() -> TuiApp {
         stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Cap retry backoff for HTTP 504".into()),
         base_sha: "abc1234".into(),
@@ -4505,6 +4527,7 @@ pub fn seeded_app() -> TuiApp {
             node: dec_seeded.node.clone(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: dec_seeded.notes.len(),
             resolved_option: None,
             expires_at: None,
@@ -4512,16 +4535,16 @@ pub fn seeded_app() -> TuiApp {
         findings: dec_seeded.findings.clone(),
         sessions: Vec::new(),
         usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 1200,
-                cache_write: 400,
-                cache_read: 8000,
-                output: 350,
-                weighted_tokens: 4100,
-            },
-            weighted_tokens: 4100,
-            cap: 2_000_000,
-            cache_hit_rate: 0.87,
+            meter: Meter::read(Metered {
+                spent: Used {
+                    cost: Usd::from_micros(3_950_000),
+                    tokens: 2_050_000,
+                    unpriced_tokens: 0,
+                },
+                limit: SpendLimit::only(Measure::Cost, 25_000_000),
+                ..Metered::default()
+            }),
+            ..UsageView::default()
         },
         trees: Vec::new(),
         delivery: Vec::new(),
@@ -4542,6 +4565,7 @@ pub fn seeded_app() -> TuiApp {
         stopped_on: None,
         status: RunStatus::Running,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Investigate rotated signing key 401".into()),
         base_sha: "1112223".into(),
@@ -4585,6 +4609,7 @@ pub fn seeded_app() -> TuiApp {
         stopped_on: None,
         status: RunStatus::Stopped,
         stop_reason: Some(yunta_domain::event::StopReason::Person),
+        limit_reached: None,
         outcome: None,
         request: Some("Add ledger-core replay tests".into()),
         base_sha: "7778889".into(),

@@ -428,7 +428,7 @@ impl Dispatcher {
         method: &str,
         params: Value,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let _guard = self.project_register_lock.lock().map_err(|_| conflict())?;
         if method == "organization.list" {
             let _: EmptyParams = parse_params(params)?;
@@ -513,7 +513,7 @@ impl Dispatcher {
         method: &str,
         params: Value,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let _guard = self.project_register_lock.lock().map_err(|_| conflict())?;
         if method == "team.list" {
             let p: TeamListParams = parse_params(params)?;

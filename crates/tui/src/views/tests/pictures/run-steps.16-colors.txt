@@ -1,0 +1,129 @@
+== 100 columns, near its limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m        ^[[0;33m! ^[[0;1m$22.31^[[0;90m of $25^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;94m› Cap the retry delay at one minute^[[0m
+   ^[[0;94mAttempt 64 overflows today.^[[0m
+
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                    ^[[0;90m$3.85^[[0m       ^[[0;90m▾^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                     ^[[0;1m$1.05^[[0;90m of $5^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1moverflow^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                              ^[[0;33m! ^[[0;1m$4.51^[[0;90m of $5^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+
+
+
+
+
+^[[0;90m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m ^[[0;90mMessage builder…^[[0m                                                                                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mTo cap · builder ▾^[[0m                                                      Interrupt turn…   ^[[0;90m Send ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 100 columns, no limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m                                  ^[[0;1m$22.31^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;94m› Cap the retry delay at one minute^[[0m
+   ^[[0;94mAttempt 64 overflows today.^[[0m
+
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                    ^[[0;90m$3.85^[[0m       ^[[0;90m▾^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                           ^[[0;90m$1.05^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1moverflow^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                      ^[[0;90m$4.51^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+
+
+
+
+
+^[[0;90m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m ^[[0;90mMessage builder…^[[0m                                                                                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mTo cap · builder ▾^[[0m                                                      Interrupt turn…   ^[[0;90m Send ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 100 columns, prices hidden
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for you right now^[[0m     ^[[0;33m! ^[[0;1m89%^[[0;90m of its limit^[[0m ^[[0;33m███████████▓▓▓^[[0;2m░░^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;94m› Cap the retry delay at one minute^[[0m
+   ^[[0;94mAttempt 64 overflows today.^[[0m
+
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                             ^[[0;90m1.41M tokens^[[0m       ^[[0;90m▾^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                                ^[[0;1m20%^[[0;90m of its limit^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+ ^[[0;94m●^[[0m ^[[0;1moverflow^[[0m ^[[0;90mfast · Gemini 4 Neon^[[0m                                         ^[[0;33m! ^[[0;1m90%^[[0;90m of its limit^[[0m  ^[[0;90m10 m^[[0m ^[[0;90m▴^[[0m
+
+
+
+
+
+
+^[[0;90m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m ^[[0;90mMessage builder…^[[0m                                                                                 ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mTo cap · builder ▾^[[0m                                                      Interrupt turn…   ^[[0;90m Send ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 100 columns, the card, near its limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;94mRunning^[[0m  ^[[0;90mNothing for y^[[0;96m┌^[[0;1m Usage ^[[0;96m───────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m───────────────────────^[[0;96m│^[[0m ^[[0;1m$22.31^[[0;90m of $25^[[0m                                               ^[[0;33m! $2.69 left^[[0m ^[[0;96m│^[[0;90m─^[[0m
+ ^[[0;94m› Cap the retry delay ^[[0;96m│^[[0m ^[[0;33m████████████████████████████████████████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓^[[0;2m░░░░░░░░^[[0m ^[[0;96m│^[[0m
+   ^[[0;94mAttempt 64 overflows^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m ^[[0;90mSpent^[[0m        $16.75                                                      ^[[0;96m│^[[0m
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 with^[[0;96m│^[[0m ^[[0;90mIn progress^[[0m   $5.56                                                      ^[[0;96m│^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you s^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m ^[[0;1mBy provider^[[0m                                                              ^[[0;96m│^[[0m
+ ^[[0;94m●^[[0m ^[[0;1mcap^[[0m ^[[0;90mfast · Gemini 4 ^[[0;96m│^[[0m Claude Code  Fable 5.2      ^[[0;90m8.68M tokens^[[0m  ^[[0;1m$16.75^[[0m                         ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m Antigravity  Gemini 4 Neon  ^[[0;90m8.19M tokens^[[0m   ^[[0;1m$5.56^[[0m                         ^[[0;96m│^[[0m
+ ^[[0;94m●^[[0m ^[[0;1moverflow^[[0m ^[[0;90mfast · Gemi^[[0;96m│^[[0m ^[[0;90m  in progress^[[0m                                                            ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m ^[[0;1mYour plans^[[0m                                                               ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m Claude Code  Week, Fable  ^[[0;33m████████^[[0;2m░░^[[0m  ^[[0;33m! 84% used^[[0m  ^[[0;90mResets in 2 d 8 h^[[0m      ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m Claude Code  5 hours      ^[[0;94m██████^[[0;2m░░░░^[[0m    ^[[0;94m62% used^[[0m  ^[[0;90mResets in 2 h^[[0m          ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m Antigravity  5 hours      ^[[0;94m███^[[0;2m░░░░░░░^[[0m    ^[[0;94m31% used^[[0m  ^[[0;90mResets in 4 h 15 m^[[0m     ^[[0;96m│^[[0m
+                       ^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0m
+^[[0;90m┌──────────────────────^[[0;96m│^[[0m ^[[0;90mAt API prices, not billed by your plans^[[0m                                  ^[[0;96m│^[[0;90m┐^[[0m
+^[[0;90m│^[[0m ^[[0;90mMessage builder…^[[0m     ^[[0;96m│^[[0m                                                                          ^[[0;96m│^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mTo cap · builder ▾^[[0m   ^[[0;96m│^[[0m ^[[0;94mEnter^[[0m Open Usage  ^[[0;94mg^[[0m Raise the limit  ^[[0;94mEsc^[[0m Close                           ^[[0;96m│^[[0;90m│^[[0m
+^[[0;90m└──────────────────────^[[0;96m└──────────────────────────────────────────────────────────────────────────┘^[[0;90m┘^[[0m
+^[[0;1m  Enter^[[0m Open Usage^[[0;1m  g^[[0m Raise the limit^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 100 columns, delivered
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                                    ^[[0;90mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1;92mDelivered^[[0m  ^[[0;90mPull request #212 is open^[[0m                                ^[[0;1m$26.45^[[0m   ^[[0;1;94mr^[[0m Record  ^[[0;1;94ma^[[0m Side chat
+^[[0;90m────────────────────────────────────────────────────────────────────────────────────────────────────^[[0m
+ ^[[0;94m› Cap the retry delay at one minute^[[0m
+   ^[[0;94mAttempt 64 overflows today.^[[0m
+
+ ^[[0;92m✓^[[0m ^[[0;1mplan^[[0m ^[[0;90m2 tasks, 1 without a proof^[[0m                                                        ^[[0;90m$3.85^[[0m   ^[[0;90m▾^[[0m
+ ^[[0;92m✓ ^[[0;1mApprove plan^[[0;90m · you signed^[[0m
+
+ ^[[0;1mDelivered^[[0m
+ ^[[0;90mTook          ^[[0m19 m, 2 decisions by you
+ ^[[0;90mCost          ^[[0m$26.45, Claude Code $16.75 and Antigravity $9.69
+
+
+
+
+
+
+^[[0;90m┌──────────────────────────────────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;90m│^[[0m ^[[0;90mWhat should change next?^[[0m                                                                         ^[[0;90m│^[[0m
+^[[0;90m│^[[0m ^[[0;90mFrom this run's branch^[[0m                                                         ^[[0;90m Start follow-up ^[[0m ^[[0;90m│^[[0m
+^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys

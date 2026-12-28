@@ -7,7 +7,7 @@ export function DecisionPicker({ draft }: { draft: Draft }) {
   const { whenToAsk, early } = draft.model.decisionPicker();
   return (
     <>
-      <h3>Decisions</h3>
+      <h2>Decisions</h2>
       <PickerList>
         <RadioRows label="When to ask">
           {whenToAsk.map(({ atEveryGate, label, detail, picked }) => (

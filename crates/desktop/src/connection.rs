@@ -13,6 +13,7 @@
 mod link;
 mod models;
 mod new_run;
+mod plans_and_prices;
 mod run_window;
 mod workspaces_rpc;
 
@@ -4266,6 +4267,7 @@ impl DaemonConnection {
             // The sample has all the rest from the start.
             if section == FactorySection::Providers {
                 self.read_provider_models(false, cx);
+                self.read_plans_and_prices(cx);
             }
             return;
         }
@@ -5025,10 +5027,11 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads what the Providers page shows: what `provider.status` says of each one, and its
-    /// models.
+    /// Loads what the Providers page shows: what `provider.status` says of each one, its models,
+    /// what is left of the person's plans and what each model costs.
     pub fn load_providers(&self, cx: &mut Context<Self>) {
         self.read_provider_models(false, cx);
+        self.read_plans_and_prices(cx);
         self.load_provider_statuses(cx);
     }
 

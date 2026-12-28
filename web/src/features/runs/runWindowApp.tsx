@@ -87,6 +87,7 @@ function readMethod({ method, params }: Asked): string | null {
     case "run.voice":
     case "provider.models":
     case "provider.status":
+    case "provider.quotas":
       return method;
     case "decision.get":
       return params.text == null && !params.notes?.length ? method : null;
@@ -244,6 +245,9 @@ export class RunDaemon {
       case "provider.status":
         asked.answer([]);
         break;
+      case "provider.quotas":
+        asked.answer(SCRIPT.quotas);
+        break;
     }
   }
 
@@ -280,9 +284,22 @@ export class RunDaemon {
     return asked;
   }
 
+  /** Leaves what the person did after the first `count` acts for nobody to take or answer. */
+  forget(count: number): void {
+    const forgotten = this.sent.splice(count);
+    this.unanswered = this.unanswered.filter((asked) => !forgotten.includes(asked));
+  }
+
   /** Whether the side chat waits for more to be said. */
   get chatWaits(): boolean {
     return this.chatWait !== null && !this.chatWait.signal?.aborted;
+  }
+
+  /** Whether the page asked something of the side chat that has no answer. */
+  get chatIsAsked(): boolean {
+    const isOfTheChat = ({ method }: Asked) => method.startsWith("side_chat.");
+    const asked = [...this.unanswered, ...this.held].some(isOfTheChat);
+    return asked || this.chatWaits || this.chatOpens !== null;
   }
 
   /** The side chat opens with what is in it. */
@@ -490,7 +507,10 @@ export function renderRunApp(daemon: RunDaemon, at = "/work") {
     validateSearch: evidence,
     component: () => {
       const { runId } = run.useParams();
-      return <RunWindowPage key={runId} runId={runId} search={run.useSearch()} />;
+      const { raise, ...search } = run.useSearch() as EvidenceSearch & { raise?: string };
+      return (
+        <RunWindowPage key={runId} runId={runId} search={search} raisesLimit={raise === "limit"} />
+      );
     },
   });
   const decision = createRoute({

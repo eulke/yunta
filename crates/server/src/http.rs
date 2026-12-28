@@ -1410,12 +1410,12 @@ async fn handle_gateway_messages(
         );
     };
     let now_ms = current_epoch_ms();
-    let claims = match crate::gateway::GatewayState::verify_run_token(
+    let mut claims = match crate::gateway::GatewayState::verify_run_token(
         run_token,
         &disp.policy().keypair().public_key_bytes(),
         now_ms,
     ) {
-        Ok(c) => c,
+        Ok(claims) => claims,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
             return json_vec_response(StatusCode::UNAUTHORIZED, payload);
@@ -1435,7 +1435,7 @@ async fn handle_gateway_messages(
     let Ok(usage) = disp.engine().live_gateway_usage(&claims.run_id) else {
         return unavailable();
     };
-    let Some(persisted) = usage else {
+    let Some(live) = usage else {
         let err = ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("gateway_run_not_live"),
@@ -1457,11 +1457,14 @@ async fn handle_gateway_messages(
     }
     if disp
         .gateway()
-        .reconcile_run_usage(&claims.run_id, persisted)
+        .reconcile_run_usage(&claims.run_id, live.used)
         .is_err()
     {
         return unavailable();
     }
+    // A grant counts for the turn under way too, whose token was signed before it.
+    let signed = claims.max_tokens;
+    claims.max_tokens = signed.map(|cap| live.limit.map_or(cap, |limit| limit.max(cap)));
     match disp
         .gateway()
         .forward_request_stream_for_claims(&claims, &body, &headers)

@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use yunta_domain::config::KnownCli;
 
 use crate::host::plant_program;
+use crate::quota::{
+    antigravity_usage, claude_usage, codex_account, codex_rate_limits, DoubleWindow,
+};
 
 /// The email of the invented account in every answer.
 pub const ACCOUNT: &str = "ada@example.com";
@@ -162,8 +165,9 @@ pub fn antigravity_models(models: &[DoubleModel]) -> String {
     lines.collect()
 }
 
-/// What `cli` prints when it is asked for its models, for [`plant_cli`].
-fn listing(cli: KnownCli, models: &[DoubleModel]) -> String {
+/// What `cli` prints when it is asked for its models or for what is left of its plan, for
+/// [`plant_cli`] and [`plant_cli_on_a_plan`].
+fn answers(cli: KnownCli, models: &[DoubleModel], plan: &[DoubleWindow]) -> String {
     match cli {
         KnownCli::Claude => {
             let reply = |id: &str, answer: Value| {
@@ -174,10 +178,15 @@ fn listing(cli: KnownCli, models: &[DoubleModel]) -> String {
                 });
                 json!({ "type": "control_response", "response": response })
             };
+            // It answers what is used only to who skips the transcripts of the week: the real one
+            // reads them all first, for longer than anybody waits.
             format!(
-                "cat >/dev/null\nprintf '%s\\n' '{}' '{}'\n",
-                reply("0", claude_initialize(models)),
+                "case $(cat) in\n  *'\"skip_behaviors\":true'*) second='{}' ;;\n  \
+                 *get_usage*) exit 1 ;;\n  *) second='{}' ;;\nesac\n\
+                 printf '%s\\n' '{}' \"$second\"\n",
+                reply("1", claude_usage(plan)),
                 reply("1", claude_settings(models)),
+                reply("0", claude_initialize(models)),
             )
         }
         KnownCli::Codex => {
@@ -185,6 +194,8 @@ fn listing(cli: KnownCli, models: &[DoubleModel]) -> String {
                 ("initialize", json!({ "userAgent": "codex" })),
                 ("model/list", codex_model_list(models)),
                 ("config/read", codex_config(models)),
+                ("account/read", codex_account(false)),
+                ("account/rateLimits/read", codex_rate_limits(plan)),
             ];
             let answers = answers
                 .map(|(method, result)| format!("    *'\"{method}\"'*) answer '{result}' ;;\n"));
@@ -202,10 +213,10 @@ done
             )
         }
         KnownCli::Antigravity => format!(
-            "[ \"$1\" = models ] || exit 1\n\
-             echo 'Fetching available models...' >&2\n\
-             printf '%s' '{}'\n",
-            antigravity_models(models)
+            "echo 'Fetching from the server...' >&2\n\
+             case $1 in\n  models) printf '%s' '{}' ;;\n  usage) printf '%s' '{}' ;;\n  *) exit 1 ;;\nesac\n",
+            antigravity_models(models),
+            antigravity_usage(plan),
         ),
     }
 }
@@ -217,11 +228,22 @@ done
 ///
 /// When it cannot be written, or a name in `models` has a quote the shell would read.
 pub fn plant_cli(dir: &Path, cli: KnownCli, models: &[DoubleModel]) -> PathBuf {
-    let path = dir.join(cli.profile().binary);
-    let answers = listing(cli, models);
     let quoted = models.iter().any(|model| model.called().contains('\''));
     assert!(!quoted, "a double's names have no single quote");
-    plant_and_start(&path, &answers);
+    let path = dir.join(cli.profile().binary);
+    plant_and_start(&path, &answers(cli, models, &[]));
+    path
+}
+
+/// The same for one that offers no model and is signed in to a plan with `windows`, or to none
+/// when there are none.
+///
+/// # Panics
+///
+/// When it cannot be written.
+pub fn plant_cli_on_a_plan(dir: &Path, cli: KnownCli, windows: &[DoubleWindow]) -> PathBuf {
+    let path = dir.join(cli.profile().binary);
+    plant_and_start(&path, &answers(cli, &[], windows));
     path
 }
 

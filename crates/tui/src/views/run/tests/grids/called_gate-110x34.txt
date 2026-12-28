@@ -1,12 +1,12 @@
  yunta / Runs / 96D98G                                                                              Connected
       release
-      Needs you  Nothing is written until you answer                               r Record  a Side chat
+      Needs you  Nothing is written until you answer                       $0.03   r Record  a Side chat
       ✓ build ── ◆ notes ── release
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Run release
 
       ✓ build exit 0                                                                               0 s ▾
-      ✓ notes / read I read the release notes.                                                     6 s ▾
+      ✓ notes / read I read the release notes.                                              $0.03  6 s ▾
 
 
 

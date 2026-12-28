@@ -5,21 +5,27 @@
 mod choices;
 mod controls;
 mod editor;
+mod lines;
 mod runners;
 
 use super::*;
 use crate::workspace::{ConfigScopeEditorState, SettingsAt};
 use choices::*;
+use lines::{empty_means, inherited, lines_of, AmountLine, LimitPart};
 use runners::Place;
 pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
 use yunta_domain::config::KnownCli;
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
+use yunta_protocol::methods::ProjectUsageView;
 
 type Layer = (ConfigScope, Option<String>);
 
 /// The section of the table of runners.
 const RUNNERS: &str = "Runners";
+
+/// The section of what runs may use of the machine and of the providers.
+const LIMITS: &str = "Limits";
 
 fn layer(s: &DesktopStore) -> Layer {
     let scope = s.active_settings_scope;
@@ -221,6 +227,8 @@ const RECORDS: [Record; 3] = [Record::Provider, Record::Command, Record::Mcp];
 #[derive(Clone)]
 enum Editing {
     Single(Box<ConfigField>),
+    /// The amounts that share the line of this name.
+    Line(String, Vec<ConfigField>),
     Record(Record, Option<String>),
 }
 
@@ -403,6 +411,14 @@ impl FactoryWorkspaceView {
                 ));
                 field.label.clone()
             }
+            Editing::Line(name, fields) => {
+                for field in fields {
+                    let initial = value_at(&form.values, &field.path).cloned();
+                    let key = field.path.join(".");
+                    specs.push((key, field.label.clone(), Kind::Text, initial));
+                }
+                name.clone()
+            }
             Editing::Record(record, name) => {
                 let (_, group, noun) = record.id();
                 let old = name
@@ -462,6 +478,18 @@ impl FactoryWorkspaceView {
                 _ => original.as_ref().map(as_text).unwrap_or_default(),
             };
             let input = Self::field_input(&id, &label, kind, initial, key.clone(), theme, cx);
+            if let Editing::Line(name, amounts) = &editing {
+                let mut amounts = amounts.iter();
+                let amount = amounts.find(|field| field.path.join(".") == id);
+                let left_empty = amount.map(|field| {
+                    let above = inherited(field).map(|raw| format!("{raw}, inherited"));
+                    above.unwrap_or_else(|| empty_means(field).to_string())
+                });
+                input.update(cx, |input, cx| {
+                    input.set_form_label(&format!("{name}, {label}"), cx);
+                    input.set_placeholder(left_empty.unwrap_or_default());
+                });
+            }
             fields.push(Field {
                 key: id,
                 label,
@@ -1023,56 +1051,71 @@ impl FactoryWorkspaceView {
             body = body.child(tabs);
         }
         let mut results = 0;
-        let mut last_group = None;
+        let mut last_part = None;
         let other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
             other_fields(form)
         } else {
             Vec::new()
         };
-        for field in form.fields.iter().chain(&other) {
+        let is_limits = query.is_empty() && !is_policy && self.settings.section == LIMITS;
+        let mut fields: Vec<&ConfigField> = form.fields.iter().chain(&other).collect();
+        if is_limits {
+            fields.sort_by_key(|field| LimitPart::of(field));
+        }
+        let is_shown = |field: &&ConfigField| {
             if query.is_empty() {
-                if !is_policy && field.section != self.settings.section {
-                    continue;
-                }
-            } else if !format!(
-                "{} {} {} {}",
-                field.label,
-                field.path.join("."),
-                field.description,
-                field.section
-            )
-            .to_lowercase()
-            .contains(&query)
-            {
+                return is_policy || field.section == self.settings.section;
+            }
+            let part = (field.section == LIMITS).then(|| LimitPart::of(field).title());
+            let words = [
+                field.row.as_deref().unwrap_or_default(),
+                &field.label,
+                &field.path.join("."),
+                &field.description,
+                &field.section,
+                part.unwrap_or_default(),
+            ];
+            words.join(" ").to_lowercase().contains(&query)
+        };
+        for line in lines_of(fields) {
+            let Some(first) = line.first().filter(|_| line.iter().any(is_shown)) else {
                 continue;
+            };
+            let part = is_limits.then(|| LimitPart::of(first));
+            if part != last_part {
+                let title = part.map(LimitPart::title).unwrap_or_default();
+                body = body.child(super::super::components::heading(title, 15., t));
+                last_part = part;
             }
-            if query.is_empty() && field.section == "Limits" {
-                let group = match field.path.last().map(String::as_str) {
-                    Some(
-                        "weighted_tokens_per_run"
-                        | "weighted_tokens_per_session"
-                        | "downstream_tokens",
-                    ) => "Token budgets",
-                    Some(
-                        "parallel_sessions"
-                        | "parallel_runs"
-                        | "parallel_environments"
-                        | "max_concurrent_runs_per_repo",
-                    ) => "Concurrency",
-                    _ => match quantity(field) {
-                        Some(yunta_domain::settings::ConfigQuantity::Bytes) => "Storage",
-                        Some(yunta_domain::settings::ConfigQuantity::Duration) => "Timeouts",
-                        None => "Execution",
-                    },
-                };
-                if last_group != Some(group) {
-                    body = body.child(super::super::components::heading(group, 15., t));
-                    last_group = Some(group);
+            body = body.child(match &first.row {
+                Some(name) => {
+                    let fields = &line;
+                    self.amount_line(AmountLine { name, fields }, ed, form, editable, t, cx)
                 }
-            }
-            let value = value_at(&form.values, &field.path);
-            body = body.child(self.field_row(field, value, editable, t, cx));
+                None => {
+                    let value = value_at(&form.values, &first.path);
+                    self.field_row(first, value, editable, t, cx)
+                }
+            });
             results += 1;
+        }
+        if query.is_empty() && self.settings.section == "Prices" && !is_policy {
+            body = body.child(
+                row(t)
+                    .child(hint("To set the price of a model that has none, open", t))
+                    .child(
+                        small_btn(
+                            "settings-open-providers",
+                            "Providers",
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_section(FactorySection::Providers, cx);
+                            }),
+                        )
+                        .debug_selector(|| "settings-open-providers".into()),
+                    ),
+            );
         }
         if self.shows_runners(store, cx) && self.runners.read(cx).is_found(cx) {
             body = body.child(self.runners.clone());
@@ -1164,6 +1207,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
         };
         out.push(ConfigField {
             path: path.clone(),
+            row: None,
             label: path.join("  ›  "),
             kind: kind.into(),
             section: "Other".into(),

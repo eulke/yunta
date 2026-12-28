@@ -48,7 +48,7 @@ Both `yunta organization save` and `yunta team save` also accept `--file <path.j
 
 Create a [workspace](workspace-and-knowledge.md) to grant a person, an identity provider group (`group:<name>`), or a same-organization team (`team:<id>`) access to a project. A person's strongest matching grant applies within that workspace. The token role and project scope still restrict each action. An unscoped administrator manages the catalog, and organization owners or delegated workspace administrators manage their authorized scope.
 
-A reader can inspect a project. A runner can also start work. An approver can also answer decisions and accept [requests from other teams](cluster-and-initiatives.md#request-work-from-another-team). The server-wide signed policy still governs providers, budget, and approvals.
+A reader can inspect a project. A runner can also start work. An approver can also answer decisions and accept [requests from other teams](cluster-and-initiatives.md#request-work-from-another-team). The server-wide signed policy still governs providers, limits of cost and tokens, and approvals.
 
 Project history follows the registered project across workspaces. Share a project only with people who may see its runs. To share an operation without that visibility, publish it from the owning workspace. Workspace knowledge selection limits the sources a session can use. Each source still applies its own project and group rules.
 
@@ -62,11 +62,45 @@ An organization policy sits above project and person configuration layers and ex
 - `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements (including on `box.run` and `run.resume`), and permitted pack publishers.
 - `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server (including `box.run` and `run.resume`).
 - `no_self_approval` persists run starters in SQLite so the actor who started a run cannot resolve its approval gates even across daemon restarts.
-- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents` (tracked per registered project—including auto-registered local git repositories—in the control store with automatic UTC midnight and month-boundary rollover; pair with `execution: remote_only` when strict centralized enforcement on the team server is required), and `rate_limit_per_minute` cap run cost and request bursts.
+- `max_cost_per_run`, `max_cost_per_day`, `max_cost_per_month`, and the same three in tokens, [limit what each project spends](#limit-what-projects-spend).
+- `rate_limit_per_minute` caps the requests of each person.
 - `redaction_patterns` adds regular expressions to the secret filter across daemon logs, `daemon.diagnose`, and command outputs.
 - `metrics_allowed`, `actor_attribution_ceiling` (`none`, `team`, `individual`), and `learning_allowed` toggle aggregate metrics (`GET /metrics`, `run.stats`, `metrics.*`), per-actor/per-team attribution ceilings across learning signal writes and reads, and learning independently.
 
 Lower configuration layers can tighten ceilings further but can never widen them.
+
+### Limit what projects spend
+
+No organization has a limit until an administrator sets one. Each limit takes a cost, tokens, or both, and the first one reached holds:
+
+```json
+{
+  "max_cost_per_run": "$50",
+  "max_cost_per_day": "$100",
+  "max_tokens_per_day": "300M",
+  "max_cost_per_month": "$1,500"
+}
+```
+
+| Key | What it limits |
+| --- | --- |
+| `max_cost_per_run`, `max_tokens_per_run` | Each run, whatever limit the run has. Nobody can raise a run over it. |
+| `max_cost_per_day`, `max_tokens_per_day` | Each project in a day. |
+| `max_cost_per_month`, `max_tokens_per_month` | Each project in a month. |
+
+- **Each project has its own count.** The limit of a day is not shared between projects. A day starts at midnight UTC, and a month on its first day.
+- **At the limit, the project stops.** Its runs stop before their next message to a model, new runs do not start, and nobody can ask in the side chat. The screen says when the next day or month starts.
+- **Nobody resumes those runs on their own.** When the next day or month starts, or when an administrator raises the limit, a person resumes each run they still want.
+- **A change holds at once,** also for the runs at work.
+
+In the web app, open **Settings → Organization**. Under **Limits**, each line shows the project closest to it. `yunta policy status` shows the same. The daemon that runs a project counts what it spends. Add `execution: remote_only` when every run has to count on the team server.
+
+### Hide prices
+
+Put `economics` in `metrics_groups_deny` to keep dollars from people. Runs, receipts, Health and messages then show tokens, and a limit in dollars shows as a percentage: `89% of its limit`. A cost limit still stops a run. People see no amounts to choose when they raise it, so they write their own.
+
+- **Settings and policy:** the limits and prices written there show in dollars only to an administrator, who can change them. Everyone else reads the same pages without them.
+- **Workflows:** a workflow shows as its author wrote it, with its `max_cost`. So does any file of a repository that a person can open.
 
 ### Allow models
 
@@ -102,7 +136,7 @@ The team server signs each policy bundle with Ed25519 and a short expiration win
 When the optional included model gateway is enabled (`--gateway-upstream <url>` + `--gateway-api-key-env <env>`, or `YUNTA_GATEWAY_UPSTREAM` / `YUNTA_GATEWAY_API_KEY`) on a remote listener (`--listen`), every newly opened session of a CLI that speaks the API the configured `YUNTA_GATEWAY_PATH` names (Claude Code for a path ending in `messages`, Codex for one ending in `responses`; no CLI for a Chat Completions path, and never Antigravity or a custom ACP agent) automatically receives a short-lived RFC 7515 EdDSA JWT run token (`YUNTA_RUN_TOKEN`, routed via `YUNTA_GATEWAY_URL`, `YUNTA_GATEWAY_HEADER`, and provider base URL/token environment variables, pinned to the exact gateway `(host, port)` endpoint in the session egress proxy, and added to the session redactor) rather than raw provider API keys:
 
 - `GET /.well-known/jwks.json` publishes the server's RFC 8037 Ed25519 (`OKP`) public key so external corporate gateways can verify the exact same JWT run tokens.
-- `POST /gateway/v1/messages` (plus `/gateway/messages`, `/gateway/v1/responses`, and `/gateway/v1/chat/completions`) verifies the EdDSA JWT signature, expiration, allowed model list, and `max_tokens` cap (including cumulative per-run usage), injects the server-side provider API key, and streams HTTP/HTTPS and `text/event-stream` SSE responses directly from the upstream provider endpoint without buffering.
+- `POST /gateway/v1/messages` (plus `/gateway/messages`, `/gateway/v1/responses`, and `/gateway/v1/chat/completions`) verifies the EdDSA JWT signature, expiration, allowed model list, and the token's `max_tokens`, injects the server-side provider API key, and streams HTTP/HTTPS and `text/event-stream` SSE responses directly from the upstream provider endpoint without buffering. `max_tokens` is what the run may still use when it has a limit in tokens, counted as the run counts them. A run with no such limit has none in its token.
 
 ## Signed `yunta/verified` pull request check
 

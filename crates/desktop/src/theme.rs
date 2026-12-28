@@ -9,7 +9,7 @@
 use gpui::{px, rgba, BoxShadow, FontWeight, Hsla, Pixels, SharedString, WindowAppearance};
 use serde::{Deserialize, Serialize};
 use surco_tokens::{
-    CubicBezier, ElevationShadow, RadiusStep, Rgb, Rgba as TokenRgba, Space, Theme, TypeRole,
+    CubicBezier, ElevationShadow, RadiusStep, Rgb, Rgba as TokenRgba, Space, Theme, Tone, TypeRole,
     TypeWeight,
 };
 
@@ -449,6 +449,25 @@ impl DesktopTheme {
     #[must_use]
     pub fn control_primary_ink(&self) -> Hsla {
         rgb_to_hsla(self.tokens.controls.primary_ink)
+    }
+
+    // Bars.
+    /// The ground that the unused length of a bar is drawn in.
+    #[must_use]
+    pub fn track(&self) -> Hsla {
+        rgb_to_hsla(self.tokens.track())
+    }
+
+    #[must_use]
+    pub fn tone_fg(&self, tone: Tone) -> Hsla {
+        rgb_to_hsla(self.tokens.tone_fg(tone))
+    }
+
+    /// The shade of `tone` for a part of a bar that is lighter than the one in
+    /// [`DesktopTheme::tone_fg`].
+    #[must_use]
+    pub fn tone_soft(&self, tone: Tone) -> Hsla {
+        rgb_to_hsla(self.tokens.tone_soft(tone))
     }
 
     // Semantic tone foregrounds and backgrounds.

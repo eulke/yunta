@@ -9,34 +9,7 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "0",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,400,000 left",
-            "code": false
-          },
-          {
-            "name": "Reserved",
-            "value": "600,000",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "Nothing spent yet",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "0 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": true,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
@@ -45,64 +18,41 @@
               "uncertain"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": null,
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 0
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 0
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 600000
+                "name": "Cache read",
+                "tokens": 0
               },
               {
                 "name": "New input",
-                "value": 0
-              },
-              {
-                "name": "Cache read",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 0
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 0
               }
             ],
-            "prompt": "Prompt 0 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1 · uncertain",
+            "lines": [
+              "Cache read 0 · new input 0 · cache write 0 · output 0 · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Review reports",
+          "value": "0 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -387,159 +337,86 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "17,600",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,982,400 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.05, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "0 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "0 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "0 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "0 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -883,281 +760,150 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "35,200",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,964,800 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.10, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "0 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "0 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 3,174 bytes: plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "0 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "0 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -1474,344 +1220,167 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "44,000",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 756,000 left",
-            "code": false
-          },
-          {
-            "name": "Reserved",
-            "value": "1,200,000",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.13, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "1 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "0 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": true,
+        "show_all": "Show all 7",
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 3,174 bytes: plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "title": "cap · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            ]
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
@@ -1820,61 +1389,31 @@
               "uncertain"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": null,
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 0
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 0
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 600000
+                "name": "Cache read",
+                "tokens": 0
               },
               {
                 "name": "New input",
-                "value": 0
-              },
-              {
-                "name": "Cache read",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 0
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 0
               }
             ],
-            "prompt": "Prompt 0 bytes"
+            "title": "overflow · Opus 5.6 · High · visit 1 · uncertain",
+            "lines": [
+              "Cache read 0 · new input 0 · cache write 0 · output 0 · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
@@ -1883,64 +1422,46 @@
               "uncertain"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": null,
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 0
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 0
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 600000
+                "name": "Cache read",
+                "tokens": 0
               },
               {
                 "name": "New input",
-                "value": 0
-              },
-              {
-                "name": "Cache read",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 0
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 0
               }
             ],
-            "prompt": "Prompt 0 bytes"
+            "title": "docs · Opus 5.6 · High · visit 1 · uncertain",
+            "lines": [
+              "Cache read 0 · new input 0 · cache write 0 · output 0 · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "1 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "0 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -2274,461 +1795,231 @@
         }
       ],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "79,200",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,920,800 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.23, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "3 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "2 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": "Show all 9",
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 3,174 bytes: plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "title": "cap · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            ]
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "title": "overflow · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "title": "docs · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -2737,61 +2028,32 @@
               "reviewed"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer · Opus 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -2800,64 +2062,47 @@
               "reviewed"
             ],
             "figure": "Sonnet 5.6 · High",
+            "cost": "$0.02",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer-alt · Sonnet 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.02",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "3 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "2 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -3191,461 +2436,231 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "79,200",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,920,800 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.23, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "3 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "2 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": "Show all 9",
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 3,174 bytes: plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "title": "cap · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            ]
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "title": "overflow · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "title": "docs · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -3654,61 +2669,32 @@
               "reviewed"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer · Opus 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -3717,64 +2703,47 @@
               "reviewed"
             ],
             "figure": "Sonnet 5.6 · High",
+            "cost": "$0.02",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer-alt · Sonnet 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.02",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "3 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "2 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -4110,461 +3079,231 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "79,200",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,920,800 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.23, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Tasks",
-            "value": "3 of 3 passed",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "2 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": "Show all 9",
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 2
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 280 bytes"
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 2 · tool errors 0",
+              "Prompt 280 bytes"
+            ]
           },
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            "title": "spec · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 4,660 bytes: context 2,052, plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 3,174 bytes: plan 2,378"
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 3,174 bytes: plan 2,378"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 2
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            "title": "cap · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,063 bytes: assignment 686, plan 1,053"
+            ]
           },
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            "title": "overflow · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,487 bytes: assignment 415, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            "title": "docs · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 2,486 bytes: assignment 421, plan 1,739"
+            ]
           },
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -4573,61 +3312,32 @@
               "reviewed"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer · Opus 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           },
           {
             "session": "01KZDTMM80Y6XWVJZTAFGAZ770",
@@ -4636,64 +3346,47 @@
               "reviewed"
             ],
             "figure": "Sonnet 5.6 · High",
+            "cost": "$0.02",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            "title": "reviewer-alt · Sonnet 5.6 · High · visit 1 · reviewed",
+            "lines": [
+              "Spent $0.02",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 4,827 bytes: context 2,096, plan 2,577"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Tasks",
+          "value": "3 of 3 passed",
+          "code": false
+        },
+        {
+          "name": "Review reports",
+          "value": "2 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "plan",
@@ -4923,88 +3616,43 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "8,800",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,991,200 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.02, at $3 per million weighted tokens",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "brief",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 219 bytes"
+            "title": "brief · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 219 bytes"
+            ]
           }
         ]
       },
+      "progress": [],
       "steps": [
         {
           "step": "brief",
@@ -5160,88 +3808,43 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "8,800",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,991,200 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.02, at $3 per million weighted tokens",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "change",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 260 bytes"
+            "title": "change · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 260 bytes"
+            ]
           }
         ]
       },
+      "progress": [],
       "steps": [
         {
           "step": "change",
@@ -5397,26 +4000,10 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "0",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 2,000,000 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "Nothing spent yet",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": []
       },
+      "progress": [],
       "steps": [
         {
           "step": "report",
@@ -5596,154 +4183,81 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "17,600",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,982,400 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.05, at $3 per million weighted tokens",
-            "code": false
-          },
-          {
-            "name": "Review reports",
-            "value": "0 of 2 on this candidate",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "reviewer",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 176 bytes"
+            "title": "reviewer · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 176 bytes"
+            ]
           },
           {
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "reviewer-alt",
             "marks": [],
             "figure": "Sonnet 5.6 · High",
+            "cost": "$0.02",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 176 bytes"
+            "title": "reviewer-alt · Sonnet 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.02",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 176 bytes"
+            ]
           }
         ]
       },
+      "progress": [
+        {
+          "name": "Review reports",
+          "value": "0 of 2 on this candidate",
+          "code": false
+        }
+      ],
       "steps": [
         {
           "step": "check",
@@ -5907,88 +4421,43 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "8,800",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,991,200 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.02, at $3 per million weighted tokens",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "change",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 1
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 265 bytes"
+            "title": "change · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 1 · tool errors 0",
+              "Prompt 265 bytes"
+            ]
           }
         ]
       },
+      "progress": [],
       "steps": [
         {
           "step": "change",
@@ -6139,26 +4608,10 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "0",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 2,000,000 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "Nothing spent yet",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": []
       },
+      "progress": [],
       "steps": [
         {
           "step": "copy",
@@ -6299,88 +4752,43 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "8,800",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,991,200 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "About $0.02, at $3 per million weighted tokens",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "notes/read",
             "marks": [],
             "figure": "Opus 5.6 · High",
+            "cost": "$0.03",
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 1
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 8800
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 0
+                "name": "Cache read",
+                "tokens": 21000
               },
               {
                 "name": "New input",
-                "value": 3200
-              },
-              {
-                "name": "Cache read",
-                "value": 21000
+                "tokens": 3200
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 700
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 700
               }
             ],
-            "prompt": "Prompt 119 bytes"
+            "title": "notes/read · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $0.03",
+              "Cache read 21,000 · new input 3,200 · cache write 0 · output 700 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 119 bytes"
+            ]
           }
         ]
       },
+      "progress": [],
       "steps": [
         {
           "step": "build",
@@ -6538,26 +4946,10 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "0",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 2,000,000 left",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "Nothing spent yet",
-            "code": false
-          }
-        ],
-        "uncertain": false,
+        "show_all": null,
         "sessions": []
       },
+      "progress": [],
       "steps": [
         {
           "step": "look",
@@ -6732,29 +5124,7 @@
       "recovery": [],
       "failures": [],
       "usage": {
-        "facts": [
-          {
-            "name": "Weighted tokens",
-            "value": "0",
-            "code": false
-          },
-          {
-            "name": "Limit",
-            "value": "2,000,000, 1,400,000 left",
-            "code": false
-          },
-          {
-            "name": "Reserved",
-            "value": "600,000",
-            "code": false
-          },
-          {
-            "name": "Cost",
-            "value": "Nothing spent yet",
-            "code": false
-          }
-        ],
-        "uncertain": true,
+        "show_all": null,
         "sessions": [
           {
             "session": "01KZDTMM80AE2584KV15J9KAA4",
@@ -6763,64 +5133,35 @@
               "uncertain"
             ],
             "figure": "Opus 5.6 · High",
+            "cost": null,
             "counts": [
               {
-                "name": "Visit",
-                "value": 1
-              },
-              {
-                "name": "Turns",
-                "value": 0
-              },
-              {
-                "name": "Repairs",
-                "value": 0
-              },
-              {
-                "name": "Weighted",
-                "value": 0
-              },
-              {
-                "name": "In progress",
-                "value": 0
-              },
-              {
-                "name": "Reserved",
-                "value": 600000
+                "name": "Cache read",
+                "tokens": 0
               },
               {
                 "name": "New input",
-                "value": 0
-              },
-              {
-                "name": "Cache read",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Cache write",
-                "value": 0
+                "tokens": 0
               },
               {
                 "name": "Output",
-                "value": 0
-              },
-              {
-                "name": "Reasoning",
-                "value": null
-              },
-              {
-                "name": "Tools",
-                "value": 0
-              },
-              {
-                "name": "Tool errors",
-                "value": 0
+                "tokens": 0
               }
             ],
-            "prompt": "Prompt 0 bytes"
+            "title": "fix · Opus 5.6 · High · visit 1 · uncertain",
+            "lines": [
+              "Cache read 0 · new input 0 · cache write 0 · output 0 · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
           }
         ]
       },
+      "progress": [],
       "steps": [
         {
           "step": "fix",
@@ -8640,36 +6981,744 @@
       }
     }
   ],
-  "costs": [
+  "usage": [
     {
-      "shows": null,
-      "tokens": 5,
-      "says": "Reading…"
-    },
-    {
-      "shows": false,
-      "tokens": 5,
-      "says": "Not shown on this machine"
-    },
-    {
-      "shows": true,
-      "tokens": 0,
-      "says": "Nothing spent yet"
-    },
-    {
-      "shows": true,
-      "tokens": 1,
-      "says": "About $0.00, at $3 per million weighted tokens"
-    },
-    {
-      "shows": true,
-      "tokens": 1234567,
-      "says": "About $3.70, at $3 per million weighted tokens"
-    },
-    {
-      "shows": true,
-      "tokens": 912345678901,
-      "says": "About $2,737,037.03, at $3 per million weighted tokens"
+      "usage": {
+        "show_all": "Show all 6",
+        "sessions": [
+          {
+            "session": "01KZDTMM807HQF6WQYJKW2QSSR",
+            "about": "overflow",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$2.48",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 1614413
+              },
+              {
+                "name": "New input",
+                "tokens": 48
+              },
+              {
+                "name": "Cache write",
+                "tokens": 79555
+              },
+              {
+                "name": "Output",
+                "tokens": 22087
+              }
+            ],
+            "title": "overflow · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent $2.48 · left $2.52 · limit $5",
+              "Cache read 1,614,413 · new input 48 · cache write 79,555 · output 22,087 · reasoning 9,120",
+              "Turns 3 · repairs 1 · tools 84 · tool errors 2",
+              "Prompt 5,052 bytes: context 2,245, plan 2,577"
+            ]
+          },
+          {
+            "session": "01KZDTMM80F3EYDSFX57R5FKKG",
+            "about": "spec",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$1.88",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 1614413
+              },
+              {
+                "name": "New input",
+                "tokens": 48
+              },
+              {
+                "name": "Cache write",
+                "tokens": 79555
+              },
+              {
+                "name": "Output",
+                "tokens": 22087
+              }
+            ],
+            "title": "spec · Opus 5.6 · High · visit 2",
+            "lines": [
+              "Spent $1.57 · in progress $0.31",
+              "Cache read 1,614,413 · new input 48 · cache write 79,555 · output 22,087 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM80VAK6TB3XVXT43PPM",
+            "about": "plan",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "$1.05",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": null
+              },
+              {
+                "name": "New input",
+                "tokens": null
+              },
+              {
+                "name": "Cache write",
+                "tokens": null
+              },
+              {
+                "name": "Output",
+                "tokens": null
+              }
+            ],
+            "title": "plan · Opus 5.6 · High · visit 2",
+            "lines": [
+              "In progress $1.05 · reserved $0.50 · left $3.45 · limit $5",
+              "Cache read not reported · new input not reported · cache write not reported · output not reported · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM80138JWTVPS16HTQQC",
+            "about": "implement",
+            "marks": [
+              "uncertain"
+            ],
+            "figure": "Opus 5.6 · High",
+            "cost": "$0.43",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 1614413
+              },
+              {
+                "name": "New input",
+                "tokens": 48
+              },
+              {
+                "name": "Cache write",
+                "tokens": 79555
+              },
+              {
+                "name": "Output",
+                "tokens": 22087
+              }
+            ],
+            "title": "implement · Opus 5.6 · High · visit 1 · uncertain",
+            "lines": [
+              "Spent $0.43",
+              "Cache read 1,614,413 · new input 48 · cache write 79,555 · output 22,087 · reasoning not reported",
+              "Turns 2 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM802WAP17VWEHP6VGGC",
+            "about": "implement",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": "1.72M tokens",
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 1614413
+              },
+              {
+                "name": "New input",
+                "tokens": 48
+              },
+              {
+                "name": "Cache write",
+                "tokens": 79555
+              },
+              {
+                "name": "Output",
+                "tokens": 22087
+              }
+            ],
+            "title": "implement · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Spent 1.72M tokens",
+              "Cache read 1,614,413 · new input 48 · cache write 79,555 · output 22,087 · reasoning not reported",
+              "Turns 1 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
+          },
+          {
+            "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
+            "about": "plan",
+            "marks": [],
+            "figure": "Opus 5.6 · High",
+            "cost": null,
+            "counts": [
+              {
+                "name": "Cache read",
+                "tokens": 0
+              },
+              {
+                "name": "New input",
+                "tokens": 0
+              },
+              {
+                "name": "Cache write",
+                "tokens": 0
+              },
+              {
+                "name": "Output",
+                "tokens": 0
+              }
+            ],
+            "title": "plan · Opus 5.6 · High · visit 1",
+            "lines": [
+              "Cache read 0 · new input 0 · cache write 0 · output 0 · reasoning not reported",
+              "Turns 0 · repairs 0 · tools 0 · tool errors 0",
+              "Prompt 0 bytes"
+            ]
+          }
+        ]
+      },
+      "run": {
+        "id": "01KZDTMM80HZSMF1BSKSECB43W",
+        "target": {
+          "project_id": "payments-api",
+          "repository_id": "sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87",
+          "read_mode": "private-home",
+          "writable_paths": [],
+          "dynamic_scope": true,
+          "protected_paths": [
+            ".git",
+            ".yunta",
+            "AGENTS.md",
+            "CLAUDE.md"
+          ],
+          "delivery_conditions": [
+            "invariant:tests",
+            "gate:approve-plan (when needed)",
+            "gate:ship (when needed)",
+            "pull_request (-> main)"
+          ],
+          "changed_paths": [
+            "docs/webhooks.md",
+            "src/attempt.rs",
+            "src/retry.rs",
+            "tests/attempt_64_stays_bounded.sh",
+            "tests/caps_at_thirty_seconds.sh",
+            "tests/guide_names_the_cap.sh"
+          ]
+        },
+        "revision": 100,
+        "workflow": "webhooks",
+        "status": "waiting",
+        "request": "Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow",
+        "base_sha": "e600c0cb4a6ef7d2b2a43e69159ced5b64118839",
+        "head_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+        "branch": "00000020",
+        "route": {
+          "nodes": [
+            {
+              "seats": [
+                {
+                  "role": "builder",
+                  "runner": "builder",
+                  "cli": "claude",
+                  "model": "Opus 5.6 · High",
+                  "picked": false
+                }
+              ],
+              "path": "plan",
+              "kind": "agent",
+              "in_walk": true,
+              "status": "finished",
+              "visits": 2
+            },
+            {
+              "seats": [
+                {
+                  "role": "builder",
+                  "runner": "builder",
+                  "cli": "claude",
+                  "model": "Opus 5.6 · High",
+                  "picked": false
+                }
+              ],
+              "path": "spec",
+              "kind": "agent",
+              "in_walk": true,
+              "status": "finished",
+              "visits": 2
+            },
+            {
+              "path": "approve-plan",
+              "kind": "gate",
+              "in_walk": true,
+              "status": "finished",
+              "visits": 2
+            },
+            {
+              "seats": [
+                {
+                  "role": "builder",
+                  "runner": "builder",
+                  "cli": "claude",
+                  "model": "Opus 5.6 · High",
+                  "picked": false
+                }
+              ],
+              "path": "implement",
+              "kind": "tasks",
+              "in_walk": true,
+              "status": "finished",
+              "visits": 1
+            },
+            {
+              "review_roles": {
+                "reviewer": "01KZDTMM80AE2584KV15J9KAA4",
+                "reviewer-alt": "01KZDTMM80Y6XWVJZTAFGAZ770"
+              },
+              "seats": [
+                {
+                  "role": "reviewer",
+                  "runner": "reviewer",
+                  "cli": "claude",
+                  "model": "Opus 5.6 · High",
+                  "picked": false
+                },
+                {
+                  "role": "reviewer-alt",
+                  "runner": "reviewer-alt",
+                  "cli": "claude",
+                  "model": "Sonnet 5.6 · High",
+                  "picked": false
+                }
+              ],
+              "path": "review",
+              "kind": "agent",
+              "in_walk": true,
+              "status": "finished",
+              "visits": 1
+            },
+            {
+              "path": "tests",
+              "kind": "command",
+              "in_walk": false,
+              "excluded_reason": "checked at delivery",
+              "status": "pending",
+              "visits": 0
+            },
+            {
+              "path": "ship",
+              "kind": "gate",
+              "in_walk": true,
+              "status": "running",
+              "visits": 1
+            },
+            {
+              "path": "pr",
+              "kind": "pull_request",
+              "in_walk": true,
+              "status": "pending",
+              "visits": 0
+            }
+          ],
+          "stops": [
+            {
+              "kind": "agent",
+              "node": "plan",
+              "label": "plan",
+              "mark": "done",
+              "runners": [
+                "builder"
+              ]
+            },
+            {
+              "kind": "agent",
+              "node": "spec",
+              "label": "spec",
+              "mark": "done",
+              "runners": [
+                "builder"
+              ]
+            },
+            {
+              "kind": "gate",
+              "node": "approve-plan",
+              "label": "approve-plan",
+              "mark": "done"
+            },
+            {
+              "kind": "agent",
+              "node": "implement",
+              "label": "implement",
+              "mark": "done",
+              "runners": [
+                "builder"
+              ]
+            },
+            {
+              "kind": "agent",
+              "node": "review",
+              "label": "review",
+              "mark": "done",
+              "runners": [
+                "reviewer",
+                "reviewer-alt"
+              ]
+            },
+            {
+              "kind": "command",
+              "node": "tests",
+              "label": "tests",
+              "mark": "done"
+            },
+            {
+              "kind": "gate",
+              "node": "ship",
+              "label": "ship",
+              "mark": "waiting"
+            },
+            {
+              "kind": "pull_request",
+              "node": "pr",
+              "label": "pr",
+              "mark": "ahead"
+            }
+          ]
+        },
+        "tasks": [],
+        "decisions": [],
+        "findings": [
+          {
+            "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
+            "severity": "minor",
+            "summary": "The guide could say when the wait stops growing",
+            "location": "docs/webhooks.md:3",
+            "settled": false
+          }
+        ],
+        "sessions": [
+          {
+            "accounting": {
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 0,
+                "output": 0
+              },
+              "turns": 0,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            },
+            "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
+            "node": "plan",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "task": "overflow",
+              "tokens": {
+                "uncached_input": 48,
+                "cache_write": 79555,
+                "cache_read": 1614413,
+                "output": 22087
+              },
+              "meter": {
+                "spent": {
+                  "cost": "2.479627",
+                  "tokens": 1716103
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {
+                  "cost": "5"
+                },
+                "measure": "cost",
+                "level": "clear",
+                "percent": 49,
+                "bar": {
+                  "spent": 2479627,
+                  "in_progress": 0,
+                  "reserved": 0,
+                  "limit": 5000000
+                },
+                "left": "$2.52 left",
+                "amount": "$2.48 of $5",
+                "reader": "$2.48 of $5, $2.52 left"
+              },
+              "turns": 3,
+              "prompt_parts": {
+                "context": 2245,
+                "plan": 2577
+              },
+              "prompt_bytes": 5052,
+              "tool_calls": 84,
+              "tool_errors": 2,
+              "repair_turns": 1,
+              "reasoning": 9120
+            },
+            "id": "01KZDTMM807HQF6WQYJKW2QSSR",
+            "node": "spec",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 0,
+                "output": 0
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "in_progress": {
+                  "cost": "1.04822",
+                  "tokens": 2650446
+                },
+                "reserved": {
+                  "cost": "0.5",
+                  "tokens": 0
+                },
+                "limit": {
+                  "cost": "5"
+                },
+                "measure": "cost",
+                "level": "clear",
+                "percent": 20,
+                "bar": {
+                  "spent": 0,
+                  "in_progress": 1048220,
+                  "reserved": 500000,
+                  "limit": 5000000
+                },
+                "left": "$3.45 left",
+                "amount": "$1.05 of $5",
+                "reader": "$1.05 of $5, $1.05 of it in progress, $0.50 reserved, $3.45 left"
+              },
+              "turns": 0,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            },
+            "id": "01KZDTMM80VAK6TB3XVXT43PPM",
+            "node": "plan",
+            "visit": 2,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "tokens": {
+                "uncached_input": 48,
+                "cache_write": 79555,
+                "cache_read": 1614413,
+                "output": 22087
+              },
+              "meter": {
+                "spent": {
+                  "cost": "1.566338",
+                  "tokens": 709171
+                },
+                "in_progress": {
+                  "cost": "0.31",
+                  "tokens": 90000
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$1.88",
+                "reader": "$1.88"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            },
+            "id": "01KZDTMM80F3EYDSFX57R5FKKG",
+            "node": "spec",
+            "visit": 2,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "uncertain": true,
+              "tokens": {
+                "uncached_input": 48,
+                "cache_write": 79555,
+                "cache_read": 1614413,
+                "output": 22087
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.428985",
+                  "tokens": 39867
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "at_least": true,
+                "measure": "cost",
+                "level": "clear",
+                "amount": "at least $0.43",
+                "reader": "at least $0.43"
+              },
+              "turns": 2,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            },
+            "id": "01KZDTMM80138JWTVPS16HTQQC",
+            "node": "implement",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          },
+          {
+            "accounting": {
+              "tokens": {
+                "uncached_input": 48,
+                "cache_write": 79555,
+                "cache_read": 1614413,
+                "output": 22087
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0",
+                  "tokens": 1716103,
+                  "unpriced_tokens": 1716103
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "tokens",
+                "level": "clear",
+                "amount": "1.72M tokens",
+                "aside": "no price",
+                "reader": "1.72M tokens, no price"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            },
+            "id": "01KZDTMM802WAP17VWEHP6VGGC",
+            "node": "implement",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "external"
+          }
+        ],
+        "usage": {
+          "models": [],
+          "steps": []
+        },
+        "trees": [
+          {
+            "path": "/home/ana/data/worktrees/payments-api/00000020",
+            "holder": "01KZDTMM80MW4AG97P2B4K6MM8",
+            "mode": "exclusive"
+          }
+        ],
+        "delivery": [
+          {
+            "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+            "passed": false,
+            "passed_checks": 7,
+            "failed_checks": 1,
+            "clone_ms": 0,
+            "command_ms": 2400
+          },
+          {
+            "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
+            "passed": true,
+            "passed_checks": 8,
+            "failed_checks": 0,
+            "clone_ms": 0,
+            "command_ms": 2400
+          }
+        ],
+        "project": "payments-api"
+      }
     }
   ],
   "steps": [
@@ -9048,17 +8097,32 @@
         "sessions": [
           {
             "accounting": {
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_bytes": 280,
               "tool_calls": 2,
               "tool_errors": 0,
@@ -9080,17 +8144,32 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2052,
                 "plan": 2378
@@ -9116,17 +8195,32 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "plan": 2378
               },
@@ -9151,17 +8245,32 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2245,
                 "plan": 2577
@@ -9187,18 +8296,33 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "task": "cap",
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "assignment": 686,
                 "plan": 1053
@@ -9224,18 +8348,33 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "task": "overflow",
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "assignment": 415,
                 "plan": 1739
@@ -9261,18 +8400,33 @@
           },
           {
             "accounting": {
-              "reconciled_turns": 0,
               "task": "docs",
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "assignment": 421,
                 "plan": 1739
@@ -9300,17 +8454,32 @@
             "accounting": {
               "review_role": "reviewer",
               "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.031",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.03",
+                "reader": "$0.03"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2096,
                 "plan": 2577
@@ -9338,17 +8507,32 @@
             "accounting": {
               "review_role": "reviewer-alt",
               "reviewed_commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-              "reconciled_turns": 0,
               "tokens": {
                 "uncached_input": 3200,
                 "cache_write": 0,
                 "cache_read": 21000,
-                "output": 700,
-                "weighted_tokens": 8800
+                "output": 700
+              },
+              "meter": {
+                "spent": {
+                  "cost": "0.0155",
+                  "tokens": 24900
+                },
+                "in_progress": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "reserved": {
+                  "cost": "0",
+                  "tokens": 0
+                },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$0.02",
+                "reader": "$0.02"
               },
               "turns": 1,
-              "in_flight_weighted": 0,
-              "reserved_weighted": 0,
               "prompt_parts": {
                 "context": 2096,
                 "plan": 2577
@@ -9374,16 +8558,135 @@
           }
         ],
         "usage": {
-          "tokens": {
-            "uncached_input": 28800,
-            "cache_write": 0,
-            "cache_read": 189000,
-            "output": 6300,
-            "weighted_tokens": 79200
+          "meter": {
+            "spent": {
+              "cost": "0.2635",
+              "tokens": 224100
+            },
+            "in_progress": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "reserved": {
+              "cost": "0",
+              "tokens": 0
+            },
+            "limit": {},
+            "measure": "cost",
+            "level": "clear",
+            "amount": "$0.26",
+            "reader": "$0.26"
           },
-          "weighted_tokens": 79200,
-          "cap": 2000000,
-          "cache_hit_rate": 0.8677685950413223
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-opus-5-6",
+              "model_name": "Opus 5.6",
+              "sessions": 8,
+              "tokens": {
+                "uncached_input": 25600,
+                "cache_write": 0,
+                "cache_read": 168000,
+                "output": 5600
+              },
+              "used": {
+                "cost": "0.248",
+                "tokens": 199200
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "cost_by_kind": {
+                "input": "0.1024",
+                "cache_read": "0.0336",
+                "cache_write": "0",
+                "output": "0.112"
+              },
+              "sources": [
+                "published"
+              ]
+            },
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-sonnet-5-6",
+              "model_name": "Sonnet 5.6",
+              "sessions": 1,
+              "tokens": {
+                "uncached_input": 3200,
+                "cache_write": 0,
+                "cache_read": 21000,
+                "output": 700
+              },
+              "used": {
+                "cost": "0.0155",
+                "tokens": 24900
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              },
+              "cost_by_kind": {
+                "input": "0.0064",
+                "cache_read": "0.0021",
+                "cache_write": "0",
+                "output": "0.007"
+              },
+              "sources": [
+                "published"
+              ]
+            }
+          ],
+          "steps": [
+            {
+              "node": "implement",
+              "used": {
+                "cost": "0.093",
+                "tokens": 74700
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              }
+            },
+            {
+              "node": "plan",
+              "used": {
+                "cost": "0.062",
+                "tokens": 49800
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              }
+            },
+            {
+              "node": "spec",
+              "used": {
+                "cost": "0.062",
+                "tokens": 49800
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              }
+            },
+            {
+              "node": "review",
+              "used": {
+                "cost": "0.0465",
+                "tokens": 49800
+              },
+              "in_progress": {
+                "cost": "0",
+                "tokens": 0
+              }
+            }
+          ]
         },
         "trees": [
           {
@@ -9552,6 +8855,16 @@
             "kind": "cap",
             "node": "report",
             "open": false,
+            "limit_reached": {
+              "title": "report reached its limit",
+              "says": "3 visits, at its limit of 3",
+              "room": {
+                "kind": "grant",
+                "cap": "visits",
+                "node": "report",
+                "given": false
+              }
+            },
             "note_count": 0
           }
         ],
@@ -9587,16 +8900,8 @@
         "findings": [],
         "sessions": [],
         "usage": {
-          "tokens": {
-            "uncached_input": 0,
-            "cache_write": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted_tokens": 0
-          },
-          "weighted_tokens": 0,
-          "cap": 2000000,
-          "cache_hit_rate": 0.0
+          "models": [],
+          "steps": []
         },
         "trees": [
           {
@@ -9960,16 +9265,8 @@
         "findings": [],
         "sessions": [],
         "usage": {
-          "tokens": {
-            "uncached_input": 0,
-            "cache_write": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted_tokens": 0
-          },
-          "weighted_tokens": 0,
-          "cap": 2000000,
-          "cache_hit_rate": 0.0
+          "models": [],
+          "steps": []
         },
         "trees": [
           {
@@ -9991,7 +9288,8 @@
     "no_plan": "No plan of this run has it.",
     "no_change": "This run does not change the file.",
     "no_lines": "It has no lines to show: only its name, its mode or its bytes changed.",
-    "uncertain": "A provider did not say what one of its turns spent, so the count can be higher.",
+    "uncertain": "A provider did not say what one of its turns used, so the figures can be higher.",
+    "nothing_used": "This run used nothing yet.",
     "output_counts_reasoning": "The output of a finished turn counts its reasoning too.",
     "record": "The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.",
     "verifying": "Verifying compares what it recorded with the history of the run up to that event.",

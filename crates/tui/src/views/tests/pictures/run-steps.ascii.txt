@@ -1,0 +1,129 @@
+== 80 columns, near its limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m     ^[[0;1m! $22.31^[[0;2m of $25^[[0m   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                ^[[0;2m$3.85^[[0m       ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+ * ^[[0;1mcap^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                                 ^[[0;1m$1.05^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+ * ^[[0;1moverflow^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                          ^[[0;1m! $4.51^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+
+
+
+
+
++------------------------------------------------------------------------------+
+| ^[[0;2mMessage builder...^[[0m                                                           |
+| ^[[0;2mTo cap - builder v^[[0m                               [Interrupt turn...]  ^[[0;2m[Send]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, no limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m              ^[[0;1m$22.31^[[0m   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                ^[[0;2m$3.85^[[0m       ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+ * ^[[0;1mcap^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                                       ^[[0;2m$1.05^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+ * ^[[0;1moverflow^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                                  ^[[0;2m$4.51^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+
+
+
+
+
++------------------------------------------------------------------------------+
+| ^[[0;2mMessage builder...^[[0m                                                           |
+| ^[[0;2mTo cap - builder v^[[0m                               [Interrupt turn...]  ^[[0;2m[Send]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, prices hidden
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRunning^[[0m  ^[[0;2mNothing for you right now^[[0m  ^[[0;1m! 89%^[[0;2m of its limit^[[0m   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                         ^[[0;2m1.41M tokens^[[0m       ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+ * ^[[0;1mcap^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                            ^[[0;1m20%^[[0;2m of its limit^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+ * ^[[0;1moverflow^[[0m ^[[0;2mfast - Gemini 4 Neon^[[0m                     ^[[0;1m! 90%^[[0;2m of its limit^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
+
+
+
+
+
+
++------------------------------------------------------------------------------+
+| ^[[0;2mMessage builder...^[[0m                                                           |
+| ^[[0;2mTo cap - builder v^[[0m                               [Interrupt turn...]  ^[[0;2m[Send]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  m^[[0m Message^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+
+== 80 columns, the card, near its limit
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mRu+ Usage -------------------------------------------------------------------+^[[0m
+---^[[0;1m|^[[0m ^[[0;1m$22.31^[[0;2m of $25^[[0m                                               ^[[0;1m! $2.69 left^[[0m ^[[0;1m|^[[0m-
+ > ^[[0;1m|^[[0m [###############################################===============........] ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m                                                                          ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m ^[[0;2mSpent^[[0m        $16.75                                                      ^[[0;1m|^[[0m
+ + ^[[0;1m|^[[0m ^[[0;2mIn progress^[[0m   $5.56                                                      ^[[0;1m|^[[0m
+ + ^[[0;1m|^[[0m                                                                          ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m ^[[0;1mBy provider^[[0m                                                              ^[[0;1m|^[[0m
+ * ^[[0;1m|^[[0m Claude Code  Fable 5.2      ^[[0;2m8.68M tokens^[[0m  ^[[0;1m$16.75^[[0m                         ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m Antigravity  Gemini 4 Neon  ^[[0;2m8.19M tokens^[[0m   ^[[0;1m$5.56^[[0m                         ^[[0;1m|^[[0m
+ * ^[[0;1m|^[[0m ^[[0;2m  in progress^[[0m                                                            ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m                                                                          ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m ^[[0;1mYour plans^[[0m                                                               ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m Claude Code  Week, Fable  [#######.]  ^[[0;1m! 84% used^[[0m  ^[[0;2mResets in 2 d 8 h^[[0m      ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m Claude Code  5 hours      [#####...]    62% used  ^[[0;2mResets in 2 h^[[0m          ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m Antigravity  5 hours      [##......]    31% used  ^[[0;2mResets in 4 h 15 m^[[0m     ^[[0;1m|^[[0m
+   ^[[0;1m|^[[0m                                                                          ^[[0;1m|^[[0m
++--^[[0;1m|^[[0m ^[[0;2mAt API prices, not billed by your plans^[[0m                                  ^[[0;1m|^[[0m+
+| ^[[0;2mM^[[0;1m|^[[0m                                                                          ^[[0;1m|^[[0m|
+| ^[[0;2mT^[[0;1m|^[[0m Enter Open Usage  g Raise the limit  Esc Close                           ^[[0;1m|^[[0m|
++--^[[0;1m+--------------------------------------------------------------------------+^[[0m+
+^[[0;1m  Enter^[[0m Open Usage^[[0;1m  g^[[0m Raise the limit^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
+
+== 80 columns, delivered
+ ^[[0;1myunta^[[0m / Runs / RETRY1                                                ^[[0;2mConnected^[[0m
+ ^[[0;1mCap the retry delay at one minute^[[0m
+ ^[[0;1mDelivered^[[0m  ^[[0;2mPull request #212 is open^[[0m            ^[[0;1m$26.45^[[0m   ^[[0;1mr^[[0m Record  ^[[0;1ma^[[0m Side chat
+--------------------------------------------------------------------------------
+ > Cap the retry delay at one minute
+   Attempt 64 overflows today.
+
+ + ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                    ^[[0;2m$3.85^[[0m   ^[[0;2mv^[[0m
+ + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
+
+ ^[[0;1mDelivered^[[0m
+ ^[[0;2mTook          ^[[0m19 m, 2 decisions by you
+ ^[[0;2mCost          ^[[0m$26.45, Claude Code $16.75 and Antigravity $9.69
+
+
+
+
+
+
++------------------------------------------------------------------------------+
+| ^[[0;2mWhat should change next?^[[0m                                                     |
+| ^[[0;2mFrom this run's branch^[[0m                                     ^[[0;2m[Start follow-up]^[[0m |
++------------------------------------------------------------------------------+
+^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys

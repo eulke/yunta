@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{KnownCli, RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
-    Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
+    Receipt, RejudgmentReceipt, SpecDocument, TasksDocument,
 };
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
@@ -21,7 +21,9 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
+use crate::project_limit::ProjectLimit;
 use crate::session_model::{ModelSaid, RelayCause, StandInView};
+use crate::spend::{Billing, Measure, Spend, SpendLimit};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -58,9 +60,32 @@ impl RunStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopReason {
     Person,
-    Cap { cap: CapKind },
-    ProviderLimit { come_back_at: Timestamp },
-    EngineFault { fault_id: String },
+    /// Somebody answered that the run stops at a limit of its own, or of one of its steps.
+    Cap {
+        cap: CapKind,
+    },
+    /// The organization's limit for the project. No grant to the run raises it.
+    ProjectLimit(ProjectLimit),
+    ProviderLimit {
+        come_back_at: Timestamp,
+    },
+    EngineFault {
+        fault_id: String,
+    },
+}
+
+impl StopReason {
+    /// The same for who may not see prices.
+    #[must_use]
+    pub fn without_prices(self) -> Self {
+        match self {
+            Self::ProjectLimit(limit) => Self::ProjectLimit(limit.without_prices()),
+            Self::Person
+            | Self::Cap { .. }
+            | Self::ProviderLimit { .. }
+            | Self::EngineFault { .. } => self,
+        }
+    }
 }
 
 /// Terminal outcome of a finished run.
@@ -428,10 +453,13 @@ impl SessionFailureCause {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CapKind {
-    /// The run's weighted token budget.
+    /// Millionths of a dollar the run may cost.
+    Cost,
+    /// Tokens the run may use.
     Tokens,
-    /// A per-session allowance of weighted tokens, including a tighter ceiling supplied by the
-    /// node.
+    /// Millionths of a dollar one session may cost, by the run's limit or by its step's own.
+    SessionCost,
+    /// Tokens one session may use, by the run's limit or by its step's own.
     SessionTokens,
     /// Milliseconds a node's turns or its session's process may run.
     WallTime,
@@ -446,16 +474,56 @@ pub enum CapKind {
 }
 
 impl CapKind {
-    /// Whether the cap is the run's alone, so a grant of it never names a node: the token
-    /// budget is shared by every node, and a node's own allowance is `session_tokens`.
+    /// Whether the cap is the run's alone, so a grant of it never names a node: every node takes
+    /// from what the run may use, and what one session may use is a cap of its own.
     #[must_use]
     pub const fn belongs_to_run(self) -> bool {
-        matches!(self, Self::Tokens)
+        matches!(self, Self::Cost | Self::Tokens)
+    }
+
+    /// The cap of what a whole run may use, in `measure`.
+    #[must_use]
+    pub const fn of_run(measure: Measure) -> Self {
+        match measure {
+            Measure::Cost => Self::Cost,
+            Measure::Tokens => Self::Tokens,
+        }
+    }
+
+    /// The cap of what one session may use, in `measure`.
+    #[must_use]
+    pub const fn of_session(measure: Measure) -> Self {
+        match measure {
+            Measure::Cost => Self::SessionCost,
+            Measure::Tokens => Self::SessionTokens,
+        }
+    }
+
+    /// The cap of the whole run that `amount`, as a person writes it, raises when nobody names one:
+    /// what the run may cost when it is in dollars, as `$7`, and its tokens otherwise.
+    #[must_use]
+    pub fn of_amount(amount: &str) -> Self {
+        Self::of_run(match amount.trim_start().starts_with('$') {
+            true => Measure::Cost,
+            false => Measure::Tokens,
+        })
+    }
+
+    /// What it counts, when it is a cap of what agents use.
+    #[must_use]
+    pub const fn measure(self) -> Option<Measure> {
+        match self {
+            Self::Cost | Self::SessionCost => Some(Measure::Cost),
+            Self::Tokens | Self::SessionTokens => Some(Measure::Tokens),
+            Self::WallTime | Self::Visits | Self::Memory | Self::Processes | Self::Disk => None,
+        }
     }
 
     /// Every cap, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
+        Self::Cost,
         Self::Tokens,
+        Self::SessionCost,
         Self::SessionTokens,
         Self::WallTime,
         Self::Visits,
@@ -468,7 +536,9 @@ impl CapKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Cost => "cost",
             Self::Tokens => "tokens",
+            Self::SessionCost => "session_cost",
             Self::SessionTokens => "session_tokens",
             Self::WallTime => "wall_time",
             Self::Visits => "visits",
@@ -570,11 +640,7 @@ pub enum Failure {
         criterion: String,
         reason: String,
     },
-    Cap {
-        cap: CapKind,
-        used: u64,
-        allowed: u64,
-    },
+    Cap(LimitStop),
     Checkout {
         expected: String,
         found: String,
@@ -599,6 +665,16 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// The limit that stopped the step, when one did.
+    #[must_use]
+    pub const fn limit_stop(&self) -> Option<LimitStop> {
+        if let Self::Cap(stop) = self {
+            Some(*stop)
+        } else {
+            None
+        }
+    }
+
     /// Returns the [`FailureKind`] discriminant for routing and checking.
     pub fn kind(&self) -> FailureKind {
         match self {
@@ -842,9 +918,9 @@ pub struct TurnMetrics {
     /// Provider counters do not reconcile or the turn ends without a usage report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncertain: bool,
-    /// Estimate visible before the provider supplies its final turn totals.
+    /// Who pays for it. Absent when nothing its CLI said tells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provisional: Option<TokenTotals>,
+    pub billing: Option<Billing>,
     /// Bytes of supplied context by source. Includes no document content.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_parts: BTreeMap<String, u64>,
@@ -870,7 +946,10 @@ pub struct TurnAllocation {
     pub role: Option<RunnerName>,
     /// Includes a writer planning its own work before individual tasks exist.
     pub implementation: bool,
-    pub tokens: u64,
+    /// What the turn sets aside of the run's limit until it says what it used. Nothing in a
+    /// session with no limit of its own.
+    #[serde(default, skip_serializing_if = "SpendLimit::is_none")]
+    pub reserved: SpendLimit,
 }
 
 /// Reference to a previously accepted document passed into a `kind: call` sub-workflow input.
@@ -1160,7 +1239,10 @@ pub enum EventBody {
     },
     TurnFinished {
         session: SessionId,
-        usage: TokenTotals,
+        /// What it used, by model and price. An older log has the counts of the whole turn, under
+        /// another name.
+        #[serde(alias = "usage")]
+        spent: Spend,
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics: Option<TurnMetrics>,
@@ -1608,6 +1690,7 @@ impl EventBody {
             }),
             Self::RunStopped { reason } => Some(PublicEvent::RunStopped {
                 reason: reason.clone(),
+                says: None,
             }),
             Self::RunResumed { .. } => Some(PublicEvent::RunResumed),
             Self::RunFinished { outcome, receipt } => Some(PublicEvent::RunFinished {
@@ -1632,6 +1715,8 @@ impl EventBody {
                 node: node.clone(),
                 visit: *visit,
                 failure_kind: failure.kind(),
+                limit: failure.limit_stop(),
+                says: None,
             }),
             Self::DecisionOpened {
                 decision,
@@ -1671,6 +1756,46 @@ impl EventBody {
         }
     }
 
+    /// Takes the dollars out of this event, for who may not see prices: what a turn used and set
+    /// aside, the limits the run froze, the amounts of a stop and of a grant, which read as
+    /// nothing, and the one an option offers to grant. How close a run is to its limit is in its
+    /// view and not in its events.
+    pub fn redact_prices(&mut self) {
+        match self {
+            Self::RunCreated { config, .. } => config.limits.redact_prices(),
+            Self::TurnStarted {
+                allocation: Some(turn),
+                ..
+            } => turn.reserved = turn.reserved.without_prices(),
+            Self::TurnFinished { spent, .. } => *spent = spent.without_prices(),
+            Self::NodeFailed {
+                failure: Failure::Cap(stop),
+                ..
+            } if stop.cap.measure() == Some(Measure::Cost) => {
+                *stop = LimitStop::at(stop.cap, 0, 0);
+            }
+            Self::GrantRecorded {
+                cap: CapKind::Cost | CapKind::SessionCost,
+                amount,
+                ..
+            } => *amount = 0,
+            Self::RunStopped {
+                reason: StopReason::ProjectLimit(limit),
+            } => *limit = limit.without_prices(),
+            // The engine writes these labels, and only an amount of dollars has the sign.
+            Self::DecisionOpened {
+                decision_kind: DecisionKind::Cap,
+                menu,
+                ..
+            } => {
+                for option in menu.iter_mut().filter(|it| it.label.contains('$')) {
+                    option.label = "Grant more".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Takes out of this event what a remote reader may not see: an origin a host command
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
     /// the gateway host a host command printed that a session's certificate cause names, and
@@ -1706,6 +1831,45 @@ impl EventBody {
     }
 }
 
+/// The limit a step stopped at, its own or the run's, in the unit of `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LimitStop {
+    pub cap: CapKind,
+    pub used: u64,
+    /// The whole limit, also for a step that could not use all of it.
+    pub allowed: u64,
+    /// What of `allowed` the run keeps for the steps after its tasks, when it was a task that
+    /// stopped: it had that much less.
+    #[serde(default, skip_serializing_if = "crate::spend::is_zero")]
+    pub kept: u64,
+    /// What the turn that could not start would have set aside. Absent when the cap stopped
+    /// something under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<u64>,
+}
+
+impl LimitStop {
+    /// Something under way that went to `used` of all it was `allowed`.
+    #[must_use]
+    pub const fn at(cap: CapKind, used: u64, allowed: u64) -> Self {
+        Self {
+            cap,
+            used,
+            allowed,
+            kept: 0,
+            wanted: None,
+        }
+    }
+
+    /// Whether what it stopped can go on: people raised the limit past what is taken of it.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        let taken = self.used.saturating_add(self.kept);
+        let next = taken.saturating_add(self.wanted.unwrap_or(0));
+        taken < self.allowed && next <= self.allowed
+    }
+}
+
 /// The 12 coarse externalizable public events served on the global `public_events` cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1715,6 +1879,11 @@ pub enum PublicEvent {
     },
     RunStopped {
         reason: StopReason,
+        /// Who reached the limit that stopped it. The daemon writes it as it sends the event, for
+        /// whoever reads it: `The project reached its daily limit: $50.20, over the project's
+        /// limit of $50 a day. It starts again 2026-12-28 00:00 UTC.`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        says: Option<String>,
     },
     RunResumed,
     RunFinished {
@@ -1734,6 +1903,14 @@ pub enum PublicEvent {
         node: NodePath,
         visit: u32,
         failure_kind: FailureKind,
+        /// The limit it stopped at. Absent for any other failure, and for a limit of dollars when
+        /// whoever reads may not see prices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<LimitStop>,
+        /// Who reached that limit and how far they got, written as [`PublicEvent::RunStopped`] has
+        /// it: `The run reached its limit: $26.45, over the run's limit of $25`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        says: Option<String>,
     },
     DecisionOpened {
         decision: DecisionId,
@@ -1953,6 +2130,121 @@ mod tests {
         };
         assert_eq!(config.forge.repo.as_deref(), Some("team/review"));
         assert_eq!(config.forge.remote, "origin");
+    }
+
+    /// What a run spent, what it could spend, and what people granted it are dollars in its log.
+    /// Who may not see prices reads those events with their tokens and none of the amounts.
+    #[test]
+    fn an_event_without_prices_keeps_its_tokens_and_no_dollars() {
+        let cost = |micros| SpendLimit {
+            tokens: Some(40),
+            ..SpendLimit::only(Measure::Cost, micros)
+        };
+        let of_tokens = SpendLimit::only(Measure::Tokens, 40);
+        let node = || NodePath::parse("sort").unwrap();
+        let stop = |cap| EventBody::NodeFailed {
+            node: node(),
+            visit: 1,
+            failure: Failure::Cap(LimitStop {
+                kept: 77,
+                wanted: Some(77),
+                ..LimitStop::at(cap, 777, 700)
+            }),
+            retry_at: None,
+        };
+        let grant = |cap| EventBody::GrantRecorded {
+            cap,
+            amount: 777,
+            node: None,
+        };
+        let mut started = EventBody::TurnStarted {
+            allocation: Some(TurnAllocation {
+                node: node(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: false,
+                reserved: cost(777),
+            }),
+            session: SessionId::example(),
+            step: StepId::example(),
+            carried_messages: Vec::new(),
+        };
+        let mut finished = EventBody::TurnFinished {
+            session: SessionId::example(),
+            spent: [crate::spend::ModelSpend {
+                model: Some("claude-opus-5-6".to_string()),
+                tokens: crate::spend::TokenTotals {
+                    output: 40,
+                    ..crate::spend::TokenTotals::default()
+                },
+                cost: crate::spend::Cost::Reported {
+                    amount: crate::spend::Usd::from_micros(777),
+                    rate: None,
+                },
+            }]
+            .into_iter()
+            .collect(),
+            stop_reason: "end_turn".to_string(),
+            metrics: None,
+        };
+        let asks = |cap| EventBody::DecisionOpened {
+            decision: DecisionId::example(),
+            decision_kind: DecisionKind::Cap,
+            node: node(),
+            menu: vec![DecisionOption {
+                id: OptionId::parse("grant").unwrap(),
+                label: crate::grant::GrantProposal {
+                    amount: 777_000_000,
+                    ..crate::grant::GrantProposal::for_cap(&LimitStop::at(cap, 1, 1), &node())
+                }
+                .label(crate::spend::Prices::Shown),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            }],
+            commit: None,
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+        };
+        let (mut stopped, mut granted) = (stop(CapKind::Cost), grant(CapKind::SessionCost));
+        let mut asked = asks(CapKind::Cost);
+        for body in [
+            &mut started,
+            &mut finished,
+            &mut stopped,
+            &mut granted,
+            &mut asked,
+        ] {
+            assert!(serde_json::to_string(body).unwrap().contains("777"));
+            body.redact_prices();
+            let wire = serde_json::to_string(body).unwrap();
+            assert!(!wire.contains("777"), "{wire}");
+        }
+        let EventBody::TurnStarted {
+            allocation: Some(turn),
+            ..
+        } = started
+        else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(turn.reserved, of_tokens);
+        let EventBody::TurnFinished { spent, .. } = finished else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(spent.used().tokens, 40);
+
+        for mut tokens in [
+            stop(CapKind::Tokens),
+            grant(CapKind::SessionTokens),
+            asks(CapKind::Tokens),
+        ] {
+            let as_recorded = tokens.clone();
+            tokens.redact_prices();
+            assert_eq!(tokens, as_recorded);
+        }
     }
 
     #[test]

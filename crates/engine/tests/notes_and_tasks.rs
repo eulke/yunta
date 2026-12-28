@@ -15,6 +15,7 @@ use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::{
     CommandName, DecisionId, NodePath, OptionId, RunId, Seq, SessionId, TaskId, Timestamp,
 };
+use yunta_domain::spend::Prices;
 use yunta_domain::workflow::parse_workflow;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::notes::{
@@ -1292,7 +1293,7 @@ async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
     let decision = open_decision(&at.run);
     let shown = at
         .engine
-        .get_decision_for_reader(&at.run.id, &decision, &draft, false)
+        .get_decision_for_reader(&at.run.id, &decision, &draft, false, Prices::Shown)
         .unwrap();
     let destinations = |option: &str| -> Vec<(Part, String, Option<String>)> {
         let entry = shown.menu.iter().find(|e| e.option.as_str() == option);

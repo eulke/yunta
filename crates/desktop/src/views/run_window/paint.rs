@@ -6,6 +6,7 @@
 mod card;
 mod code;
 pub(super) mod relay;
+pub(super) mod usage;
 
 use gpui::{
     div, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, AnyElement,
@@ -17,13 +18,14 @@ use yunta_protocol::thread::StepState;
 use yunta_render::run_window::{span, LineTone, ToolRow};
 use yunta_render::voice::CallStatus;
 
-use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, Voice};
+use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, StepUsed, Voice};
 use super::roll::{Frame, Row};
 use super::text::{End, Spot, Words};
-use super::{RunWindowView, Side};
+use super::{RunWindowView, Side, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
+use crate::views::usage_meter::meter_line;
 use crate::views::writing_box::COLUMN_WIDTH;
 
 /// The longest line of prose: about seventy letters, which the eye goes back from without losing
@@ -33,7 +35,10 @@ const LONGEST_LINE: f32 = 585.;
 /// The rows of a long request that show before somebody opens it.
 const REQUEST_ROWS: f32 = 8.;
 
-/// The names of a list of values line up, and the longest one, `Weighted tokens`, fits.
+/// How wide most of the times of the steps are, so what each one cost is one column down the run.
+const TIME_WIDTH: f32 = 62.;
+
+/// The names of a list of values line up, and the longest one, `Review reports`, fits.
 const NAMES_WIDTH: f32 = 118.;
 
 /// How round a card is: a little less than the box a person writes in, which stands out more.
@@ -320,6 +325,23 @@ impl RunWindowView {
                         .child(beside.clone()),
                 )
                 .into_any_element(),
+            Piece::Meter(meter) => usage::meter(&row.key, meter, t).into_any_element(),
+            Piece::KindsHeading(words) => {
+                usage::kinds_heading(&row.key, words, t).into_any_element()
+            }
+            Piece::HeadingAnd { words, label, does } => self
+                .heading_and(&row.key, words, (label, does), t, cx)
+                .into_any_element(),
+            Piece::ModelUsed { row: used, widest } => {
+                usage::of_a_model(&row.key, used, widest, t).into_any_element()
+            }
+            Piece::StepUsed { row: used, widest } => {
+                usage::of_a_step(&row.key, used, widest, t).into_any_element()
+            }
+            Piece::SessionUsed(line) => self.of_a_session(row, line, t, cx).into_any_element(),
+            Piece::Figures { cells, titles } => {
+                usage::figures(&row.key, cells, *titles, t).into_any_element()
+            }
             Piece::Moment(words) => moment(&row.key, words, t),
             Piece::By(words) => relay::by(&row.key, words, t).into_any_element(),
             Piece::Reading(words) => div()
@@ -697,42 +719,77 @@ impl RunWindowView {
         let sign = self.mark(state, 16., t);
         let says_why = line.state == StepState::Failed && !line.says_who;
         let who = line.changed.as_deref().unwrap_or_default();
-        let said = [state.words(), &*line.says, who, &*took];
+        let used = line.used.as_ref();
+        let used_says = used.map(StepUsed::heard).unwrap_or_default();
+        // Against a limit of its own the amount has a bar, which a narrow row has no room for.
+        let has_a_bar = matches!(used, Some(StepUsed::OfItsLimit(_)));
+        let goes_under = has_a_bar && self.shares.talk < NARROW_TALK;
+        let selector = format!("{}/used", row.key);
+        let used = used.map(|used| {
+            let name = selector.clone();
+            let drawn = div()
+                .debug_selector(move || name)
+                .flex_shrink_0()
+                .text_color(t.ink_primary());
+            match used {
+                StepUsed::Cost(cost) => drawn.child(cost.clone()),
+                StepUsed::OfItsLimit(meter) => {
+                    drawn.child(meter_line(&selector, meter, t.surface_base(), t))
+                }
+            }
+        });
+        let (beside, under) = if goes_under {
+            (None, used)
+        } else {
+            (used, None)
+        };
+        let said = [state.words(), &*line.says, who, used_says, &*took];
         let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
         self.control(&row.key, Role::Button, line.label.clone(), &turn, t, cx)
             .aria_description(said.join(", "))
             .aria_expanded(line.open)
-            .flex()
-            .items_center()
-            .gap(t.scaled(8.))
-            .min_h(t.scaled(30.))
             .px(t.scaled(6.))
             .mx(t.scaled(-6.))
             .rounded(t.scaled(6.))
             .text_size(t.scaled(13.))
             .text_color(t.ink_muted())
             .hover(|row| row.bg(t.control_highlight()))
-            .child(sign)
             .child(
                 div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.5))
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.ink_primary())
-                    .child(line.label.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(8.))
+                    .min_h(t.scaled(30.))
+                    .child(sign)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.5))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_primary())
+                            .child(line.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(says_why, |says| says.text_color(t.tone_danger_fg()))
+                            .child(line.says.clone()),
+                    )
+                    .children((line.changed.clone()).map(|who| relay::changed(&row.key, who, t)))
+                    .children(beside)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .min_w(t.scaled(TIME_WIDTH))
+                            .text_right()
+                            .child(took),
+                    )
+                    .child(chevron(line.open, t)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(says_why, |says| says.text_color(t.tone_danger_fg()))
-                    .child(line.says.clone()),
-            )
-            .children((line.changed.clone()).map(|who| relay::changed(&row.key, who, t)))
-            .child(div().flex_shrink_0().child(took))
-            .child(chevron(line.open, t))
+            .children(under.map(|used| used.pl(t.scaled(24.)).pb(t.scaled(5.))))
             .into_any_element()
     }
 

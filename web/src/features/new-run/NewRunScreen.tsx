@@ -52,6 +52,12 @@ export function NewRunScreen({
   const main = useRef<HTMLElement>(null);
   const noticeBox = useRef<HTMLDivElement>(null);
   const [picker, setPicker] = useState<OpenPicker | null>(null);
+  const openPicker = (next: OpenPicker | null) => {
+    setPicker(next);
+    if (next?.name === "limit") draft.act({ kind: "open_limit" });
+    // A field that goes with its picker says nothing of being left.
+    if (next === null) draft.act({ kind: "leave_field" });
+  };
 
   // What the daemon reads for the screen. Each answer goes to the draft, the ones kept from an
   // earlier visit before it opens, so it asks about them once.
@@ -124,8 +130,9 @@ export function NewRunScreen({
     }
     const { field } = focus;
     // An input the box does not paint is an option. A text it does not paint is nowhere.
-    if (!enter(fieldId(field)) && field.kind === "input") {
-      setPicker({ name: "options", startAt: fieldId(field) });
+    if (!enter(fieldId(field)) && field.kind !== "text") {
+      const name = field.kind === "limit" ? "limit" : "options";
+      openPicker({ name, startAt: fieldId(field) });
     }
   };
 
@@ -168,14 +175,14 @@ export function NewRunScreen({
         draft={draft}
         projects={follows === null ? choices : null}
         picker={picker}
-        onPicker={setPicker}
+        onPicker={openPicker}
       />
       <RunBox
         draft={draft}
         withheld={refusal !== null}
         listing={workflows.isLoading}
         picker={picker}
-        onPicker={setPicker}
+        onPicker={openPicker}
         onStart={start}
         onPress={() => settleAfterPress(draft)}
         notice={

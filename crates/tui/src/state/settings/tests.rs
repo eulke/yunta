@@ -217,3 +217,44 @@ fn settings_adoption_and_guard_selections_write_typed_values() {
     let rendered = screen(&mut app);
     assert_eq!(values(&app)["guards"], json!(["lint"]), "{rendered}");
 }
+
+#[test]
+fn a_person_prices_a_model_by_its_input_and_its_output() {
+    let mut app = fixture();
+    key(&mut app, KeyCode::Char('p'));
+    assert!(!app.editing_settings, "a project sets no price");
+    let said = app.project_config.fields.error.clone();
+    assert!(said.is_some_and(|said| said.contains("your own settings")));
+
+    app.settings_scope = SettingsScope::Person;
+    app.apply_news(News::ConfigLoaded {
+        scope: Some(SettingsScope::Person),
+        source: "version: 1\n".into(),
+        revision: Some("rev".into()),
+        req_id: 0,
+    });
+    let own = |app: &TuiApp| app.person_config.fields.form.clone().map(|it| it.values);
+    let price = |app: &TuiApp| own(app).map(|it| it["prices"]["models"]["org/coder"].clone());
+    key(&mut app, KeyCode::Char('p'));
+    type_text(&mut app, "org/coder");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "$2");
+    key(&mut app, KeyCode::Enter);
+    let said = app.person_config.fields.error.clone();
+    assert!(said.is_some_and(|said| said.contains("such as $2 $10")));
+    type_text(&mut app, " 10.50");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editing_settings, "{}", screen(&mut app));
+    let written = price(&app).expect("the settings are read");
+    assert_eq!(
+        written,
+        serde_json::json!({"input": "$2", "output": "$10.50"})
+    );
+
+    // Without one of the two there is no price, so removing one removes it whole.
+    find(&mut app, "org/coder.input");
+    key(&mut app, KeyCode::Char('x'));
+    assert!(screen(&mut app).contains("Remove prices.models.org/coder?"));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(price(&app), Some(Value::Null));
+}

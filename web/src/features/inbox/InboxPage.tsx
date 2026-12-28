@@ -11,22 +11,26 @@ import {
   GitBranch,
   GraduationCap,
   Layers,
+  OctagonAlert,
   SquarePause,
   Workflow,
 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
+import { UsageBar, UsageMeter } from "../../components/UsageMeter";
 import { Button } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
 import { destinationOf, ReviewLink, RunSummary } from "./RunSummary";
 import "./InboxPage.css";
 import { formatRelativeExpiry, formatStopReason, shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
-import type { RunView, WorkItem } from "../../protocol/generated";
+import { useNow } from "../../lib/useNow";
+import type { LimitReachedView, RunView, WorkItem } from "../../protocol/generated";
 import { useMaintenanceState, useOptionalRealtimeConnectionState } from "../../protocol/queries";
+import { startsAgain } from "../runs/limitWords";
+import { limitReached } from "../runs/runView";
 import { GettingStarted } from "./GettingStarted";
 import { caseTitle, type InboxCase } from "./inbox";
-
 import { useInbox } from "./useInbox";
 
 const WorkItemList = lazy(async () => ({
@@ -76,82 +80,100 @@ function CaseList({
                 <RunSummary run={run} decision={decision} />
               </li>
             );
-          const failed = !decision || decision.kind === "failure";
-          const urgent = run.findings.filter(
-            (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),
-          ).length;
-          return (
-            <li
-              key={item.key}
-              className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-border-subtle bg-surface-base p-4"
-            >
-              <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
-                {failed ? (
-                  <CircleAlert className="mt-1 size-4 shrink-0 text-tone-danger-fg" />
-                ) : (
-                  <Clock className="mt-1 size-4 shrink-0 text-tone-warning-fg" />
-                )}
-                <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
-                  <p className="flex flex-wrap gap-x-2 text-caption text-ink-muted">
-                    <span>{destinationOf(run)}</span>
-                    {run.target?.work_item ? <span>Work item {run.target.work_item}</span> : null}
-                    <span>{run.workflow}</span>
-                    <Link
-                      to="/runs/$runId"
-                      params={{ runId: run.id }}
-                      className="font-mono hover:underline"
-                    >
-                      {shortRunId(run.id)}
-                    </Link>
-                    {run.branch ? (
-                      <span className="inline-flex items-center gap-1">
-                        <GitBranch className="size-3" />
-                        {run.branch}
-                      </span>
-                    ) : null}
-                  </p>
-                  <h3 className="text-body font-semibold text-ink-primary">{caseTitle(item)}</h3>
-                  <p className="flex flex-wrap gap-x-3 text-label text-ink-muted">
-                    <span>
-                      {decision
-                        ? decision.kind === "failure"
-                          ? "Review the cause and available recovery options"
-                          : `${decision.node} · ${decision.kind.replaceAll("_", " ")}`
-                        : "Check the cause before resuming"}
-                    </span>
-                    {decision?.expires_at ? (
-                      <span className="text-tone-warning-fg">
-                        {formatRelativeExpiry(decision.expires_at)}
-                      </span>
-                    ) : null}
-                    {urgent ? (
-                      <span className="text-tone-danger-fg">{urgent} major or blocking</span>
-                    ) : null}
-                    {decision?.note_count ? (
-                      <span>
-                        {decision.note_count} {decision.note_count === 1 ? "note" : "notes"}
-                      </span>
-                    ) : null}
-                  </p>
-                </div>
-              </div>
-              {decision ? (
-                <ReviewLink
-                  runId={run.id}
-                  decisionId={decision.id}
-                  label={readOnly ? "Inspect" : failed ? "Review failure" : "Review"}
-                />
-              ) : (
-                <Link className={actionClass} to="/runs/$runId" params={{ runId: run.id }}>
-                  Inspect run <ArrowRight className="size-4" />
-                </Link>
-              )}
-            </li>
-          );
+          return <CaseCard key={item.key} item={item} readOnly={readOnly} />;
         })}
       </ul>
     </section>
   );
+}
+
+function CaseCard({ item, readOnly }: { item: InboxCase; readOnly: boolean }) {
+  const { run, decision } = item;
+  const limit = limitReached(run, decision);
+  const failed = !decision || decision.kind === "failure";
+  const urgent = run.findings.filter(
+    (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),
+  ).length;
+  return (
+    <li className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-lg border border-border-subtle bg-surface-base p-4">
+      <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
+        {limit ? (
+          <OctagonAlert className="mt-1 size-4 shrink-0 text-tone-warning-fg" />
+        ) : failed ? (
+          <CircleAlert className="mt-1 size-4 shrink-0 text-tone-danger-fg" />
+        ) : (
+          <Clock className="mt-1 size-4 shrink-0 text-tone-warning-fg" />
+        )}
+        <div className="min-w-0 flex-1 space-y-1.5 [overflow-wrap:anywhere]">
+          <p className="flex flex-wrap gap-x-2 text-caption text-ink-muted">
+            <span>{destinationOf(run)}</span>
+            {run.target?.work_item ? <span>Work item {run.target.work_item}</span> : null}
+            <span>{run.workflow}</span>
+            <Link
+              to="/runs/$runId"
+              params={{ runId: run.id }}
+              className="font-mono hover:underline"
+            >
+              {shortRunId(run.id)}
+            </Link>
+            {run.branch ? (
+              <span className="inline-flex items-center gap-1">
+                <GitBranch className="size-3" />
+                {run.branch}
+              </span>
+            ) : null}
+          </p>
+          <h3 className="text-body font-semibold text-ink-primary">{caseTitle(item)}</h3>
+          <p className="flex flex-wrap gap-x-3 text-label text-ink-muted">
+            <span>{limit ? <LimitSays limit={limit} /> : whatToDo(item)}</span>
+            {decision?.expires_at ? (
+              <span className="text-tone-warning-fg">
+                {formatRelativeExpiry(decision.expires_at)}
+              </span>
+            ) : null}
+            {urgent ? (
+              <span className="text-tone-danger-fg">{urgent} major or blocking</span>
+            ) : null}
+            {decision?.note_count ? (
+              <span>
+                {decision.note_count} {decision.note_count === 1 ? "note" : "notes"}
+              </span>
+            ) : null}
+          </p>
+          {limit?.meter ? (
+            <div className="max-w-[260px] py-1">
+              <UsageBar of={limit.meter} />
+            </div>
+          ) : null}
+        </div>
+      </div>
+      {decision ? (
+        <ReviewLink
+          runId={run.id}
+          decisionId={decision.id}
+          label={
+            readOnly ? "Inspect" : limit ? "Review limit" : failed ? "Review failure" : "Review"
+          }
+        />
+      ) : (
+        <Link className={actionClass} to="/runs/$runId" params={{ runId: run.id }}>
+          Inspect run <ArrowRight className="size-4" />
+        </Link>
+      )}
+    </li>
+  );
+}
+
+function LimitSays({ limit }: { limit: LimitReachedView }) {
+  const again = startsAgain(limit, useNow());
+  return again ? `${limit.says}. ${again}` : limit.says;
+}
+
+function whatToDo({ decision }: InboxCase): string {
+  if (!decision) return "Check the cause before resuming";
+  if (decision.kind === "failure") return "Review the cause and available recovery options";
+  if (decision.kind === "cap") return "Choose how the run goes on";
+  return `${decision.node} · ${decision.kind.replaceAll("_", " ")}`;
 }
 
 function RunList({
@@ -169,14 +191,14 @@ function RunList({
       <h2 className="text-title3 text-ink-primary">
         {title} · {runs.length}
       </h2>
-      <ul className="mt-3 divide-y divide-border-subtle rounded-lg overflow-hidden border border-border-subtle">
+      <ul className="@container mt-3 divide-y divide-border-subtle rounded-lg overflow-hidden border border-border-subtle">
         {runs.map((run) => (
           <li key={run.id}>
             <Link
               to="/runs/$runId"
               params={{ runId: run.id }}
               search={receipts ? { record: "receipt" } : {}}
-              className="flex min-h-16 items-center gap-3 px-4 py-3 text-label hover:bg-ctrl-highlight"
+              className="grid min-h-16 grid-cols-[16px_minmax(0,1fr)_auto_16px] items-center gap-x-3 px-4 py-3 text-label hover:bg-ctrl-highlight @[480px]:grid-cols-[16px_minmax(0,1fr)_136px_auto_16px]"
             >
               {receipts ? (
                 <CircleCheck className="size-4 shrink-0 text-tone-success-fg" />
@@ -185,7 +207,7 @@ function RunList({
               ) : (
                 <Clock className="size-4 shrink-0 text-ink-muted" />
               )}
-              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              <div className="min-w-0 [overflow-wrap:anywhere]">
                 <p className="text-ink-primary font-medium line-clamp-2">
                   {run.request?.trim() || run.workflow}
                 </p>
@@ -196,13 +218,20 @@ function RunList({
                     run.status}
                 </p>
               </div>
-              {receipts ? (
-                <span className="sr-only">View receipt</span>
-              ) : run.status === "running" ? (
-                <span className="rounded-sm bg-tone-accent-bg px-2 py-1 text-caption font-medium text-tone-accent-fg">
-                  Running
-                </span>
+              {run.usage.meter ? (
+                <div className="order-1 col-start-2 col-span-3 mt-2 @[480px]:order-none @[480px]:col-start-3 @[480px]:col-span-1 @[480px]:mt-0">
+                  <UsageMeter of={run.usage.meter} />
+                </div>
               ) : null}
+              <span className="col-start-3 @[480px]:col-start-4">
+                {receipts ? (
+                  <span className="sr-only">View receipt</span>
+                ) : run.status === "running" ? (
+                  <span className="rounded-sm bg-tone-accent-bg px-2 py-1 text-caption font-medium text-tone-accent-fg">
+                    Running
+                  </span>
+                ) : null}
+              </span>
               <ChevronRight className="size-4 shrink-0" />
             </Link>
           </li>

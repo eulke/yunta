@@ -1,5 +1,6 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
+mod amount_lines;
 mod figure;
 mod migrations;
 mod model_picker;
@@ -15,8 +16,9 @@ mod settings;
 // The script comes from a crate that builds on Unix alone.
 #[cfg(unix)]
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod text_box;
+pub(crate) mod usage;
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -402,17 +404,8 @@ pub(crate) fn render_key_bar(
 }
 
 fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let grantable = app.selected_run().is_some_and(|r| {
-        !matches!(
-            r.status,
-            yunta_domain::event::RunStatus::Finished | yunta_domain::event::RunStatus::Closed
-        )
-    });
-
-    let mut entries = Vec::new();
-    if grantable {
-        entries.push(format!("g  {}", crate::state::quick_grant_hint()));
-    }
+    let grant = app.quick_grant_line().map(|line| format!("g  {line}"));
+    let mut entries: Vec<String> = grant.into_iter().collect();
     entries.push("P  Preview prune".to_string());
 
     let widest = entries.iter().map(|e| display_width(e)).max().unwrap_or(0);

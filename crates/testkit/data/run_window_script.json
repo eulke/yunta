@@ -19,18 +19,7 @@
     "decisions": [],
     "findings": [],
     "sessions": [],
-    "usage": {
-      "tokens": {
-        "uncached_input": 0,
-        "cache_write": 0,
-        "cache_read": 0,
-        "output": 0,
-        "weighted_tokens": 0
-      },
-      "weighted_tokens": 0,
-      "cap": 2000000,
-      "cache_hit_rate": 0.0
-    },
+    "usage": { "models": [], "steps": [] },
     "trees": [],
     "delivery": []
   },
@@ -83,6 +72,55 @@
       "checked_at": 1766570220000
     }
   ],
+  "quotas": {
+    "providers": [
+      {
+        "provider": "claude",
+        "provider_name": "Claude Code",
+        "cli": "claude",
+        "billing": "plan",
+        "windows": [
+          { "id": "five_hour", "name": "5 hours", "used_percent": 62, "resets_at": 1766577600000 },
+          {
+            "id": "seven_day_opus",
+            "name": "Week, Opus",
+            "models": ["opus"],
+            "used_percent": 95,
+            "resets_at": 1766772000000
+          },
+          {
+            "id": "seven_day_fable",
+            "name": "Week, Fable",
+            "models": ["fable"],
+            "used_percent": 84,
+            "resets_at": 1766772000000
+          }
+        ],
+        "read_at": 1766570220000
+      },
+      {
+        "provider": "codex",
+        "provider_name": "Codex",
+        "cli": "codex",
+        "billing": "plan",
+        "windows": [
+          { "id": "primary", "name": "5 hours", "used_percent": 88, "resets_at": 1766577600000 }
+        ],
+        "read_at": 1766570220000
+      },
+      {
+        "provider": "antigravity",
+        "provider_name": "Antigravity",
+        "cli": "antigravity",
+        "billing": "plan",
+        "windows": [
+          { "id": "gemini-5h", "name": "5 hours", "used_percent": 31, "resets_at": 1766585700000 },
+          { "id": "gemini-weekly", "name": "Week", "used_percent": 97, "resets_at": 1766566800000 }
+        ],
+        "read_at": 1766484000000
+      }
+    ]
+  },
   "entries": {
     "request": {
       "id": "request",
@@ -841,6 +879,111 @@
           "state": "open"
         }
       }
+    },
+    "planned_at_a_cost": {
+      "id": "step:plan:1",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "plan",
+        "visit": 1,
+        "does": "agent",
+        "label": "plan",
+        "by": "builder · Fable 5.2 · High",
+        "state": "done",
+        "summary": "2 tasks, 1 without a proof",
+        "sessions": ["01J00000000000000000S0P1AN"],
+        "findings": [],
+        "cost": "$3.85"
+      }
+    },
+    "planned_with_no_prices": {
+      "id": "step:plan:1",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "plan",
+        "visit": 1,
+        "does": "agent",
+        "label": "plan",
+        "by": "builder · Fable 5.2 · High",
+        "state": "done",
+        "summary": "2 tasks, 1 without a proof",
+        "sessions": ["01J00000000000000000S0P1AN"],
+        "findings": [],
+        "cost": "1.41M tokens"
+      }
+    },
+    "capping_at_a_cost": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "fast · Gemini 4 Neon",
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J000000000000000000S0CAP"],
+        "findings": [],
+        "cost": "$1.05"
+      }
+    },
+    "overflowing_at_a_cost": {
+      "id": "step:build:overflow",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "overflow",
+        "by": "fast · Gemini 4 Neon",
+        "state": "working",
+        "summary": "Stops the overflow",
+        "sessions": ["01J000000000000000000S0VER"],
+        "findings": [],
+        "cost": "$4.51"
+      }
+    },
+    "cap_of_the_cost": {
+      "id": "decision:cost",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000C0ST",
+        "decision_kind": "cap",
+        "node": "build",
+        "question": "The run reached its limit. How should it go on?",
+        "detail": "$26.45, over the run's limit of $25.",
+        "state": { "kind": "open" }
+      }
+    },
+    "cap_with_no_prices": {
+      "id": "decision:cost",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000C0ST",
+        "decision_kind": "cap",
+        "node": "build",
+        "question": "The run reached its limit. How should it go on?",
+        "detail": "105% of the run's limit.",
+        "state": { "kind": "open" }
+      }
+    },
+    "outcome_at_a_cost": {
+      "id": "outcome",
+      "at": 1766570399000,
+      "body": {
+        "kind": "outcome",
+        "headline": "Delivered",
+        "took_ms": 1140000,
+        "decisions_by_reader": 2,
+        "cost": "$26.45, Claude Code $16.75 and Antigravity $9.69"
+      }
     }
   },
   "addressees": {
@@ -942,6 +1085,11 @@
       "label": "Start a follow-up",
       "prompt": "What should change next?",
       "note": "From this run's branch"
+    },
+    "cost": {
+      "to": { "kind": "decision", "decision": "01J0000000000000000000C0ST" },
+      "label": "Answer build",
+      "prompt": "Add a note to your answer…"
     }
   },
   "decisions": {
@@ -1440,7 +1588,158 @@
           "offered": true,
           "recommended": false,
           "label": "Grant 7m 30s more",
-          "grant": { "cap": "wall_time", "amount": "7m 30s", "node": "build" }
+          "grant": {
+            "cap": "wall_time",
+            "amount": "7m 30s",
+            "node": "build",
+            "used": 1800400,
+            "allowed": 1800000
+          }
+        },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ]
+    },
+    "cap_of_the_cost": {
+      "id": "01J0000000000000000000C0ST",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "cap",
+      "node": "build",
+      "open": true,
+      "question": "The run reached its limit: $26.45, over the run's limit of $25",
+      "menu": [
+        {
+          "option": "grant",
+          "offered": true,
+          "recommended": false,
+          "label": "Grant the run $7 more",
+          "grant": {
+            "cap": "cost",
+            "amount": "$7",
+            "used": 26445347,
+            "allowed": 25000000,
+            "now": {
+              "spent": { "cost": "26.445347", "tokens": 27122000 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "25" },
+              "measure": "cost",
+              "level": "reached",
+              "percent": 105,
+              "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+              "left": "$1.45 over",
+              "amount": "$26.45 of $25",
+              "reader": "$26.45 of $25, $1.45 over"
+            },
+            "choices": [
+              {
+                "amount": "$5",
+                "label": "Grant the run $5 more",
+                "line": "New limit $30, $3.55 left",
+                "then": {
+                  "spent": { "cost": "26.445347", "tokens": 27122000 },
+                  "in_progress": { "cost": "0", "tokens": 0 },
+                  "reserved": { "cost": "0", "tokens": 0 },
+                  "limit": { "cost": "30" },
+                  "measure": "cost",
+                  "level": "near",
+                  "percent": 88,
+                  "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 30000000 },
+                  "left": "$3.55 left",
+                  "amount": "$26.45 of $30",
+                  "reader": "$26.45 of $30, $3.55 left"
+                }
+              },
+              {
+                "amount": "$7",
+                "label": "Grant the run $7 more",
+                "line": "New limit $32, $5.55 left",
+                "then": {
+                  "spent": { "cost": "26.445347", "tokens": 27122000 },
+                  "in_progress": { "cost": "0", "tokens": 0 },
+                  "reserved": { "cost": "0", "tokens": 0 },
+                  "limit": { "cost": "32" },
+                  "measure": "cost",
+                  "level": "near",
+                  "percent": 82,
+                  "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+                  "left": "$5.55 left",
+                  "amount": "$26.45 of $32",
+                  "reader": "$26.45 of $32, $5.55 left"
+                }
+              },
+              {
+                "amount": "$10",
+                "label": "Grant the run $10 more",
+                "line": "New limit $35, $8.55 left",
+                "then": {
+                  "spent": { "cost": "26.445347", "tokens": 27122000 },
+                  "in_progress": { "cost": "0", "tokens": 0 },
+                  "reserved": { "cost": "0", "tokens": 0 },
+                  "limit": { "cost": "35" },
+                  "measure": "cost",
+                  "level": "clear",
+                  "percent": 75,
+                  "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+                  "left": "$8.55 left",
+                  "amount": "$26.45 of $35",
+                  "reader": "$26.45 of $35, $8.55 left"
+                }
+              },
+              {
+                "amount": "$25",
+                "label": "Grant the run $25 more",
+                "line": "New limit $50, $23.55 left",
+                "then": {
+                  "spent": { "cost": "26.445347", "tokens": 27122000 },
+                  "in_progress": { "cost": "0", "tokens": 0 },
+                  "reserved": { "cost": "0", "tokens": 0 },
+                  "limit": { "cost": "50" },
+                  "measure": "cost",
+                  "level": "clear",
+                  "percent": 52,
+                  "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 50000000 },
+                  "left": "$23.55 left",
+                  "amount": "$26.45 of $50",
+                  "reader": "$26.45 of $50, $23.55 left"
+                }
+              }
+            ]
+          }
+        },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ]
+    },
+    "cap_with_no_prices": {
+      "id": "01J0000000000000000000C0ST",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "cap",
+      "node": "build",
+      "open": true,
+      "question": "The run reached its limit: 105% of the run's limit",
+      "menu": [
+        {
+          "option": "grant",
+          "offered": true,
+          "recommended": false,
+          "label": "Grant the run 28% more",
+          "grant": {
+            "cap": "cost",
+            "amount": "",
+            "used": 0,
+            "allowed": 0,
+            "now": {
+              "spent": { "cost": "0", "tokens": 27122000, "unpriced_tokens": 27122000 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": {},
+              "measure": "tokens",
+              "level": "reached",
+              "percent": 105,
+              "bar": { "spent": 105, "in_progress": 0, "reserved": 0, "limit": 100 },
+              "amount": "105% of its limit",
+              "reader": "105% of its limit"
+            }
+          }
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ]
@@ -1580,6 +1879,24 @@
             "unproven": "It is not covered."
           }
         ]
+      },
+      "may_not_fit": {
+        "line": "$9.40 left. At the average so far, the task that did not start may use about $11.20.",
+        "meter": {
+          "spent": { "cost": "4.4", "tokens": 1600000 },
+          "in_progress": { "cost": "11.2", "tokens": 4100000 },
+          "reserved": { "cost": "0", "tokens": 0 },
+          "limit": { "cost": "25" },
+          "measure": "cost",
+          "level": "clear",
+          "percent": 62,
+          "bar": { "spent": 4400000, "in_progress": 11200000, "reserved": 0, "limit": 25000000 },
+          "left": "$9.40 left",
+          "amount": "$15.60 of $25",
+          "reader": "$15.60 of $25, $11.20 of it in progress, $9.40 left"
+        },
+        "expected": 11200000,
+        "tasks": 1
       }
     },
     "refund": {
@@ -2428,16 +2745,21 @@
         "revision": 24,
         "status": "running",
         "usage": {
-          "tokens": {
-            "uncached_input": 0,
-            "cache_write": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted_tokens": 1850000
+          "meter": {
+            "spent": { "cost": "4.4", "tokens": 1600000 },
+            "in_progress": { "cost": "11.2", "tokens": 4100000 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 62,
+            "bar": { "spent": 4400000, "in_progress": 11200000, "reserved": 0, "limit": 25000000 },
+            "left": "$9.40 left",
+            "amount": "$15.60 of $25",
+            "reader": "$15.60 of $25, $11.20 of it in progress, $9.40 left"
           },
-          "weighted_tokens": 1850000,
-          "cap": 2000000,
-          "cache_hit_rate": 0.0
+          "models": [],
+          "steps": []
         },
         "sessions": [
           {
@@ -2455,15 +2777,18 @@
             "backend": "seatbelt",
             "accounting": {
               "task": "cap",
-              "tokens": {
-                "uncached_input": 0,
-                "cache_write": 0,
-                "cache_read": 0,
-                "output": 0,
-                "weighted_tokens": 300000
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "11.2", "tokens": 4100000 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$11.20",
+                "reader": "$11.20"
               },
-              "turns": 4,
-              "in_flight_weighted": 50000,
+              "turns": 1,
               "prompt_bytes": 0,
               "tool_calls": 0,
               "tool_errors": 0,
@@ -2496,6 +2821,659 @@
       "addressees": ["scope", "cap_agent"],
       "decisions": ["scope_of_the_plan"]
     },
+    "spending": {
+      "run": {
+        "revision": 27,
+        "status": "running",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25" },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 2,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 7899817,
+                "output": 291561
+              },
+              "used": { "cost": "5.558388", "tokens": 8191378 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "18.462503", "tokens": 15462089 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "cap",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "1.04822", "tokens": 2650446 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": { "cost": "5" },
+                "measure": "cost",
+                "level": "clear",
+                "percent": 20,
+                "bar": { "spent": 0, "in_progress": 1048220, "reserved": 0, "limit": 5000000 },
+                "left": "$3.95 left",
+                "amount": "$1.05 of $5",
+                "reader": "$1.05 of $5, $1.05 of it in progress, $3.95 left"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "overflow",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": { "cost": "5" },
+                "measure": "cost",
+                "level": "near",
+                "percent": 90,
+                "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 5000000 },
+                "left": "$0.49 left",
+                "amount": "$4.51 of $5",
+                "reader": "$4.51 of $5, $4.51 of it in progress, $0.49 left"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned_at_a_cost",
+        "plan_approved",
+        "capping_at_a_cost",
+        "overflowing_at_a_cost"
+      ],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "spending_with_no_limit": {
+      "run": {
+        "revision": 27,
+        "status": "running",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": {},
+            "measure": "cost",
+            "level": "clear",
+            "amount": "$22.31",
+            "reader": "$22.31"
+          },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 2,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 7899817,
+                "output": 291561
+              },
+              "used": { "cost": "5.558388", "tokens": 8191378 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "18.462503", "tokens": 15462089 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "cap",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "1.04822", "tokens": 2650446 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$1.05",
+                "reader": "$1.05"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "overflow",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "cost",
+                "level": "clear",
+                "amount": "$4.51",
+                "reader": "$4.51"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned_at_a_cost",
+        "plan_approved",
+        "capping_at_a_cost",
+        "overflowing_at_a_cost"
+      ],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "spending_of_both_limits": {
+      "run": {
+        "revision": 27,
+        "status": "running",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25", "tokens": 40000000 },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 2,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 7899817,
+                "output": 291561
+              },
+              "used": { "cost": "5.558388", "tokens": 8191378 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "18.462503", "tokens": 15462089 },
+              "in_progress": { "cost": "5.558388", "tokens": 8191378 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "cap",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "1.04822", "tokens": 2650446 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": { "cost": "5" },
+                "measure": "cost",
+                "level": "clear",
+                "percent": 20,
+                "bar": { "spent": 0, "in_progress": 1048220, "reserved": 0, "limit": 5000000 },
+                "left": "$3.95 left",
+                "amount": "$1.05 of $5",
+                "reader": "$1.05 of $5, $1.05 of it in progress, $3.95 left"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "overflow",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": { "cost": "5" },
+                "measure": "cost",
+                "level": "near",
+                "percent": 90,
+                "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 5000000 },
+                "left": "$0.49 left",
+                "amount": "$4.51 of $5",
+                "reader": "$4.51 of $5, $4.51 of it in progress, $0.49 left"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned_at_a_cost",
+        "plan_approved",
+        "capping_at_a_cost",
+        "overflowing_at_a_cost"
+      ],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "spending_with_no_prices": {
+      "run": {
+        "revision": 27,
+        "status": "running",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "0", "tokens": 8679906, "unpriced_tokens": 8679906 },
+            "in_progress": { "cost": "0", "tokens": 8191378, "unpriced_tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": {},
+            "measure": "tokens",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 67, "in_progress": 22, "reserved": 0, "limit": 100 },
+            "amount": "89% of its limit",
+            "reader": "89% of its limit"
+          },
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "0", "tokens": 8679906, "unpriced_tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": []
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 2,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 7899817,
+                "output": 291561
+              },
+              "used": { "cost": "0", "tokens": 8191378, "unpriced_tokens": 8191378 },
+              "in_progress": { "cost": "0", "tokens": 8191378, "unpriced_tokens": 8191378 },
+              "sources": []
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "0", "tokens": 15462089, "unpriced_tokens": 15462089 },
+              "in_progress": { "cost": "0", "tokens": 8191378, "unpriced_tokens": 8191378 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "0", "tokens": 1409195, "unpriced_tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "cap",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "0", "tokens": 2650446, "unpriced_tokens": 2650446 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "tokens",
+                "level": "clear",
+                "percent": 20,
+                "bar": { "spent": 0, "in_progress": 20, "reserved": 0, "limit": 100 },
+                "amount": "20% of its limit",
+                "reader": "20% of its limit"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "fast",
+            "provider": "antigravity",
+            "cli": "antigravity",
+            "model": "gemini-4-neon",
+            "model_name": "Gemini 4 Neon",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "accounting": {
+              "task": "overflow",
+              "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0 },
+              "meter": {
+                "spent": { "cost": "0", "tokens": 0 },
+                "in_progress": { "cost": "0", "tokens": 5540932, "unpriced_tokens": 5540932 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "tokens",
+                "level": "near",
+                "percent": 90,
+                "bar": { "spent": 0, "in_progress": 90, "reserved": 0, "limit": 100 },
+                "amount": "90% of its limit",
+                "reader": "90% of its limit"
+              },
+              "turns": 1,
+              "prompt_bytes": 0,
+              "tool_calls": 0,
+              "tool_errors": 0,
+              "repair_turns": 0
+            }
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned_with_no_prices",
+        "plan_approved",
+        "capping_at_a_cost",
+        "overflowing_at_a_cost"
+      ],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
     "capped": {
       "run": {
         "revision": 25,
@@ -2515,7 +3493,12 @@
             "node": "build",
             "open": true,
             "note_count": 0,
-            "can_resolve": true
+            "can_resolve": true,
+            "limit_reached": {
+              "title": "build reached its limit",
+              "says": "30m 1s of wall time, over its limit of 30m",
+              "room": { "kind": "grant", "cap": "wall_time", "node": "build", "given": false }
+            }
           }
         ]
       },
@@ -2524,6 +3507,330 @@
       "entries": ["request", "planned", "plan_approved", "cap"],
       "addressees": ["cap"],
       "decisions": ["cap"]
+    },
+    "cost_reached": {
+      "run": {
+        "revision": 48,
+        "status": "waiting",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "26.445347", "tokens": 27122000 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25" },
+            "measure": "cost",
+            "level": "reached",
+            "percent": 105,
+            "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+            "left": "$1.45 over",
+            "amount": "$26.45 of $25",
+            "reader": "$26.45 of $25, $1.45 over"
+          },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 13,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 17975666,
+                "output": 466428
+              },
+              "used": { "cost": "9.69277", "tokens": 18442094 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "22.596885", "tokens": 25712805 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000C0ST",
+            "kind": "cap",
+            "node": "build",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true,
+            "limit_reached": {
+              "title": "The run reached its limit",
+              "says": "$26.45, over the run's limit of $25",
+              "meter": {
+                "spent": { "cost": "26.445347", "tokens": 27122000 },
+                "in_progress": { "cost": "0", "tokens": 0 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": { "cost": "25" },
+                "measure": "cost",
+                "level": "reached",
+                "percent": 105,
+                "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+                "left": "$1.45 over",
+                "amount": "$26.45 of $25",
+                "reader": "$26.45 of $25, $1.45 over"
+              },
+              "room": { "kind": "grant", "cap": "cost", "given": false }
+            }
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "build asks you",
+      "entries": ["request", "planned_at_a_cost", "plan_approved", "cap_of_the_cost"],
+      "addressees": ["cost"],
+      "decisions": ["cap_of_the_cost"]
+    },
+    "cost_reached_with_no_prices": {
+      "run": {
+        "revision": 48,
+        "status": "waiting",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "0", "tokens": 27122000, "unpriced_tokens": 27122000 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": {},
+            "measure": "tokens",
+            "level": "reached",
+            "percent": 105,
+            "bar": { "spent": 105, "in_progress": 0, "reserved": 0, "limit": 100 },
+            "amount": "105% of its limit",
+            "reader": "105% of its limit"
+          },
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "0", "tokens": 8679906, "unpriced_tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": []
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 13,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 17975666,
+                "output": 466428
+              },
+              "used": { "cost": "0", "tokens": 18442094, "unpriced_tokens": 18442094 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": []
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "0", "tokens": 25712805, "unpriced_tokens": 25712805 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "0", "tokens": 1409195, "unpriced_tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000C0ST",
+            "kind": "cap",
+            "node": "build",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true,
+            "limit_reached": {
+              "title": "The run reached its limit",
+              "says": "105% of the run's limit",
+              "meter": {
+                "spent": { "cost": "0", "tokens": 27122000, "unpriced_tokens": 27122000 },
+                "in_progress": { "cost": "0", "tokens": 0 },
+                "reserved": { "cost": "0", "tokens": 0 },
+                "limit": {},
+                "measure": "tokens",
+                "level": "reached",
+                "percent": 105,
+                "bar": { "spent": 105, "in_progress": 0, "reserved": 0, "limit": 100 },
+                "amount": "105% of its limit",
+                "reader": "105% of its limit"
+              },
+              "room": { "kind": "grant", "cap": "cost", "given": false }
+            }
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "build asks you",
+      "entries": ["request", "planned_with_no_prices", "plan_approved", "cap_with_no_prices"],
+      "addressees": ["cost"],
+      "decisions": ["cap_with_no_prices"]
+    },
+    "on_after_the_grant": {
+      "run": {
+        "revision": 49,
+        "status": "running",
+        "usage": {
+          "meter": {
+            "spent": { "cost": "26.445347", "tokens": 27122000 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 75,
+            "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+            "left": "$8.55 left",
+            "amount": "$26.45 of $35",
+            "reader": "$26.45 of $35, $8.55 left"
+          },
+          "granted": { "cost": "10" },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 13,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 17975666,
+                "output": 466428
+              },
+              "used": { "cost": "9.69277", "tokens": 18442094 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "22.596885", "tokens": 25712805 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        },
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000C0ST",
+            "kind": "cap",
+            "node": "build",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "grant"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": ["request", "planned_at_a_cost", "plan_approved"],
+      "addressees": ["nobody_yet"]
     },
     "questions": {
       "run": {
@@ -3044,16 +4351,62 @@
         ],
         "stop_reason": { "kind": "person" },
         "usage": {
-          "tokens": {
-            "uncached_input": 0,
-            "cache_write": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted_tokens": 1640000
+          "meter": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25" },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $2.69 left"
           },
-          "weighted_tokens": 1640000,
-          "cap": 2000000,
-          "cache_hit_rate": 0.0
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 2,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 7899817,
+                "output": 291561
+              },
+              "used": { "cost": "5.558388", "tokens": 8191378 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": []
         },
         "stopped_on": {
           "step": "build",
@@ -3095,7 +4448,12 @@
             "resolved_option": "retry"
           }
         ],
-        "stop_reason": { "kind": "cap", "cap": "tokens" }
+        "stop_reason": { "kind": "cap", "cap": "cost" },
+        "limit_reached": {
+          "title": "The run reached its limit",
+          "says": "$26.45, over the run's limit of $25",
+          "room": { "kind": "grant", "cap": "cost", "given": false }
+        }
       },
       "outlook": { "text": "It goes on when you resume it" },
       "says": "Stopped",
@@ -3173,6 +4531,66 @@
         "checks_running",
         "stopped"
       ],
+      "addressees": ["start_over"]
+    },
+    "stopped_with_its_limit_raised": {
+      "run": {
+        "revision": 48,
+        "status": "stopped",
+        "stop_reason": { "kind": "cap", "cap": "session_cost" },
+        "limit_reached": {
+          "title": "build reached its limit",
+          "says": "$5.02 used of the $7 one session may use",
+          "room": { "kind": "grant", "cap": "session_cost", "node": "build", "given": true }
+        }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": ["request", "planned", "plan_approved"],
+      "addressees": ["start_over"]
+    },
+    "stopped_at_the_limit_of_its_project": {
+      "run": {
+        "revision": 48,
+        "status": "stopped",
+        "stop_reason": {
+          "kind": "project_limit",
+          "period": "day",
+          "used": { "cost": "50.2", "tokens": 42100000 },
+          "limit": { "cost": "50" },
+          "starts_again_at": 1766581200000
+        },
+        "limit_reached": {
+          "title": "The project reached its daily limit",
+          "says": "$50.20, over the project's limit of $50 a day",
+          "room": { "kind": "next_period", "starts_at": 1766581200000 }
+        }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": ["request", "planned", "plan_approved"],
+      "addressees": ["start_over"]
+    },
+    "stopped_before_its_project_had_room": {
+      "run": {
+        "revision": 48,
+        "status": "stopped",
+        "stop_reason": {
+          "kind": "project_limit",
+          "period": "month",
+          "used": { "cost": "0", "tokens": 1500000000, "unpriced_tokens": 1500000000 },
+          "limit": { "tokens": 1500000000 },
+          "starts_again_at": 1766570400000
+        },
+        "limit_reached": {
+          "title": "The project reached its monthly limit",
+          "says": "1.50B tokens, at the project's limit of 1.5B a month",
+          "room": { "kind": "next_period", "starts_at": 1766570400000 }
+        }
+      },
+      "outlook": { "text": "It goes on when you resume it" },
+      "says": "Stopped",
+      "entries": ["request", "planned", "plan_approved"],
       "addressees": ["start_over"]
     },
     "stopped_without_quota": {
@@ -3263,6 +4681,102 @@
       "outlook": { "text": "Pull request #212 is open" },
       "says": "Delivered",
       "entries": ["request", "opened_a_pull_request"],
+      "addressees": ["follow_up"]
+    },
+    "delivered_at_a_cost": {
+      "run": {
+        "revision": 61,
+        "status": "finished",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ],
+        "outcome": "delivered",
+        "pull_request": {
+          "number": 212,
+          "url": "https://github.com/acme/payments-api/pull/212",
+          "head_branch": "yunta/RETRY1",
+          "base_branch": "main",
+          "state": "open"
+        },
+        "usage": {
+          "meter": {
+            "spent": { "cost": "26.445347", "tokens": 27122000 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "amount": "$26.45",
+            "reader": "$26.45"
+          },
+          "granted": { "cost": "10" },
+          "billing": "plan",
+          "models": [
+            {
+              "provider": "claude",
+              "provider_name": "Claude Code",
+              "cli": "claude",
+              "model": "claude-fable-5-2",
+              "model_name": "Fable 5.2",
+              "sessions": 15,
+              "tokens": {
+                "uncached_input": 292,
+                "cache_write": 646025,
+                "cache_read": 7912807,
+                "output": 120782
+              },
+              "used": { "cost": "16.752577", "tokens": 8679906 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "cost_by_kind": {
+                "input": "0.002336",
+                "cache_read": "1.582561",
+                "cache_write": "10.3364",
+                "output": "4.83128"
+              },
+              "sources": ["reported"]
+            },
+            {
+              "provider": "antigravity",
+              "provider_name": "Antigravity",
+              "cli": "antigravity",
+              "model": "gemini-4-neon",
+              "model_name": "Gemini 4 Neon",
+              "sessions": 13,
+              "tokens": {
+                "uncached_input": 0,
+                "cache_write": 0,
+                "cache_read": 17975666,
+                "output": 466428
+              },
+              "used": { "cost": "9.69277", "tokens": 18442094 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "sources": ["published"]
+            }
+          ],
+          "steps": [
+            {
+              "node": "build",
+              "used": { "cost": "22.596885", "tokens": 25712805 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            },
+            {
+              "node": "plan",
+              "used": { "cost": "3.848462", "tokens": 1409195 },
+              "in_progress": { "cost": "0", "tokens": 0 }
+            }
+          ]
+        }
+      },
+      "outlook": { "text": "Pull request #212 is open" },
+      "says": "Delivered",
+      "entries": ["request", "planned_at_a_cost", "plan_approved", "outcome_at_a_cost"],
       "addressees": ["follow_up"]
     },
     "closed": {
@@ -3517,7 +5031,7 @@
         "When will it need me?",
         "Can it break anything?"
       ],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m0"
     },
     "answering": {
@@ -3535,7 +5049,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m1"
     },
     "reading_the_plan": {
@@ -3553,7 +5067,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m2"
     },
     "half_answered": {
@@ -3571,7 +5085,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m3"
     },
     "answered": {
@@ -3589,7 +5103,7 @@
         }
       ],
       "suggestions": ["Why two agents at once?"],
-      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "spent": { "cost": "0.014", "tokens": 12400 },
       "mark": "m4"
     },
     "answered_by_another_model": {
@@ -3608,7 +5122,7 @@
         }
       ],
       "suggestions": ["Why two agents at once?"],
-      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "spent": { "cost": "0.014", "tokens": 12400 },
       "mark": "m4"
     },
     "answered_by_two_models": {
@@ -3637,7 +5151,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "spent": { "cost": "0.014", "tokens": 12400 },
       "mark": "m11"
     },
     "answered_before_a_failure": {
@@ -3659,7 +5173,7 @@
         "What happens if I retry?",
         "Did I lose anything?"
       ],
-      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "spent": { "cost": "0.014", "tokens": 12400 },
       "mark": "m10"
     },
     "answered_with_a_draft": {
@@ -3678,7 +5192,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 12400 },
+      "spent": { "cost": "0", "tokens": 12400, "unpriced_tokens": 12400 },
       "mark": "m5"
     },
     "stopped": {
@@ -3696,7 +5210,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m6"
     },
     "failed": {
@@ -3723,7 +5237,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m7"
     },
     "over_two_moments": {
@@ -3750,7 +5264,7 @@
         }
       ],
       "suggestions": [],
-      "spent": { "weighted_tokens": 1250000 },
+      "spent": { "cost": "0", "tokens": 1250000, "unpriced_tokens": 1250000 },
       "mark": "m8"
     },
     "unavailable": {
@@ -3772,12 +5286,694 @@
         "When will it need me?",
         "Can it break anything?"
       ],
-      "spent": { "weighted_tokens": 0 },
+      "spent": { "cost": "0", "tokens": 0 },
       "mark": "m9",
       "unavailable": {
         "code": "no_runner",
         "message": "Nothing here answers questions.",
         "fix": "Add a runner to side_chat in the configuration."
+      }
+    },
+    "answered_within_the_day": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Haiku 5.5",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": []
+        }
+      ],
+      "suggestions": ["Why two agents at once?"],
+      "spent": { "cost": "0.014", "tokens": 12400 },
+      "day": {
+        "spent": { "cost": "0.021", "tokens": 18600 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "1" },
+        "measure": "cost",
+        "level": "clear",
+        "percent": 2,
+        "bar": { "spent": 21000, "in_progress": 0, "reserved": 0, "limit": 1000000 },
+        "left": "$0.98 left",
+        "amount": "$0.02 of $1",
+        "reader": "$0.02 of $1, $0.98 left"
+      },
+      "mark": "m12"
+    },
+    "answered_near_the_limit_of_the_day": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Haiku 5.5",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": []
+        }
+      ],
+      "suggestions": ["Why two agents at once?"],
+      "spent": { "cost": "0.014", "tokens": 12400 },
+      "day": {
+        "spent": { "cost": "0.853", "tokens": 741000 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "1" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 85,
+        "bar": { "spent": 853000, "in_progress": 0, "reserved": 0, "limit": 1000000 },
+        "left": "$0.15 left",
+        "amount": "$0.85 of $1",
+        "reader": "$0.85 of $1, $0.15 left"
+      },
+      "mark": "m13"
+    }
+  },
+  "previews": {
+    "of_the_cost": {
+      "cap": "cost",
+      "amount": "$7",
+      "used": 22310965,
+      "allowed": 25000000,
+      "now": {
+        "spent": { "cost": "22.310965", "tokens": 16871284 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "25" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 89,
+        "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+        "left": "$2.69 left",
+        "amount": "$22.31 of $25",
+        "reader": "$22.31 of $25, $2.69 left"
+      },
+      "choices": [
+        {
+          "amount": "$5",
+          "label": "Grant the run $5 more",
+          "line": "New limit $30, $7.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "30" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 74,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 30000000 },
+            "left": "$7.69 left",
+            "amount": "$22.31 of $30",
+            "reader": "$22.31 of $30, $7.69 left"
+          }
+        },
+        {
+          "amount": "$7",
+          "label": "Grant the run $7 more",
+          "line": "New limit $32, $9.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "32" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 69,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+            "left": "$9.69 left",
+            "amount": "$22.31 of $32",
+            "reader": "$22.31 of $32, $9.69 left"
+          }
+        },
+        {
+          "amount": "$10",
+          "label": "Grant the run $10 more",
+          "line": "New limit $35, $12.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 63,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+            "left": "$12.69 left",
+            "amount": "$22.31 of $35",
+            "reader": "$22.31 of $35, $12.69 left"
+          }
+        },
+        {
+          "amount": "$25",
+          "label": "Grant the run $25 more",
+          "line": "New limit $50, $27.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "50" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 44,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 50000000 },
+            "left": "$27.69 left",
+            "amount": "$22.31 of $50",
+            "reader": "$22.31 of $50, $27.69 left"
+          }
+        }
+      ]
+    },
+    "three_dollars": {
+      "cap": "cost",
+      "amount": "$7",
+      "used": 22310965,
+      "allowed": 25000000,
+      "now": {
+        "spent": { "cost": "22.310965", "tokens": 16871284 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "25" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 89,
+        "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+        "left": "$2.69 left",
+        "amount": "$22.31 of $25",
+        "reader": "$22.31 of $25, $2.69 left"
+      },
+      "choices": [
+        {
+          "amount": "$5",
+          "label": "Grant the run $5 more",
+          "line": "New limit $30, $7.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "30" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 74,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 30000000 },
+            "left": "$7.69 left",
+            "amount": "$22.31 of $30",
+            "reader": "$22.31 of $30, $7.69 left"
+          }
+        },
+        {
+          "amount": "$7",
+          "label": "Grant the run $7 more",
+          "line": "New limit $32, $9.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "32" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 69,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+            "left": "$9.69 left",
+            "amount": "$22.31 of $32",
+            "reader": "$22.31 of $32, $9.69 left"
+          }
+        },
+        {
+          "amount": "$10",
+          "label": "Grant the run $10 more",
+          "line": "New limit $35, $12.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 63,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+            "left": "$12.69 left",
+            "amount": "$22.31 of $35",
+            "reader": "$22.31 of $35, $12.69 left"
+          }
+        },
+        {
+          "amount": "$25",
+          "label": "Grant the run $25 more",
+          "line": "New limit $50, $27.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "50" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 44,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 50000000 },
+            "left": "$27.69 left",
+            "amount": "$22.31 of $50",
+            "reader": "$22.31 of $50, $27.69 left"
+          }
+        }
+      ],
+      "written": {
+        "kind": "grants",
+        "label": "Grant the run $3 more",
+        "line": "New limit $28, $5.69 left",
+        "then": {
+          "spent": { "cost": "22.310965", "tokens": 16871284 },
+          "in_progress": { "cost": "0", "tokens": 0 },
+          "reserved": { "cost": "0", "tokens": 0 },
+          "limit": { "cost": "28" },
+          "measure": "cost",
+          "level": "clear",
+          "percent": 79,
+          "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 28000000 },
+          "left": "$5.69 left",
+          "amount": "$22.31 of $28",
+          "reader": "$22.31 of $28, $5.69 left"
+        }
+      }
+    },
+    "thirty_dollars": {
+      "cap": "cost",
+      "amount": "$7",
+      "used": 22310965,
+      "allowed": 25000000,
+      "now": {
+        "spent": { "cost": "22.310965", "tokens": 16871284 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "25" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 89,
+        "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+        "left": "$2.69 left",
+        "amount": "$22.31 of $25",
+        "reader": "$22.31 of $25, $2.69 left"
+      },
+      "choices": [
+        {
+          "amount": "$5",
+          "label": "Grant the run $5 more",
+          "line": "New limit $30, $7.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "30" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 74,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 30000000 },
+            "left": "$7.69 left",
+            "amount": "$22.31 of $30",
+            "reader": "$22.31 of $30, $7.69 left"
+          }
+        },
+        {
+          "amount": "$7",
+          "label": "Grant the run $7 more",
+          "line": "New limit $32, $9.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "32" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 69,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+            "left": "$9.69 left",
+            "amount": "$22.31 of $32",
+            "reader": "$22.31 of $32, $9.69 left"
+          }
+        },
+        {
+          "amount": "$10",
+          "label": "Grant the run $10 more",
+          "line": "New limit $35, $12.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 63,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+            "left": "$12.69 left",
+            "amount": "$22.31 of $35",
+            "reader": "$22.31 of $35, $12.69 left"
+          }
+        },
+        {
+          "amount": "$25",
+          "label": "Grant the run $25 more",
+          "line": "New limit $50, $27.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "50" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 44,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 50000000 },
+            "left": "$27.69 left",
+            "amount": "$22.31 of $50",
+            "reader": "$22.31 of $50, $27.69 left"
+          }
+        }
+      ],
+      "written": {
+        "kind": "grants",
+        "label": "Grant the run $30 more",
+        "line": "New limit $55, $32.69 left",
+        "then": {
+          "spent": { "cost": "22.310965", "tokens": 16871284 },
+          "in_progress": { "cost": "0", "tokens": 0 },
+          "reserved": { "cost": "0", "tokens": 0 },
+          "limit": { "cost": "55" },
+          "measure": "cost",
+          "level": "clear",
+          "percent": 40,
+          "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 55000000 },
+          "left": "$32.69 left",
+          "amount": "$22.31 of $55",
+          "reader": "$22.31 of $55, $32.69 left"
+        }
+      }
+    },
+    "soon": {
+      "cap": "cost",
+      "amount": "$7",
+      "used": 22310965,
+      "allowed": 25000000,
+      "now": {
+        "spent": { "cost": "22.310965", "tokens": 16871284 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "25" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 89,
+        "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 25000000 },
+        "left": "$2.69 left",
+        "amount": "$22.31 of $25",
+        "reader": "$22.31 of $25, $2.69 left"
+      },
+      "choices": [
+        {
+          "amount": "$5",
+          "label": "Grant the run $5 more",
+          "line": "New limit $30, $7.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "30" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 74,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 30000000 },
+            "left": "$7.69 left",
+            "amount": "$22.31 of $30",
+            "reader": "$22.31 of $30, $7.69 left"
+          }
+        },
+        {
+          "amount": "$7",
+          "label": "Grant the run $7 more",
+          "line": "New limit $32, $9.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "32" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 69,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 32000000 },
+            "left": "$9.69 left",
+            "amount": "$22.31 of $32",
+            "reader": "$22.31 of $32, $9.69 left"
+          }
+        },
+        {
+          "amount": "$10",
+          "label": "Grant the run $10 more",
+          "line": "New limit $35, $12.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "35" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 63,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+            "left": "$12.69 left",
+            "amount": "$22.31 of $35",
+            "reader": "$22.31 of $35, $12.69 left"
+          }
+        },
+        {
+          "amount": "$25",
+          "label": "Grant the run $25 more",
+          "line": "New limit $50, $27.69 left",
+          "then": {
+            "spent": { "cost": "22.310965", "tokens": 16871284 },
+            "in_progress": { "cost": "0", "tokens": 0 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "50" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 44,
+            "bar": { "spent": 22310965, "in_progress": 0, "reserved": 0, "limit": 50000000 },
+            "left": "$27.69 left",
+            "amount": "$22.31 of $50",
+            "reader": "$22.31 of $50, $27.69 left"
+          }
+        }
+      ],
+      "written": {
+        "kind": "refused",
+        "reason": "`soon` is not an amount of dollars; give an amount such as $5"
+      }
+    },
+    "of_the_tokens": {
+      "cap": "tokens",
+      "amount": "10M",
+      "used": 16871284,
+      "allowed": 40000000,
+      "now": {
+        "spent": { "cost": "16.752577", "tokens": 8679906 },
+        "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "tokens": 40000000 },
+        "measure": "tokens",
+        "level": "clear",
+        "percent": 42,
+        "bar": { "spent": 8679906, "in_progress": 8191378, "reserved": 0, "limit": 40000000 },
+        "left": "23.1M left",
+        "amount": "16.9M of 40M tokens",
+        "aside": "$22.31",
+        "reader": "16.9M of 40M tokens, 8.19M of it in progress, 23.1M left, $22.31"
+      },
+      "choices": [
+        {
+          "amount": "5M",
+          "label": "Grant the run 5M more tokens",
+          "line": "New limit 45M, 28.1M left",
+          "then": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25", "tokens": 45000000 },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          }
+        },
+        {
+          "amount": "10M",
+          "label": "Grant the run 10M more tokens",
+          "line": "New limit 50M, 33.1M left",
+          "then": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25", "tokens": 50000000 },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          }
+        },
+        {
+          "amount": "25M",
+          "label": "Grant the run 25M more tokens",
+          "line": "New limit 65M, 48.1M left",
+          "then": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25", "tokens": 65000000 },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          }
+        },
+        {
+          "amount": "50M",
+          "label": "Grant the run 50M more tokens",
+          "line": "New limit 90M, 73.1M left",
+          "then": {
+            "spent": { "cost": "16.752577", "tokens": 8679906 },
+            "in_progress": { "cost": "5.558388", "tokens": 8191378 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "25", "tokens": 90000000 },
+            "measure": "cost",
+            "level": "near",
+            "percent": 89,
+            "bar": { "spent": 16752577, "in_progress": 5558388, "reserved": 0, "limit": 25000000 },
+            "left": "$2.69 left",
+            "amount": "$22.31 of $25",
+            "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+          }
+        }
+      ]
+    },
+    "of_a_session_of_build": {
+      "cap": "session_cost",
+      "amount": "$2",
+      "node": "build",
+      "used": 4510168,
+      "allowed": 5000000,
+      "now": {
+        "spent": { "cost": "0", "tokens": 0 },
+        "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": { "cost": "5" },
+        "measure": "cost",
+        "level": "near",
+        "percent": 90,
+        "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 5000000 },
+        "left": "$0.49 left",
+        "amount": "$4.51 of $5",
+        "reader": "$4.51 of $5, $4.51 of it in progress, $0.49 left"
+      },
+      "choices": [
+        {
+          "amount": "$1",
+          "label": "Grant build $1 more",
+          "line": "New limit $6, $1.49 left",
+          "then": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "6" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 75,
+            "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 6000000 },
+            "left": "$1.49 left",
+            "amount": "$4.51 of $6",
+            "reader": "$4.51 of $6, $4.51 of it in progress, $1.49 left"
+          }
+        },
+        {
+          "amount": "$2",
+          "label": "Grant build $2 more",
+          "line": "New limit $7, $2.49 left",
+          "then": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "7" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 64,
+            "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 7000000 },
+            "left": "$2.49 left",
+            "amount": "$4.51 of $7",
+            "reader": "$4.51 of $7, $4.51 of it in progress, $2.49 left"
+          }
+        },
+        {
+          "amount": "$2.50",
+          "label": "Grant build $2.50 more",
+          "line": "New limit $7.50, $2.99 left",
+          "then": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "7.5" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 60,
+            "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 7500000 },
+            "left": "$2.99 left",
+            "amount": "$4.51 of $7.50",
+            "reader": "$4.51 of $7.50, $4.51 of it in progress, $2.99 left"
+          }
+        },
+        {
+          "amount": "$5",
+          "label": "Grant build $5 more",
+          "line": "New limit $10, $5.49 left",
+          "then": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.510168", "tokens": 5540932 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": { "cost": "10" },
+            "measure": "cost",
+            "level": "clear",
+            "percent": 45,
+            "bar": { "spent": 0, "in_progress": 4510168, "reserved": 0, "limit": 10000000 },
+            "left": "$5.49 left",
+            "amount": "$4.51 of $10",
+            "reader": "$4.51 of $10, $4.51 of it in progress, $5.49 left"
+          }
+        }
+      ]
+    },
+    "of_the_cost_with_no_prices": {
+      "cap": "cost",
+      "amount": "",
+      "used": 0,
+      "allowed": 0,
+      "now": {
+        "spent": { "cost": "0", "tokens": 16871284, "unpriced_tokens": 16871284 },
+        "in_progress": { "cost": "0", "tokens": 0 },
+        "reserved": { "cost": "0", "tokens": 0 },
+        "limit": {},
+        "measure": "tokens",
+        "level": "near",
+        "percent": 89,
+        "bar": { "spent": 89, "in_progress": 0, "reserved": 0, "limit": 100 },
+        "amount": "89% of its limit",
+        "reader": "89% of its limit"
       }
     }
   },
@@ -5292,7 +7488,7 @@
           "title": "Resume on this commit?",
           "lines": [
             "This continues the same run and can spend more tokens. Start over to test a new commit.",
-            "It stopped at its limit of weighted tokens. Raise it first, or it stops there again."
+            "The run reached its limit. Raise it first, or it stops there again."
           ],
           "blocked": ""
         },
@@ -5305,7 +7501,7 @@
           "title": "Resume on this commit?",
           "lines": [
             "This continues the same run and can spend more tokens. Start over to test a new commit.",
-            "It stopped at its limit of weighted tokens. Raise it first, or it stops there again."
+            "The run reached its limit. Raise it first, or it stops there again."
           ],
           "blocked": "Sending…"
         },
@@ -5764,7 +7960,7 @@
           "step": "box_shows",
           "heading": "This run is stopped.",
           "details": [
-            "It reached its limit of weighted tokens.",
+            "The run reached its limit: $26.45, over the run's limit of $25.",
             "Retry recorded. No new attempt starts until you resume."
           ],
           "done": ["Retry recorded. No new attempt starts until you resume."]
@@ -6710,7 +8906,7 @@
         { "step": "words_read", "text": "15m" },
         {
           "step": "words_would_go",
-          "amount": { "kind": "grants", "label": "Grant 15m more" }
+          "amount": { "kind": "grants", "label": "Grant 15m more", "line": "New limit 45m" }
         },
         { "step": "wait", "ms": 400 },
         {
@@ -6784,7 +8980,7 @@
           "step": "words_would_go",
           "amount": {
             "kind": "refused",
-            "reason": "`soon` is not a duration; give a duration such as 10m, or none to grant the proposed 7m 30s"
+            "reason": "`soon` is not a duration; give a duration such as 10m"
           }
         },
         { "step": "wait", "ms": 400 },
@@ -6793,7 +8989,7 @@
           "title": "Confirm: Grant this amount",
           "lines": [],
           "confirm": "Grant this amount",
-          "blocked": "`soon` is not a duration; give a duration such as 10m, or none to grant the proposed 7m 30s"
+          "blocked": "`soon` is not a duration; give a duration such as 10m"
         },
         { "step": "confirm" },
         { "step": "nothing_sent" },
@@ -6809,10 +9005,192 @@
         },
         {
           "step": "words_would_go",
-          "amount": { "kind": "grants", "label": "Grant 15m more" }
+          "amount": { "kind": "grants", "label": "Grant 15m more", "line": "New limit 45m" }
         },
         { "step": "wait", "ms": 400 },
         { "step": "confirmation_shows", "confirm": "Grant 15m more", "blocked": "" }
+      ]
+    },
+    {
+      "name": "a_limit_that_was_reached_offers_amounts_to_tap",
+      "rule": "The one the engine proposes is chosen, and the line and the meter say where it leaves the limit. A tap chooses another and signs nothing.",
+      "at": "cost_reached",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "meter_shows",
+          "amount": "$26.45 of $25",
+          "level": "reached",
+          "left": "$1.45 over"
+        },
+        {
+          "step": "box_shows",
+          "heading": "The run reached its limit. How should it go on?",
+          "details": ["$26.45, over the run's limit of $25."],
+          "amount": "$7",
+          "amounts": ["$5", "$7", "$10", "$25"],
+          "chosen": "$7",
+          "new_limit": {
+            "line": "New limit $32, $5.55 left",
+            "amount": "$26.45 of $32",
+            "was": 25000000
+          },
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant the run $7 more", "main": true }]
+        },
+        { "step": "tap_amount", "amount": "$10" },
+        { "step": "nothing_sent" },
+        {
+          "step": "box_shows",
+          "amount": "$10",
+          "chosen": "$10",
+          "new_limit": {
+            "line": "New limit $35, $8.55 left",
+            "amount": "$26.45 of $35",
+            "was": 25000000
+          },
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant the run $10 more", "main": true }]
+        },
+        { "step": "press", "button": "Grant the run $10 more" },
+        { "step": "words_read", "text": "$10" },
+        {
+          "step": "words_would_go",
+          "amount": {
+            "kind": "grants",
+            "label": "Grant the run $10 more",
+            "line": "New limit $35, $8.55 left",
+            "then": {
+              "spent": { "cost": "26.445347", "tokens": 27122000 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "35" },
+              "measure": "cost",
+              "level": "clear",
+              "percent": 75,
+              "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 35000000 },
+              "left": "$8.55 left",
+              "amount": "$26.45 of $35",
+              "reader": "$26.45 of $35, $8.55 left"
+            }
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant the run $10 more",
+          "lines": [],
+          "new_limit": {
+            "line": "New limit $35, $8.55 left",
+            "amount": "$26.45 of $35",
+            "was": 25000000
+          },
+          "confirm": "Grant the run $10 more",
+          "blocked": ""
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000C0ST",
+          "option": "grant",
+          "text": "$10",
+          "revision": 48
+        },
+        { "step": "answered", "to": "on_after_the_grant", "granted": "Granted the run $10 more" },
+        { "step": "box_shows", "done": ["Granted the run $10 more"] },
+        {
+          "step": "meter_shows",
+          "amount": "$26.45 of $35",
+          "level": "clear",
+          "left": "$8.55 left"
+        }
+      ]
+    },
+    {
+      "name": "another_amount_is_worded_by_the_daemon",
+      "rule": "No amount to tap is chosen, and nothing says where it leaves the limit until the daemon read it.",
+      "at": "cost_reached",
+      "steps": [
+        { "step": "open" },
+        { "step": "set_amount", "amount": "$3" },
+        {
+          "step": "box_shows",
+          "amount": "$3",
+          "chosen": "",
+          "new_limit": { "line": "" },
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant this amount", "main": true }]
+        },
+        { "step": "press", "button": "Grant this amount" },
+        { "step": "words_read", "text": "$3" },
+        {
+          "step": "confirmation_shows",
+          "new_limit": { "line": "" },
+          "blocked": "Reading what follows from it…"
+        },
+        {
+          "step": "words_would_go",
+          "amount": {
+            "kind": "grants",
+            "label": "Grant the run $3 more",
+            "line": "New limit $28, $1.55 left",
+            "then": {
+              "spent": { "cost": "26.445347", "tokens": 27122000 },
+              "in_progress": { "cost": "0", "tokens": 0 },
+              "reserved": { "cost": "0", "tokens": 0 },
+              "limit": { "cost": "28" },
+              "measure": "cost",
+              "level": "near",
+              "percent": 94,
+              "bar": { "spent": 26445347, "in_progress": 0, "reserved": 0, "limit": 28000000 },
+              "left": "$1.55 left",
+              "amount": "$26.45 of $28",
+              "reader": "$26.45 of $28, $1.55 left"
+            }
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant the run $3 more",
+          "new_limit": {
+            "line": "New limit $28, $1.55 left",
+            "amount": "$26.45 of $28",
+            "was": 25000000
+          },
+          "blocked": ""
+        }
+      ]
+    },
+    {
+      "name": "who_may_not_see_prices_can_grant_what_is_proposed",
+      "rule": "No amount to tap is in dollars, and the name of the answer says how much it adds.",
+      "at": "cost_reached_with_no_prices",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "details": ["105% of the run's limit."],
+          "amount": "",
+          "amounts": [],
+          "new_limit": { "line": "" },
+          "buttons": [{ "label": "Stop run" }, { "label": "Grant the run 28% more", "main": true }]
+        },
+        { "step": "press", "button": "Grant the run 28% more" },
+        { "step": "nothing_sent" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Grant the run 28% more",
+          "lines": [],
+          "new_limit": { "line": "" },
+          "blocked": ""
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000C0ST",
+          "option": "grant",
+          "revision": 48
+        },
+        { "step": "answered", "to": "on_after_the_grant", "granted": "Granted the run more" }
       ]
     },
     {
@@ -7438,28 +9816,56 @@
       "steps": [
         { "step": "open" },
         { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
         { "step": "wait", "ms": 400 },
         {
           "step": "confirmation_shows",
-          "title": "Raise a limit",
+          "title": "Raise the limit of this run",
           "lines": [
-            "This run has used 1,640,000 of 2,000,000 weighted tokens.",
+            "This run has used $22.31 of $25.",
             "After a grant the run stays stopped. Resume it separately."
           ],
-          "limit": { "cap": "tokens", "amount": "", "placeholder": "1000", "nodes": [] },
-          "blocked": "Say how much to add.",
-          "confirm": "Raise limit"
+          "limit": {
+            "cap": "cost",
+            "caps": [
+              "Cost of the run",
+              "Wall time",
+              "Step visits",
+              "Memory",
+              "Processes",
+              "Disk space"
+            ],
+            "amount": "$7",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "chosen": "$7",
+            "new_limit": {
+              "line": "New limit $32, $9.69 left",
+              "amount": "$22.31 of $32",
+              "was": 25000000
+            },
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "blocked": "",
+          "confirm": "Grant the run $7 more"
         },
-        { "step": "set_amount", "amount": "500000" },
+        { "step": "set_amount", "amount": "$3" },
+        { "step": "grant_read", "cap": "cost", "text": "$3" },
         { "step": "set_limit", "cap": "wall_time", "node": "build" },
+        { "step": "nothing_sent" },
+        { "step": "grant_would_do", "preview": "three_dollars" },
         {
           "step": "confirmation_shows",
+          "title": "Raise a limit",
           "limit": {
             "cap": "wall_time",
             "amount": "",
             "placeholder": "10m or 1h 30m",
             "nodes": ["plan", "build"]
-          }
+          },
+          "blocked": "Say how much to add.",
+          "confirm": "Raise limit"
         },
         { "step": "set_amount", "amount": "10m" },
         { "step": "confirmation_shows", "blocked": "" },
@@ -7487,18 +9893,362 @@
       ]
     },
     {
+      "name": "the_limit_that_was_reached_is_the_one_to_raise",
+      "rule": "A person who raises a limit means the one that stopped the run, with its step. The card in the header is about the run.",
+      "at": "stopped_with_its_limit_raised",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "session_cost", "node": "build" }
+      ]
+    },
+    {
+      "name": "a_limit_that_was_raised_stops_nobody_again",
+      "rule": "The box says where it stands after the grant, and a resume needs no warning.",
+      "at": "stopped_with_its_limit_raised",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "This run is stopped.",
+          "details": ["build reached its limit: $5.02 used of the $7 one session may use."]
+        },
+        { "step": "press", "button": "Resume" },
+        {
+          "step": "confirmation_shows",
+          "title": "Resume on this commit?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit."
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_limit_of_the_project_says_when_it_starts_again",
+      "rule": "No grant to the run raises it, so nothing blames the run nor asks to raise its limit.",
+      "at": "stopped_at_the_limit_of_its_project",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "This run is stopped.",
+          "details": [
+            "The project reached its daily limit: $50.20, over the project's limit of $50 a day.",
+            "It starts again in 3 h."
+          ]
+        },
+        { "step": "press", "button": "Resume" },
+        {
+          "step": "confirmation_shows",
+          "title": "Resume on this commit?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit.",
+            "The project reached its daily limit. It starts again in 3 h, and until then the run stops there again."
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_limit_of_the_project_that_started_again_lets_the_run_go_on",
+      "rule": "The month that was used up is over, so a resume needs no warning.",
+      "at": "stopped_before_its_project_had_room",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "This run is stopped.",
+          "details": [
+            "The project reached its monthly limit: 1.50B tokens, at the project's limit of 1.5B a month.",
+            "It started again, so the run can go on."
+          ]
+        },
+        { "step": "press", "button": "Resume" },
+        {
+          "step": "confirmation_shows",
+          "title": "Resume on this commit?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit."
+          ]
+        }
+      ]
+    },
+    {
       "name": "a_limit_of_the_run_belongs_to_no_step",
       "rule": "A step chosen for another limit does not go with it.",
       "at": "stopped",
       "steps": [
         { "step": "open" },
         { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
         { "step": "set_limit", "cap": "wall_time", "node": "build" },
-        { "step": "set_limit", "cap": "tokens", "node": "build" },
-        { "step": "set_amount", "amount": "500000" },
+        { "step": "set_limit", "cap": "cost", "node": "build" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "set_amount", "amount": "$10" },
+        { "step": "grant_read", "cap": "cost", "text": "$10" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
         { "step": "wait", "ms": 400 },
         { "step": "confirm" },
-        { "step": "grant_sent", "cap": "tokens", "amount": "500000" }
+        { "step": "grant_sent", "cap": "cost", "amount": "$10" }
+      ]
+    },
+    {
+      "name": "the_card_raises_the_limit_of_the_run",
+      "rule": "It closes into the same form the menu opens, on the limit that ends first. The daemon words every amount to tap, so a tap asks nothing.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_usage" },
+        { "step": "raise_the_limit" },
+        { "step": "no_usage_card" },
+        { "step": "focus_on", "at": "confirmation" },
+        { "step": "grant_read", "cap": "cost" },
+        {
+          "step": "confirmation_shows",
+          "title": "Raise the limit of this run",
+          "lines": [],
+          "limit": { "cap": "cost", "amount": "", "placeholder": "$5", "nodes": [] },
+          "blocked": "Reading what follows from it…",
+          "confirm": "Raise limit"
+        },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        {
+          "step": "confirmation_shows",
+          "lines": ["This run has used $22.31 of $25."],
+          "limit": {
+            "cap": "cost",
+            "amount": "$7",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "chosen": "$7",
+            "new_limit": {
+              "line": "New limit $32, $9.69 left",
+              "amount": "$22.31 of $32",
+              "was": 25000000
+            },
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "confirm": "Grant the run $7 more"
+        },
+        { "step": "tap_amount", "amount": "$25" },
+        { "step": "nothing_sent" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "amount": "$25",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "chosen": "$25",
+            "new_limit": {
+              "line": "New limit $50, $27.69 left",
+              "amount": "$22.31 of $50",
+              "was": 25000000
+            },
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "blocked": "",
+          "confirm": "Grant the run $25 more"
+        },
+        { "step": "confirm" },
+        { "step": "grant_sent", "cap": "cost", "amount": "$25" },
+        { "step": "granted", "to": "on_after_the_grant", "granted": "Granted the run $25 more" },
+        { "step": "box_shows", "done": ["Granted the run $25 more"] },
+        { "step": "focus_on", "at": "text" }
+      ]
+    },
+    {
+      "name": "an_amount_being_typed_is_asked_about",
+      "rule": "Only what was asked last counts: an answer about an earlier amount says nothing.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        { "step": "set_amount", "amount": "$3" },
+        { "step": "grant_read", "cap": "cost", "text": "$3" },
+        { "step": "set_amount", "amount": "$30" },
+        { "step": "grant_read", "cap": "cost", "text": "$30" },
+        { "step": "grant_would_do", "preview": "three_dollars" },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "amount": "$30",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "blocked": "Reading what follows from it…",
+          "confirm": "Raise limit"
+        },
+        { "step": "grant_would_do", "preview": "thirty_dollars" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "amount": "$30",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "new_limit": {
+              "line": "New limit $55, $32.69 left",
+              "amount": "$22.31 of $55",
+              "was": 25000000
+            },
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "blocked": "",
+          "confirm": "Grant the run $30 more"
+        },
+        { "step": "confirm" },
+        { "step": "grant_sent", "cap": "cost", "amount": "$30" },
+        { "step": "granted", "to": "on_after_the_grant", "granted": "Granted the run $30 more" }
+      ]
+    },
+    {
+      "name": "an_amount_that_raises_nothing_says_why",
+      "rule": "The words are the daemon's, and what the person wrote stays.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        { "step": "set_amount", "amount": "soon" },
+        { "step": "grant_read", "cap": "cost", "text": "soon" },
+        { "step": "grant_would_do", "preview": "soon" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "amount": "soon",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "confirm": "Raise limit",
+          "blocked": "`soon` is not an amount of dollars; give an amount such as $5"
+        },
+        { "step": "confirm" },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_limit_nobody_could_read_is_read_again",
+      "rule": "A grant is signed knowing where it leaves the limit, and never without.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "refuse", "code": "unavailable", "fix": "Try again in a minute." },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Could not read the limit. Try again in a minute.",
+          "reads_again": true
+        },
+        { "step": "confirm" },
+        { "step": "nothing_sent" },
+        { "step": "read_again" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "amount": "$7",
+            "amounts": ["$5", "$7", "$10", "$25"],
+            "chosen": "$7",
+            "new_limit": {
+              "line": "New limit $32, $9.69 left",
+              "amount": "$22.31 of $32",
+              "was": 25000000
+            },
+            "placeholder": "$5",
+            "nodes": []
+          },
+          "blocked": "",
+          "reads_again": false
+        }
+      ]
+    },
+    {
+      "name": "only_the_limits_a_run_has_can_be_raised",
+      "rule": "In dollars and in tokens, those of the run and of its sessions. Another one is asked about when it is picked.",
+      "at": "spending_of_both_limits",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        {
+          "step": "confirmation_shows",
+          "limit": {
+            "cap": "cost",
+            "caps": [
+              "Cost of the run",
+              "Tokens of the run",
+              "Cost of one session",
+              "Wall time",
+              "Step visits",
+              "Memory",
+              "Processes",
+              "Disk space"
+            ],
+            "amount": "",
+            "placeholder": "$5",
+            "nodes": []
+          }
+        },
+        { "step": "set_limit", "cap": "tokens" },
+        { "step": "grant_read", "cap": "tokens" },
+        { "step": "grant_would_do", "preview": "of_the_cost" },
+        {
+          "step": "confirmation_shows",
+          "limit": { "cap": "tokens", "amount": "", "placeholder": "10M", "nodes": [] },
+          "blocked": "Reading what follows from it…"
+        },
+        { "step": "grant_would_do", "preview": "of_the_tokens" },
+        {
+          "step": "confirmation_shows",
+          "title": "Raise the limit of this run",
+          "lines": ["This run has used 16.9M of 40M tokens."],
+          "confirm": "Grant the run 10M more tokens"
+        },
+        { "step": "set_limit", "cap": "session_cost", "node": "build" },
+        { "step": "grant_read", "cap": "session_cost", "node": "build" },
+        { "step": "grant_would_do", "preview": "of_a_session_of_build" },
+        {
+          "step": "confirmation_shows",
+          "title": "Raise a limit",
+          "lines": ["A session of build has used $4.51 of $5."],
+          "confirm": "Grant build $2 more"
+        }
+      ]
+    },
+    {
+      "name": "who_may_not_see_prices_raises_the_limit_as_proposed",
+      "rule": "No amount is in dollars to them, so there is none to tap and none proposed.",
+      "at": "spending_with_no_prices",
+      "steps": [
+        { "step": "open" },
+        { "step": "pick", "item": "Raise a limit…" },
+        { "step": "grant_read", "cap": "cost" },
+        { "step": "grant_would_do", "preview": "of_the_cost_with_no_prices" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "title": "Raise the limit of this run",
+          "lines": ["This run has used 89% of its limit."],
+          "limit": { "cap": "cost", "amount": "", "placeholder": "$5", "nodes": [] },
+          "blocked": "Say how much to add."
+        }
       ]
     },
     {
@@ -9050,11 +11800,415 @@
         { "step": "open" },
         {
           "step": "box_shows",
-          "details": [
-            "It needs the clock of the tests.",
-            "100,000 weighted tokens left. At the current average, the tasks that did not start may use 300,000."
+          "details": ["It needs the clock of the tests."],
+          "may_not_fit": {
+            "title": "The rest of the plan may not fit in the limit",
+            "line": "$9.40 left. At the average so far, the task that did not start may use about $11.20.",
+            "amount": "$15.60 of $25",
+            "expected": 11200000
+          }
+        }
+      ]
+    },
+    {
+      "name": "the_header_says_what_the_run_spends",
+      "rule": "The meter is there from the first thing used, or as soon as something limits it, with nothing to open.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "meter_shows",
+          "amount": "$22.31 of $25",
+          "level": "near",
+          "aside": "",
+          "left": "$2.69 left",
+          "reader": "$22.31 of $25, $5.56 of it in progress, $2.69 left"
+        }
+      ]
+    },
+    {
+      "name": "a_run_that_used_nothing_has_no_meter",
+      "rule": "Nothing was used and nothing limits it, so there is nothing to say.",
+      "at": "building",
+      "steps": [{ "step": "open" }, { "step": "no_meter" }, { "step": "no_usage_card" }]
+    },
+    {
+      "name": "the_meter_opens_into_what_it_is_made_of",
+      "rule": "The card says what is left, the parts of the bar, who used it, what is left of their plans and who pays.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "no_usage_card" },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "meter": { "amount": "$22.31 of $25", "level": "near", "left": "$2.69 left" },
+          "parts": ["Spent $16.75", "In progress $5.56"],
+          "models": [
+            { "provider": "Claude Code", "model": "Fable 5.2", "used": "$16.75" },
+            {
+              "provider": "Antigravity",
+              "model": "Gemini 4 Neon",
+              "used": "$5.56",
+              "in_progress": "in progress"
+            }
+          ],
+          "plans": [
+            {
+              "provider": "Claude Code",
+              "name": "Week, Fable",
+              "used": "84% used",
+              "level": "near",
+              "resets_at": 1766772000000
+            },
+            {
+              "provider": "Claude Code",
+              "name": "5 hours",
+              "used": "62% used",
+              "level": "clear",
+              "resets_at": 1766577600000
+            },
+            {
+              "provider": "Antigravity",
+              "name": "5 hours",
+              "used": "31% used",
+              "level": "clear",
+              "resets_at": 1766585700000
+            }
+          ],
+          "who_pays": "At API prices, not billed by your plans",
+          "raises_the_limit": true
+        },
+        { "step": "nothing_sent" },
+        { "step": "close_usage" },
+        { "step": "no_usage_card" }
+      ]
+    },
+    {
+      "name": "the_card_waits_for_no_plan",
+      "rule": "It shows at once. The plans come as the daemon had them, and again once it asked the providers whose answer is old.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "open_usage" },
+        { "step": "reads_sent", "methods": ["provider.quotas"] },
+        { "step": "usage_card_shows", "parts": ["Spent $16.75", "In progress $5.56"], "plans": [] },
+        { "step": "answer_reads" },
+        {
+          "step": "usage_card_shows",
+          "plans": [
+            {
+              "provider": "Claude Code",
+              "name": "Week, Fable",
+              "used": "84% used",
+              "level": "near",
+              "resets_at": 1766772000000
+            },
+            {
+              "provider": "Claude Code",
+              "name": "5 hours",
+              "used": "62% used",
+              "level": "clear",
+              "resets_at": 1766577600000
+            },
+            {
+              "provider": "Antigravity",
+              "name": "5 hours",
+              "used": "31% used",
+              "level": "clear",
+              "resets_at": 1766585700000
+            }
+          ]
+        },
+        { "step": "reads_sent", "methods": ["provider.quotas"] },
+        { "step": "answer_reads" },
+        { "step": "reads_sent", "methods": [] },
+        { "step": "close_usage" },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "plans": [
+            {
+              "provider": "Claude Code",
+              "name": "Week, Fable",
+              "used": "84% used",
+              "level": "near",
+              "resets_at": 1766772000000
+            },
+            {
+              "provider": "Claude Code",
+              "name": "5 hours",
+              "used": "62% used",
+              "level": "clear",
+              "resets_at": 1766577600000
+            },
+            {
+              "provider": "Antigravity",
+              "name": "5 hours",
+              "used": "31% used",
+              "level": "clear",
+              "resets_at": 1766585700000
+            }
+          ]
+        },
+        { "step": "reads_sent", "methods": ["provider.quotas"] }
+      ]
+    },
+    {
+      "name": "plans_nobody_could_read_take_no_room",
+      "rule": "The card stays with what it has, and says nothing of them.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "open_usage" },
+        { "step": "fail_reads", "fix": "Start Yunta again." },
+        {
+          "step": "usage_card_shows",
+          "meter": { "amount": "$22.31 of $25", "level": "near" },
+          "plans": []
+        },
+        { "step": "header_shows", "lines": [] },
+        { "step": "box_shows", "off": "" }
+      ]
+    },
+    {
+      "name": "a_window_that_started_again_says_nothing",
+      "rule": "What was used of it is of the window before.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "plans": [
+            {
+              "provider": "Claude Code",
+              "name": "Week, Fable",
+              "used": "84% used",
+              "level": "near",
+              "resets_at": 1766772000000
+            },
+            {
+              "provider": "Claude Code",
+              "name": "5 hours",
+              "used": "62% used",
+              "level": "clear",
+              "resets_at": 1766577600000
+            },
+            {
+              "provider": "Antigravity",
+              "name": "5 hours",
+              "used": "31% used",
+              "level": "clear",
+              "resets_at": 1766585700000
+            }
+          ]
+        },
+        { "step": "wait", "ms": 7200000 },
+        {
+          "step": "usage_card_shows",
+          "plans": [
+            {
+              "provider": "Claude Code",
+              "name": "Week, Fable",
+              "used": "84% used",
+              "level": "near",
+              "resets_at": 1766772000000
+            },
+            {
+              "provider": "Antigravity",
+              "name": "5 hours",
+              "used": "31% used",
+              "level": "clear",
+              "resets_at": 1766585700000
+            }
           ]
         }
+      ]
+    },
+    {
+      "name": "a_card_that_lost_its_connection_asks_for_the_plans_again",
+      "rule": "What was on its way when it dropped never comes.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "open_usage" },
+        { "step": "reads_sent", "methods": ["provider.quotas"] },
+        { "step": "link", "state": "offline" },
+        { "step": "usage_card_shows", "plans": [], "raises_the_limit": false },
+        { "step": "link", "state": "online" },
+        { "step": "reads_sent", "methods": ["run.get", "run.thread", "provider.quotas"] }
+      ]
+    },
+    {
+      "name": "a_run_with_no_limit_says_what_it_spent",
+      "rule": "It has no bar and nothing left to say, and the card has no limit to raise.",
+      "at": "spending_with_no_limit",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "meter_shows",
+          "amount": "$22.31",
+          "level": "clear",
+          "aside": "",
+          "left": "",
+          "reader": "$22.31"
+        },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "parts": ["Spent $16.75", "In progress $5.56"],
+          "raises_the_limit": false
+        }
+      ]
+    },
+    {
+      "name": "a_limit_in_both_measures_is_said_whole",
+      "rule": "The meter is in the one that ends first, and the card names both.",
+      "at": "spending_of_both_limits",
+      "steps": [
+        { "step": "open" },
+        { "step": "meter_shows", "amount": "$22.31 of $25", "level": "near" },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "parts": ["Spent $16.75", "In progress $5.56", "Limit $25 or 40M tokens"]
+        }
+      ]
+    },
+    {
+      "name": "who_may_not_see_prices_reads_how_close_it_is",
+      "rule": "No amount is in dollars, and the level is the same.",
+      "at": "spending_with_no_prices",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "meter_shows",
+          "amount": "89% of its limit",
+          "level": "near",
+          "aside": "",
+          "left": ""
+        },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "parts": ["Spent 8.68M tokens", "In progress 8.19M tokens"],
+          "models": [
+            { "provider": "Claude Code", "model": "Fable 5.2", "used": "8.68M tokens" },
+            {
+              "provider": "Antigravity",
+              "model": "Gemini 4 Neon",
+              "used": "8.19M tokens",
+              "in_progress": "in progress"
+            }
+          ],
+          "who_pays": ""
+        },
+        {
+          "step": "step_amount",
+          "entry": "step:build:overflow",
+          "says": "90% of its limit",
+          "level": "near"
+        }
+      ]
+    },
+    {
+      "name": "who_only_reads_a_run_raises_nothing",
+      "rule": "The card has everything but the button.",
+      "at": "spending",
+      "role": "viewer",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_usage" },
+        {
+          "step": "usage_card_shows",
+          "meter": { "amount": "$22.31 of $25", "level": "near" },
+          "models": [
+            { "provider": "Claude Code", "model": "Fable 5.2", "used": "$16.75" },
+            {
+              "provider": "Antigravity",
+              "model": "Gemini 4 Neon",
+              "used": "$5.56",
+              "in_progress": "in progress"
+            }
+          ],
+          "raises_the_limit": false
+        }
+      ]
+    },
+    {
+      "name": "the_card_goes_on_in_the_record",
+      "rule": "It closes, and the record opens where it says what was used.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_usage" },
+        { "step": "open_usage_in_the_record" },
+        { "step": "no_usage_card" },
+        { "step": "screen_opens", "opens": "usage" }
+      ]
+    },
+    {
+      "name": "a_step_says_what_it_cost",
+      "rule": "Its cost stands beside its time. An agent at work with a limit of its own says how close it is, so of several at once the one that runs away is seen.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "step_amount", "entry": "step:plan:1", "says": "$3.85" },
+        {
+          "step": "step_amount",
+          "entry": "step:build:cap",
+          "says": "$1.05 of $5",
+          "level": "clear"
+        },
+        {
+          "step": "step_amount",
+          "entry": "step:build:overflow",
+          "says": "$4.51 of $5",
+          "level": "near"
+        }
+      ]
+    },
+    {
+      "name": "an_agent_with_no_limit_of_its_own_says_what_it_spent",
+      "rule": "It has nothing to be close to.",
+      "at": "spending_with_no_limit",
+      "steps": [
+        { "step": "open" },
+        { "step": "step_amount", "entry": "step:build:cap", "says": "$1.05" },
+        { "step": "step_amount", "entry": "step:build:overflow", "says": "$4.51" }
+      ]
+    },
+    {
+      "name": "a_step_that_used_nothing_says_no_amount",
+      "rule": "A blank reads better than a zero.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "step_amount", "entry": "step:plan:1", "says": "" },
+        { "step": "step_amount", "entry": "step:build:cap", "says": "" }
+      ]
+    },
+    {
+      "name": "the_result_says_what_the_run_cost",
+      "rule": "By provider when more than one worked. A run that ended is close to no limit, and has none to raise.",
+      "at": "delivered_at_a_cost",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "entry_says",
+          "entry": "outcome",
+          "lines": [
+            "Took 19 m, 2 decisions by you",
+            "Cost $26.45, Claude Code $16.75 and Antigravity $9.69"
+          ]
+        },
+        { "step": "meter_shows", "amount": "$26.45", "level": "clear", "left": "" },
+        { "step": "open_usage" },
+        { "step": "usage_card_shows", "parts": [], "raises_the_limit": false }
       ]
     },
     {
@@ -9163,7 +12317,7 @@
           "text": "",
           "suggestions": ["Is it on track?", "Why two agents at once?", "When will it need me?"],
           "off": "",
-          "cost": "Haiku 5.5 · outside the run's budget"
+          "cost": { "answered_by": "Haiku 5.5" }
         },
         { "step": "chat_shows", "rows": [] },
         { "step": "write_in_chat", "text": "Is it on track?" },
@@ -9245,7 +12399,7 @@
           "step": "chat_box_shows",
           "suggestions": ["Why two agents at once?"],
           "off": "",
-          "cost": "Haiku 5.5 · about $0.01, outside the run's budget"
+          "cost": { "answered_by": "Haiku 5.5", "amount": "$0.01" }
         },
         { "step": "nothing_sent" }
       ]
@@ -9270,7 +12424,7 @@
             }
           ]
         },
-        { "step": "chat_box_shows", "cost": "Haiku 5.5 · about $0.01, outside the run's budget" }
+        { "step": "chat_box_shows", "cost": { "answered_by": "Haiku 5.5", "amount": "$0.01" } }
       ]
     },
     {
@@ -9299,7 +12453,7 @@
             }
           ]
         },
-        { "step": "chat_box_shows", "cost": "Sonnet 5.6 · about $0.01, outside the run's budget" }
+        { "step": "chat_box_shows", "cost": { "answered_by": "Sonnet 5.6", "amount": "$0.01" } }
       ]
     },
     {
@@ -9518,7 +12672,10 @@
             { "kind": "moment", "words": "Stopped" }
           ]
         },
-        { "step": "chat_box_shows", "cost": "Haiku 5.5 · 1.2M tokens, outside the run's budget" }
+        {
+          "step": "chat_box_shows",
+          "cost": { "answered_by": "Haiku 5.5", "amount": "1.25M tokens" }
+        }
       ]
     },
     {
@@ -9580,7 +12737,10 @@
         { "step": "write", "text": "Test attempt 64." },
         { "step": "open_chat" },
         { "step": "chat_is", "chat": "answered_with_a_draft" },
-        { "step": "chat_box_shows", "cost": "Haiku 5.5 · 12k tokens, outside the run's budget" },
+        {
+          "step": "chat_box_shows",
+          "cost": { "answered_by": "Haiku 5.5", "amount": "12.4K tokens" }
+        },
         {
           "step": "chat_shows",
           "rows": [
@@ -9609,6 +12769,26 @@
           ]
         },
         { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "the_side_chat_says_how_close_the_day_is_to_its_limit",
+      "rule": "It counts every chat of the day, and never what the run spends.",
+      "at": "spending",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "chat_is", "chat": "answered_within_the_day" },
+        {
+          "step": "chat_box_shows",
+          "cost": { "answered_by": "Haiku 5.5", "amount": "$0.02 of $1 today" }
+        },
+        { "step": "chat_is", "chat": "answered_near_the_limit_of_the_day" },
+        {
+          "step": "chat_box_shows",
+          "cost": { "answered_by": "Haiku 5.5", "amount": "$0.85 of $1 today", "level": "near" }
+        },
+        { "step": "meter_shows", "amount": "$22.31 of $25", "level": "near" }
       ]
     },
     {
@@ -9762,7 +12942,7 @@
           "step": "chat_box_shows",
           "suggestions": [],
           "off": "Nothing here answers questions. Add a runner to side_chat in the configuration.",
-          "cost": ""
+          "cost": { "answered_by": "" }
         },
         {
           "step": "chat_shows",

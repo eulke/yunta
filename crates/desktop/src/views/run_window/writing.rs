@@ -7,14 +7,15 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, relative, AnyElement, App, Context, Div, Entity, Focusable,
-    FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Window,
+    canvas, div, prelude::*, AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Hsla,
+    MouseButton, Role, SharedString, Stateful, Window,
 };
 use yunta_render::run_window::{
     Action, Asks, Button, KeptNote, LineTone, NoteStanding, Press, TonedLine, Writing, WritingBox,
     UNCHECKED_INPUTS,
 };
 
+use super::amounts::{band, may_not_fit};
 use super::choose::Value;
 use super::fields::Field;
 use super::paint::ink_of;
@@ -376,32 +377,10 @@ impl RunWindowView {
                 .children(lines("run-done", &writing.done, 13., t))
         });
         let asked = self.asked(writing, t, cx);
-        let amount = writing.amount.as_ref().and_then(|amount| {
-            let input = self.input(&Field::Amount)?;
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(t.scaled(10.))
-                    .px(t.scaled(14.))
-                    .pt(t.scaled(10.))
-                    .text_size(t.scaled(13.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(relative(0.5))
-                            .text_color(t.ink_muted())
-                            .child(amount.label),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "run-amount".to_string())
-                            .flex_1()
-                            .min_w_0()
-                            .child(input),
-                    ),
-            )
-        });
+        let fits = writing.may_not_fit.as_ref();
+        let fits = fits.map(|fit| band(t).child(may_not_fit(fit, t)));
+        let amount = writing.amount.as_ref();
+        let amount = amount.map(|amount| band(t).child(self.amount_to_add(amount, t, cx)));
         let notes: Vec<Div> = (writing.notes.iter().enumerate())
             .map(|(at, note)| self.note(at, note, t, cx))
             .collect();
@@ -432,6 +411,7 @@ impl RunWindowView {
             .overflow_y_scroll()
             .children(done)
             .children(asked)
+            .children(fits)
             .children(amount)
             .children(notes)
             .children(quote)
@@ -441,6 +421,13 @@ impl RunWindowView {
     fn asked(&mut self, writing: &Writing, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
         let (heading, painted) = with_code(writing.heading.as_deref()?, t);
         let (sign, icon, ink, shade) = match writing.asks {
+            // A limit that was reached asks for an amount, and has the sign of its meter.
+            _ if writing.amount.is_some() => (
+                "run-asks-amount",
+                Icon::Octagon,
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
             Asks::Nothing => (
                 "run-asks-nothing",
                 Icon::Alert,

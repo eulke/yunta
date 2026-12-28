@@ -10,7 +10,9 @@ import type {
   WasmGraphEdge,
   WasmGraphNode,
 } from "../../lib/domainWasm";
+import type { WorkflowUsageView } from "../../protocol/generated";
 import { DefaultRunner, hasRunner, type RunnersHere, StepRunners } from "./RunnerFields";
+import type { LimitDraft } from "./StudioLimit";
 import {
   type ApplyEdit,
   type PropertyDraft,
@@ -21,6 +23,7 @@ import { dependencyCycle } from "./studioLayout";
 
 type OpenEdit =
   | PropertyDraft
+  | LimitDraft
   | { kind: "option"; original: WasmGateOption | null }
   | { kind: "failure"; original: WasmFailureRoute | null };
 
@@ -33,6 +36,8 @@ export function pendingName(draft: InspectorDraft) {
   switch (draft.edit?.kind) {
     case "property":
       return propertyName(draft.edit.key);
+    case "limit":
+      return "the limit";
     case "option":
       return "the gate option";
     case "failure":
@@ -49,6 +54,7 @@ export interface NodeInspectorProps {
   rootProperties: [string, string | null][];
   /** The runners of the project the workflow is checked in. */
   runners: RunnersHere;
+  past: WorkflowUsageView | null;
   faults: readonly WasmDiagnostic[];
   readOnly: boolean;
   draft: InspectorDraft;
@@ -416,6 +422,7 @@ export function NodeInspector({
   edges,
   rootProperties,
   runners,
+  past,
   faults,
   readOnly,
   draft,
@@ -430,6 +437,7 @@ export function NodeInspector({
   const setEdit = (next: OpenEdit | null) => onDraft({ ...draft, edit: next });
   const cancel = () => setEdit(null);
   const blocked = !!pendingName(draft);
+  const open = edit?.kind === "property" || edit?.kind === "limit" ? edit : null;
   const properties = (
     <StudioProperties
       runners={
@@ -467,8 +475,9 @@ export function NodeInspector({
       node={node}
       peers={peers}
       properties={node ? (node.properties ?? []) : rootProperties}
-      readOnly={readOnly || (edit !== null && edit.kind !== "property")}
-      draft={edit?.kind === "property" ? edit : null}
+      past={past}
+      readOnly={readOnly || (edit !== null && !open)}
+      draft={open}
       setDraft={setEdit}
       apply={apply}
     />

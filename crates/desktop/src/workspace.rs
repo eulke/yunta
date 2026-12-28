@@ -23,9 +23,11 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::spend::Prices;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
 use yunta_protocol::methods::{
-    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
+    KnowledgeSearchHit, MergeQueueStatusView, Method, PolicyStatusView, ProjectUsageView,
+    ProviderProbeResult, Role,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
@@ -43,6 +45,7 @@ use crate::geometry::{
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
 };
 use crate::new_run::{NewRuns, StartAccess};
+use crate::plans_and_prices::PlansAndPrices;
 use crate::preview::build_preview_dataset;
 use crate::run_window::{run_of, RunWindows};
 use crate::theme::DesktopTheme;
@@ -137,7 +140,7 @@ impl FactorySection {
             Self::Workspaces => {
                 "Organizations, teams, workspaces, project access, channels, operations, and automations"
             }
-            Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
+            Self::Health => "How work flows, its quality, the harness, and what the runs use",
             Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
             Self::Migrations => "Storage schema, projections, and configuration migrations",
@@ -483,6 +486,32 @@ impl WorkflowEditorState {
     }
 }
 
+/// The project closest to what its organization lets each one use, in the day and in the month under
+/// way. Absent while no project used any of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClosestProjects {
+    pub today: Option<ProjectUsageView>,
+    pub this_month: Option<ProjectUsageView>,
+}
+
+impl ClosestProjects {
+    /// Takes the projects out of what `policy.status` answered, which leaves the policy alone as
+    /// the source a person reads.
+    fn taken_from(view: &mut ConfigSourceView) -> Self {
+        let Ok(mut status) = serde_json::from_str::<PolicyStatusView>(&view.source) else {
+            return Self::default();
+        };
+        let closest = Self {
+            today: status.today.take(),
+            this_month: status.this_month.take(),
+        };
+        if let Ok(source) = serde_json::to_string_pretty(&status) {
+            view.source = source;
+        }
+        closest
+    }
+}
+
 /// Interactive state for one configuration scope inside the `Settings` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigScopeEditorState {
@@ -494,6 +523,8 @@ pub struct ConfigScopeEditorState {
     pub conflict_notice: Option<String>,
     pub conflict_found_revision: Option<Option<String>>,
     pub show_diff_preview: bool,
+    /// What the limits of an organization are measured against. Empty for any other layer.
+    pub(crate) closest: ClosestProjects,
     pub(crate) saving: bool,
     pub(crate) fields: Result<yunta_domain::settings::ConfigForm, String>,
     pub(crate) preview_error: Option<String>,
@@ -510,26 +541,54 @@ impl ConfigScope {
             Self::Project => Scope::Project,
             Self::Person => Scope::Person,
             Self::Organization => {
-                return serde_json::from_str(source)
-                    .map(|values| yunta_domain::settings::ConfigForm {
-                        source: source.into(),
-                        values,
-                        fields: Vec::new(),
-                        catalog: None,
-                    })
-                    .map_err(|e| e.to_string());
+                let values: serde_json::Value =
+                    serde_json::from_str(source).map_err(|error| error.to_string())?;
+                return Ok(yunta_domain::settings::ConfigForm {
+                    source: source.into(),
+                    fields: limits_of_policy(&values),
+                    values,
+                    catalog: None,
+                });
             }
         };
         yunta_domain::settings::form(source, layer, edits, None)
     }
 }
 
+/// The key of the policy in what `policy.status` answers.
+const POLICY: &str = "policy";
+/// The key that says there that the daemon left the limits in dollars out.
+const PRICES_HIDDEN: &str = "prices_hidden";
+
+/// The limits of the policy in `status`, each at its place there.
+fn limits_of_policy(status: &serde_json::Value) -> Vec<yunta_domain::settings::ConfigField> {
+    let policy = status.get(POLICY).cloned().unwrap_or_default();
+    let policy = serde_json::from_value::<yunta_domain::policy::OrgPolicy>(policy);
+    let is_hidden = status.get(PRICES_HIDDEN).and_then(|it| it.as_bool()) == Some(true);
+    let prices = if is_hidden {
+        Prices::Hidden
+    } else {
+        Prices::Shown
+    };
+    let fields = policy.map(|policy| yunta_domain::settings::policy_fields(&policy, prices));
+    let mut fields = fields.unwrap_or_default();
+    for field in &mut fields {
+        field.path.insert(0, POLICY.to_string());
+    }
+    fields
+}
+
 impl ConfigScopeEditorState {
     /// Creates an editor state from a loaded [`ConfigSourceView`].
     #[must_use]
-    pub fn from_source_view(scope: ConfigScope, view: ConfigSourceView) -> Self {
+    pub fn from_source_view(scope: ConfigScope, mut view: ConfigSourceView) -> Self {
+        let closest = match scope {
+            ConfigScope::Organization => ClosestProjects::taken_from(&mut view),
+            ConfigScope::Person | ConfigScope::Project => ClosestProjects::default(),
+        };
         Self {
             scope,
+            closest,
             saving: false,
             fields: scope.form(&view.source, &[]),
             preview_error: None,
@@ -1235,6 +1294,7 @@ pub struct DesktopStore {
     pub providers: Vec<ProviderStatusView>,
     /// The models the Providers page shows, and which question about them is on its way.
     pub provider_models: ModelLists,
+    pub(crate) plans_and_prices: PlansAndPrices,
     /// The runners of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
     pub(crate) project_runners: Option<ProjectRunners>,
@@ -1377,6 +1437,7 @@ impl DesktopStore {
             global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: ModelLists::default(),
+            plans_and_prices: PlansAndPrices::default(),
             project_runners: None,
             settings_at: None,
             provider_probes: BTreeMap::new(),
@@ -2728,6 +2789,7 @@ impl DesktopStore {
         self.global_packs.clear();
         self.providers.clear();
         self.provider_models = ModelLists::default();
+        self.plans_and_prices = PlansAndPrices::default();
         self.project_runners = None;
         self.provider_probes.clear();
         self.work_status_filter = None;
@@ -3470,24 +3532,6 @@ pub fn short_decision_id(id: &DecisionId) -> &str {
     let s = id.as_str();
     let skip = s.len().saturating_sub(6);
     s.get(skip..).unwrap_or(s)
-}
-
-/// Show report coverage beside spending, including after a partial review.
-pub(crate) fn format_run_progress(run: &RunView) -> String {
-    let (done, required) = run.review_progress();
-    let reviews = if required > 0 {
-        format!("Reviews {done}/{required} | ")
-    } else {
-        String::new()
-    };
-    let (live, reserved) = run.pending_tokens();
-    let available = run
-        .available_tokens()
-        .map_or_else(|| "unlimited".into(), |n| n.to_string());
-    format!(
-        "{reviews}{} weighted tokens | {live} live | {reserved} reserved | {available} available",
-        run.usage.weighted_tokens
-    )
 }
 
 /// Returns a concise English status string for a protocol [`RunStatus`].

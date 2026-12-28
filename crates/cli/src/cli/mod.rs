@@ -33,7 +33,7 @@ pub use self::platform::{
 };
 #[cfg(unix)]
 pub use self::runs::PracticeArgs;
-pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs};
+pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs, WorkflowAction};
 
 /// Yunta: a workflow engine for software teams working with coding agents.
 #[derive(Debug, Clone, Parser)]
@@ -188,6 +188,12 @@ pub enum Command {
         format: GraphFormat,
     },
 
+    /// See what past runs of a workflow used.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+
     /// List discoverable workflows or recorded runs.
     List {
         /// List runs instead of workflows.
@@ -211,6 +217,9 @@ pub enum Command {
         /// Inspect a specific node path.
         #[arg(long, value_name = "NODE")]
         node: Option<String>,
+        /// Show what each session and each step used too.
+        #[arg(long, conflicts_with = "node")]
+        full: bool,
     },
 
     /// Read a run, one of its steps, or its plan.
@@ -273,13 +282,14 @@ pub enum Command {
     Resume {
         /// Run id or unique suffix.
         run: String,
-        /// Grant more of `--cap` to the whole run before resuming, in the notation the
-        /// configuration takes for that limit (`500000`, `10m`, `512MiB`).
+        /// Raise a limit of the whole run before it goes on. `$7` raises what it may cost, and
+        /// `10M` the tokens it may use. With `--cap`, also `10m` of wall time or `512MiB` of
+        /// memory. Quote dollars for the shell: `'$7'`.
         #[arg(long, value_name = "AMOUNT")]
         grant: Option<String>,
-        /// The cap `--grant` raises for the whole run.
-        #[arg(long, default_value = "tokens", value_parser = CapParser, requires = "grant")]
-        cap: CapKind,
+        /// The limit `--grant` raises.
+        #[arg(long, value_parser = CapParser, requires = "grant")]
+        cap: Option<CapKind>,
         /// Go on with another configured runner.
         #[arg(long, value_name = "RUNNER")]
         runner: Option<String>,
@@ -289,21 +299,25 @@ pub enum Command {
         model: Option<ModelPick>,
     },
 
-    /// Raise a cap on a live or stopped run.
+    /// Raise a limit of a live or stopped run.
     Grant {
         /// Run id or unique suffix.
         run: String,
-        /// How much more, in the notation the configuration takes for the cap's limit: a whole
-        /// number of weighted tokens, visits or processes (`20000`), a duration of wall time
-        /// (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`).
-        amount: String,
-        /// The cap to raise.
-        #[arg(long, default_value = "tokens", value_parser = CapParser)]
-        cap: CapKind,
-        /// The node whose cap rises; without it the grant raises the cap at every node. The
-        /// run's `tokens` budget takes no node.
+        /// How much more. `$7` raises what the run may cost, and `10M` or `600,000` the tokens it
+        /// may use. With `--cap`, also `1h 30m` of wall time, `512MiB` of memory or disk, and `3`
+        /// visits or processes. Quote dollars for the shell: `'$7'`.
+        #[arg(required_unless_present = "preview")]
+        amount: Option<String>,
+        /// The limit to raise.
+        #[arg(long, value_parser = CapParser)]
+        cap: Option<CapKind>,
+        /// The node whose limit rises. Without it the grant raises the limit at every node. What
+        /// the whole run may cost or use takes no node.
         #[arg(long, value_name = "PATH")]
         node: Option<String>,
+        /// Show the amounts to choose from and what the grant would do, without granting it.
+        #[arg(long)]
+        preview: bool,
     },
 
     /// Close a run without finishing.
@@ -356,7 +370,7 @@ pub enum Command {
         queue_item: Option<String>,
     },
 
-    /// Show token and wall-clock statistics.
+    /// Show what runs cost and the tokens they used.
     Stats {
         /// Optional run id to inspect.
         run: Option<String>,

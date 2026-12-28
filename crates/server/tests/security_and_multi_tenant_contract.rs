@@ -2018,6 +2018,10 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
             "run.start",
             json!(RunRequest {
                 workflow: "gate-wf".into(),
+                limit: yunta_domain::spend::WrittenLimit {
+                    tokens: Some("10k".into()),
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         )

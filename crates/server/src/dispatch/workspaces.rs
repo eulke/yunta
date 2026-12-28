@@ -376,7 +376,7 @@ impl Dispatcher {
         method: &str,
         params: Value,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let _guard = self.project_register_lock.lock().map_err(|_| conflict())?;
         match method {
             "workspace.list" => {

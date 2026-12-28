@@ -8,6 +8,7 @@ import { useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { useRuns } from "../protocol/queries";
 import { deliveryTabs, preferences, primary, systemLinks, workspaceLinks } from "./Navigation";
+import { UsageMeter } from "./UsageMeter";
 
 export function CommandPalette({
   open,
@@ -221,6 +222,9 @@ export function CommandPalette({
                       {run.request ? (
                         <span className="truncate text-ink-muted">{run.request}</span>
                       ) : null}
+                      <span className="ml-auto w-34 shrink-0 whitespace-normal max-sm:hidden">
+                        <UsageMeter of={run.usage.meter} />
+                      </span>
                     </PaletteItem>
                   ))}
                 </Command.Group>
@@ -251,7 +255,7 @@ function PaletteItem({
       className="flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-body text-ink-primary cursor-pointer aria-selected:bg-ctrl-selected aria-selected:text-ink-primary"
     >
       <span className="shrink-0 text-ink-muted">{icon}</span>
-      <span className="flex items-center gap-2 min-w-0 truncate">{children}</span>
+      <span className="flex flex-1 items-center gap-2 min-w-0 truncate">{children}</span>
     </Command.Item>
   );
 }

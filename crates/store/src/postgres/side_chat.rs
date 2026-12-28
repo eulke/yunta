@@ -1,14 +1,19 @@
 //! PostgreSQL persistence for what people asked about a run on the side.
 
 use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::spend::Used;
 
 use crate::postgres::{get_client, lock_run_xact, pg_err, PostgresStore};
 use crate::side_chat::{
-    drop_old_charges_sql, SideChatCharge, SideChatKey, SideChatOpening, SideChatRecord,
-    SideQuestion,
+    drop_old_charges_sql, SideChatKey, SideChatOpening, SideChatRecord, SideQuestion,
 };
+use crate::spend::{used_in_pg_row, used_to_columns};
 use crate::traits::StoreError;
 use crate::voice::{from_column, to_column};
+
+const USED_SINCE: &str = "SELECT COALESCE(SUM(cost_micros), 0)::BIGINT,
+        COALESCE(SUM(tokens), 0)::BIGINT, COALESCE(SUM(unpriced_tokens), 0)::BIGINT
+     FROM side_chat_spending WHERE person = $1 AND at >= $2";
 
 impl PostgresStore {
     pub fn open_side_exchange(
@@ -49,18 +54,13 @@ impl PostgresStore {
             if open_since.is_some_and(|at| at >= limits.lost_before.as_millis()) {
                 return Ok(SideChatOpening::Busy);
             }
-            let spent: i64 = tx
-                .query_one(
-                    "SELECT COALESCE(SUM(weighted_tokens), 0)::BIGINT FROM side_chat_spending
-                     WHERE person = $1 AND at >= $2",
-                    &[&person, &limits.day_start.as_millis()],
-                )
+            let used = tx
+                .query_one(USED_SINCE, &[&person, &limits.day_start.as_millis()])
                 .await
-                .map_err(pg_err)?
-                .get(0);
-            let Some(reserved) = limits.day.reserves(from_column(spent)) else {
-                return Ok(SideChatOpening::OverCeiling);
-            };
+                .map_err(pg_err)?;
+            if limits.day.reached(&used_in_pg_row(&used)).is_some() {
+                return Ok(SideChatOpening::DayLimitReached);
+            }
             tx.execute(
                 "UPDATE side_chat SET open = FALSE WHERE run_id = $1 AND person = $2 AND open",
                 &[&run, &person],
@@ -97,22 +97,14 @@ impl PostgresStore {
             .await
             .map_err(pg_err)?;
             tx.execute(
-                "INSERT INTO side_chat_spending (run_id, person, id, at, weighted_tokens)
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &run,
-                    &person,
-                    &id,
-                    &question.at.as_millis(),
-                    &to_column(reserved),
-                ],
+                "INSERT INTO side_chat_spending (run_id, person, id, at) VALUES ($1, $2, $3, $4)",
+                &[&run, &person, &id, &question.at.as_millis()],
             )
             .await
             .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
             Ok(SideChatOpening::Opened {
                 id: from_column(id),
-                reserved,
             })
         })
     }
@@ -158,22 +150,25 @@ impl PostgresStore {
         &self,
         chat: &SideChatKey,
         id: u64,
-        charge: SideChatCharge,
+        used: &Used,
     ) -> Result<(), StoreError> {
         let pool = self.pool();
+        let [cost_micros, tokens, unpriced_tokens] = used_to_columns(used);
         let chat = chat.clone();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             client
                 .execute(
-                    "UPDATE side_chat_spending SET weighted_tokens = $4, cost_usd = $5
+                    "UPDATE side_chat_spending
+                     SET cost_micros = $4, tokens = $5, unpriced_tokens = $6
                      WHERE run_id = $1 AND person = $2 AND id = $3",
                     &[
                         &chat.run.as_str(),
                         &chat.person,
                         &to_column(id),
-                        &to_column(charge.weighted_tokens),
-                        &charge.cost_usd,
+                        &cost_micros,
+                        &tokens,
+                        &unpriced_tokens,
                     ],
                 )
                 .await
@@ -189,7 +184,8 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let read = client
                 .prepare_cached(
-                    "SELECT c.id, c.at, c.open, c.body, COALESCE(s.weighted_tokens, 0), s.cost_usd
+                    "SELECT COALESCE(s.cost_micros, 0), COALESCE(s.tokens, 0),
+                            COALESCE(s.unpriced_tokens, 0), c.id, c.at, c.open, c.body
                      FROM side_chat c LEFT JOIN side_chat_spending s
                        ON s.run_id = c.run_id AND s.person = c.person AND s.id = c.id
                      WHERE c.run_id = $1 AND c.person = $2 ORDER BY c.id",
@@ -203,14 +199,11 @@ impl PostgresStore {
             Ok(rows
                 .iter()
                 .map(|row| SideChatRecord {
-                    id: from_column(row.get(0)),
-                    at: Timestamp::from_millis(row.get(1)),
-                    open: row.get(2),
-                    body: row.get(3),
-                    charge: SideChatCharge {
-                        weighted_tokens: from_column(row.get(4)),
-                        cost_usd: row.get(5),
-                    },
+                    id: from_column(row.get(3)),
+                    at: Timestamp::from_millis(row.get(4)),
+                    open: row.get(5),
+                    body: row.get(6),
+                    used: used_in_pg_row(row),
                 })
                 .collect())
         })
@@ -238,26 +231,39 @@ impl PostgresStore {
         })
     }
 
+    pub fn side_chat_day(&self, person: &str, since: Timestamp) -> Result<Used, StoreError> {
+        let pool = self.pool();
+        let person = person.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let used = client
+                .query_one(USED_SINCE, &[&person, &since.as_millis()])
+                .await
+                .map_err(pg_err)?;
+            Ok(used_in_pg_row(&used))
+        })
+    }
+
     pub fn side_chat_charges(
         &self,
         person: &str,
-        day_start: Timestamp,
-    ) -> Result<Vec<(Timestamp, u64)>, StoreError> {
+        since: Timestamp,
+    ) -> Result<Vec<(Timestamp, Used)>, StoreError> {
         let pool = self.pool();
         let person = person.to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let rows = client
                 .query(
-                    "SELECT at, weighted_tokens FROM side_chat_spending
+                    "SELECT cost_micros, tokens, unpriced_tokens, at FROM side_chat_spending
                      WHERE person = $1 AND at >= $2 ORDER BY at, run_id, id",
-                    &[&person, &day_start.as_millis()],
+                    &[&person, &since.as_millis()],
                 )
                 .await
                 .map_err(pg_err)?;
             Ok(rows
                 .iter()
-                .map(|row| (Timestamp::from_millis(row.get(0)), from_column(row.get(1))))
+                .map(|row| (Timestamp::from_millis(row.get(3)), used_in_pg_row(row)))
                 .collect())
         })
     }

@@ -7,16 +7,19 @@ use surco_core::Document;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
-    TokenTotals,
 };
-use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::event::{CapKind, DecisionKind, LimitStop, RunStatus};
+use yunta_domain::grant::{at_cap, cap_question, GrantProposal};
 use yunta_domain::id::{CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, TaskId};
+use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::spend::{CostSource, Measure, Prices, SpendLimit, TokenTotals, Usd, Used};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::usage::{ModelUsageView, StatsView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DaemonStatusView, DecisionMenuEntry, DecisionView,
-    DocumentDelivererView, FindingView, GraphEdgeView, GraphNodeView, NodeRouteView,
-    NoteDestination, NoteState, NoteView, RouteView, RunView, RunnerChangeView, StatsView,
-    UsageView, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
+    DocumentDelivererView, FindingView, GrantProposalView, GraphEdgeView, GraphNodeView,
+    NodeRouteView, NoteDestination, NoteState, NoteView, RouteView, RunView, RunnerChangeView,
+    WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
 };
 
 use crate::plan::render_decision;
@@ -72,6 +75,38 @@ pub fn sample_rebind_decision() -> DecisionView {
         }],
         kept: yunta_domain::drift::kept(&["commands".into(), "guards".into()], true),
     });
+    view
+}
+
+/// The decision of a run that used $26.45 of its limit of $25, with the amounts a person can grant.
+#[must_use]
+pub fn sample_limit_decision() -> DecisionView {
+    let now = Metered {
+        spent: Used {
+            cost: Usd::from_micros(26_445_347),
+            tokens: 27_122_000,
+            unpriced_tokens: 0,
+        },
+        limit: SpendLimit::only(Measure::Cost, 25_000_000),
+        ..Metered::default()
+    };
+    let stop = LimitStop::at(CapKind::Cost, now.spent.cost.micros(), 25_000_000);
+    let mut view = sample_rebind_decision();
+    view.kind = DecisionKind::Cap;
+    view.node = NodePath::parse("implement").unwrap_or_else(|_| NodePath::example());
+    let proposal = GrantProposal::for_cap(&stop, &view.node);
+    view.question = format!(
+        "{}\n{}.",
+        cap_question(stop.cap, view.node.as_str()),
+        at_cap(&stop, Prices::Shown),
+    );
+    view.config_drift = None;
+    view.menu.retain(|entry| entry.option.as_str() != "rebind");
+    if let Some(grant) = view.menu.first_mut() {
+        grant.option = OptionId::parse("grant").unwrap_or_else(|_| OptionId::example());
+        grant.label = proposal.label(Prices::Shown);
+        grant.grant = Some(GrantProposalView::of(&proposal, Some(&now), None));
+    }
     view
 }
 
@@ -293,12 +328,81 @@ fn verifies_total() {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
+        may_not_fit: None,
     }
+}
+
+/// What `model_name` of `provider` used when its CLI says what it cost, all of it by turns that
+/// ended.
+fn sample_model(
+    (provider, provider_name): (&str, &str),
+    (model, model_name): (&str, &str),
+    tokens: TokenTotals,
+    cost: Usd,
+) -> ModelUsageView {
+    ModelUsageView {
+        provider: provider.into(),
+        provider_name: provider_name.into(),
+        cli: None,
+        model: Some(model.into()),
+        model_name: model_name.into(),
+        sessions: 2,
+        tokens,
+        used: Used {
+            cost,
+            tokens: tokens.total(),
+            unpriced_tokens: 0,
+        },
+        in_progress: Used::default(),
+        cost_by_kind: None,
+        sources: vec![CostSource::Reported],
+    }
+}
+
+/// Two models of two providers.
+fn sample_models() -> Vec<ModelUsageView> {
+    let tokens = TokenTotals {
+        uncached_input: 1_200,
+        cache_write: 40_000,
+        cache_write_1h: 0,
+        cache_read: 800_000,
+        output: 35_000,
+    };
+    let dollars = |cents: u64| Usd::from_micros(Usd::CENT.micros() * cents);
+    vec![
+        sample_model(
+            ("claude", "Claude Code"),
+            ("claude-fable-5-2", "Fable 5.2"),
+            tokens,
+            dollars(210),
+        ),
+        sample_model(
+            ("antigravity", "Antigravity"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            tokens,
+            dollars(95),
+        ),
+    ]
+}
+
+/// What `models` used, against `limit`.
+fn sample_meter(models: &[ModelUsageView], limit: SpendLimit) -> Option<Meter> {
+    let spent = models.iter().map(|model| model.used);
+    Meter::read(Metered {
+        spent: spent.fold(Used::default(), Used::plus),
+        limit,
+        ..Metered::default()
+    })
 }
 
 /// Returns the catalog of Yunta page stories rendered via `surco-core`.
 #[must_use]
 pub fn all_stories() -> Vec<Story> {
+    let models = sample_models();
+    let limit = SpendLimit {
+        cost: Usd::from_dollars(25.0),
+        tokens: None,
+    };
     let run = RunView {
         target: None,
         id: RunId::parse("R-001").unwrap_or_else(|_| RunId::example()),
@@ -308,6 +412,7 @@ pub fn all_stories() -> Vec<Story> {
         stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Add global flag for packs".into()),
         base_sha: "abc1234".into(),
@@ -347,16 +452,9 @@ pub fn all_stories() -> Vec<Story> {
         findings: Vec::new(),
         sessions: Vec::new(),
         usage: UsageView {
-            tokens: TokenTotals {
-                uncached_input: 1200,
-                cache_write: 400,
-                cache_read: 8000,
-                output: 350,
-                weighted_tokens: 4100,
-            },
-            weighted_tokens: 4100,
-            cap: 2_000_000,
-            cache_hit_rate: 0.87,
+            meter: sample_meter(&models, limit),
+            models: models.clone(),
+            ..UsageView::default()
         },
         trees: Vec::new(),
         delivery: Vec::new(),
@@ -410,6 +508,10 @@ pub fn all_stories() -> Vec<Story> {
             doc: render_decision(&sample_rebind_decision()),
         },
         Story {
+            name: "page/limit-decision",
+            doc: render_decision(&sample_limit_decision()),
+        },
+        Story {
             name: "page/workflow-check",
             doc: render_workflow_check(&WorkflowCheckView {
                 ok: false,
@@ -432,16 +534,9 @@ pub fn all_stories() -> Vec<Story> {
             doc: render_stats(&StatsView {
                 runs: 2,
                 sessions: 4,
-                tokens: TokenTotals {
-                    uncached_input: 1000,
-                    cache_write: 500,
-                    cache_read: 9000,
-                    output: 600,
-                    weighted_tokens: 4925,
-                },
-                weighted_tokens: 4925,
-                cache_hit_rate: 0.9,
-                wall_ms: 1200,
+                wall_ms: 1_260_000,
+                meter: sample_meter(&models, SpendLimit::NONE),
+                models,
             }),
         },
         Story {

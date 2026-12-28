@@ -5,7 +5,10 @@
 //! several moments. Each state gets a run and decisions of its own here, whose last act was moments
 //! ago. The palette brings one at a time, so the lists of the preview stay as a day's work looks.
 //!
-//! No recorded run had another model come in, so [`relays`] writes that into one of them.
+//! No recorded run had another model come in, so [`relays`] writes that into one of them. None used
+//! more than cents, so [`usage`] writes what a long day uses into others.
+//!
+//! [`usage`]: super::usage
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -15,13 +18,15 @@ use serde_json::{json, Value};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{Digest, RunId, SessionId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{AckResult, Method};
+use yunta_protocol::methods::{AckResult, Method, RunGrantPreviewParams};
+use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange};
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, DecisionState, Outlook, RunChanges, RunPlan, RunThread, StepDoes,
     StepState, ThreadEntry, ThreadEntryBody,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
 
+use super::usage::{grant_ahead, of_a_day_of_side_chat, quotas, EXAMPLES};
 use super::{models, relays};
 use crate::clock::Clock;
 use crate::workspace::DesktopStore;
@@ -77,12 +82,27 @@ pub(crate) fn runs() -> &'static [RecordedRun] {
 fn read(recorded: &str, now: i64) -> serde_json::Result<Vec<RecordedRun>> {
     let states: Vec<Value> = serde_json::from_str(recorded)?;
     let count = states.len();
-    let at_work = |state: &&Value| state.get("state").is_some_and(|state| state == AT_WORK);
-    let at_work = states.iter().find(at_work).cloned();
+    let recorded = |name: &str| {
+        let is_it = |state: &&Value| state.get("state").is_some_and(|state| state == name);
+        states.iter().find(is_it).cloned()
+    };
+    let other = recorded(AT_WORK);
+    let other = other.map(|state| one_run(state, count, now).map(relays::answered_by_others));
+    let used = EXAMPLES.iter().enumerate().filter_map(|(at, example)| {
+        let held = one_run(recorded(example.of)?, count + 1 + at, now);
+        Some(held.map(|held| {
+            let held = if example.of == AT_WORK {
+                relays::answered_by_others(held)
+            } else {
+                held
+            };
+            example.tell(held, now)
+        }))
+    });
+    let used: Vec<_> = used.collect();
     let states = states.into_iter().enumerate();
     let runs = states.map(|(at, state)| one_run(state, at, now));
-    let other = at_work.map(|state| one_run(state, count, now).map(relays::answered_by_others));
-    runs.chain(other).collect()
+    runs.chain(other).chain(used).collect()
 }
 
 /// `state` as a run of its own that goes on at `now`.
@@ -132,6 +152,7 @@ pub(crate) fn answer(
     match method {
         Method::ProviderModels => return Ok(json!(models::lists(store.clock.now()))),
         Method::ProviderStatus => return Ok(json!(models::statuses())),
+        Method::ProviderQuotas => return Ok(json!(quotas(store.clock.now()))),
         _ => {}
     }
     let word = |name: &str| params.get(name).and_then(Value::as_str);
@@ -158,6 +179,16 @@ pub(crate) fn answer(
             held.map(|held| json!(held))
                 .ok_or_else(|| missing("decision"))
         }
+        Method::RunGrantPreview => {
+            let asked: RunGrantPreviewParams = serde_json::from_value(params.clone())
+                .map_err(|error| ProtocolError::invalid("params", error.to_string()))?;
+            let text = asked.text.as_deref();
+            let granted = grant_ahead(&it.run, asked.cap, asked.node, text);
+            granted
+                .map(|granted| json!(granted))
+                .ok_or_else(|| missing("limit"))
+        }
+        Method::SideChatGet => Ok(json!(side_chat(&it.run))),
         Method::DecisionMarkOpened => Ok(json!(AckResult {
             ok: true,
             detail: word("place").map(str::to_string),
@@ -183,6 +214,36 @@ pub(crate) fn answer(
             }))
         }
         _ => Err(only_an_example()),
+    }
+}
+
+/// A chat about `run` that answered once.
+fn side_chat(run: &RunView) -> SideChat {
+    let day = of_a_day_of_side_chat();
+    let exchange = SideChatExchange {
+        id: 1,
+        asked_at: Clock::default().now(),
+        moment: "Earlier".to_string(),
+        question: "What did the first step use?".to_string(),
+        about: None,
+        state: ExchangeState::Answered,
+        answer: "It read the request and the code around the queue, and wrote the plan. Most of \
+                 what it read came from its cache."
+            .to_string(),
+        cites: Vec::new(),
+        draft: None,
+        model_name: Some("Haiku 5.5".to_string()),
+        stand_in: None,
+    };
+    SideChat {
+        run: run.id.clone(),
+        answered_by: Some("claude-haiku-5-5".to_string()),
+        exchanges: vec![exchange],
+        suggestions: vec!["Why did it stop here?".to_string()],
+        spent: day.as_ref().map(|day| day.spent).unwrap_or_default(),
+        day,
+        unavailable: None,
+        mark: "preview".to_string(),
     }
 }
 
@@ -230,6 +291,7 @@ fn an_example(
                     ended_at: Some(at),
                     output: None,
                     findings: Vec::new(),
+                    cost: None,
                 };
                 entry(format!("step:{}:1", session.step), body)
             });

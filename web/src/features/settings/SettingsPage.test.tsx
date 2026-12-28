@@ -10,6 +10,7 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../../components/usageCases";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 
@@ -75,7 +76,7 @@ const SAMPLE_EFFECTIVE_CONFIG = {
     branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
     worktree_template: `${"$"}{project.slug}/${"$"}{run.short_id}`,
   },
-  limits: { weighted_tokens_per_run: 0 },
+  limits: { run: { cost: "25" } },
 };
 
 const INIT_PREVIEW: ProjectInitView = {
@@ -124,8 +125,8 @@ function mountFields(
   role: "admin" | "runner" = "admin",
   scope: SettingsScope = "project",
   signed: OrgPolicy = {
-    max_tokens_per_run: 100,
-    daily_spend_ceiling_cents: 50,
+    max_tokens_per_run: 40_000_000,
+    max_cost_per_day: "50",
     adoption_max_level: 3,
     providers_allow: ["claude"],
   },
@@ -178,27 +179,32 @@ async function sign(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("SettingsPage", () => {
-  it("signs only whole policy limits and distinguishes an explicit zero from no ceiling", async () => {
+  it("signs limits in dollars and in tokens, and no limit for an empty one", async () => {
     const { call } = mountFields(
       ({ source }) => ({ source, fields: [], values: {} }),
       "admin",
       "organization",
     );
-    const spend = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
-    const tokens = screen.getByLabelText<HTMLInputElement>("Max weighted tokens / run");
+    const day = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
+    const run = screen.getByLabelText<HTMLInputElement>("Each run, at most: Tokens");
+    expect([day.value, run.value]).toEqual(["50", "40M"]);
+    expect(screen.getByLabelText<HTMLInputElement>("Each month: Cost").placeholder).toBe(
+      "No limit",
+    );
     const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
     fireEvent.click(screen.getByRole("radio", { name: /Level 2/ }));
-    for (const raw of ["1e3", "1.9", "-19", "", "9007199254740993"]) {
-      fireEvent.change(spend, { target: { value: raw } });
-      expect(spend.value).toBe(raw);
-      expect(spend.getAttribute("aria-invalid")).toBe("true");
+    for (const raw of ["1e3", "1.", "-19", "0", "9007199254740993"]) {
+      fireEvent.change(day, { target: { value: raw } });
+      expect(day.value).toBe(raw);
+      expect(day.getAttribute("aria-invalid")).toBe("true");
       expect(save.disabled).toBe(true);
     }
-    fireEvent.change(spend, { target: { value: "0" } });
-    fireEvent.change(tokens, { target: { value: "12.5" } });
+    fireEvent.change(day, { target: { value: "0.50" } });
+    fireEvent.change(run, { target: { value: "12.5" } });
     fireEvent.click(save);
     expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Remove token ceiling" }));
+    fireEvent.change(run, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Each month: Tokens"), { target: { value: "1.5B" } });
     fireEvent.click(save);
     const confirm = await screen.findByRole<HTMLButtonElement>("button", {
       name: "Sign & apply policy",
@@ -208,13 +214,47 @@ describe("SettingsPage", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("policy.save", {
         policy: {
-          max_tokens_per_run: null,
-          daily_spend_ceiling_cents: 0,
+          max_cost_per_day: "0.5",
+          max_tokens_per_month: 1_500_000_000,
           adoption_max_level: 2,
           providers_allow: ["claude"],
         },
       }),
     );
+  });
+  it("shows the project closest to the limit of a day, and the one closest to that of a month", async () => {
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "admin", "organization");
+    const answers = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      const answer = (await answers?.(method, params)) as object;
+      return method === "policy.status"
+        ? ({
+            ...answer,
+            today: { project: "shop", meter: meterOf("working") },
+            this_month: { project: "billing", meter: meterOf("near") },
+          } as never)
+        : (answer as never);
+    });
+    const today = await screen.findByRole("meter", { name: "shop today" });
+    expect(today.getAttribute("aria-valuetext")).toBe(meterOf("working").reader);
+    expect(screen.getByRole("meter", { name: "billing this month" })).toBeTruthy();
+    const says = screen.getAllByText(/of it in progress/).map((each) => each.textContent);
+    expect(says).toEqual([
+      "shop used $11.14 of $25 today, $2.64 of it in progress",
+      "billing used $22.31 of $25 this month, $5.56 of it in progress",
+    ]);
+  });
+  it("has no field in dollars for who may not see prices, and says why", async () => {
+    mountFields(({ source }) => ({ source, fields: [], values: {} }), "runner", "organization");
+    const answers = vi.mocked(yuntaClient.call).getMockImplementation();
+    vi.mocked(yuntaClient.call).mockImplementation(async (method, params) => {
+      const answer = (await answers?.(method, params)) as object;
+      return (method === "policy.status" ? { ...answer, prices_hidden: true } : answer) as never;
+    });
+    const run = await screen.findByLabelText<HTMLInputElement>("Each run, at most: Tokens");
+    expect(run.value).toBe("40M");
+    expect(screen.queryByLabelText(/: Cost$/)).toBeNull();
+    expect(screen.getByText("Your organization hides prices.")).toBeTruthy();
   });
   it("signs all, some or none of the models of each provider, and shows what it signed", async () => {
     const user = userEvent.setup();
@@ -1368,14 +1408,17 @@ describe("Resolved settings controls", () => {
     expect(screen.getByText(/Change the allowed variables/)).toBeTruthy();
   });
 
-  it("groups Limits, explains the resolved cap, and preserves compound durations", async () => {
+  it("groups Limits, explains the limit that holds, and preserves compound durations", async () => {
     const fields: ConfigField[] = [
       VISITS,
       {
         ...VISITS,
-        path: ["limits", "weighted_tokens_per_run"],
-        label: "Tokens per run",
-        rules: { zero: "Zero removes this budget." },
+        path: ["limits", "tokens_per_run"],
+        label: "Tokens",
+        row: "Each run",
+        kind: "text",
+        effective: null,
+        rules: { quantity: "tokens" },
       },
       {
         ...VISITS,
@@ -1412,7 +1455,7 @@ describe("Resolved settings controls", () => {
         },
       },
     }));
-    for (const name of ["Budget", "Concurrency", "Execution", "Timeouts", "Storage"])
+    for (const name of ["Cost and tokens", "Concurrency", "Execution", "Timeouts", "Storage"])
       expect(await screen.findByRole("heading", { name })).toBeTruthy();
     expect(screen.getByText(/Requested 8 · Effective 4/)).toBeTruthy();
     expect(screen.getByText("The Machine limit is 4.")).toBeTruthy();
@@ -1433,11 +1476,154 @@ describe("Resolved settings controls", () => {
         }),
       ),
     );
-    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "budget" } });
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "each run" } });
     expect(screen.queryByLabelText("Idle timeout")).toBeNull();
-    expect(screen.getByLabelText("Tokens per run")).toBeTruthy();
+    expect(screen.getByLabelText("Each run: Tokens")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(screen.getByLabelText<HTMLInputElement>("Idle timeout").value).toBe("1h 30m");
+  });
+
+  const limitOf = (row: string, path: [string, string, string], effective: (string | null)[]) => {
+    const [mapping, ...keys] = path;
+    const about = "What it may use. Empty is no limit.";
+    return ["Cost", "Tokens"].map((label, at): ConfigField => {
+      const quantity = at === 0 ? ("money" as const) : ("tokens" as const);
+      return {
+        label,
+        row,
+        path: [mapping, keys[at] ?? ""],
+        section: "Limits",
+        kind: "text",
+        description: about,
+        options: [],
+        effective: effective[at] ?? null,
+        rules: { quantity },
+      };
+    });
+  };
+
+  it("shows a limit as one line in dollars and in tokens, and takes an empty field as none", async () => {
+    const fields = [
+      ...limitOf("Each run", ["limits", "cost_per_run", "tokens_per_run"], ["$25", null]),
+      ...limitOf("Side chat, each day", ["side_chat", "cost_per_day", "tokens_per_day"], []),
+    ];
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# limit` : source,
+      fields,
+      values: { limits: { cost_per_run: 25 } },
+    }));
+    const cost = await screen.findByLabelText<HTMLInputElement>("Each run: Cost");
+    const tokens = screen.getByLabelText<HTMLInputElement>("Each run: Tokens");
+    expect([cost.value, tokens.value, tokens.placeholder]).toEqual(["25", "", "No limit"]);
+    expect(screen.getAllByText("What it may use. Empty is no limit.")).toHaveLength(2);
+    expect(screen.getByText("1 of 2 set here")).toBeTruthy();
+
+    fireEvent.change(tokens, { target: { value: "$5" } });
+    expect(tokens.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText("Write tokens, such as 40M or 600,000.")).toBeTruthy();
+    const sent = (edits: unknown) =>
+      waitFor(() =>
+        expect(call).toHaveBeenLastCalledWith("config.edit", expect.objectContaining({ edits })),
+      );
+    fireEvent.change(tokens, { target: { value: "40M" } });
+    await sent([{ op: "set", path: ["limits", "tokens_per_run"], value: "40M" }]);
+    fireEvent.change(cost, { target: { value: "30" } });
+    await sent([{ op: "set", path: ["limits", "cost_per_run"], value: "$30" }]);
+    fireEvent.change(cost, { target: { value: "" } });
+    await sent([{ op: "unset", path: ["limits", "cost_per_run"] }]);
+  });
+
+  it("draws the limit of a session and what is kept inside the limit of the run", async () => {
+    const run = (effective: (string | null)[]) => [
+      ...limitOf("Each run", ["limits", "cost_per_run", "tokens_per_run"], effective),
+      ...limitOf(
+        "Each session of an agent",
+        ["limits", "cost_per_session", "tokens_per_session"],
+        ["$5", "8M"],
+      ),
+      ...limitOf(
+        "Kept for the steps after the tasks",
+        ["limits", "downstream_cost", "downstream_tokens"],
+        ["$4"],
+      ),
+    ];
+    const drawn = async (effective: (string | null)[]) => {
+      mountFields(({ source }) => ({ source, fields: run(effective), values: {} }));
+      await screen.findByLabelText("Each run: Cost");
+      const bars = screen.queryAllByRole("img").map((bar) => bar.getAttribute("aria-label"));
+      cleanup();
+      return bars;
+    };
+    expect(await drawn(["$25", "40M"])).toEqual([
+      "$5 of the run's $25",
+      "$4 kept of the run's $25",
+    ]);
+    expect(await drawn([null, "40M"])).toEqual(["8M of the run's 40M"]);
+    expect(await drawn([])).toEqual([]);
+  });
+
+  it("says what a layer above does to each amount of a line", async () => {
+    const [cost, tokens] = limitOf(
+      "Kept for the steps after the tasks",
+      ["limits", "downstream_cost", "downstream_tokens"],
+      ["$4", "6M"],
+    );
+    if (!cost || !tokens) throw new Error("a line has two fields");
+    const impact = "Organization keeps $4. This layer can keep more, not less.";
+    mountFields(({ source }) => ({
+      source,
+      fields: [
+        { ...cost, rules: { quantity: "money", impact } },
+        { ...tokens, description: `${tokens.description} Inherited from Machine.` },
+      ],
+      values: { limits: { downstream_cost: "$1" } },
+    }));
+    const field = await screen.findByLabelText<HTMLInputElement>(
+      "Kept for the steps after the tasks: Tokens",
+    );
+    expect(field.placeholder).toBe("6M");
+    const says = document.getElementById(field.getAttribute("aria-describedby") ?? "");
+    expect([...(says?.children ?? [])].map((line) => line.textContent?.trim())).toEqual([
+      "What it may use. Empty is no limit.",
+      `Cost: $4 holds. ${impact}`,
+      "Tokens: Inherited from Machine.",
+    ]);
+  });
+
+  it("shows the prices a person set of a model as one line, and removes them together", async () => {
+    const rate = { input: "$1", cache_read: "$0.10", output: "$4" };
+    const fields = Object.entries({ input: "Input", cache_read: "Cache read", output: "Output" });
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# price` : source,
+      fields: fields.map(
+        ([key, label]): ConfigField => ({
+          label,
+          row: "internal-coder-2",
+          path: ["prices", "models", "internal-coder-2", key],
+          section: "Prices",
+          kind: "text",
+          description: "Dollars for a million tokens.",
+          options: [],
+          effective: rate[key as keyof typeof rate],
+          rules: { quantity: "money" },
+        }),
+      ),
+      values: { prices: { models: { "internal-coder-2": rate } } },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Prices" }));
+    const read = screen.getByLabelText<HTMLInputElement>("internal-coder-2: Cache read");
+    expect(read.value).toBe("0.10");
+    fireEvent.change(read, { target: { value: "0" } });
+    expect(read.getAttribute("aria-invalid")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove your price of internal-coder-2" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenLastCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "unset", path: ["prices", "models", "internal-coder-2"] }],
+        }),
+      ),
+    );
   });
 
   it("finds nested labels and visible model IDs without indexing command bodies or credentials", async () => {
@@ -1475,7 +1661,7 @@ describe("Settings access and recovery", () => {
       "runner",
       "organization",
     );
-    const field = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
+    const field = await screen.findByLabelText<HTMLInputElement>("Each day: Cost");
     expect(field.matches(":disabled")).toBe(true);
     expect(screen.getByRole("radio", { name: /Level 2/ }).matches(":disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: /Save signed policy/ })).toBeNull();

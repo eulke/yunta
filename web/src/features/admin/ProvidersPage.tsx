@@ -7,6 +7,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
+import { useActiveProject } from "../../lib/project";
 import { useNow } from "../../lib/useNow";
 import { hasMinimumRole } from "../../protocol/client";
 import type {
@@ -27,6 +28,8 @@ import { knownCli, providerName } from "../models/model";
 import { CHECKING, LOOK_FOR_NEW_MODELS } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
 import { type ProviderList, ProviderLists } from "../models/providerLists";
+import { ModelPrices } from "./ModelPrices";
+import { YourPlans } from "./YourPlans";
 
 const GATEWAY_STATE_META: Record<GatewayStatusState, { label: string; tone: SemanticTone }> = {
   configured: { label: "Configured", tone: "success" },
@@ -231,7 +234,7 @@ function ProviderModelsBlock({
   return (
     <div className="space-y-2 border-t border-border-subtle pt-2.5 min-w-0 text-caption">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <h3 className="font-medium text-ink-primary">Models</h3>
+        <h4 className="font-medium text-ink-primary">Models</h4>
         <span className="text-ink-muted">{checked}</span>
       </div>
       {ranOut ? <p className="text-tone-warning-fg">{ranOut}</p> : null}
@@ -263,9 +266,9 @@ function ProviderHeading({
   return (
     <div className="flex items-center gap-2 min-w-0 text-ink-primary">
       <ProviderMark cli={cli ?? null} />
-      <h2 id={id} className="text-title3 truncate">
+      <h3 id={id} className="text-title3 truncate">
         {name}
-      </h2>
+      </h3>
     </div>
   );
 }
@@ -279,6 +282,7 @@ export function ProvidersPage() {
     if (workspaceReady) lists.ask((model) => model.shown());
   }, [lists, workspaceReady]);
   const now = useNow();
+  const { activeProject } = useActiveProject();
   const headingOf = useId();
 
   const { model } = lists;
@@ -297,7 +301,7 @@ export function ProvidersPage() {
           </p>
           <h1 className="mt-1 text-title1 text-ink-primary">Providers</h1>
           <p className="mt-1 text-body text-ink-muted">
-            The agents Yunta can run here, the models each one offers and what it can reach.
+            How much of each plan is used, what your models cost, and the agents Yunta can run here.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -322,6 +326,17 @@ export function ProvidersPage() {
         <MaintenanceNotice reason={maintenanceReason} />
       ) : (
         <>
+          {workspaceReady ? (
+            <>
+              <YourPlans project={activeProject} now={now} />
+              <ModelPrices
+                project={activeProject}
+                now={now}
+                canSetPrice={hasMinimumRole(initQuery.data?.role, "admin")}
+              />
+            </>
+          ) : null}
+          <h2 className="pt-2 text-title3 text-ink-primary">Agents</h2>
           {providersQuery.isError ? (
             <ErrorBanner
               error={providersQuery.error}

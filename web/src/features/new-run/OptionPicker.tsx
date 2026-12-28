@@ -7,7 +7,7 @@ import type { Field, FieldView } from "./newRun";
 export function OptionPicker({ draft }: { draft: Draft }) {
   return (
     <>
-      <h3>Options</h3>
+      <h2>Options</h2>
       <PickerList>
         {draft.model.options().map((view) => (
           <OptionRow key={view.input} draft={draft} view={view} />

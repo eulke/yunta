@@ -112,6 +112,18 @@ pub enum ProviderAction {
         #[arg(long)]
         refresh: bool,
     },
+    /// Show what each model costs, and who sets each price.
+    Prices {
+        /// Download the published prices first.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show how much of your plan with each provider is used, and when it starts again.
+    Plans {
+        /// Ask each CLI first.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Show provider binary availability and hosts.
     Status,
     /// Show how a provider would launch on this machine and prove each step, spending no

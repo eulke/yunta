@@ -34,6 +34,30 @@ pub struct RunThread {
     pub addressees: Vec<Addressee>,
 }
 
+impl RunThread {
+    /// The same for who may not see prices. The engine words every sentence for its reader, so
+    /// this takes out what only says a cost.
+    #[must_use]
+    pub fn without_prices(mut self) -> Self {
+        for entry in &mut self.entries {
+            match &mut entry.body {
+                ThreadEntryBody::Step { cost, .. } | ThreadEntryBody::Outcome { cost, .. } => {
+                    *cost = None;
+                }
+                ThreadEntryBody::Request { .. }
+                | ThreadEntryBody::Message { .. }
+                | ThreadEntryBody::Plan { .. }
+                | ThreadEntryBody::Checks { .. }
+                | ThreadEntryBody::Decision { .. }
+                | ThreadEntryBody::Changes { .. }
+                | ThreadEntryBody::Fact { .. }
+                | ThreadEntryBody::FollowedBy { .. } => {}
+            }
+        }
+        self
+    }
+}
+
 /// One row of the thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadEntry {
@@ -83,6 +107,10 @@ pub enum ThreadEntryBody {
         task: Option<TaskId>,
         /// The sessions whose voice opens inside the row.
         sessions: Vec<SessionId>,
+        /// What those sessions cost so far: `$2.33`, or `4.10M tokens, no price`. Absent when they
+        /// used nothing, and for who may not see prices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<Timestamp>,
         /// The end of a failed command's output.
@@ -162,6 +190,10 @@ pub enum ThreadEntryBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<DeliveryView>,
         took_ms: u64,
+        /// What the run cost: `$26.45`, and by provider when more than one worked: `$26.45, Claude
+        /// Code $16.75 and Antigravity $9.69`. Absent as in a step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<String>,
         decisions_by_reader: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
@@ -413,4 +445,35 @@ pub enum ChangedLineKind {
     Context,
     Added,
     Removed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_without_prices_says_no_cost() {
+        let entry = |id: &str, body: serde_json::Value| serde_json::json!({ "id": id, "at": Timestamp::example(), "body": body });
+        let thread: RunThread = serde_json::from_value(serde_json::json!({
+            "run": RunId::example(), "revision": 1, "outlook": Outlook::from("Nothing for you"),
+            "moment": "Delivered", "addressees": [],
+            "entries": [
+                entry("plan", serde_json::json!({
+                    "kind": "step", "node": "plan", "visit": 1, "does": "agent", "label": "plan",
+                    "state": "done", "summary": "3 tasks", "sessions": [], "cost": "$2.33",
+                    "findings": [],
+                })),
+                entry("end", serde_json::json!({
+                    "kind": "outcome", "headline": "Delivered", "took_ms": 1,
+                    "cost": "$26.45, Claude Code $16.75 and Antigravity $9.69",
+                    "decisions_by_reader": 1,
+                })),
+            ],
+        }))
+        .unwrap();
+        let hidden = thread.clone().without_prices();
+        let wire = serde_json::to_string(&hidden).unwrap();
+        assert!(!wire.contains("cost") && !wire.contains('$'), "{wire}");
+        assert_eq!(hidden.entries.len(), thread.entries.len());
+    }
 }

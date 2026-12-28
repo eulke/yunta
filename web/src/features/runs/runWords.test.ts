@@ -26,6 +26,7 @@ import { caseTitle } from "../inbox/inbox";
 import { alone, figureOf, plainFigure, stepAgents } from "../models/relay";
 import * as evidence from "./evidenceWords";
 import * as record from "./recordWords";
+import { TOKEN_KINDS } from "./usageWords";
 
 interface State {
   readonly state: string;
@@ -48,11 +49,7 @@ interface Words {
     readonly entries: readonly ThreadEntry[];
     readonly round: Json;
   }[];
-  readonly costs: readonly {
-    readonly shows: boolean | null;
-    readonly tokens: number;
-    readonly says: string;
-  }[];
+  readonly usage: readonly { readonly run: RunView; readonly usage: Json }[];
   readonly steps: readonly { readonly run: RunView; readonly steps: readonly Json[] }[];
   readonly receipts: readonly {
     readonly standing: record.ReceiptStanding;
@@ -129,17 +126,18 @@ function findingsSay(entries: readonly ThreadEntry[]) {
 }
 
 function usageSays(run: RunView) {
-  const sessions = record.sessionCounts(run);
+  const sessions = record.bySession(run);
   return {
-    facts: record.usageFacts(run, true),
-    uncertain: sessions.some(({ marks }) => marks.includes("uncertain")),
-    sessions: sessions.map(({ session, about, marks, counts, prompt }) => ({
+    show_all: record.showAll(sessions.length),
+    sessions: sessions.map(({ session, about, marks, cost, counts, title, lines }) => ({
       session: session.id,
       about,
       marks,
       figure: plainFigure(figureOf(alone(session))),
-      counts: record.COUNT_NAMES.map((name, at) => ({ name, value: counts[at] })),
-      prompt,
+      cost,
+      counts: TOKEN_KINDS.map(({ kind, name }) => ({ name, tokens: counts[kind] })),
+      title,
+      lines,
     })),
   };
 }
@@ -183,6 +181,7 @@ describe("the words of a recorded run", () => {
           .find(({ length }) => length > 0) ?? [],
       failures: failuresSay(run),
       usage: usageSays(run),
+      progress: record.stepsFacts(run),
       steps: stepsSay(run, entries),
       failed_attempts: (run.failures ?? []).map(record.failedAttempt),
       details: {
@@ -211,8 +210,8 @@ describe("the words no recorded run reaches", () => {
       expect(evidence.roundBefore(decision, entries)).toEqual(round);
   });
 
-  it.each(words.costs)("price $tokens tokens: $says", ({ shows, tokens, says }) => {
-    expect(record.costSays(shows, tokens)).toBe(says);
+  it("tell what each session used, the dearest first", () => {
+    for (const { run, usage } of words.usage) expect(usageSays(run)).toEqual(usage);
   });
 
   it("tell how each step stands and who did it", () => {

@@ -8,6 +8,7 @@
 //! - `docs`: agent documentation shape checks (`--check`) and per-path digests (`--about`).
 //! - `packs`: bundled pack manifest, audit, and workflow verification.
 //! - `phase`: milestone-scoped verification suites without wiping build caches.
+//! - `prices`: built-in copy of the public price list, downloaded and written, or checked for its form.
 //! - `quick`: diff-aware verification over the affected crate subgraph.
 //! - `schema`: JSON Schema emission and freshness verification for public types.
 //! - `sdk`: deterministic TypeScript 7 protocol SDK generation and drift check.
@@ -21,6 +22,7 @@ mod deps;
 mod docs;
 mod packs;
 mod phase;
+mod prices;
 mod quick;
 mod schema;
 mod sdk;
@@ -60,6 +62,12 @@ enum XtaskCommand {
     /// Generate or verify exported Surco design tokens under `web/src/tokens/`.
     Tokens {
         /// Fail if committed token bundles drift from `surco-tokens`.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Download the public price list into the built-in copy, or verify the form of that copy.
+    Prices {
+        /// Fail if the committed copy is not as this command writes it, without a connection.
         #[arg(long)]
         check: bool,
     },
@@ -122,6 +130,9 @@ fn main() -> ExitCode {
         XtaskCommand::Sdk { check } => sdk::run(if check { Mode::Check } else { Mode::Write }),
         XtaskCommand::Tokens { check } => {
             tokens::run(if check { Mode::Check } else { Mode::Write })
+        }
+        XtaskCommand::Prices { check } => {
+            prices::run(if check { Mode::Check } else { Mode::Write })
         }
         XtaskCommand::Smells { check } => {
             if check {

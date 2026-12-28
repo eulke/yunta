@@ -25,13 +25,15 @@ use yunta_client::bridge::{
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_domain::grant::who_reached;
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::WorkItemEnvelope;
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
 use yunta_protocol::views::{DecisionView, RunView};
-use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
+use yunta_render::plan::limit_to_raise;
+use yunta_render::views::{checks_failed, failure_summary, what_it_does};
 
 pub use server::{run_github_bridge_server, GitHubBridgeServer};
 
@@ -249,9 +251,9 @@ fn status_message(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut message = format!(
-                "### Yunta run stopped\n\nRun `{}` stopped because of {}.",
+                "### Yunta run stopped\n\nRun `{}` · {}.",
                 run.id.short_id(),
-                stop_reason_label(reason)
+                what_it_does(run)
             );
             if let Some(failure) = failure_summary(run, None) {
                 message.push_str(&format!("\n\nLast failed step · {failure}"));
@@ -281,7 +283,9 @@ pub fn format_decision_comment_with_run(
     limit_chars: usize,
 ) -> String {
     let failure = decision.kind == DecisionKind::Failure;
-    let mut md = if failure {
+    let mut md = if let Some(grant) = limit_to_raise(decision) {
+        format!("### {}\n\n", who_reached(grant.cap, decision.node.as_str()))
+    } else if failure {
         format!("### Yunta check failed at `{}`\n\n", decision.node)
     } else {
         format!("### Yunta gate waiting: `{}`\n\n", decision.node)
@@ -318,6 +322,10 @@ pub fn format_decision_comment_with_run(
         md.push_str("\n**What happens next**\n\n");
         md.push_str(&code_items(&brief.choices));
     }
+    if !brief.amounts.is_empty() {
+        md.push_str("\n**You can grant**, with the amount after `grant`\n\n");
+        md.push_str(&code_items(&brief.amounts));
+    }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
     } else {
@@ -341,7 +349,7 @@ pub fn format_decision_comment_with_run(
 /// via [`surco_markdown::description`].
 #[must_use]
 pub fn format_receipt_comment(receipt: &Receipt, limit_chars: usize) -> String {
-    let doc = yunta_render::views::render_receipt(receipt);
+    let doc = yunta_render::views::render_receipt_comment(receipt);
     surco_markdown::description(&doc, limit_chars)
 }
 
@@ -680,6 +688,28 @@ mod tests {
     use super::*;
     use yunta_client::bridge::{parse_bridge_command, BridgeCommand};
     use yunta_domain::document::{Part, Passage};
+
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_says_so_with_the_amounts_to_grant() {
+        let decision = yunta_render::stories::sample_limit_decision();
+        let comment = format_decision_comment_with_run(&decision, None, GITHUB_COMMENT_LIMIT);
+        let says = [
+            "### The run reached its limit\n",
+            "$26.45, over the run's limit of $25.",
+            "- `1. Grant the run $7 more (grant) · New limit $32, $5.55 left`\n",
+            "**You can grant**, with the amount after `grant`\n\n- `$5: New limit $30, $3.55 left`\n",
+            "- `$25: New limit $50, $23.55 left`\n",
+            &format!("`/yunta decide --decision {} <option>`", decision.id),
+        ];
+        let mut rest = comment.as_str();
+        for words in says {
+            let Some((_, after)) = rest.split_once(words) else {
+                panic!("`{words}` is not next in:\n{comment}");
+            };
+            rest = after;
+        }
+    }
 
     #[test]
     fn parses_slash_commands_and_ignores_plain_comments() {

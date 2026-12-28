@@ -42,9 +42,9 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
-    unread_says, Action, Call, ChatAct, ChatRow, Confirmation, Focus, KeptNote, Link, MenuAct,
-    ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, WaitingDecision,
-    Writing, WritingBox,
+    unread_says, Action, AmountChoice, Call, ChatAct, ChatRow, Confirmation, Focus, KeptNote, Link,
+    MenuAct, ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, UsageCard,
+    WaitingDecision, Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -180,8 +180,9 @@ struct Before {
 #[derive(Debug, Clone, PartialEq)]
 struct Signing {
     before: Before,
-    /// The rows of it the person has seen, from the top.
-    seen: usize,
+    /// The rows of it the person has seen, from the top. `None` until it is painted, because one
+    /// with no line over its buttons is seen whole at once.
+    seen: Option<usize>,
     /// What they read. Other words are read again before they are signed.
     read: Option<ReadToSign>,
 }
@@ -340,6 +341,7 @@ impl RunScreen {
                 }
                 turn
             }
+            StartsAt::RaiseLimit => self.act(Action::Pick(MenuAct::RaiseLimit)),
         }
     }
 
@@ -565,6 +567,20 @@ impl RunScreen {
                 // What stops a provider stays unknown, and every way on is still there.
                 Err(_) => Reaction::default(),
             },
+            Call::ReadQuotas(params) => match decoded(answer) {
+                Ok(quotas) => window.quotas_read(params.refresh, quotas),
+                Err(_) => {
+                    window.quotas_unread();
+                    Reaction::default()
+                }
+            },
+            Call::PreviewGrant(ticket, _) => {
+                match decoded(answer) {
+                    Ok(preview) => window.grant_previewed(ticket, preview, now),
+                    Err(error) => window.grant_unpreviewed(ticket, &error),
+                }
+                Reaction::default()
+            }
         }
     }
 
@@ -614,11 +630,16 @@ impl RunScreen {
             Some(Focus::Confirmation) => self.keyboard = Keyboard::Run,
             _ => {}
         }
-        turn.wants = reaction.open.map(|open| match open {
-            Opens::Run { run, warnings } => Wants::StartedRun { run, warnings },
-            Opens::NewRun { request, .. } => Wants::NewRun { request },
-            Opens::Runs => Wants::Runs,
-        });
+        turn.wants = match reaction.open {
+            Some(Opens::Run { run, warnings }) => Some(Wants::StartedRun { run, warnings }),
+            Some(Opens::NewRun { request, .. }) => Some(Wants::NewRun { request }),
+            Some(Opens::Runs) => Some(Wants::Runs),
+            Some(Opens::Usage) => {
+                let usage = Evidence::new(About::Record(Section::Usage));
+                return turn.and(self.open_evidence(usage));
+            }
+            None => None,
+        };
         turn.and(self.settle())
     }
 
@@ -628,7 +649,7 @@ impl RunScreen {
                 on: self.on.take(),
                 writes: self.writes,
             },
-            seen: 0,
+            seen: None,
             read: None,
         });
         self.writes = false;
@@ -682,7 +703,7 @@ impl RunScreen {
         });
         if signing.read != read {
             signing.read = read;
-            signing.seen = 0;
+            signing.seen = None;
         }
     }
 
@@ -783,7 +804,7 @@ impl RunScreen {
             }
             WritingBox::Confirming(open) => {
                 if let Some(limit) = &open.limit {
-                    follow(&mut self.texts.limit, &limit.amount);
+                    follow(&mut self.texts.limit, &limit.amount.text);
                 }
             }
             WritingBox::Reading | WritingBox::ReadOnly(_) => self.texts.text.clear(),
@@ -1153,13 +1174,14 @@ impl RunScreen {
     /// The painter showed the confirmation as far as this row.
     pub(crate) fn saw(&mut self, rows: usize) {
         if let Some(signing) = &mut self.signing {
-            signing.seen = signing.seen.max(rows);
+            signing.seen = signing.seen.max(Some(rows));
         }
     }
 
     fn saw_it_all(&self) -> bool {
         let rows = self.laid.above_text.roll.rows();
-        (self.signing.as_ref()).is_some_and(|signing| signing.seen > 0 && signing.seen >= rows)
+        let seen = self.signing.as_ref().and_then(|signing| signing.seen);
+        seen.is_some_and(|seen| seen >= rows)
     }
 
     // The keys that move and press.
@@ -1504,7 +1526,7 @@ impl RunScreen {
             Stop::Button(press) => self.act(Action::Press(press)),
             Stop::ReadAgain => {
                 if let Some(signing) = &mut self.signing {
-                    signing.seen = 0;
+                    signing.seen = None;
                 }
                 self.desk_top = 0;
                 self.act(Action::ReadAgain)
@@ -1818,6 +1840,42 @@ impl RunScreen {
                     _ => Turn::default(),
                 }
             }
+        }
+    }
+
+    // What the run uses.
+
+    /// The card of the header's meter, while it is open.
+    pub(crate) fn usage_card(&self) -> Option<UsageCard> {
+        self.window.usage_card(self.now)
+    }
+
+    /// The amounts to choose from in the field the cursor is on.
+    pub(crate) fn amounts(&self) -> &[AmountChoice] {
+        let field = match (&self.desk, &self.on) {
+            (WritingBox::Writing(writing), Some(Stop::Amount)) => writing.amount.as_ref(),
+            (WritingBox::Confirming(open), Some(Stop::LimitAmount)) => {
+                open.limit.as_ref().map(|limit| &limit.amount)
+            }
+            _ => None,
+        };
+        field.map_or(&[], |field| field.choices.as_slice())
+    }
+
+    /// The amount `by` places from the one in the field. An amount a person wrote is none of
+    /// them, and goes to the first.
+    fn amount_beside(&self, by: isize) -> Option<&AmountChoice> {
+        let amounts = self.amounts();
+        match amounts.iter().position(|choice| choice.chosen) {
+            Some(at) => amounts.get(at.checked_add_signed(by)?),
+            None => amounts.first(),
+        }
+    }
+
+    fn choose_the_amount_beside(&mut self, by: isize) -> Turn {
+        match self.amount_beside(by).map(|choice| choice.amount.clone()) {
+            Some(amount) => self.act(Action::SetAmount(amount)),
+            None => Turn::default(),
         }
     }
 

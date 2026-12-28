@@ -17,6 +17,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     minimum_version: (2, 1, 0),
     model_prefix: "claude-",
     takes_families: true,
+    says_its_cost: true,
     efforts: &["low", "medium", "high", "xhigh", "max"],
     hosts: &["api.anthropic.com", "console.anthropic.com", "platform.claude.com"],
     list_hosts: &[],
@@ -35,6 +36,7 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     api_base_url: None,
     command_base_url_env: Some("ANTHROPIC_BASE_URL"),
     credential_env: &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+    plan_token_env: Some("CLAUDE_CODE_OAUTH_TOKEN"),
     // Without the second flag, Claude Code still starts the MCP servers of the person's account
     // and of the project's `.mcp.json`.
     switch: PersonalSwitch::Flags(&["--setting-sources", "", "--strict-mcp-config"]),

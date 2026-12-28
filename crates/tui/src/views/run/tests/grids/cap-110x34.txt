@@ -25,7 +25,7 @@
 
 
 
-     ┌ ◆ report reached a limit. How should the run go on? ─────────────────────────────────────────────┐
+     ┌ ◆ report reached its limit. How should the run go on? ───────────────────────────────────────────┐
      │   3 visits, at its limit of 3.                                                                   │
      │ Amount to add  1                                                                                 │
      │ Add a note to your answer…                                                                       │

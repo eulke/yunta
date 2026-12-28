@@ -24,6 +24,7 @@ use crate::migrations::{
     check_and_advance_sqlite_projection_version, migrate, write_projection_version,
     PROJECTION_VERSION,
 };
+use crate::spend::{economics_of_runs, RunTurns};
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
@@ -1415,11 +1416,6 @@ impl SqliteStore {
         since_ms: Option<i64>,
         until_ms: Option<i64>,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
-        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
-        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
-        /// One million tokens scaling divisor for cost estimation.
-        const ONE_MILLION_TOKENS: u64 = 1_000_000;
-
         struct RunMetricsAgg {
             total_runs: i64,
             running_runs: i64,
@@ -1431,9 +1427,8 @@ impl SqliteStore {
             confined_runs: i64,
             untrusted_gated_runs: i64,
             engine_faults: i64,
-            total_weighted_tokens: i64,
-            total_cache_read_tokens: i64,
-            recorded_cost_cents: i64,
+            spent: [i64; 5],
+            priced_runs: i64,
         }
 
         let conn = self.lock_reader()?;
@@ -1451,9 +1446,8 @@ impl SqliteStore {
                 confined_runs: r.get(7)?,
                 untrusted_gated_runs: r.get(8)?,
                 engine_faults: r.get(9)?,
-                total_weighted_tokens: r.get(10)?,
-                total_cache_read_tokens: r.get(11)?,
-                recorded_cost_cents: r.get(12)?,
+                spent: [r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?],
+                priced_runs: r.get(15)?,
             })
         };
         let RunMetricsAgg {
@@ -1467,9 +1461,8 @@ impl SqliteStore {
             confined_runs,
             untrusted_gated_runs,
             engine_faults,
-            total_weighted_tokens,
-            total_cache_read_tokens,
-            recorded_cost_cents,
+            spent,
+            priced_runs,
         } = if let Some(proj) = project_id {
             conn.prepare_cached(
                 "SELECT
@@ -1483,9 +1476,12 @@ impl SqliteStore {
                 COUNT(*) FILTER (WHERE r.confined != 0),
                 COUNT(*) FILTER (WHERE r.untrusted_gated != 0),
                 COALESCE(SUM(r.engine_faults), 0),
-                COALESCE(SUM(r.weighted_tokens), 0),
+                COALESCE(SUM(r.cost_micros), 0),
+                COALESCE(SUM(r.tokens), 0),
+                COALESCE(SUM(r.unpriced_tokens), 0),
+                COALESCE(SUM(r.input_tokens), 0),
                 COALESCE(SUM(r.cache_read_tokens), 0),
-                COALESCE(SUM(r.estimated_cost_cents), 0)
+                COUNT(*) FILTER (WHERE r.cost_micros > 0 OR r.tokens > r.unpriced_tokens)
              FROM runs r
              LEFT JOIN run_starters rs ON rs.run_id = r.run_id
              WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
@@ -1505,9 +1501,12 @@ impl SqliteStore {
                 COUNT(*) FILTER (WHERE confined != 0),
                 COUNT(*) FILTER (WHERE untrusted_gated != 0),
                 COALESCE(SUM(engine_faults), 0),
-                COALESCE(SUM(weighted_tokens), 0),
+                COALESCE(SUM(cost_micros), 0),
+                COALESCE(SUM(tokens), 0),
+                COALESCE(SUM(unpriced_tokens), 0),
+                COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(estimated_cost_cents), 0)
+                COUNT(*) FILTER (WHERE cost_micros > 0 OR tokens > unpriced_tokens)
              FROM runs
              WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
             )?
@@ -1586,15 +1585,6 @@ impl SqliteStore {
         let total_u = u64::try_from(total_runs).unwrap_or(0);
         let finished_u = u64::try_from(finished_runs).unwrap_or(0);
         let delivered_u = u64::try_from(delivered_runs).unwrap_or(0);
-        let weighted_u = u64::try_from(total_weighted_tokens).unwrap_or(0);
-        let cache_u = u64::try_from(total_cache_read_tokens).unwrap_or(0);
-        let avg_tokens = weighted_u.checked_div(total_u).unwrap_or(0);
-        let recorded_cost_u = u64::try_from(recorded_cost_cents).unwrap_or(0);
-        let estimated_cost_cents = if recorded_cost_u > 0 {
-            recorded_cost_u
-        } else {
-            weighted_u.saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS) / ONE_MILLION_TOKENS
-        };
         let clean_bps = delivered_u
             .saturating_mul(10_000)
             .checked_div(finished_u)
@@ -1623,17 +1613,7 @@ impl SqliteStore {
                 policy_refusals: u64::try_from(policy_refusals).unwrap_or(0),
                 engine_faults: u64::try_from(engine_faults).unwrap_or(0),
             }),
-            economics: Some(yunta_domain::metrics::EconomicsMetrics {
-                cost_basis: Some(if recorded_cost_u > 0 {
-                    yunta_domain::metrics::CostBasis::Recorded
-                } else {
-                    yunta_domain::metrics::CostBasis::WeightedTokens
-                }),
-                total_weighted_tokens: weighted_u,
-                total_cache_read_tokens: cache_u,
-                avg_weighted_tokens_per_run: avg_tokens,
-                estimated_cost_cents,
-            }),
+            economics: Some(economics_of_runs(spent, priced_runs)),
         })
     }
 
@@ -4243,7 +4223,9 @@ pub fn rebuild_projections_on_conn(
 
     let mut folded_by_run: BTreeMap<RunId, RunState> = BTreeMap::new();
     for ev in &all_events {
-        apply_event_to_projections(&tx, ev)?;
+        let prev = folded_by_run.remove(&ev.run).unwrap_or_default();
+        let state = fold(prev, ev);
+        apply_event_to_projections(&tx, ev, || Ok(RunTurns::of(&state)))?;
         if let EventBody::RunCreated {
             spend_project: None,
             ..
@@ -4254,8 +4236,7 @@ pub fn rebuild_projections_on_conn(
                     .execute(params![ev.run.as_str(), prior_proj])?;
             }
         }
-        let prev = folded_by_run.remove(&ev.run).unwrap_or_default();
-        folded_by_run.insert(ev.run.clone(), fold(prev, ev));
+        folded_by_run.insert(ev.run.clone(), state);
     }
     let snap_ver = i64::from(PROJECTION_VERSION);
     for (run_id, state) in folded_by_run {
@@ -4534,13 +4515,55 @@ fn append_preserialized_in_tx(
         )?;
     }
 
-    apply_event_to_projections(tx, event)
+    apply_event_to_projections(tx, event, || turns_with(tx, event))
 }
 
-fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), StoreError> {
+/// What the turns of the run of `event` say once it is in the log.
+fn turns_with(tx: &Connection, event: &Event) -> Result<RunTurns, StoreError> {
+    let before: Option<String> = tx
+        .prepare_cached("SELECT turns_json FROM runs WHERE run_id = ?1")?
+        .query_row([event.run.as_str()], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let before = match before {
+        Some(json) => serde_json::from_str(&json)?,
+        None => RunTurns::default(),
+    };
+    Ok(before.then(event))
+}
+
+/// `turns` answers what the turns of the run say once `event` is in its log. Only the start and
+/// the end of a turn ask.
+fn apply_event_to_projections(
+    tx: &Connection,
+    event: &Event,
+    turns: impl FnOnce() -> Result<RunTurns, StoreError>,
+) -> Result<(), StoreError> {
     let run_id = event.run.as_str();
     let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
     let at_ms = event.at.as_millis();
+
+    if matches!(
+        event.body,
+        EventBody::TurnStarted { .. } | EventBody::TurnFinished { .. }
+    ) {
+        let turns = turns()?;
+        let [cost_micros, tokens, unpriced_tokens, input_tokens, cache_read_tokens] =
+            turns.columns();
+        tx.prepare_cached(
+            "UPDATE runs SET cost_micros = ?2, tokens = ?3, unpriced_tokens = ?4,
+             input_tokens = ?5, cache_read_tokens = ?6, turns_json = ?7 WHERE run_id = ?1",
+        )?
+        .execute(params![
+            run_id,
+            cost_micros,
+            tokens,
+            unpriced_tokens,
+            input_tokens,
+            cache_read_tokens,
+            serde_json::to_string(&turns)?,
+        ])?;
+    }
 
     match &event.body {
         EventBody::RunCreated {
@@ -4757,52 +4780,6 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             for digest in event_digests(&event.body) {
                 insert_run_object_ref(tx, run_id, digest)?;
             }
-        }
-        EventBody::TurnFinished {
-            usage,
-            metrics,
-            session,
-            ..
-        } => {
-            // Rebuilds see events past the projection cursor. Fold only this
-            // allocation's window up to the receipt, including partial reports.
-            let mut prior = RunState::default();
-            if let Some(start) = metrics.as_ref().and_then(|m| m.start) {
-                let mut stmt=tx.prepare_cached("SELECT seq, body_json FROM events
-                    WHERE run_id=?1 AND seq>=?2 AND seq<?3 AND kind IN ('turn_started','turn_finished')
-                    ORDER BY seq")?;
-                let rows = stmt.query_map(
-                    params![run_id, i64::try_from(start).unwrap_or(i64::MAX), seq],
-                    |r| Ok((r.get::<_, i64>(0)?.unsigned_abs(), r.get::<_, String>(1)?)),
-                )?;
-                for row in rows {
-                    let (ordinal, json) = row?;
-                    let turn = Event {
-                        seq: Seq::new(ordinal)?,
-                        body: deserialize_event_body(&json)?,
-                        ..event.clone()
-                    };
-                    prior = fold(prior, &turn);
-                }
-            }
-            let confirmed = prior.owns_charge(session, metrics.as_ref())
-                && !metrics.as_ref().is_some_and(|m| m.unsettled);
-            let wt = if confirmed {
-                i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX)
-            } else {
-                0
-            };
-            let cr = if confirmed {
-                i64::try_from(usage.cache_read).unwrap_or(i64::MAX)
-            } else {
-                0
-            };
-            tx.prepare_cached(
-                "UPDATE runs SET weighted_tokens = weighted_tokens + ?2,
-                 cache_read_tokens = cache_read_tokens + ?3,
-                 last_seq = ?4, updated_at_ms = ?5 WHERE run_id = ?1",
-            )?
-            .execute(params![run_id, wt, cr, seq, at_ms])?;
         }
         // A run is confined while every session it opens runs in the OS sandbox.
         EventBody::SessionOpened { launch, .. }
@@ -5827,13 +5804,18 @@ mod tests {
     fn a_store_of_an_earlier_release_rebuilds_its_snapshots_when_it_opens() {
         /// What the release that wrote a projection version kept in another way.
         type WroteIt = fn(&mut serde_json::Value);
-        let earlier: [(u32, WroteIt); 2] = [
+        let earlier: [(u32, WroteIt); 3] = [
             (1, |state| {
                 state["grants"] = serde_json::json!({ "session_tokens": 5 });
             }),
             (2, |state| {
                 let step = state["nodes"]["check"].as_object_mut().unwrap();
                 step.remove("stopped").unwrap();
+            }),
+            (3, |state| {
+                let state = state.as_object_mut().unwrap();
+                state.remove("sessions").unwrap();
+                state.insert("tokens".into(), serde_json::json!({ "weighted_tokens": 5 }));
             }),
         ];
         for (version, wrote_it) in earlier {

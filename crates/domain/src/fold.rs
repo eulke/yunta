@@ -8,17 +8,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
+use yunta_provider_catalog::KnownCli;
+
 use crate::config::RunConfig;
-use crate::document::{FindingSeverity, TokenTotals};
+use crate::document::{FindingSeverity, PendingUsage};
 use crate::event::{
     CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
-    RunFollows, RunOutcome, RunStatus, RunTarget, StopReason,
+    RunFollows, RunOutcome, RunStatus, RunTarget, StopReason, TurnAllocation, TurnMetrics,
 };
 use crate::grant::GrantScope;
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodeId, NodePath, OptionId,
-    OutputName, ProjectId, RunId, RunnerName, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, StepId, TaskId,
+    Timestamp, WorkflowName,
 };
+use crate::model::says_default;
+use crate::spend::{Billing, Measure, Spend, SpendLimit, Used};
 
 /// A pass certifies the obligations present at this sequence and coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -119,6 +124,32 @@ pub struct ActiveCallFrame {
     pub prompt_files: BTreeMap<String, Digest>,
 }
 
+/// Whose the use of a session is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOrigin {
+    pub node: NodePath,
+    /// The task of a plan it builds, or reviews.
+    pub task: Option<TaskId>,
+    pub provider: ProviderId,
+    /// The CLI it launched. Absent for an agent Yunta knows nothing about.
+    pub cli: Option<KnownCli>,
+    /// The ID its CLI last said it answers with, or was asked to run. `None` when its CLI chose
+    /// and did not say which.
+    pub model: Option<String>,
+}
+
+/// What the turns of one session used, once each of them ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpend {
+    /// Absent when the log has its turns and not how it opened.
+    pub origin: Option<SessionOrigin>,
+    pub spent: Spend,
+    /// A turn of it ended without saying what it used, so `spent` is the least it can be.
+    pub at_least: bool,
+    /// Who pays, as each of its turns that used something said. `None` is one that did not say.
+    pub billing: BTreeSet<Option<Billing>>,
+}
+
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,14 +185,17 @@ pub struct RunState {
     pub active_sessions: BTreeMap<SessionId, NodePath>,
     /// Unsettled allocations survive stops and worker loss until actual usage arrives.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub allocations: BTreeMap<SessionId, (u64, crate::event::TurnAllocation)>,
+    pub allocations: BTreeMap<SessionId, (u64, TurnAllocation)>,
     /// The latest nonempty report for a turn awaiting final settlement.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub partial_usage: BTreeMap<SessionId, TokenTotals>,
+    pub partial_usage: BTreeMap<SessionId, Spend>,
+    /// What the turns that ended used. The only count of it: the run's is [`RunState::spent`], and
+    /// a step's is that of its sessions. A snapshot that counts it another way does not parse, and
+    /// the log is folded again.
+    pub sessions: BTreeMap<SessionId, SessionSpend>,
     pub active_leases: BTreeSet<LeaseId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
-    pub tokens: TokenTotals,
     /// Amounts people granted, by what each raises. Read through [`RunState::granted`].
     #[serde_as(as = "Vec<(_, _)>")]
     pub grants: BTreeMap<GrantScope, u64>,
@@ -244,9 +278,9 @@ impl Default for RunState {
             active_sessions: BTreeMap::new(),
             allocations: BTreeMap::new(),
             partial_usage: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             active_leases: BTreeSet::new(),
             deadlines: BTreeMap::new(),
-            tokens: TokenTotals::default(),
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivery_judgments: BTreeMap::new(),
@@ -319,29 +353,52 @@ impl RunState {
         !self.parked_sessions.is_empty()
     }
 
-    /// A partial counter consumes its reservation first. Excess is real exposure.
-    pub fn committed_and_reserved(&self, live: &BTreeMap<SessionId, u64>) -> u64 {
-        let occupied = self.allocations.iter().fold(
-            self.tokens.weighted_tokens,
-            |n, (id, (_, allocation))| {
-                n.saturating_add(
-                    allocation
-                        .tokens
-                        .max(live.get(id).copied().unwrap_or_default()),
-                )
-            },
-        );
-        live.iter()
-            .filter(|(id, _)| !self.allocations.contains_key(id))
-            .fold(occupied, |n, (_, used)| n.saturating_add(*used))
+    /// What the turns that ended used, by model and price.
+    #[must_use]
+    pub fn spent(&self) -> Spend {
+        let mut spent = Spend::default();
+        for session in self.sessions.values() {
+            spent.merge(&session.spent);
+        }
+        spent
+    }
+
+    /// What counts against its limit: what was used, and all that a turn set aside when nobody
+    /// watches it any more, because it may have used that too. `live` has the turns under way, with
+    /// what each one used so far, and what they only set aside does not count.
+    #[must_use]
+    pub fn charged(&self, live: &BTreeMap<SessionId, Used>) -> Used {
+        let lost = self.allocations.iter();
+        let lost = lost.filter(|(session, _)| !live.contains_key(session));
+        let lost = lost.map(|(session, (_, turn))| {
+            let used = self.heard_of(session, live);
+            used.plus(turn.reserved.left(&used).as_used())
+        });
+        let under_way = live.keys().map(|session| self.heard_of(session, live));
+        lost.chain(under_way).fold(self.spent().used(), Used::plus)
+    }
+
+    /// What no other turn can take: [`Self::charged`], and what each turn of `live` set aside
+    /// beyond what it used. A turn uses up what it set aside first, and past that it is held at
+    /// what it used, measure by measure.
+    #[must_use]
+    pub fn occupied(&self, live: &BTreeMap<SessionId, Used>) -> Used {
+        let held = live.keys().filter_map(|session| {
+            let (_, turn) = self.allocations.get(session)?;
+            Some(turn.reserved.left(&self.heard_of(session, live)).as_used())
+        });
+        held.fold(self.charged(live), Used::plus)
+    }
+
+    /// What the open turn of `session` used, as far as anyone heard.
+    fn heard_of(&self, session: &SessionId, live: &BTreeMap<SessionId, Used>) -> Used {
+        let logged = self.partial_usage.get(session).map(Spend::used);
+        let live = live.get(session).copied();
+        logged.unwrap_or_default().larger(live.unwrap_or_default())
     }
 
     /// Older logs do not identify a start and retain their original interpretation.
-    pub fn owns_charge(
-        &self,
-        session: &SessionId,
-        metrics: Option<&crate::event::TurnMetrics>,
-    ) -> bool {
+    pub fn owns_charge(&self, session: &SessionId, metrics: Option<&TurnMetrics>) -> bool {
         match (self.allocations.get(session), metrics.and_then(|m| m.start)) {
             (None, None) => true,
             (Some((expected, _)), Some(start)) => *expected == start,
@@ -350,28 +407,21 @@ impl RunState {
     }
 
     /// Captures unresolved starts without counting partial reports as final spend.
-    pub fn pending_usage(&self) -> BTreeMap<String, crate::document::PendingUsage> {
+    pub fn pending_usage(&self) -> BTreeMap<String, PendingUsage> {
         let mut outstanding = BTreeMap::new();
         for (session, (start, allocation)) in &self.allocations {
-            let reported = self.partial_usage.get(session).copied();
-            outstanding.insert(
-                start.to_string(),
-                crate::document::PendingUsage {
-                    reported,
-                    reserved_weighted: allocation
-                        .tokens
-                        .saturating_sub(reported.map_or(0, |u| u.weighted_tokens)),
-                },
-            );
+            let reported = self.partial_usage.get(session).cloned().unwrap_or_default();
+            let reserved = allocation.reserved.left(&reported.used());
+            outstanding.insert(start.to_string(), PendingUsage { reported, reserved });
         }
         outstanding
     }
 
     /// What people granted of `cap` at `node`: the run's grants of it plus that node's. With no
     /// node, the run's grants alone. The engine's enforcements add this to the limit they read:
-    /// the run's token budget, a node's visits, deadline and session tokens, the box of a session
-    /// the daemon launches, and the disk ceiling a closing session meets. Not the box of a
-    /// command a worker runs, which takes its limits from the workspace's configuration.
+    /// what the run and a session may use, a node's visits and deadline, the box of a session the
+    /// daemon launches, and the disk ceiling a closing session meets. Not the box of a command a
+    /// worker runs, which takes its limits from the workspace's configuration.
     #[must_use]
     pub fn granted(&self, cap: CapKind, node: Option<&NodePath>) -> u64 {
         self.grants
@@ -382,12 +432,30 @@ impl RunState {
             .fold(0, |sum, (_, amount)| sum.saturating_add(*amount))
     }
 
-    /// The run's weighted-token cap with what people granted the run.
-    pub fn effective_token_cap(&self) -> u64 {
-        self.config
-            .limits
-            .weighted_tokens_per_run
-            .saturating_add(self.granted(CapKind::Tokens, None))
+    /// What the run may use: the limit frozen when it started, with what people granted it. Not
+    /// the organization's ceiling, which holds beside it and changes with its policy.
+    #[must_use]
+    pub fn run_limit(&self) -> SpendLimit {
+        self.raised(self.config.limits.run, CapKind::of_run, None)
+    }
+
+    /// What one session of `node` may use: the tighter of the run's limit for a session and the
+    /// node's `own`, with what people granted the run's sessions and that node's.
+    #[must_use]
+    pub fn session_limit(&self, node: &NodePath, own: SpendLimit) -> SpendLimit {
+        let limit = self.config.limits.session.tighter(own);
+        self.raised(limit, CapKind::of_session, Some(node))
+    }
+
+    fn raised(
+        &self,
+        limit: SpendLimit,
+        cap: impl Fn(Measure) -> CapKind,
+        node: Option<&NodePath>,
+    ) -> SpendLimit {
+        limit.raised_by(SpendLimit::each(|measure| {
+            Some(self.granted(cap(measure), node))
+        }))
     }
 
     /// The run's node-visit cap as `node` meets it: the configured cap plus what people granted
@@ -698,10 +766,32 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 },
             );
         }
-        EventBody::SessionOpened { session, node, .. } => {
+        EventBody::SessionOpened {
+            session,
+            node,
+            task,
+            provider,
+            cli,
+            model,
+            ..
+        } => {
             state.active_sessions.insert(session.clone(), node.clone());
+            let opened = state.sessions.entry(session.clone()).or_default();
+            opened.origin = Some(SessionOrigin {
+                node: node.clone(),
+                task: task.clone(),
+                provider: provider.clone(),
+                cli: *cli,
+                model: (!says_default(model)).then(|| model.clone()),
+            });
         }
-        EventBody::SessionModelResolved { .. } | EventBody::ReviewCompleted { .. } => {}
+        EventBody::SessionModelResolved { session, said } => {
+            let session = state.sessions.get_mut(session);
+            if let Some(origin) = session.and_then(|session| session.origin.as_mut()) {
+                origin.model = Some(said.model.clone());
+            }
+        }
+        EventBody::ReviewCompleted { .. } => {}
         EventBody::TurnStarted {
             session,
             allocation: Some(allocation),
@@ -718,22 +808,25 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::MessageAccepted { .. } => {}
         EventBody::TurnFinished {
             session,
-            usage,
+            spent,
             metrics,
             ..
         } => {
             if state.owns_charge(session, metrics.as_ref()) {
                 if metrics.as_ref().is_some_and(|m| m.unsettled) {
-                    if let Some((_, allocation)) = state.allocations.get_mut(session) {
-                        allocation.tokens = allocation.tokens.max(usage.weighted_tokens);
-                        if usage.weighted_tokens > 0 {
-                            state.partial_usage.insert(session.clone(), *usage);
-                        }
+                    if state.allocations.contains_key(session) && !spent.is_empty() {
+                        state.partial_usage.insert(session.clone(), spent.clone());
                     }
                 } else {
                     state.allocations.remove(session);
                     state.partial_usage.remove(session);
-                    state.tokens.add_assign(*usage);
+                    let session = state.sessions.entry(session.clone()).or_default();
+                    session.spent.merge(spent);
+                    session.at_least |= metrics.as_ref().is_some_and(|m| m.uncertain);
+                    if !spent.is_empty() {
+                        let billing = metrics.as_ref().and_then(|m| m.billing);
+                        session.billing.insert(billing);
+                    }
                 }
             }
         }
@@ -1152,6 +1245,8 @@ mod tests {
     use super::*;
     use crate::event::{Actor, DecisionKind, RunOutcome, Surface};
     use crate::id::{DecisionId, Digest, RunId, Seq, SessionId, Timestamp};
+    use crate::session_model::ModelSaid;
+    use crate::spend::{Cost, ModelSpend, TokenTotals, Usd};
 
     #[test]
     fn run_finished_and_run_closed_clear_in_flight_and_parked_sessions() {
@@ -1312,49 +1407,347 @@ mod tests {
         assert!(reset.documents.is_empty());
     }
 
-    /// A grant at one node raises that node's cap and no other; a run grant raises every node's.
-    /// A snapshot that keyed grants by cap name does not parse as a run state.
-    #[test]
-    fn a_node_grant_raises_only_that_node_and_a_snapshot_keying_grants_by_cap_does_not_parse() {
-        let run = RunId::example();
-        let grant = |seq, cap, amount, node: Option<&str>| Event {
-            run: run.clone(),
-            seq: Seq::new(seq).unwrap(),
-            at: Timestamp::from_millis(1),
-            actor: Actor::engine(),
-            body: EventBody::GrantRecorded {
-                cap,
-                amount,
-                node: node.map(|n| NodePath::parse(n).unwrap()),
+    fn dollars(text: &str) -> Usd {
+        Usd::parse(text).unwrap()
+    }
+
+    fn limit(cost: &str, tokens: u64) -> SpendLimit {
+        SpendLimit {
+            cost: Some(dollars(cost)),
+            tokens: Some(tokens),
+        }
+    }
+
+    /// What `model` used: `tokens` read from the cache, at a cost its CLI said.
+    fn spent(model: &str, tokens: u64, cost: &str) -> Spend {
+        std::iter::once(ModelSpend {
+            model: Some(model.to_string()),
+            tokens: TokenTotals {
+                cache_read: tokens,
+                ..TokenTotals::default()
             },
+            cost: Cost::Reported {
+                amount: dollars(cost),
+                rate: None,
+            },
+        })
+        .collect()
+    }
+
+    fn used(cost: &str, tokens: u64) -> Used {
+        Used {
+            cost: dollars(cost),
+            tokens,
+            unpriced_tokens: 0,
+        }
+    }
+
+    /// Folds `bodies` in order from the state after `state`.
+    fn then(mut state: RunState, bodies: impl IntoIterator<Item = EventBody>) -> RunState {
+        for body in bodies {
+            let event = Event {
+                run: RunId::example(),
+                seq: Seq::new(state.last_seq + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::engine(),
+                body,
+            };
+            state = fold(state, &event);
+        }
+        state
+    }
+
+    fn opens(session: &SessionId, node: &str, provider: &str, model: &str) -> EventBody {
+        EventBody::SessionOpened {
+            goes_on_from: None,
+            session: session.clone(),
+            task: None,
+            node: NodePath::parse(node).unwrap(),
+            visit: 1,
+            provider: ProviderId::parse(provider).unwrap(),
+            model: model.to_string(),
+            resume_handle: None,
+            model_name: None,
+            cli: KnownCli::lookup(provider),
+            effort: None,
+            review_role: None,
+            runner_name: None,
+            launch: crate::launch::SessionLaunch::example(),
+        }
+    }
+
+    fn starts(session: &SessionId, node: &str, reserved: SpendLimit) -> EventBody {
+        EventBody::TurnStarted {
+            session: session.clone(),
+            step: StepId::example(),
+            carried_messages: Vec::new(),
+            allocation: Some(TurnAllocation {
+                node: NodePath::parse(node).unwrap(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: false,
+                reserved,
+            }),
+        }
+    }
+
+    fn ends(session: &SessionId, spent: Spend, metrics: TurnMetrics) -> EventBody {
+        EventBody::TurnFinished {
+            session: session.clone(),
+            spent,
+            stop_reason: "end_turn".to_string(),
+            metrics: Some(metrics),
+        }
+    }
+
+    /// A turn holds what it set aside until it says what it used, and past that what it used, each
+    /// measure by itself. What a turn said last counts when nobody watches it any more. The run is
+    /// charged with what is set aside only then: a turn that somebody watches says what it used.
+    #[test]
+    fn a_run_occupies_what_ended_and_the_larger_of_what_each_turn_reserved_and_used() {
+        let [first, second] = [1, 2].map(|n| SessionId::from_parts(n, 0));
+        let state = then(
+            RunState::default(),
+            [
+                opens(&first, "build", "claude", "claude-opus-5-6"),
+                starts(&first, "build", limit("5", 1_000)),
+            ],
+        );
+        let live = |cost, tokens| BTreeMap::from([(first.clone(), used(cost, tokens))]);
+        assert_eq!(state.occupied(&BTreeMap::new()), used("5", 1_000));
+        assert_eq!(state.charged(&BTreeMap::new()), used("5", 1_000));
+        for (now, occupied) in [
+            (("2", 900), used("5", 1_000)),
+            (("2", 1_800), used("5", 1_800)),
+        ] {
+            let live = live(now.0, now.1);
+            assert_eq!(state.occupied(&live), occupied);
+            assert_eq!(state.charged(&live), used(now.0, now.1));
+        }
+
+        // The turn lost its CLI after it said a part of what it used.
+        let lost = TurnMetrics {
+            start: Some(2),
+            unsettled: true,
+            uncertain: true,
+            ..TurnMetrics::default()
+        };
+        let state = then(
+            state,
+            [ends(&first, spent("claude-opus-5-6", 1_500, "1"), lost)],
+        );
+        assert!(state.spent().is_empty(), "nothing ended yet");
+        assert_eq!(state.occupied(&BTreeMap::new()), used("5", 1_500));
+        assert_eq!(state.charged(&BTreeMap::new()), used("5", 1_500));
+        let pending = &state.pending_usage()["2"];
+        assert_eq!(pending.reported.used(), used("1", 1_500));
+        assert_eq!(pending.reserved, limit("4", 0));
+
+        let settled = TurnMetrics {
+            start: Some(2),
+            ..TurnMetrics::default()
+        };
+        let whole = ends(&first, spent("claude-opus-5-6", 1_600, "1.50"), settled);
+        let state = then(state, [whole.clone(), whole]);
+        assert_eq!(state.occupied(&BTreeMap::new()), used("1.50", 1_600));
+        assert!(state.pending_usage().is_empty());
+
+        // A session with no limit of its own sets nothing aside, and what it uses counts.
+        let state = then(
+            state,
+            [
+                opens(&second, "check", "claude", "claude-opus-5-6"),
+                starts(&second, "check", SpendLimit::NONE),
+            ],
+        );
+        assert_eq!(state.occupied(&BTreeMap::new()), used("1.50", 1_600));
+        let live = BTreeMap::from([(second, used("0.25", 400))]);
+        assert_eq!(state.occupied(&live), used("1.75", 2_000));
+    }
+
+    /// The use of each session is kept once, with whose it is, and the run's is their sum by model
+    /// and price. A turn that never said its use, and who pays, are facts of its session.
+    #[test]
+    fn what_a_run_spent_is_the_sum_of_its_sessions() {
+        let [writer, reviewer, unopened] = [1, 2, 3].map(|n| SessionId::from_parts(n, 0));
+        let turn = |billing| TurnMetrics {
+            billing,
+            ..TurnMetrics::default()
+        };
+        let silent = TurnMetrics {
+            uncertain: true,
+            ..TurnMetrics::default()
+        };
+        let state = then(
+            RunState::default(),
+            [
+                opens(&writer, "build", "claude", "opus"),
+                EventBody::SessionModelResolved {
+                    session: writer.clone(),
+                    said: ModelSaid {
+                        model: "claude-opus-5-6".to_string(),
+                        model_name: "Opus 5.6".to_string(),
+                        effort: None,
+                        instead_of: None,
+                        because: None,
+                    },
+                },
+                ends(
+                    &writer,
+                    spent("claude-opus-5-6", 100, "1"),
+                    turn(Some(Billing::Plan)),
+                ),
+                ends(
+                    &writer,
+                    spent("claude-haiku-5-5", 10, "0.10"),
+                    turn(Some(Billing::Plan)),
+                ),
+                opens(&reviewer, "review", "codex", "auto"),
+                ends(&reviewer, spent("claude-opus-5-6", 50, "0.50"), turn(None)),
+                ends(&reviewer, Spend::default(), silent),
+                ends(&unopened, spent("claude-opus-5-6", 5, "0.05"), turn(None)),
+            ],
+        );
+
+        let writer = &state.sessions[&writer];
+        let origin = writer.origin.as_ref().unwrap();
+        assert_eq!(origin.node.as_str(), "build");
+        assert_eq!(origin.task, None);
+        assert_eq!(origin.provider.as_str(), "claude");
+        assert_eq!(origin.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(writer.spent.used(), used("1.10", 110));
+        assert_eq!(writer.billing, BTreeSet::from([Some(Billing::Plan)]));
+        assert!(!writer.at_least);
+
+        let reviewer = &state.sessions[&reviewer];
+        assert_eq!(reviewer.origin.as_ref().unwrap().model, None);
+        assert_eq!(reviewer.billing, BTreeSet::from([None]));
+        assert!(reviewer.at_least, "a turn never said what it used");
+        assert_eq!(state.sessions[&unopened].origin, None);
+
+        let spent = state.spent();
+        assert_eq!(spent.used(), used("1.65", 165));
+        let models: Vec<_> = spent.iter().map(|entry| entry.model.as_deref()).collect();
+        assert_eq!(models, [Some("claude-opus-5-6"), Some("claude-haiku-5-5")]);
+    }
+
+    /// A log written before prices opens with the tokens it has: the counts of a turn are those of
+    /// a model nobody named, and what a turn set aside in another unit is not set aside.
+    #[test]
+    fn a_turn_logged_before_prices_folds_with_its_tokens() {
+        let session = SessionId::example();
+        let old = |seq: u64, body: serde_json::Value| -> Event {
+            let mut event = serde_json::to_value(Event {
+                run: RunId::example(),
+                seq: Seq::new(seq).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::engine(),
+                body: EventBody::RunClosed,
+            })
+            .unwrap();
+            event["body"] = body;
+            serde_json::from_value(event).unwrap()
+        };
+        let started = old(
+            1,
+            serde_json::json!({
+                "kind": "turn_started", "session": session, "step": StepId::example(),
+                "allocation": {
+                    "node": "build", "visit": 1, "implementation": true, "tokens": 600_000,
+                },
+            }),
+        );
+        let finished = old(
+            2,
+            serde_json::json!({
+                "kind": "turn_finished", "session": session, "stop_reason": "end_turn",
+                "usage": {
+                    "uncached_input": 100, "cache_write": 20, "cache_read": 3_000, "output": 40,
+                    "weighted_tokens": 625,
+                },
+                "metrics": {
+                    "start": 1, "prompt_bytes": 0, "tool_calls": 0, "tool_errors": 0,
+                    "repair": false,
+                    "provisional": {
+                        "uncached_input": 1, "cache_write": 0, "cache_read": 0, "output": 0,
+                        "weighted_tokens": 1,
+                    },
+                },
+            }),
+        );
+        let state = fold(RunState::default(), &started);
+        assert!(state.occupied(&BTreeMap::new()).is_zero());
+        let state = fold(state, &finished);
+        assert!(state.allocations.is_empty());
+        assert_eq!(
+            state.spent().used(),
+            Used {
+                cost: Usd::ZERO,
+                tokens: 3_160,
+                unpriced_tokens: 3_160,
+            }
+        );
+    }
+
+    /// A grant at one node raises that node's cap and no other; a run grant raises every node's.
+    /// A snapshot that keyed grants by cap name, or that counts what was used in one figure, does
+    /// not parse as a run state.
+    #[test]
+    fn a_node_grant_raises_only_that_node_and_an_older_snapshot_does_not_parse() {
+        let grant = |cap, amount, node: Option<&str>| EventBody::GrantRecorded {
+            cap,
+            amount,
+            node: node.map(|n| NodePath::parse(n).unwrap()),
         };
         let sort = NodePath::parse("sort").unwrap();
         let other = NodePath::parse("other").unwrap();
         let mut state = RunState::default();
         state.config.limits.visits = 10;
-        state.config.limits.weighted_tokens_per_run = 80_000;
-        for event in [
-            grant(1, CapKind::SessionTokens, 20_000, Some("sort")),
-            grant(2, CapKind::SessionTokens, 5, None),
-            grant(3, CapKind::Visits, 3, Some("sort")),
-            grant(4, CapKind::Tokens, 20_000, None),
-        ] {
-            state = fold(state, &event);
-        }
+        state.config.limits.run = SpendLimit::only(Measure::Cost, dollars("25").micros());
+        state.config.limits.session = limit("5", 600_000);
+        let state = then(
+            state,
+            [
+                grant(CapKind::SessionTokens, 20_000, Some("sort")),
+                grant(CapKind::SessionTokens, 5, None),
+                grant(CapKind::Visits, 3, Some("sort")),
+                grant(CapKind::Cost, dollars("7").micros(), None),
+                // Nobody limits the run's tokens, so a grant of them limits nothing either.
+                grant(CapKind::Tokens, 20_000, None),
+            ],
+        );
         assert_eq!(state.granted(CapKind::SessionTokens, Some(&sort)), 20_005);
         assert_eq!(state.granted(CapKind::SessionTokens, Some(&other)), 5);
         assert_eq!(state.granted(CapKind::SessionTokens, None), 5);
         assert_eq!(state.granted(CapKind::WallTime, Some(&sort)), 0);
         assert_eq!(state.effective_visits_cap(Some(&sort)), 13);
         assert_eq!(state.effective_visits_cap(Some(&other)), 10);
-        assert_eq!(state.effective_token_cap(), 100_000);
 
-        let mut old = serde_json::to_value(&state).unwrap();
-        old["grants"] = serde_json::json!({ "session_tokens": 20_005 });
-        assert!(serde_json::from_value::<RunState>(old).is_err());
-        let round_tripped: RunState =
-            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(
+            state.run_limit(),
+            SpendLimit {
+                cost: Some(dollars("32")),
+                tokens: None,
+            }
+        );
+        let own = SpendLimit::only(Measure::Cost, dollars("0.50").micros());
+        assert_eq!(state.session_limit(&sort, own), limit("0.50", 620_005));
+        assert_eq!(
+            state.session_limit(&other, SpendLimit::NONE),
+            limit("5", 600_005)
+        );
+
+        let snapshot = serde_json::to_value(&state).unwrap();
+        let round_tripped: RunState = serde_json::from_value(snapshot.clone()).unwrap();
         assert_eq!(round_tripped, state);
+        let mut by_cap = snapshot.clone();
+        by_cap["grants"] = serde_json::json!({ "session_tokens": 20_005 });
+        assert!(serde_json::from_value::<RunState>(by_cap).is_err());
+        let mut in_one_figure = snapshot;
+        in_one_figure.as_object_mut().unwrap().remove("sessions");
+        in_one_figure["tokens"] = serde_json::json!({ "weighted_tokens": 625 });
+        assert!(serde_json::from_value::<RunState>(in_one_figure).is_err());
     }
 
     /// Each step keeps the runner a person resumed with there until it finishes, or the call it is

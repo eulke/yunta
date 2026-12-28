@@ -10,9 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
-use yunta_domain::document::TokenTotals;
+use yunta_domain::event::{CapKind, LimitStop};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::prices::Speed;
+use yunta_domain::quota::QuotaReading;
 use yunta_domain::session_model::RelayCause;
+use yunta_domain::spend::{TokenTotals, Usd};
 use yunta_sandbox::confinement::{canonicalize_best_effort, SandboxError};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
@@ -48,128 +51,38 @@ pub struct Turn {
     pub prompt: String,
 }
 
-/// Four-counter token and cost usage reported by a provider (always monotonic deltas per event).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct Usage {
-    /// Fresh (uncached) input tokens billed at 1.0x.
-    pub uncached_input: u64,
-    /// Prompt cache creation (write) tokens billed at 1.25x.
-    pub cache_write: u64,
-    /// Prompt cache read tokens billed at 0.1x.
-    pub cache_read: u64,
-    /// Output (including reasoning/thought) tokens billed at 5.0x.
-    pub output: u64,
-    /// Cost-weighted normalized token units (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
-    pub weighted_tokens: u64,
-    /// Separately reported reasoning already included in output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<u64>,
-    /// The transport cannot reconcile its counters with the reported total.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub uncertain: bool,
-    pub cost_usd: Option<f64>,
+/// One request to a model, or the part of it its CLI had not said yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestUsage {
+    /// The ID its CLI gives the model that answered. Absent when it does not say.
+    pub model: Option<String>,
+    pub tokens: TokenTotals,
+    /// Everything the request sent, which is what a provider prices a long context by.
+    pub context: u64,
+    pub speed: Speed,
 }
 
-impl Usage {
-    /// Constructs a [`Usage`] snapshot from the four raw counters and computes `weighted_tokens`.
-    pub fn from_counters(
-        uncached_input: u64,
-        cache_write: u64,
-        cache_read: u64,
-        output: u64,
-        cost_usd: Option<f64>,
-    ) -> Self {
-        Self {
-            uncached_input,
-            cache_write,
-            cache_read,
-            output,
-            weighted_tokens: TokenTotals::compute_weighted(
-                uncached_input,
-                cache_write,
-                cache_read,
-                output,
-            ),
-            reasoning: None,
-            uncertain: false,
-            cost_usd,
-        }
-    }
+/// What a whole turn used, as its CLI counts it at the end. It holds in place of the
+/// [`RequestUsage`]s of the turn, and is not added to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// One entry for each model, subagents and the CLI's own requests included. Empty when the
+    /// turn used nothing.
+    pub models: Vec<ModelUsage>,
+    /// The part of the output the model reasoned with. Absent when the CLI does not say.
+    pub reasoning: Option<u64>,
+    /// The CLI did not say all of it, or says something that does not go with what it said
+    /// before.
+    pub uncertain: bool,
+}
 
-    /// A downward correction must replace the complete snapshot atomically.
-    pub(crate) fn corrects(&self, previous: &Self) -> bool {
-        self.uncached_input < previous.uncached_input
-            || self.cache_read < previous.cache_read
-            || self.cache_write < previous.cache_write
-            || self.output < previous.output
-    }
-
-    /// Computes a monotonic non-negative delta from `prev` to `self`, advancing `prev` to the high-water mark.
-    pub fn delta_from(&self, prev: &mut Self) -> Self {
-        let du = self.uncached_input.saturating_sub(prev.uncached_input);
-        let dw = self.cache_write.saturating_sub(prev.cache_write);
-        let dr = self.cache_read.saturating_sub(prev.cache_read);
-        let do_ = self.output.saturating_sub(prev.output);
-        prev.uncached_input = prev.uncached_input.max(self.uncached_input);
-        prev.cache_write = prev.cache_write.max(self.cache_write);
-        prev.cache_read = prev.cache_read.max(self.cache_read);
-        prev.output = prev.output.max(self.output);
-        prev.weighted_tokens = TokenTotals::compute_weighted(
-            prev.uncached_input,
-            prev.cache_write,
-            prev.cache_read,
-            prev.output,
-        );
-        let mut delta = Self::from_counters(du, dw, dr, do_, self.cost_usd);
-        delta.uncertain = self.uncertain;
-        prev.uncertain = self.uncertain;
-        if let Some(total) = self.reasoning {
-            let last = prev.reasoning.unwrap_or_default();
-            delta.reasoning = Some(total.saturating_sub(last));
-            prev.reasoning = Some(last.max(total));
-        }
-        delta
-    }
-
-    /// Adds `other` into `self` saturating on overflow.
-    pub fn saturating_add_assign(&mut self, other: Self) {
-        self.uncertain |= other.uncertain;
-        self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
-        self.cache_write = self.cache_write.saturating_add(other.cache_write);
-        self.cache_read = self.cache_read.saturating_add(other.cache_read);
-        self.output = self.output.saturating_add(other.output);
-        self.weighted_tokens = TokenTotals::compute_weighted(
-            self.uncached_input,
-            self.cache_write,
-            self.cache_read,
-            self.output,
-        );
-        if let Some(n) = other.reasoning {
-            self.reasoning = Some(self.reasoning.unwrap_or_default().saturating_add(n));
-        }
-        if let Some(c) = other.cost_usd {
-            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
-        }
-    }
-
-    /// Returns `true` when all four token counters are zero.
-    pub fn is_zero(&self) -> bool {
-        self.uncached_input == 0
-            && self.cache_write == 0
-            && self.cache_read == 0
-            && self.output == 0
-    }
-
-    /// Converts this usage delta into domain [`TokenTotals`].
-    pub fn to_token_totals(&self) -> TokenTotals {
-        TokenTotals {
-            uncached_input: self.uncached_input,
-            cache_write: self.cache_write,
-            cache_read: self.cache_read,
-            output: self.output,
-            weighted_tokens: self.weighted_tokens,
-        }
-    }
+/// What one model used, in a turn or in a conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub model: Option<String>,
+    pub tokens: TokenTotals,
+    /// What the CLI says it cost. Absent when it says nothing, or says it does not know.
+    pub reported: Option<Usd>,
 }
 
 /// Displayable input and outcome from the provider, separate from permission requests.
@@ -240,12 +153,8 @@ pub enum SessionFailureCause {
     },
     /// Child produced no output until watchdog idle timeout.
     Silent,
-    /// The session went over one of its limits; `used` and `limit` are in that cap's unit.
-    CapExceeded {
-        cap: yunta_domain::event::CapKind,
-        used: u64,
-        limit: u64,
-    },
+    /// The session went over a limit.
+    CapExceeded(LimitStop),
 }
 
 impl SessionFailureCause {
@@ -260,7 +169,7 @@ impl SessionFailureCause {
             | Self::FlaggedRequest { message }
             | Self::ProtocolError { message } => message,
             Self::Died { stderr_tail, .. } => stderr_tail,
-            Self::Silent | Self::CapExceeded { .. } => "",
+            Self::Silent | Self::CapExceeded(_) => "",
         }
     }
 
@@ -306,7 +215,12 @@ pub enum SessionEvent {
         target: Option<String>,
         decision: PermissionDecision,
     },
-    Usage(Usage),
+    /// What a request used, while its turn runs.
+    Usage(RequestUsage),
+    /// What the CLI says is left of the person's plan.
+    Quota(QuotaReading),
+    /// The CLI says a key pays for its turns, whatever plan the person has.
+    PaysWithAKey,
     /// Advisory non-fatal warning from the provider. Never closes the session.
     Notice {
         severity: String,
@@ -322,8 +236,8 @@ pub enum SessionEvent {
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
-        /// Authoritative turn totals, including any previously streamed deltas.
-        usage: Option<Usage>,
+        /// Absent when the CLI said nothing of what the turn used.
+        usage: Option<TurnUsage>,
         response_text: String,
     },
     Ended(SessionEnd),
@@ -648,6 +562,9 @@ pub struct SessionSpec {
     /// one file, and ask [`PolicyBroker::authorize_read`] first, keeps those and ignores these.
     pub reading_tools: Vec<ReadingTool>,
     pub resume_handle: Option<String>,
+    /// What the log counted of the conversation it resumes. A CLI whose totals go on from one
+    /// process to the next is read as what they grew by since.
+    pub already_counted: Vec<ModelUsage>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,
 }
@@ -757,29 +674,21 @@ pub fn classify_exit_failure(exit_code: Option<i32>, stderr_tail: String) -> Ses
 
 /// Converts a sandbox [`WatchdogViolation`] into a typed [`SessionFailureCause`].
 pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailureCause {
+    let past =
+        |cap, used, allowed| SessionFailureCause::CapExceeded(LimitStop::at(cap, used, allowed));
     match violation {
         WatchdogViolation::IdleTimeout { .. } => SessionFailureCause::Silent,
         WatchdogViolation::WallTimeout {
             elapsed_ms,
             limit_ms,
-        } => SessionFailureCause::CapExceeded {
-            cap: yunta_domain::event::CapKind::WallTime,
-            used: elapsed_ms,
-            limit: limit_ms,
-        },
+        } => past(CapKind::WallTime, elapsed_ms, limit_ms),
         WatchdogViolation::MemoryExceeded {
             rss_bytes,
             limit_bytes,
-        } => SessionFailureCause::CapExceeded {
-            cap: yunta_domain::event::CapKind::Memory,
-            used: rss_bytes,
-            limit: limit_bytes,
-        },
-        WatchdogViolation::ProcessesExceeded { count, limit } => SessionFailureCause::CapExceeded {
-            cap: yunta_domain::event::CapKind::Processes,
-            used: u64::from(count),
-            limit: u64::from(limit),
-        },
+        } => past(CapKind::Memory, rss_bytes, limit_bytes),
+        WatchdogViolation::ProcessesExceeded { count, limit } => {
+            past(CapKind::Processes, u64::from(count), u64::from(limit))
+        }
     }
 }
 

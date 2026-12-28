@@ -19,7 +19,7 @@ import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
-import { formatTokens } from "../../lib/format";
+import { formatLimit } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
 import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
@@ -35,6 +35,7 @@ import type {
   ExpectedRevision,
   OrgPolicy,
   PendingMigrationView,
+  PolicyStatusView,
   ResolvedWorkspaceNames,
 } from "../../protocol/generated";
 import {
@@ -52,11 +53,16 @@ import { AllowedModels, type ModelLimits } from "../models/allowedModels";
 import { Connected } from "../models/connected";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
 import { SetupReturnTarget, usePendingSettingsGuard } from "../work/SetupReturn";
+import {
+  hasLimitError,
+  limitWritten,
+  OrganizationLimits,
+  type WrittenLimits,
+} from "./OrganizationLimits";
 import { OrganizationModels } from "./OrganizationModels";
 import { SettingsFields } from "./SettingsFields";
 import { ChoiceGroup, inputStyle } from "./SettingsValues";
 import { adoptionLevels, adoptionLevelToNumber, formatAdoptionLevel } from "./settingsChoices";
-import { integerError } from "./settingsQuantities";
 import { useRunnerSettings } from "./useRunnerSettings";
 import { type Change, FieldValidation, samePath, useSettingsForm } from "./useSettingsForm";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
@@ -1220,54 +1226,27 @@ function ToggleRow({
   );
 }
 
-const policyCeilings = [
-  {
-    key: "max_tokens_per_run",
-    label: "Max weighted tokens / run",
-    help: "Zero leaves the run token budget uncapped by this policy. Other limits still apply.",
-    remove: "Remove token ceiling",
-  },
-  {
-    key: "daily_spend_ceiling_cents",
-    label: "Daily spend ceiling (cents)",
-    help: "Zero blocks new runs immediately. Remove the ceiling to allow spending without a daily cap.",
-    remove: "Remove daily spend ceiling",
-  },
-] as const;
-
-type Ceiling = (typeof policyCeilings)[number]["key"];
-
 function limitsOf({ providers_allow = [], models_allow = [] }: OrgPolicy): ModelLimits {
   return { providers_allow, models_allow };
 }
 
 function OrganizationPolicySection({
-  policy,
-  active,
-  keyId,
-  gatewayEnabled,
+  status,
   isAdmin,
   onDirtyChange,
 }: {
-  policy: OrgPolicy;
-  active: boolean;
-  keyId: string | null | undefined;
-  gatewayEnabled: boolean;
+  status: PolicyStatusView;
   isAdmin: boolean;
   onDirtyChange: (dirty: boolean) => void;
 }) {
+  const { policy, active, key_id: keyId, gateway_enabled: gatewayEnabled } = status;
   const mutations = useSettingsMutations();
   const [draft, setDraft] = useState<OrgPolicy>(policy);
-  const [amounts, setAmounts] = useState<Partial<Record<Ceiling, string>>>({});
+  const [written, setWritten] = useState<WrittenLimits>({});
   const disabled = !isAdmin || mutations.savePolicy.isPending;
-  const errorFor = (key: Ceiling) => {
-    const amount = amounts[key] ?? draft[key];
-    return amount == null ? undefined : integerError(String(amount));
-  };
   const [allowed] = useState(() => new Connected(new AllowedModels(limitsOf(policy))));
   useSyncExternalStore(allowed.subscribe, allowed.version);
-  const invalid =
-    allowed.model.problem() !== null || policyCeilings.some(({ key }) => errorFor(key));
+  const invalid = allowed.model.problem() !== null || hasLimitError(written);
   const [loadedPolicyJson, setLoadedPolicyJson] = useState<string>(() => JSON.stringify(policy));
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -1281,7 +1260,7 @@ function OrganizationPolicySection({
     // Never clobber unsaved local admin policy toggles on background refetches.
     if (!invalid && (draftJson === loadedPolicyJson || draftJson === serverPolicyJson)) {
       setDraft(policy);
-      setAmounts({});
+      setWritten({});
       setLoadedPolicyJson(serverPolicyJson);
       allowed.change((model) => model.signedRead(limitsOf(policy)));
     }
@@ -1392,77 +1371,33 @@ function OrganizationPolicySection({
         />
       </div>
 
-      <fieldset disabled={disabled} className="grid min-w-0 gap-5 md:grid-cols-2">
-        <div className="min-w-0 space-y-2">
-          <h3 className="text-body font-medium text-ink-primary">Adoption max level</h3>
-          <p id="adoption-ceiling-help" className="text-caption text-ink-muted">
-            Projects can use a lower level. Raising the ceiling does not promote a project.
-          </p>
-          <ChoiceGroup
-            label="Adoption max level"
-            options={adoptionLevels.map((level, index) => ({ ...level, value: String(index) }))}
-            props={{
-              id: "adoption-ceiling",
-              "aria-describedby": "adoption-ceiling-help",
-              "aria-invalid": false,
-            }}
-            selected={String(draft.adoption_max_level ?? 3)}
-            onChange={(value) => updatePolicy({ adoption_max_level: Number(value) })}
-          />
-        </div>
-        <div className="min-w-0 space-y-4">
-          {policyCeilings.map(({ key, label, help, remove }) => {
-            const error = errorFor(key);
-            const value = amounts[key] ?? draft[key];
-            return (
-              <div key={key} className="min-w-0 space-y-1.5">
-                <label htmlFor={key} className="block text-body font-medium text-ink-primary">
-                  {label}
-                </label>
-                <p id={`${key}-help`} className="text-caption text-ink-muted">
-                  {help}
-                </p>
-                <input
-                  id={key}
-                  type="text"
-                  inputMode="numeric"
-                  value={value ?? ""}
-                  placeholder="Unbounded"
-                  className={inputStyle}
-                  aria-invalid={Boolean(error)}
-                  aria-describedby={error ? `${key}-help ${key}-error` : `${key}-help`}
-                  onChange={(e) => {
-                    const raw = e.currentTarget.value;
-                    setSavedNotice(null);
-                    setAmounts((old) => ({ ...old, [key]: raw }));
-                    if (!integerError(raw)) updatePolicy({ [key]: Number(raw) });
-                  }}
-                />
-                {error ? (
-                  <p id={`${key}-error`} role="alert" className="text-caption text-tone-danger-fg">
-                    {error}
-                  </p>
-                ) : null}
-                {value != null ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setAmounts((old) => {
-                        const next = { ...old };
-                        delete next[key];
-                        return next;
-                      });
-                      updatePolicy({ [key]: null });
-                    }}
-                  >
-                    {remove}
-                  </Button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
+      <OrganizationLimits
+        policy={draft}
+        written={written}
+        status={status}
+        disabled={disabled}
+        onWrite={(limit, raw) => {
+          setWritten((old) => ({ ...old, [limit]: raw }));
+          updatePolicy(limitWritten(limit, raw));
+        }}
+      />
+
+      <fieldset disabled={disabled} className="min-w-0 space-y-2">
+        <h3 className="text-body font-medium text-ink-primary">Adoption max level</h3>
+        <p id="adoption-ceiling-help" className="text-caption text-ink-muted">
+          Projects can use a lower level. Raising the ceiling does not promote a project.
+        </p>
+        <ChoiceGroup
+          label="Adoption max level"
+          options={adoptionLevels.map((level, index) => ({ ...level, value: String(index) }))}
+          props={{
+            id: "adoption-ceiling",
+            "aria-describedby": "adoption-ceiling-help",
+            "aria-invalid": false,
+          }}
+          selected={String(draft.adoption_max_level ?? 3)}
+          onChange={(value) => updatePolicy({ adoption_max_level: Number(value) })}
+        />
       </fieldset>
 
       {/* Read-only ceilings summary */}
@@ -1497,7 +1432,7 @@ function OrganizationPolicySection({
               onSuccess: () => {
                 setLoadedPolicyJson(JSON.stringify(savingDraft));
                 allowed.change((model) => model.signedRead(limitsOf(savingDraft)));
-                setAmounts({});
+                setWritten({});
                 setConfirmOpen(false);
                 setSavedNotice("Signed organization policy activated.");
               },
@@ -1556,6 +1491,10 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const canEditConfig = isAdmin;
   const policy = policyQuery.data?.policy;
+  const organizationLimit = formatLimit({
+    cost: policy?.max_cost_per_run,
+    tokens: policy?.max_tokens_per_run,
+  });
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
       ? effectiveConfigQuery.data
@@ -1875,23 +1814,19 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                     </Link>
                   </div>
 
-                  {policy?.max_tokens_per_run != null ? (
+                  {effectiveConfig ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 py-3">
                       <div>
-                        <p className="font-medium text-ink-primary">Token budget per run</p>
-                        <p className="text-caption text-ink-muted">
-                          Project cap:{" "}
-                          <span className="font-mono">
-                            {formatTokens(effectiveConfig?.limits.weighted_tokens_per_run ?? 0)}
-                          </span>
+                        <p className="font-medium text-ink-primary">Limit of each run</p>
+                        <p className="text-caption tabular-nums text-ink-muted">
+                          {formatLimit(effectiveConfig.limits.run ?? {}) ?? "No limit"}
                         </p>
                       </div>
-                      <TonePill tone="warning">
-                        Org ceiling:{" "}
-                        {policy.max_tokens_per_run === 0
-                          ? "0 · Unbounded"
-                          : formatTokens(policy.max_tokens_per_run)}
-                      </TonePill>
+                      {organizationLimit ? (
+                        <TonePill tone="neutral">
+                          Organization: {organizationLimit} at most
+                        </TonePill>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -1910,10 +1845,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                 <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
               ) : policyQuery.data ? (
                 <OrganizationPolicySection
-                  policy={policyQuery.data.policy}
-                  active={policyQuery.data.active}
-                  keyId={policyQuery.data.key_id}
-                  gatewayEnabled={policyQuery.data.gateway_enabled}
+                  status={policyQuery.data}
                   isAdmin={isAdmin}
                   onDirtyChange={setHasUnsavedDraft}
                 />

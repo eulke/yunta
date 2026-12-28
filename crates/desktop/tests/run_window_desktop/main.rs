@@ -14,4 +14,5 @@ mod daemon;
 mod desk;
 mod relay;
 mod script;
+mod usage;
 mod window;

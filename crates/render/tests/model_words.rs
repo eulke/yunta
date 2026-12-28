@@ -10,14 +10,16 @@ use yunta_domain::config::Config;
 use yunta_domain::document::{Receipt, ReceiptSession};
 use yunta_domain::id::Digest;
 use yunta_domain::launch::SessionLaunch;
+use yunta_domain::spend::{Usd, Used};
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
+use yunta_protocol::usage::amount_alone;
 use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 use yunta_render::method_views::{
     render_config_value, render_method_result, render_run_node_status, render_run_voice,
 };
 use yunta_render::views::{
     render_launch_plan, render_preflight, render_receipt, render_receipt_pr_document,
-    render_run_status,
+    render_run_status_in_full,
 };
 use yunta_testkit::new_run::{NewRunScript, Verdict};
 
@@ -33,6 +35,11 @@ fn assert_says(document: &surco_core::Document, lines: &[&str]) {
 
 /// A session of `run.get`, with what `more` says of it.
 fn session(id: u8, model_name: &str, more: Value) -> SessionView {
+    let used = Used {
+        cost: Usd::from_micros(60_000),
+        tokens: 2,
+        unpriced_tokens: 0,
+    };
     let mut session = json!({
         "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
         "node": "sort",
@@ -51,10 +58,9 @@ fn session(id: u8, model_name: &str, more: Value) -> SessionView {
                 "cache_write": 0,
                 "cache_read": 0,
                 "output": 1,
-                "weighted_tokens": 6,
             },
+            "meter": amount_alone(used, false),
             "turns": 1,
-            "in_flight_weighted": 0,
             "prompt_bytes": 1,
             "tool_calls": 0,
             "tool_errors": 0,
@@ -248,10 +254,10 @@ fn a_run_says_who_answers_in_each_conversation_and_why() {
         session(2, "GPT 6.2 Sol", next),
         session(3, "Opus 5.6", json!({ "effort": "high" })),
     ];
-    let status = surco_markdown::page(&render_run_status(&run));
+    let status = surco_markdown::page(&render_run_status_in_full(&run));
     let rows = [
-        "| **sort** | Haiku 5.5 → GPT 6.1 Terra (flagged request) | 12 | closed |",
-        "| **sort** | Opus 5.6 · High | 6 | closed |",
+        "| **sort** | Haiku 5.5 → GPT 6.1 Terra (flagged request) | $0.12 | closed |",
+        "| **sort** | Opus 5.6 · High | $0.06 | closed |",
     ];
     assert_eq!(table(&status, "| Task or role "), rows, "{status}");
     assert_eq!(status.matches("GPT 6.1 Terra").count(), 1, "{status}");

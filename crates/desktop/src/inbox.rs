@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, Digest, RunId};
+use yunta_domain::id::{DecisionId, Digest, RunId, Timestamp};
 use yunta_domain::workspaces::Access;
 use yunta_protocol::methods::Method;
+use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionSummaryView, RunView, VerifyReport};
 
+use crate::views::when::when;
 use crate::workspace::{
     ConnectionState, DesktopStore, FactorySection, TabKind, OVERVIEW_SESSION_ID,
 };
@@ -205,6 +207,13 @@ pub(crate) enum Group {
     History,
 }
 
+/// What the system says of a case that came, outside the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub title: String,
+    pub text: String,
+}
+
 pub(crate) struct Case<'a> {
     pub target: InboxTarget,
     pub run: &'a RunView,
@@ -213,6 +222,14 @@ pub(crate) struct Case<'a> {
 }
 
 impl Case<'_> {
+    /// The limit it is about, when it is one.
+    pub(crate) fn limit(&self) -> Option<&LimitReachedView> {
+        match self.decision {
+            Some(decision) => decision.limit_reached.as_ref(),
+            None => self.run.limit_reached.as_ref(),
+        }
+    }
+
     pub(crate) fn priority_review(&self) -> bool {
         matches!(self.group, Group::Review | Group::ReadOnly)
             && self
@@ -279,6 +296,42 @@ impl DesktopStore {
         cases
     }
 
+    /// The limit that `target` is about, when it is one.
+    pub fn limit_reached(&self, target: &InboxTarget) -> Option<&LimitReachedView> {
+        match target {
+            InboxTarget::Decision(run, id) => {
+                let mut open = self.open_decisions.get(run)?.iter();
+                open.find(|held| held.id == *id)?.limit_reached.as_ref()
+            }
+            InboxTarget::Run(id) => {
+                let run = self.runs.iter().find(|run| run.id == *id)?;
+                run.limit_reached.as_ref()
+            }
+        }
+    }
+
+    /// What a passive alert says of `target`. No question, log, draft or project path is in it: it
+    /// leaves the app.
+    pub fn alert(&self, target: &InboxTarget) -> Alert {
+        let run = target.run().short_id();
+        if let Some(limit) = self.limit_reached(target) {
+            let says = limit_summary(limit, self.clock.now());
+            let says = says.trim_end_matches('.');
+            return Alert {
+                title: limit.title.clone(),
+                text: format!("{says}. Open r/{run} in Inbox to review your options."),
+            };
+        }
+        let title = match target {
+            InboxTarget::Decision(..) => "Decision waiting",
+            InboxTarget::Run(_) => "Run stopped",
+        };
+        Alert {
+            title: title.to_owned(),
+            text: format!("Open r/{run} in Inbox to review your options."),
+        }
+    }
+
     /// Navigation keeps every permitted decision, even for viewers with no badge.
     pub fn inbox_targets(&self) -> Vec<InboxTarget> {
         self.inbox_cases()
@@ -331,8 +384,29 @@ pub fn attempt_summary(failure: &yunta_protocol::views::NodeFailureView) -> Stri
     text
 }
 
-pub fn stop_summary(reason: Option<&StopReason>) -> String {
-    match reason {
+/// When `limit`, one that counts by day or by month, has room again. `None` for one a person raises.
+fn starts_again(limit: &LimitReachedView, now: Timestamp) -> Option<String> {
+    let LimitRoom::NextPeriod { starts_at } = &limit.room else {
+        return None;
+    };
+    Some(if *starts_at > now {
+        format!("It starts again {}.", when(*starts_at, now))
+    } else {
+        "It started again, so the run can go on.".to_owned()
+    })
+}
+
+/// Where `limit` stands, and when it has room again if nobody can raise it.
+pub fn limit_summary(limit: &LimitReachedView, now: Timestamp) -> String {
+    match starts_again(limit, now) {
+        Some(again) => format!("{}. {again}", limit.says),
+        None => limit.says.clone(),
+    }
+}
+
+/// Why `run` stopped, when it is not at a limit the daemon says all of, see [`limit_summary`].
+pub fn stop_summary(run: &RunView) -> String {
+    match &run.stop_reason {
         Some(StopReason::Person) => "Stopped by request".into(),
         Some(StopReason::ProviderLimit { .. }) => {
             "Provider limit reached. Wait for capacity before resuming.".into()
@@ -340,10 +414,7 @@ pub fn stop_summary(reason: Option<&StopReason>) -> String {
         Some(StopReason::EngineFault { fault_id }) => {
             format!("Engine fault {fault_id}. Check the daemon before resuming.")
         }
-        Some(StopReason::Cap { cap }) => {
-            let limit = cap.noun();
-            format!("Limit reached for {limit}. Review the allowance before resuming.")
-        }
+        Some(StopReason::Cap { .. } | StopReason::ProjectLimit(_)) => "Limit reached".into(),
         None => "Stopped · Reason unavailable".into(),
     }
 }

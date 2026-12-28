@@ -67,11 +67,11 @@ Open **New run**, pick a workflow and choose the model button under the text. Pi
 
 Your choices apply to this run only. **Workflow default** undoes them.
 
-A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
+A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. To see how much of your plan is used before it runs out, open **Providers** or run `yunta provider plans`. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
 ### Set up the side chat
 
-Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`). On a server that others use, edit the machine or organization layer, because it reads nobody's personal file:
+Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers, or to limit what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`). On a server that others use, edit the machine or organization layer, because it reads nobody's personal file:
 
 ```yaml
 version: 1
@@ -80,13 +80,14 @@ runners:
     provider: codex
 side_chat:
   runner: answers
-  weighted_tokens_per_day: 500000
+  cost_per_day: $1
 ```
 
 - **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
 - **Give Codex an API key** on Linux, or when it keeps its login in the Keychain. A question cannot use those logins. Declare the key as a [secret of the provider](../reference/language.md#provider-gateways-and-secrets-providersidgateway-providersidsecrets).
-- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the day's ceiling. It cannot name the runner or raise the ceiling.
-- **Nobody can ask** with `sandbox: external`, or while the project is at its own spending ceiling.
+- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the limit of the day. It cannot name the runner or raise the limit.
+- **Limit the day** with `cost_per_day`, `tokens_per_day`, or both. Each person has their own 24 hours. Without either, there is no limit.
+- **Nobody can ask** with `sandbox: external`, or while the project is at the [limit of its organization](organizations.md#limit-what-projects-spend).
 
 A change applies to the next question. [What each key means](../reference/cli-and-config.md#side-chat-keys) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
 
@@ -104,7 +105,7 @@ network:
 `network.ca_bundle` is the one trust store of everything Yunta runs, and one bundle holds every root you trust, including the root of a corporate gateway. Every process Yunta launches and every TLS client of the daemon trust the system's roots plus the bundle's:
 
 - **Every process Yunta launches:** Yunta stages the bundle's certificates (`corp-ca.pem`) and a combined OS-root plus corporate bundle (`ca-bundle.pem`) read-only (`0444`) inside each session directory, writing each certificate again so that a private key, a comment, or any other text the file holds never reaches a launched process, and exports `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, and `CODEX_CA_CERTIFICATE` across agent sessions, model discovery, `yunta provider probe`, `yunta doctor --box`, networked command judges, closing checks, and environment seed commands. Each launch reads the bundle its live trusted layers name, so a rotated bundle reaches the next launch.
-- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
+- **Every TLS client of the daemon:** Knowledge search (`kind: rag`), webhook delivery, OIDC discovery and JWKS, the built-in model gateway's upstream, the GitHub forge, the price list, the S3 blob store, and the PostgreSQL control store trust the bundle the trusted layers name when `yunta daemon start` runs (machine, organization, and personal, or machine and organization under `--listen`). A changed bundle reaches them at the next daemon restart. `yunta migrate --postgres-url` trusts the same roots.
 - **A bundle that does not load:** When a trusted layer does not parse or the bundle does not load, the daemon still starts, so that `yunta check --config` can report the cause, and it trusts nothing in the bundle's place. The forge, webhook deliveries, and knowledge searches fail with the configuration's diagnostic until `yunta daemon restart` finds a bundle it can load, and a daemon that needs a client to start (OIDC, the S3 store, the PostgreSQL store, the built-in gateway) exits with code `1`.
 - **System roots:** The system's roots in the combined file come from the first system roots file the machine has (such as `/etc/ssl/cert.pem` or `/etc/ssl/certs/ca-certificates.crt`); the daemon looks it up once, when it loads the bundle. On a machine with none, the combined file holds the bundle alone, and a launched tool that replaces its own roots with it trusts only the bundle. Every daemon screen says so: `yunta daemon status`, `yunta doctor`, the TUI's daemon screen, the desktop app's Migrations section, and the web app's Daemon page. The same screens say when the daemon has no trust store for its own clients, with the fix, beside each warning the daemon reports.
 - **The bundle file:** It must be a regular PEM file of root certificates outside the repository, outside credential directories, and outside `permissions.read.deny`.

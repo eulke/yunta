@@ -15,10 +15,13 @@ use slack_blocks::elems::Button;
 use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
+use yunta_client::bridge::{build_raise_limit_link, build_run_link};
 use yunta_domain::document::Receipt;
+use yunta_domain::event::RunStatus;
 use yunta_domain::id::OptionId;
 use yunta_domain::model::ModelPick;
-use yunta_protocol::views::{DecisionView, RunView};
+use yunta_protocol::views::{DecisionMenuEntry, DecisionView, RunView};
+use yunta_render::plan::limit_to_raise;
 
 use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
 
@@ -34,6 +37,10 @@ pub const SLACK_CONFIRM_NOTE_BLOCK_ID: &str = "yunta_confirm_note";
 
 /// Action ID for the optional confirmation note text input on the Slack confirmation modal.
 pub const SLACK_CONFIRM_NOTE_ACTION_ID: &str = "yunta_confirm_note_input";
+
+/// What the action of a button that only opens a page starts with. Slack tells the bridge of the
+/// tap all the same, and there is nothing to do about it.
+pub(crate) const SLACK_LINK_ACTION: &str = "yunta:open:";
 
 /// Length of the ASCII ellipsis suffix (`"..."`) used when truncating Slack labels.
 const SLACK_ELLIPSIS_CHARS: usize = 3;
@@ -136,27 +143,15 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         messages.push(part.markdown);
     }
 
-    let buttons: Vec<SlackButton> = decision
+    let answers = decision
         .menu
         .iter()
-        .filter(|entry| decision.open && entry.offered && !brief.needs_answers)
-        .map(|entry| SlackButton {
-            action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: truncate_slack_label(&entry.label, SLACK_LABEL_MAX_CHARS),
-            value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
-        })
+        .filter(|entry| decision.open && entry.offered && !brief.needs_answers);
+    let buttons: Vec<SlackButton> = answers
+        .flat_map(|entry| answer_buttons(decision, entry))
         .collect();
 
-    let mut action_buttons: Vec<Button<'static>> = buttons
-        .iter()
-        .map(|btn| {
-            Button::builder()
-                .text(btn.label.clone())
-                .action_id(btn.action_id.clone())
-                .value(btn.value.clone())
-                .build()
-        })
-        .collect();
+    let mut action_buttons: Vec<Button<'static>> = buttons.iter().map(answer_button).collect();
 
     if let Some(link) = gate_link.and_then(|raw| Url::parse(raw).ok()) {
         let anchor_value = link
@@ -174,16 +169,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         );
     }
 
-    for chunk in action_buttons.chunks(MAX_SLACK_BUTTONS_PER_ACTIONS_BLOCK) {
-        let mut iter = chunk.iter().cloned();
-        if let Some(first) = iter.next() {
-            let mut builder = Actions::builder().element(first);
-            for next in iter {
-                builder = builder.element(next);
-            }
-            blocks.push(Block::from(builder.build()));
-        }
-    }
+    blocks.extend(rows_of_buttons(&action_buttons));
 
     SlackDecisionCard {
         decision_id: decision.id.clone(),
@@ -193,6 +179,53 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         buttons,
         blocks,
     }
+}
+
+/// The buttons that answer `decision` with `entry`: one, or one for each amount it can grant.
+fn answer_buttons(decision: &DecisionView, entry: &DecisionMenuEntry) -> Vec<SlackButton> {
+    let button = |label: &str, amount: Option<&str>| {
+        let chosen = amount
+            .map(|amount| format!(":{amount}"))
+            .unwrap_or_default();
+        let answer = format!("{}:{}{chosen}", decision.id, entry.option);
+        SlackButton {
+            action_id: format!("yunta:decide:{answer}"),
+            label: truncate_slack_label(label, SLACK_LABEL_MAX_CHARS),
+            value: format!("{}:{answer}", decision.run),
+        }
+    };
+    let choices = entry.grant.iter().flat_map(|grant| &grant.choices);
+    let amounts: Vec<SlackButton> = choices
+        .map(|choice| button(&format!("Grant {}", choice.amount), Some(&choice.amount)))
+        .collect();
+    if amounts.is_empty() {
+        vec![button(&entry.label, None)]
+    } else {
+        amounts
+    }
+}
+
+fn answer_button(button: &SlackButton) -> Button<'static> {
+    Button::builder()
+        .text(button.label.clone())
+        .action_id(button.action_id.clone())
+        .value(button.value.clone())
+        .build()
+}
+
+/// `buttons` in as many actions blocks as Slack needs to hold them.
+fn rows_of_buttons(buttons: &[Button<'static>]) -> Vec<Block<'static>> {
+    let rows = buttons.chunks(MAX_SLACK_BUTTONS_PER_ACTIONS_BLOCK);
+    rows.filter_map(|row| {
+        let (first, others) = row.split_first()?;
+        let row = Actions::builder().element(first.clone());
+        let row = others
+            .iter()
+            .cloned()
+            .fold(row, |row, next| row.element(next));
+        Some(Block::from(row.build()))
+    })
+    .collect()
 }
 
 /// Builds the 2-step Slack Block Kit confirmation modal for `option`, obeying
@@ -315,7 +348,10 @@ pub fn build_confirmation_modal(
         }));
     }
 
-    modal_blocks.push(json!({
+    // A grant takes its text as the amount, which the person already picked.
+    let mut menu = decision.menu.iter();
+    let grants = menu.any(|entry| entry.option == *option && entry.grant.is_some());
+    let note = json!({
         "type": "input",
         "block_id": SLACK_CONFIRM_NOTE_BLOCK_ID,
         "optional": true,
@@ -331,7 +367,8 @@ pub fn build_confirmation_modal(
                 "text": "Add an optional comment for this decision",
             }
         }
-    }));
+    });
+    modal_blocks.extend((!grants).then_some(note));
 
     let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
     let submit_text = truncate_slack_label("Confirm decision", SLACK_LABEL_MAX_CHARS);
@@ -402,11 +439,49 @@ pub fn markdown_section_block(markdown: impl Into<String>) -> Block<'static> {
     )
 }
 
-/// Builds validated Block Kit sections and plain fallback text for a run status update.
+/// The message that says how `run` goes, and its plain text: what was asked for, what it does, what
+/// it used of its limit, and the buttons that open it and raise the limit in Yunta. `asks` is the
+/// decision it waits for: at a limit, its amounts are buttons too, which open the window that
+/// confirms any answer. Without a `public_url` there is nowhere to open.
 #[must_use]
-pub fn build_run_status_blocks(run: &RunView) -> (String, Vec<Block<'static>>) {
-    let doc = yunta_render::views::render_run_status(run);
-    messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK))
+pub fn build_run_message(
+    run: &RunView,
+    asks: Option<&DecisionView>,
+    public_url: Option<&str>,
+) -> (String, Vec<Block<'static>>) {
+    let doc = yunta_render::views::render_run_in_brief(run, asks);
+    let (mut plain, mut blocks) = messages_to_blocks(surco_markdown::chat(&doc, Limits::SLACK));
+
+    let at_limit = asks.filter(|decision| decision.open && limit_to_raise(decision).is_some());
+    let amounts = at_limit.iter().flat_map(|decision| {
+        let grants = decision.menu.iter();
+        let grants = grants.filter(|entry| entry.offered && entry.grant.is_some());
+        grants.flat_map(|entry| answer_buttons(decision, entry))
+    });
+    let mut buttons: Vec<Button<'static>> = amounts.map(|amount| answer_button(&amount)).collect();
+    let link = |id: &str, label: &str, url: &str| {
+        Button::builder()
+            .text(label.to_owned())
+            .action_id(format!("{SLACK_LINK_ACTION}{id}:{}", run.id))
+            .url(url.to_owned())
+            .build()
+    };
+    if let Some(url) = public_url.and_then(|base| build_run_link(base, &run.id, false).ok()) {
+        buttons.push(link("run", "Open run", &url));
+        plain = format!("Open run {url}\n{plain}");
+    }
+    let goes_on = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+    let limited = run
+        .usage
+        .meter
+        .as_ref()
+        .is_some_and(|m| m.percent.is_some());
+    let raise = public_url.filter(|_| goes_on && limited);
+    if let Some(url) = raise.and_then(|base| build_raise_limit_link(base, &run.id).ok()) {
+        buttons.push(link("limit", "Raise the limit", &url));
+    }
+    blocks.extend(rows_of_buttons(&buttons));
+    (plain, blocks)
 }
 
 /// Builds validated Block Kit sections and plain fallback text for a run [`Receipt`].
@@ -436,12 +511,161 @@ mod tests {
 
     use yunta_domain::document::{FindingSeverity, Part};
     use yunta_domain::event::DecisionKind;
-    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId};
+    use yunta_domain::meter::{Meter, Metered};
+    use yunta_domain::spend::{Measure, SpendLimit, Usd, Used};
     use yunta_protocol::views::{
         DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
+        WrittenAmount,
     };
+    use yunta_render::stories::sample_limit_decision;
 
     use super::*;
+
+    /// A run near its limit, with seven agents in one step.
+    fn run_at_work() -> RunView {
+        let agent = |seq: u64| {
+            json!({
+                "id": SessionId::from_parts(seq, 0), "node": "implement", "visit": 1,
+                "runner": "builder", "provider": "antigravity", "model": "gemini-4-neon",
+                "model_name": "Gemini 4 Neon", "active": true, "parked": false,
+                "backend": "seatbelt",
+            })
+        };
+        let used = |cost: &str| Used {
+            cost: Usd::parse(cost).expect("an amount"),
+            tokens: 8_190_000,
+            unpriced_tokens: 0,
+        };
+        let meter = Meter::read(Metered {
+            spent: used("16.752577"),
+            in_progress: used("5.56"),
+            limit: SpendLimit::only(Measure::Cost, 25_000_000),
+            ..Metered::default()
+        });
+        serde_json::from_value(json!({
+            "id": RunId::example(), "revision": 214, "workflow": "fragua", "status": "running",
+            "request": "Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow",
+            "base_sha": "4f1c2ab", "head_commit": "9be0d31",
+            "route": { "nodes": [
+                { "path": "implement", "kind": "tasks", "in_walk": true, "status": "running",
+                  "visits": 1 },
+            ] },
+            "tasks": [], "decisions": [], "findings": [], "trees": [], "delivery": [],
+            "sessions": (0..7).map(agent).collect::<Vec<_>>(),
+            "usage": { "meter": meter, "models": [], "steps": [] },
+        }))
+        .expect("a run")
+    }
+
+    /// Each section and button of `blocks`, in order: its text, or its label with where it leads.
+    fn read(blocks: &[Block<'static>]) -> Vec<String> {
+        let words = |text: &Value| text["text"].as_str().unwrap_or_default().to_owned();
+        let mut read = Vec::new();
+        for block in blocks {
+            let block = serde_json::to_value(block).expect("a block");
+            if block["type"] == "section" {
+                read.push(words(&block["text"]));
+            }
+            for button in block["elements"].as_array().into_iter().flatten() {
+                let leads = button.get("url").unwrap_or(&button["value"]);
+                let leads = leads.as_str().unwrap_or_default();
+                read.push(format!("[{}] {leads}", words(&button["text"])));
+            }
+        }
+        read
+    }
+
+    /// Reached by: `crates/render/src/views.rs`, `crates/render/src/usage.rs`, `crates/domain/src/meter.rs`
+    #[test]
+    fn a_run_says_what_it_does_and_its_meter_with_the_buttons_that_open_it() {
+        let run = run_at_work();
+        let (plain, blocks) = build_run_message(&run, None, Some("https://yunta.example"));
+        let page = format!("https://yunta.example/runs/{}", run.id);
+        assert_eq!(
+            read(&blocks),
+            [
+                "Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow\n\n\
+                 Working on implement, 7 agents\n\n\
+                 `█████████████▓▓▓▓▓░░` $22.31 of $25, $2.69 left"
+                    .to_owned(),
+                format!("[Open run] {page}"),
+                format!("[Raise the limit] {page}?raise=limit"),
+            ]
+        );
+        assert!(plain.contains("$22.31 of $25, $2.69 left"), "{plain}");
+        assert!(!plain.contains('█'), "nobody listens to a bar: {plain}");
+
+        let mut unlimited = run.clone();
+        unlimited.usage.meter = Meter::read(Metered {
+            spent: Used {
+                cost: Usd::from_micros(3_950_000),
+                tokens: 2_050_000,
+                unpriced_tokens: 0,
+            },
+            ..Metered::default()
+        });
+        let (_, blocks) = build_run_message(&unlimited, None, Some("https://yunta.example"));
+        assert_eq!(read(&blocks).last(), Some(&format!("[Open run] {page}")));
+        assert_eq!(read(&build_run_message(&run, None, None).1).len(), 1);
+    }
+
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_offers_each_amount_and_signs_none() {
+        let decision = sample_limit_decision();
+        let answer = |amount: &str| {
+            let (run, id) = (&decision.run, &decision.id);
+            format!("[Grant {amount}] {run}:{id}:grant:{amount}")
+        };
+        let amounts = ["$5", "$7", "$10", "$25"].map(answer);
+
+        let mut run = run_at_work();
+        run.status = RunStatus::Waiting;
+        let (_, blocks) = build_run_message(&run, Some(&decision), None);
+        let read_run = read(&blocks);
+        assert!(
+            read_run[0].contains(
+                "The run reached its limit. How should it go on? $26.45, over the run's limit of $25."
+            ),
+            "{read_run:?}"
+        );
+        assert_eq!(read_run[1..], amounts);
+
+        let card = build_decision_card(&decision, None);
+        let read_card = read(&card.blocks);
+        let (stop, card_amounts) = read_card[1..].split_last().expect("buttons");
+        assert_eq!(card_amounts, amounts);
+        assert!(stop.starts_with("[Stop run] "), "{stop}");
+        let ids: BTreeSet<&str> = card.buttons.iter().map(|b| b.action_id.as_str()).collect();
+        assert_eq!(ids.len(), card.buttons.len(), "Slack refuses two equal ids");
+    }
+
+    /// The window a person signs says what their amount gives, and takes no text that would stand
+    /// in for it.
+    #[test]
+    fn the_window_of_a_grant_says_its_amount_and_takes_no_note() {
+        let mut decision = sample_limit_decision();
+        let grant = decision.menu[0].grant.as_mut().expect("the grant");
+        grant.written = Some(WrittenAmount::Grants {
+            label: "Grant the run $10 more".into(),
+            line: "New limit $35, $8.55 left".into(),
+            then: None,
+        });
+        let window = |option: &str| {
+            let option = OptionId::parse(option).expect("an option");
+            build_confirmation_modal(&decision, &option, None, 7, &BTreeSet::new(), "{}")
+        };
+        let grants = window("grant");
+        let says = grants["blocks"][1]["text"]["text"].as_str().expect("text");
+        assert!(says.contains("Grant the run $10 more"), "{says}");
+        assert!(says.contains("New limit $35, $8.55 left"), "{says}");
+        assert!(!says.contains("$7"), "{says}");
+        assert!(!grants.to_string().contains(SLACK_CONFIRM_NOTE_BLOCK_ID));
+        assert!(window("stop")
+            .to_string()
+            .contains(SLACK_CONFIRM_NOTE_BLOCK_ID));
+    }
 
     #[test]
     fn confirmation_modal_separates_note_routing_so_mandatory_disclosures_never_truncate() {
@@ -527,6 +751,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -646,6 +871,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         };
 
         let modal = build_confirmation_modal(
@@ -763,6 +989,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         };
 
         let card = build_decision_card(&decision, None);

@@ -24,6 +24,8 @@
 //! - `ingestion`: Normalized work-item envelopes, server routing rules, Ed25519 pack signature verification, untrusted-input policy modes, and gradual adoption levels.
 //! - `knowledge`: Federated knowledge source merging, anti-hijack rules, frontmatter parsing, RBAC filtering, and deterministic byte-budget compilation.
 //! - `learning`: Continuous learning signals, deterministic pre-clustering, Draft PR proposals, and anti-weakening guards.
+//! - `limit_keys`: The keys a file writes a limit of cost or tokens with (`LimitKeys`), the one reader of their amounts, and the keys that have another name.
+//! - `meter`: What was used of a limit as every screen shows it: its words, its bar and how close it is (`Meter`).
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
@@ -32,10 +34,14 @@
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
+//! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
+//! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
+//! - `quota`: What is left of the plan a person has with a provider, by the windows its CLI names (`QuotaWindow`).
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
+//! - `spend`: Dollars and tokens: what each model used and who prices it (`Spend`), and how much may be used (`SpendLimit`).
 //! - `workspaces`: Project grants, channel bindings and work request resolution.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
@@ -68,7 +74,9 @@ pub mod initiative;
 pub mod knowledge;
 pub mod launch;
 pub mod learning;
+pub mod limit_keys;
 pub mod merge_queue;
+pub mod meter;
 pub mod metrics;
 pub mod model;
 pub mod naming;
@@ -76,6 +84,9 @@ pub mod network_address;
 pub mod organizations;
 pub mod outline;
 pub mod policy;
+pub mod prices;
+pub mod project_limit;
+pub mod quota;
 pub mod rag;
 pub mod relay;
 pub mod resolution;
@@ -85,6 +96,7 @@ pub mod session_model;
 pub mod settings;
 #[cfg(feature = "full")]
 pub mod shell;
+pub mod spend;
 pub mod workflow;
 pub mod workspaces;
 pub mod yaml;

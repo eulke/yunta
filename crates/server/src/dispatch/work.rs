@@ -1257,7 +1257,7 @@ impl Dispatcher {
         &self,
         p: WorkListParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         if catalog.revision == 0 {
             return to_val(Page::<WorkItem> {
@@ -1376,7 +1376,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn work_response(&self, mut item: WorkItem) -> Result<Value, ProtocolError> {
+    fn work_response(&self, mut item: WorkItem) -> Result<Answer, ProtocolError> {
         self.preview_work(&mut item)?;
         to_val(item)
     }
@@ -1385,7 +1385,7 @@ impl Dispatcher {
         &self,
         p: WorkSubmitParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), p.workspace.as_deref())?;
         let w = catalog.get(caller.workspace.as_deref().ok_or_else(denied)?)?;
@@ -1571,7 +1571,7 @@ impl Dispatcher {
         p: WorkRespondParams,
         auth: &AuthContext,
         surface: Surface,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), None)?;
         let mut r = self.record(&p.id)?.ok_or_else(denied)?;

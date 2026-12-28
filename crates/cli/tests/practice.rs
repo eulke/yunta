@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::ffi::OsString;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -12,7 +13,9 @@ struct Home(TempDir);
 
 impl Home {
     fn new() -> Self {
-        Self(TempDir::new().unwrap())
+        let home = TempDir::new().unwrap();
+        yunta_testkit::host::stay_offline(home.path());
+        Self(home)
     }
 
     fn cli(&self) -> Command {
@@ -29,11 +32,23 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], code: i32) -> Output {
+        let out = self.follows(args, code);
+        assert!(out.stderr.is_empty(), "{out:?}");
+        out
+    }
+
+    /// The same for a command that follows a run, which says on the way how it goes.
+    fn follows(&self, args: &[&str], code: i32) -> Output {
         let out = self.cli().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
-        assert!(out.stderr.is_empty(), "{out:?}");
         assert!(!out.stdout.contains(&0x1b));
         out
+    }
+
+    /// Everything directly in it.
+    fn holds(&self) -> Vec<OsString> {
+        let found = std::fs::read_dir(self.0.path()).unwrap();
+        found.map(|entry| entry.unwrap().file_name()).collect()
     }
 
     fn json(&self, args: &[&str], code: i32) -> Value {
@@ -54,6 +69,7 @@ impl Drop for Home {
 #[test]
 fn practice_preview_and_cancellation_leave_home_and_daemon_untouched() {
     let home = Home::new();
+    let before = home.holds();
     let preview = home.json(&["practice", "--directory", "sample", "--dry-run"], 0);
     assert_eq!(preview["workflow"], "intro");
     assert!(preview["project_root"]
@@ -66,7 +82,7 @@ fn practice_preview_and_cancellation_leave_home_and_daemon_untouched() {
         text.contains("README.md") && text.contains("/sample") && text.contains("--yes"),
         "{text}"
     );
-    assert_eq!(std::fs::read_dir(home.0.path()).unwrap().count(), 0);
+    assert_eq!(home.holds(), before);
     let path = "user's sample";
     let out = home.run(
         &["practice", "--directory", path, "--failure", "--dry-run"],
@@ -90,7 +106,7 @@ fn practice_preview_and_cancellation_leave_home_and_daemon_untouched() {
         assert!(!failure.status.success() && failure.stdout.is_empty());
         let _: Value = serde_json::from_slice(&failure.stderr).unwrap();
     }
-    assert_eq!(std::fs::read_dir(home.0.path()).unwrap().count(), 0);
+    assert_eq!(home.holds(), before);
 }
 
 /// Repeating the check opens a fresh decision. Acceptance produces a verifiable receipt.
@@ -129,7 +145,8 @@ fn practice_repeats_accepts_and_verifies_without_provider_credentials() {
         .find(|d| d["open"] == true)
         .unwrap();
     assert_ne!(open["id"], review);
-    let done = String::from_utf8(home.run(&["decide", id, "accept"], 0).stdout).unwrap();
+    let accepted = home.follows(&["decide", id, "accept"], 0);
+    let done = String::from_utf8(accepted.stdout).unwrap();
     assert!(done.contains(&format!("yunta verify {id}")), "{done}");
     assert_eq!(home.json(&["verify", id], 0)["ok"], true);
 }

@@ -20,7 +20,6 @@ use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use yunta_domain::config::{HostConfig, KnownCli};
-use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, Failure, RunStatus, SessionFailureCause as LoggedCause,
     Surface,
@@ -30,13 +29,14 @@ use yunta_domain::model::{models, ExactModel, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::relay::conversations;
 use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
+use yunta_domain::spend::{Cost, ModelSpend, TokenTotals, Used};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::projection::project_run_view;
 use yunta_engine::tools::SessionGate;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionResolveParams, ModelRefresh, PreflightMode, RunRequest, RunResumeParams,
+    DecisionResolveParams, PreflightMode, Refresh, RunRequest, RunResumeParams,
     SessionMessageParams, WorkerAppendEventsParams, WorkerClaimParams,
 };
 use yunta_protocol::views::{
@@ -45,13 +45,14 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{
-    ModelReport, PermissionDecision, SessionEnd, SessionEvent, SessionFailureCause, ToolDetails,
-    ToolPhase, Usage,
+    ModelReport, PermissionDecision, SessionEnd, SessionEvent, SessionFailureCause, StopReason,
+    ToolDetails, ToolPhase, TurnUsage,
 };
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
+use yunta_testkit::usage::{request_of, turn_of};
 
 const RUNNERS: &str = "version: 1
 runners:
@@ -317,7 +318,7 @@ fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunRes
         run_id: run.id.clone(),
         runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
-        grant_tokens: None,
+        grant: None,
         delegated_actor: None,
     }
 }
@@ -1001,18 +1002,17 @@ fn others_of(session: &SessionView) -> Vec<String> {
     runs.chain(ran.map(|it| says(it, "ran"))).collect()
 }
 
-/// The model each turn of `engine` is charged to from here on, in order.
-fn spend(engine: &Engine) -> Arc<Mutex<Vec<String>>> {
-    let charged = Arc::new(Mutex::new(Vec::new()));
-    let keeps = Arc::clone(&charged);
-    engine.set_spend_hook(Arc::new(move |_, tokens, model| {
-        if tokens > 0 {
-            let model = model.unwrap_or("nobody").to_owned();
-            keeps.lock().unwrap().push(model);
-        }
-        Ok(())
-    }));
-    charged
+/// The models `run` is charged for, turn by turn.
+fn charged(engine: &Engine, run: &RunView) -> Vec<String> {
+    let log = events(engine, run);
+    let turns = log.iter().filter_map(|event| match &event.body {
+        EventBody::TurnFinished { spent, .. } => Some(spent),
+        _ => None,
+    });
+    let models = turns.flatten().map(|entry| entry.model.clone());
+    models
+        .map(|model| model.unwrap_or_else(|| "nobody".to_owned()))
+        .collect()
 }
 
 const OPUS: &str = "claude-opus-5-6";
@@ -1020,14 +1020,14 @@ const HAIKU: &str = "claude-haiku-5-5";
 
 /// A CLI can put another model in the place of the one its session was asked for. Nobody picked
 /// that one, so the session keeps the name of its own, and the run and its receipt say beside it
-/// who else answered. A turn is charged to the model that ends it. Another name for the same
+/// who else answered. A turn is charged to the model its CLI counts. Another name for the same
 /// model, a dated one or a gateway's, is no other model.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/exec_loop/judge.rs`
 #[tokio::test]
 async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_another() {
     let flagged = Some(RelayCause::Flagged);
-    for (said, others, charged) in [
+    for (said, others, pays) in [
         (
             vec![moves(OPUS, HAIKU, flagged)],
             "runs Haiku 5.5 for Opus 5.6, flagged request",
@@ -1043,13 +1043,16 @@ async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_anothe
             "ran Haiku 5.5 for Opus 5.6, flagged request",
             OPUS,
         ),
-        (vec![answers("claude-opus-5-6-20261101")], "", OPUS),
-        (vec![answers("corp-large")], "", OPUS),
+        (
+            vec![answers("claude-opus-5-6-20261101")],
+            "",
+            "claude-opus-5-6-20261101",
+        ),
+        (vec![answers("corp-large")], "", "corp-large"),
     ] {
         let project = Project::new(&[("build", BUILD)]);
         let case = format!("{said:?}");
         let engine = project.engine(saying("claude", said));
-        let spent = spend(&engine);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Finished, "{case}: {run:#?}");
         assert_eq!(ran(&run), ["build builder: Opus 5.6 high"], "{case}");
@@ -1062,7 +1065,7 @@ async fn a_session_keeps_the_model_it_was_asked_for_when_its_cli_moves_to_anothe
             session.earlier_stand_ins, run.sessions[0].earlier_stand_ins,
             "{case}"
         );
-        assert_eq!(*spent.lock().unwrap(), [charged], "{case}");
+        assert_eq!(charged(&engine, &run), [pays], "{case}");
     }
 }
 
@@ -1191,7 +1194,7 @@ async fn a_model_said_again_is_kept_once() {
 
 /// What a CLI says of its model can wait in the queue when its turn ends. It still tells who
 /// wrote that turn, and the organization still judges each model of it, even when the CLI is back
-/// on its own by then. What the turn used counts for the one that it does not allow.
+/// on its own by then. What the turn used counts for the model its CLI counted.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
@@ -1205,24 +1208,22 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
     };
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(late(&[HAIKU]));
-    let spent = spend(&engine);
     let run = start(&engine, "build", &[]).await;
     assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
     assert_eq!(
         others_of(&run.sessions[0]),
         ["runs Haiku 5.5 for Opus 5.6, no reason"]
     );
-    assert_eq!(*spent.lock().unwrap(), [HAIKU]);
+    assert_eq!(charged(&engine, &run), [OPUS]);
 
     for said in [&[HAIKU][..], &[HAIKU, OPUS]] {
         let engine = project.engine(late(said));
         only(&engine, &[OPUS]);
-        let spent = spend(&engine);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{said:?}: {run:#?}");
         let asks = failure(&engine, &run).question;
         assert!(asks.contains("answered with Haiku 5.5"), "{said:?}: {asks}");
-        assert_eq!(*spent.lock().unwrap(), [HAIKU], "{said:?}");
+        assert_eq!(charged(&engine, &run), [OPUS], "{said:?}");
     }
 }
 
@@ -1784,18 +1785,25 @@ async fn an_answer_goes_to_the_model_a_person_gave_meanwhile() {
 }
 
 /// A worker sends many events at once, and the one turn it reports of a session can come before or
-/// after its CLI moves to another model. Each turn is charged to the model that ended it.
+/// after its CLI moves to another model. Each turn is charged once, to the model the worker says.
 ///
 /// Reached by: `crates/engine/src/engine.rs`, `crates/worker/src/executor.rs`
 #[tokio::test]
-async fn a_batch_of_a_worker_charges_each_turn_to_its_model() {
+async fn a_batch_of_a_worker_charges_each_turn_once() {
     // A worker takes a run that waits on a gate, and none that waits on a failure.
     let gated =
         BUILD.to_owned() + "  ship: { kind: gate, after: [build], options: [{ id: go }] }\n";
     let project = Project::new(&[("gated", &gated)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let run = start(&engine, "gated", &[]).await;
-    let spent = spend(&engine);
+    let before = run.usage.meter.as_ref().unwrap().spent;
+    let paid = Arc::new(Mutex::new(Used::default()));
+    let keeps = Arc::clone(&paid);
+    engine.set_spend_hook(Arc::new(move |_, used| {
+        let mut paid = keeps.lock().unwrap();
+        *paid = paid.plus(used);
+        Ok(())
+    }));
     let worker_id = WorkerId::example().to_string();
     let claim = WorkerClaimParams {
         run_id: Some(run.id.clone()),
@@ -1816,11 +1824,16 @@ async fn a_batch_of_a_worker_charges_each_turn_to_its_model() {
         let turn = EventBody::TurnFinished {
             metrics: None,
             session: id.clone(),
-            usage: TokenTotals {
-                uncached_input: 10,
-                weighted_tokens: 10,
-                ..TokenTotals::default()
-            },
+            spent: [ModelSpend {
+                model: Some(if moves_first { HAIKU } else { OPUS }.to_owned()),
+                tokens: TokenTotals {
+                    uncached_input: 10,
+                    ..TokenTotals::default()
+                },
+                cost: Cost::Unpriced,
+            }]
+            .into_iter()
+            .collect(),
             stop_reason: "end_turn".into(),
         };
         let moves = EventBody::SessionModelResolved {
@@ -1846,7 +1859,15 @@ async fn a_batch_of_a_worker_charges_each_turn_to_its_model() {
         bodies: [false, true].into_iter().flat_map(of_a_session).collect(),
     };
     assert_eq!(engine.worker_append_events(&batch).unwrap(), 6);
-    assert_eq!(*spent.lock().unwrap(), [OPUS, HAIKU]);
+    let used = Used {
+        tokens: 20,
+        unpriced_tokens: 20,
+        ..Used::default()
+    };
+    assert_eq!(*paid.lock().unwrap(), used);
+    let run = engine.get_run(&run.id).unwrap();
+    assert_eq!(charged(&engine, &run)[1..], [OPUS, HAIKU]);
+    assert_eq!(run.usage.meter.unwrap().spent, before.plus(used));
 }
 
 /// What a provider runs by default is what its sessions run when nobody picks, and not what a CLI
@@ -1866,7 +1887,7 @@ async fn a_stand_in_is_not_what_a_provider_runs_by_default() {
         ["runs Haiku 5.5 for Opus 5.6, no reason"]
     );
     assert_eq!(run.sessions[0].model_name, "Opus 5.6");
-    let views = engine.provider_models(ModelRefresh::Never, false).await;
+    let views = engine.provider_models(Refresh::Never, false).await;
     let team = views.iter().find(|view| view.provider.as_str() == "team");
     assert_eq!(team.unwrap().default_model.as_deref(), Some(OPUS));
 }
@@ -3555,10 +3576,9 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
         engine.set_voice_sink(Arc::new(move |voice| {
             keeps.lock().unwrap().push((voice.session_id, voice.text));
         }));
-        let spent = spend(&engine);
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Finished, "{because:?}: {run:#?}");
-        assert_eq!(spent.lock().unwrap()[0], HAIKU, "{because:?}");
+        assert_eq!(charged(&engine, &run)[0], HAIKU, "{because:?}");
         assert_eq!(run.sessions.len(), 2, "{because:?}");
         let turned_down = &run.sessions[0].id;
 
@@ -3590,22 +3610,51 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
 
 /// What stops a turn first decides. One that is over its limit when its request is flagged asks for
 /// a greater one, because the next model would start on a limit of its own. One whose request was
-/// flagged before goes to the next.
+/// flagged before goes to the next. So does one that was cut by what it said, when its CLI counts
+/// less than the limit in the end, though it does not vouch for that count: no limit needed the
+/// cut, and the model that was turned down never goes on.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn a_turn_that_went_over_its_limit_first_is_not_handed_over() {
-    let limited = "prompt: Build it, max_weighted_tokens: 5000";
+    let limited = "prompt: Build it, max_tokens: 5000";
     let limited = build_on("backed").replace("prompt: Build it", limited);
     let project = Project::new(&[("build", &limited)]);
-    let used = || SessionEvent::Usage(Usage::from_counters(6_000, 0, 0, 0, None));
+    let used = || SessionEvent::Usage(request_of(6_000));
     let flagged = || moves(OPUS, HAIKU, Some(RelayCause::Flagged));
+    let ends_with_less = || SessionEvent::TurnEnded {
+        turn_id: "turn-1".to_owned(),
+        stop_reason: StopReason::Interrupted,
+        usage: Some(TurnUsage {
+            uncertain: true,
+            ..turn_of(100)
+        }),
+        response_text: String::new(),
+    };
     let next = "build spare: GPT 6.3 Astra medium";
-    for (said, went_on, asks) in [
-        (vec![used(), flagged()], None, Some(DecisionKind::Cap)),
-        (vec![flagged(), used()], Some(next), None),
+    for (said, work, went_on, asks) in [
+        (
+            vec![used(), flagged()],
+            TurnWork::Fulfill,
+            None,
+            Some(DecisionKind::Cap),
+        ),
+        (vec![flagged(), used()], TurnWork::Fulfill, Some(next), None),
+        (
+            vec![used(), flagged(), ends_with_less()],
+            TurnWork::WaitForInterrupt,
+            Some(next),
+            None,
+        ),
     ] {
-        let engine = project.engine(saying("claude", said));
+        let engine = project.engine(ProtocolTestMode::Saying {
+            provider: "claude".to_owned(),
+            turns: vec![SaidInTurn {
+                before_its_work: said,
+                work,
+                ..SaidInTurn::default()
+            }],
+        });
         let run = start(&engine, "build", &[]).await;
         assert_eq!(ran(&run).get(1).map(String::as_str), went_on, "{run:#?}");
         let open = run.decisions.iter().find(|decision| decision.open);

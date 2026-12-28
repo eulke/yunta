@@ -26,9 +26,9 @@
 import type {
   KnownCli,
   ModelPick,
-  ModelRefresh,
   ProviderModelsView,
   ProviderStatusView,
+  Refresh,
   RunView,
   StoppedSessionView,
 } from "../../protocol/generated";
@@ -101,12 +101,12 @@ export class NextModel {
    * The way on comes on screen, which has to know who ran out of quota to say a model that can run.
    * Gives the `provider.models` to send.
    */
-  shown(): ModelRefresh | null {
+  shown(): Refresh | null {
     return this.lists.opened();
   }
 
   /** Opens the picker. Gives the `provider.models` to send. */
-  open(): ModelRefresh | null {
+  open(): Refresh | null {
     // The effort of a proposal is its model's, which nobody asked for.
     this.picker = new OpenPicker(this.picked?.effort ?? this.effortInUse());
     return this.lists.opened();
@@ -116,7 +116,7 @@ export class NextModel {
    * Takes a step inside the picker, which does nothing while it is closed. Gives the
    * `provider.models` to send.
    */
-  act(action: PickerAction): ModelRefresh | null {
+  act(action: PickerAction): Refresh | null {
     const { picker } = this;
     if (!picker) {
       return null;
@@ -154,15 +154,12 @@ export class NextModel {
   }
 
   /** The lists that answer the `provider.models` sent with `refresh`. Gives the next one to send. */
-  modelsListed(
-    refresh: ModelRefresh,
-    lists: ReadonlyArray<ProviderModelsView>,
-  ): ModelRefresh | null {
+  modelsListed(refresh: Refresh, lists: ReadonlyArray<ProviderModelsView>): Refresh | null {
     return this.lists.listed(refresh, lists);
   }
 
   /** The `provider.models` sent with `refresh` got an error. The picker keeps what it has. */
-  modelsUnlisted(refresh: ModelRefresh): void {
+  modelsUnlisted(refresh: Refresh): void {
     this.lists.unanswered(refresh);
   }
 

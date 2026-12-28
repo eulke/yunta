@@ -722,7 +722,7 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 1_000,
+            max_tokens: Some(1_000),
             expires_at_ms: now_ms + 60_000,
             key_id: disp.policy().keypair().key_id().into(),
         },
@@ -816,7 +816,7 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 10_000,
+            max_tokens: Some(10_000),
             expires_at_ms: now_ms + 60_000,
             key_id: disp.policy().keypair().key_id().into(),
         },
@@ -1062,7 +1062,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let make_jwt = |nonce: u128, max_tokens: u64| {
+    let make_jwt = |nonce: u128, cap: Option<u64>| {
         let rid = seed_live_run(&disp, nonce);
         let tok = GatewayState::issue_run_token(
             disp.policy().keypair(),
@@ -1071,7 +1071,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
                 actor_id: "alice".into(),
                 project: "default".into(),
                 allowed_models: vec!["claude-sonnet-4-6".into()],
-                max_tokens,
+                max_tokens: cap,
                 expires_at_ms: now_ms + 60_000,
                 key_id: disp.policy().keypair().key_id().into(),
             },
@@ -1080,7 +1080,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     };
 
     // 1. Fail-closed validation: non-JSON, missing model, float max_tokens, and multi-field max_tokens.
-    let (_val_run, val_jwt) = make_jwt(10, 1_000);
+    let (_val_run, val_jwt) = make_jwt(10, Some(1_000));
     let non_json = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&val_jwt)
@@ -1131,7 +1131,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     assert_eq!(multi_field_bypass.status().as_u16(), 403);
 
     // 2. Chunked JSON response (no Content-Length) still records usage and blocks subsequent calls.
-    let (chunk_run, chunk_jwt) = make_jwt(11, 1_000);
+    let (chunk_run, chunk_jwt) = make_jwt(11, Some(1_000));
     let r_chunked = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&chunk_jwt)
@@ -1151,7 +1151,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     assert_eq!(r_after_chunked.status().as_u16(), 403);
 
     // 3. Concurrent burst reservation blocks a parallel request exceeding remaining cap.
-    let (burst_run, burst_jwt) = make_jwt(12, 1_000);
+    let (burst_run, burst_jwt) = make_jwt(12, Some(1_000));
     let http_bg = http.clone();
     let gw_url = format!("{gw_base}/gateway/messages");
     let jwt_bg = burst_jwt.clone();
@@ -1187,7 +1187,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     assert_eq!(disp.gateway().recorded_tokens(&burst_run), 150);
 
     // 4. Upstream 307 redirect is NEVER followed (real provider API key never hits redirect target).
-    let (_redir_run, redir_jwt) = make_jwt(13, 1_000);
+    let (_redir_run, redir_jwt) = make_jwt(13, Some(1_000));
     let redir_resp = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&redir_jwt)
@@ -1201,6 +1201,42 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
         0,
         "gateway must never follow redirects carrying provider_api_key"
     );
+
+    // 5. A run with no limit in tokens is refused nothing and still counted: 1,100 tokens a call.
+    let (free_run, free_jwt) = make_jwt(14, None);
+    for calls in 1..=3 {
+        let answered = http
+            .post(format!("{gw_base}/gateway/messages"))
+            .bearer_auth(&free_jwt)
+            .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 64_000}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status().as_u16(), 200);
+        assert_eq!(disp.gateway().recorded_tokens(&free_run), 1_100 * calls);
+    }
+
+    // 6. A cap taken off a token, or raised, breaks its signature: nothing reaches the upstream.
+    let (altered_run, capped_jwt) = make_jwt(15, Some(1_000));
+    for cap in [json!(null), json!(9_000_000)] {
+        let mut parts: Vec<String> = capped_jwt.split('.').map(str::to_owned).collect();
+        let mut claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["max_tokens"], json!(1_000));
+        claims["max_tokens"] = cap;
+        parts[1] = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let refused = http
+            .post(format!("{gw_base}/gateway/messages"))
+            .bearer_auth(parts.join("."))
+            .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 10}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 401);
+        let refused: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(refused["rule"], json!("invalid_run_token_signature"));
+    }
+    assert_eq!(disp.gateway().recorded_tokens(&altered_run), 0);
 
     srv.stop().await;
     upstream_task.abort();
@@ -1587,7 +1623,7 @@ async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gz
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 10_000,
+            max_tokens: Some(10_000),
             expires_at_ms: now_ms + 60_000,
             key_id: disp.policy().keypair().key_id().into(),
         },

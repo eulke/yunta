@@ -14,8 +14,8 @@ use surco_tokens::Tone;
 use yunta_protocol::views::RunTargetView;
 use yunta_render::model_picker::Footer;
 use yunta_render::new_run::{
-    BoxText, Control, FieldView, Notice, Pill, PillState, StepModels, TextBox, BACK_TO_DEFAULTS,
-    DETAILS, HIDE_DETAILS, NO_WORKFLOW_MATCHES, RECENT_RUNS,
+    BoxText, Control, FieldView, LimitField, Notice, Pill, PillState, StepModels, TextBox,
+    BACK_TO_DEFAULTS, DETAILS, HIDE_DETAILS, IT_RESETS, NO_WORKFLOW_MATCHES, RECENT_RUNS,
 };
 use yunta_render::views::{run_protected_label, run_scope_label, run_target_label};
 
@@ -23,12 +23,12 @@ use super::model_picker::{self, Extras};
 use super::popup::{cells, ends, flow, on_border, rule, Popup, Region};
 use super::rail::rail_lines;
 use super::text_box::{cut_short, read_text, wrapped, written_text};
-use super::{cell_at, error_line, render_key_bar};
+use super::{cell_at, error_line, render_key_bar, usage};
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
 use crate::state::model_picker::as_open;
 use crate::state::new_run::{
     picker_cells, screen_cells, Above, Field, Menu, NewRunScreen, Picker, Place, Row, RowSign,
-    BOX_SIDE, LABEL_GAP, PICKER_SIDE, TEXT_ROWS,
+    AMOUNT_CELLS, BOX_SIDE, LABEL_GAP, PICKER_SIDE, TEXT_ROWS,
 };
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
@@ -59,6 +59,9 @@ const DETAIL_LABEL_CELLS: usize = 12;
 /// The rows a list keeps when it opens under what opened it; with less room than this it opens
 /// above when there is more there.
 const PICKER_ROWS: usize = 10;
+
+/// The width of the labels of the limit: the longer is `Tokens`.
+const LIMIT_LABEL_CELLS: usize = 6;
 
 /// The narrowest list: a project or a branch reads as a list and not as a tag.
 const PICKER_MIN_CELLS: usize = 34;
@@ -544,7 +547,20 @@ impl View<'_> {
     }
 
     fn warnings(&self, under: &mut Region, width: usize) {
-        for warning in self.screen.run.warnings(self.app.now) {
+        let now = self.app.now;
+        let mut warnings = self.screen.run.warnings(now);
+        if let Some(low) = self.screen.run.low_plans(now) {
+            let resets = |at| format!(" {IT_RESETS} {}.", usage::starts_again(at, now));
+            let plans = low.plans.into_iter();
+            warnings.extend(
+                plans.map(|plan| plan.says + &plan.resets_at.map_or_else(String::new, resets)),
+            );
+            // What it means is said once, after the last of them.
+            if let Some(last) = warnings.last_mut() {
+                *last = format!("{last} {}", low.text);
+            }
+        }
+        for warning in warnings {
             let room = width.saturating_sub(WARNING_SIGN_CELLS);
             let rows = wrapped(&self.theme.said(&warning), room);
             for (at, row) in rows.into_iter().enumerate() {
@@ -649,6 +665,7 @@ impl View<'_> {
         }
         let list = match &picker.menu {
             Menu::Text(input) => self.option_text(input, inner),
+            Menu::Limit => self.limit(picker, inner),
             menu => {
                 if *menu == Menu::Workflows {
                     let search = "Find a workflow";
@@ -823,6 +840,102 @@ impl View<'_> {
         region
     }
 
+    /// The two amounts of the limit, and under them what the last runs used against it.
+    fn limit(&self, picker: &Picker, width: usize) -> Region {
+        let theme = self.theme;
+        let mut form = Region::default();
+        let Some(limit) = self.screen.run.limit_picker() else {
+            return form;
+        };
+        for (at, field) in limit.fields.iter().enumerate() {
+            form.append(self.limit_field(field, at == picker.cursor, width));
+        }
+        let Some(past) = &limit.past else {
+            return form;
+        };
+        form.gap();
+        form.extend(wrapped(&theme.words(&past.says), width), theme.muted());
+        let value = past.runs.iter().map(|run| display_width(&run.says)).max();
+        let value = value.unwrap_or(0);
+        let cells = width.saturating_sub(value + usage::GAP);
+        let draws = cells >= usage::NARROWEST_BAR;
+        let limit = past.limit.as_ref();
+        for run in &past.runs {
+            let mut row = if draws {
+                usage::length(run.amount, limit.map(|it| it.amount), past.of, cells, theme)
+            } else {
+                Vec::new()
+            };
+            let gap = width.saturating_sub(usage::cells(&row) + display_width(&run.says));
+            row.push(Span::raw(" ".repeat(gap)));
+            row.push(Span::styled(run.says.clone(), theme.tone(Tone::Strong)));
+            form.push(Line::from(row));
+        }
+        if let Some(limit) = limit.filter(|_| draws) {
+            // The name of the mark stands under it, on the side that has room.
+            let at = usage::cell_of(limit.amount, past.of, cells);
+            let (mark, name) = (usage::limit_mark(theme), format!("Limit {}", limit.says));
+            let taken = display_width(&name) + 1;
+            let (before, words) = if at + taken < width {
+                (at, format!("{mark} {name}"))
+            } else {
+                (at.saturating_sub(taken), format!("{name} {mark}"))
+            };
+            form.push(Line::from(vec![
+                Span::raw(" ".repeat(before)),
+                Span::styled(words, theme.muted()),
+            ]));
+        }
+        form
+    }
+
+    /// One amount of the limit, with who set it beside it and what is wrong with it under both.
+    fn limit_field(&self, field: &LimitField, on: bool, width: usize) -> Region {
+        let theme = self.theme;
+        let cursor = if on { theme.cursor_glyph() } else { " " };
+        let ink = if on { theme.primary() } else { theme.muted() };
+        let label = pad_to_width(field.label, LIMIT_LABEL_CELLS, "");
+        let before = format!("{cursor} {label}{}", " ".repeat(LABEL_GAP));
+        let column = display_width(&before);
+        let (value, at) = if on {
+            let editor = &self.screen.editor;
+            let text = written_text(editor, field.placeholder, AMOUNT_CELLS, 1, theme);
+            (text.lines, Some((0, column + text.cursor.1)))
+        } else {
+            (
+                read_text(&field.text, field.placeholder, AMOUNT_CELLS, 1, theme),
+                None,
+            )
+        };
+        let mut row = vec![Span::styled(before, ink)];
+        row.extend(value.into_iter().flat_map(|line| line.spans));
+        let set_by = field.set_by.as_deref().unwrap_or_default();
+        let room = width.saturating_sub(column + AMOUNT_CELLS + LABEL_GAP);
+        let beside = display_width(set_by) <= room;
+        if beside && !set_by.is_empty() {
+            let blank = (column + AMOUNT_CELLS + LABEL_GAP).saturating_sub(usage::cells(&row));
+            row.push(Span::raw(" ".repeat(blank)));
+            row.push(Span::styled(set_by.to_string(), theme.muted()));
+        }
+        let mut region = Region {
+            lines: vec![Line::from(row)],
+            focus: on.then_some(0..1),
+            focus_column: 0,
+            cursor: at,
+        };
+        let mut under = |words: &str, ink: Style| {
+            let rows = wrapped(&theme.said(words), width.saturating_sub(column)).into_iter();
+            region.extend(rows.map(|row| format!("{}{row}", " ".repeat(column))), ink);
+        };
+        if !beside {
+            under(set_by, theme.muted());
+        }
+        if let Some(words) = &field.words {
+            under(words, theme.tone(Tone::Warning));
+        }
+        region
+    }
+
     // The key bar.
 
     /// The mode and what the keys do, the ones a person needs first at the front: a narrow
@@ -867,6 +980,12 @@ impl View<'_> {
                         ("Esc", close),
                     ],
                     Menu::Text(_) => vec![("Enter", "done"), ("Esc", close)],
+                    Menu::Limit => vec![
+                        ("Enter", "done"),
+                        ("Tab", "cost or tokens"),
+                        start,
+                        ("Esc", close),
+                    ],
                     Menu::Decisions | Menu::Options => vec![
                         ("Enter", "choose"),
                         ("Arrows", "move"),
@@ -892,7 +1011,9 @@ impl View<'_> {
                 hints.push(back);
                 hints
             }
-            (_, Some(Field::Input(_))) => vec![("Enter", "start"), ("Tab", "next"), back],
+            (_, Some(Field::Input(_) | Field::Limit(_))) => {
+                vec![("Enter", "start"), ("Tab", "next"), back]
+            }
             (Place::WayOut(_), None) => vec![("Enter", "take it"), start, ("Tab", "next"), back],
             (Place::Recent(_), None) => vec![("Enter", "use it"), start, ("Tab", "next"), back],
             (Place::Offer, None) => vec![("Enter", "write"), start, ("Tab", "next"), back],
@@ -968,7 +1089,7 @@ fn picker_width(
     theme: &TuiTheme,
 ) -> usize {
     let described = rows.iter().any(|row| !row.detail.is_empty());
-    if described || matches!(picker.menu, Menu::Workflows | Menu::Text(_)) {
+    if described || matches!(picker.menu, Menu::Workflows | Menu::Text(_) | Menu::Limit) {
         return widest;
     }
     let choices = has_choices(rows);

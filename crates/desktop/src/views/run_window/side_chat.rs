@@ -5,7 +5,7 @@ use gpui::{
 };
 use yunta_protocol::side_chat::ReferenceTarget;
 use yunta_render::run_window::{
-    Action, ChatAct, ChatBox, ChatRow, ExchangeView, Header, SIDE_CHAT_INTRO,
+    Action, ChatAct, ChatBox, ChatCost, ChatRow, ExchangeView, Header, SIDE_CHAT_INTRO,
 };
 
 use super::fields::Field;
@@ -19,9 +19,16 @@ use crate::run_window::{Evidence, RunScreen};
 use crate::theme::DesktopTheme;
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
+use crate::views::usage_meter::{level_words, LimitBar, MeterSize};
 
 /// Over the first row, and over the last question while it is held in sight.
 const OVER_A_QUESTION: f32 = 14.;
+
+/// The line that says what the chat cost.
+const COST: &str = "run-chat-cost";
+
+/// What the bar of a day takes of the line that says what the chat cost.
+const BAR: f32 = 52.;
 
 /// Between two exchanges.
 const APART: f32 = 18.;
@@ -176,24 +183,30 @@ impl RunWindowView {
         );
         let suggestions = self.suggestions(&asks, t, cx);
         let asking = self.ask_box(&asks, t, window, cx);
-        let (says, ink, role) = match &asks.off {
-            Some(off) => (off.clone(), t.tone_warning_fg(), Role::Alert),
-            None => (asks.cost.clone(), t.ink_muted(), Role::Status),
-        };
-        let says = SharedString::from(says);
-        let cost = div()
-            .id("run-chat-cost")
-            .role(role)
-            .aria_label(says.clone())
-            .debug_selector(|| "run-chat-cost".to_string())
+        let line = div()
+            .id(COST)
+            .debug_selector(|| COST.to_string())
             .flex_shrink_0()
             .px(t.scaled(16.))
             .pt(t.scaled(7.))
             .pb(t.scaled(12.))
             .text_size(t.scaled(12.))
-            .line_height(t.scaled(17.))
-            .text_color(ink)
-            .child(says);
+            .line_height(t.scaled(17.));
+        let line = match (&asks.off, &asks.cost) {
+            (Some(off), _) => {
+                let off = SharedString::from(off.clone());
+                line.role(Role::Alert)
+                    .aria_label(off.clone())
+                    .text_color(t.tone_warning_fg())
+                    .child(off)
+            }
+            (None, Some(cost)) => line
+                .role(Role::Status)
+                .aria_label(cost.reader.clone())
+                .text_color(t.ink_muted())
+                .child(costs(cost, t)),
+            (None, None) => line,
+        };
         div()
             .id("run-side-chat-pane")
             .key_context("SideChat")
@@ -210,7 +223,7 @@ impl RunWindowView {
             .child(div().flex_1().min_h_0().child(log))
             .children(suggestions)
             .child(asking)
-            .child(cost)
+            .child(line)
             .into_any_element()
     }
 
@@ -370,6 +383,30 @@ impl RunWindowView {
                     .child(keeps_the_focus(send).focus_visible(|send| send.shadow(focus_ring(t)))),
             )
     }
+}
+
+/// What answers, and what it cost of what a day may cost.
+fn costs(cost: &ChatCost, t: &DesktopTheme) -> Div {
+    let bar = cost.bar.map(|bar| {
+        LimitBar::from_parts(bar, cost.level)
+            .draw_of(COST, MeterSize::Line, t.surface_subtle(), t)
+            .w(t.scaled(BAR))
+            .flex_shrink_0()
+    });
+    let amount = cost.amount.clone();
+    let amount = amount.map(|says| level_words(says, cost.level, t.ink_muted(), t));
+    div()
+        .flex()
+        .items_center()
+        .gap(t.scaled(9.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(SharedString::from(cost.answered_by.clone())),
+        )
+        .children(bar)
+        .children(amount.map(Styled::flex_shrink_0))
 }
 
 fn suggestion(at: usize) -> SharedString {

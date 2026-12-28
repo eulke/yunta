@@ -3,13 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::document::TokenTotals;
 use yunta_domain::event::{DecisionKind, FailureKind, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, ProviderId, RunId, RunnerName, Timestamp};
 use yunta_domain::outline::{RouteStop, RouteStopKind as Kind, RouteStopMark as Mark};
+use yunta_protocol::usage::UsageView;
 use yunta_protocol::views::{
     DecisionMenuEntry, DecisionSummaryView, DecisionView, NodeFailureView, NodeRouteView,
-    RouteView, RunView, StoppedSessionView, UsageView,
+    RouteView, RunView, StoppedSessionView,
 };
 
 use super::models;
@@ -48,6 +48,7 @@ pub(crate) fn runs() -> Vec<RunView> {
             node: SORT.node(),
             open: true,
             about_the_checks: false,
+            limit_reached: None,
             note_count: 0,
             resolved_option: None,
             expires_at: None,
@@ -123,6 +124,7 @@ pub(crate) fn question() -> DecisionView {
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: Some(session(SORT)),
+        may_not_fit: None,
     }
 }
 
@@ -181,6 +183,7 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
         project: Some(super::new_run::PROJECT.to_owned()),
         status: RunStatus::Stopped,
         stop_reason: Some(StopReason::Person),
+        limit_reached: None,
         stopped_on: Some(session(at)),
         outcome: None,
         request: Some(request.to_owned()),
@@ -197,12 +200,7 @@ fn run(id: &str, workflow: &str, request: &str, (at, ended): (Step, Mark)) -> Ru
         follows: None,
         findings: Vec::new(),
         sessions: Vec::new(),
-        usage: UsageView {
-            tokens: TokenTotals::default(),
-            weighted_tokens: 0,
-            cap: 1_000_000,
-            cache_hit_rate: 0.,
-        },
+        usage: UsageView::default(),
         trees: Vec::new(),
         delivery: Vec::new(),
         pull_request: None,

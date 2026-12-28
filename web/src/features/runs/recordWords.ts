@@ -1,11 +1,11 @@
-// What the record of a run says: what it spent, its steps, its receipt and where it works, from the
+// What the record of a run says: what each session used, its steps, its receipt and where it works, from the
 // types of the protocol to words and data. No painting and no reads.
 //
 // `crates/render/src/run_window/record.rs` is its twin, which the terminal and the desktop read.
 // `crates/testkit/data/run_words.json` holds what that one says of every recorded state of a run,
 // and `runWords.test.ts` proves that this one says the same.
 
-import { shortCommit } from "../../lib/format";
+import { microsOf, shortCommit } from "../../lib/format";
 import type {
   AcceptedDeviation,
   DecisionSummaryView,
@@ -15,19 +15,20 @@ import type {
   Receipt,
   RunTarget,
   RunView,
-  SessionAccounting,
   SessionView,
   TaskView,
   ThreadEntry,
 } from "../../protocol/generated";
-import { baselineCents } from "../health/healthHistory";
+import { alone, figureOf, plainFigure } from "../models/relay";
 import { grouped } from "../models/words";
 import { stepState } from "./runView";
 import type { TonedLine } from "./runWindow";
+import { partsOf, TOKEN_KINDS, type TokenKind, UNCERTAIN, usedBy, usedSays } from "./usageWords";
 
 /** The sentences that take no data. */
 export const SENTENCES = {
-  uncertain: "A provider did not say what one of its turns spent, so the count can be higher.",
+  uncertain: UNCERTAIN,
+  nothing_used: "This run used nothing yet.",
   output_counts_reasoning: "The output of a finished turn counts its reasoning too.",
   record:
     "The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.",
@@ -50,100 +51,129 @@ function fact(name: string, value: string | null | undefined, code = false): Rec
 
 // ---- Usage.
 
-/** What the run spent, against its limit. `shows` is whether the policy lets a price show. */
-export function usageFacts(run: RunView, shows: boolean | null): readonly RecordFact[] {
-  const { weighted_tokens: spent, cap } = run.usage;
-  const sum = (count: (counts: SessionAccounting) => number) =>
-    run.sessions.reduce((total, { accounting }) => total + (accounting ? count(accounting) : 0), 0);
-  const live = sum((counts) => counts.in_flight_weighted);
-  const reserved = sum((counts) => counts.reserved_weighted ?? 0);
-  const left = Math.max(0, cap - spent - live - reserved);
-  const passed = run.tasks.filter(({ status }) => status === "passed").length;
-  const reports = run.route.nodes
+/**
+ * The rows `By session` starts with: what cost most is in the first ones, and all of them push the
+ * rest of the record away.
+ */
+export const SESSIONS_SHOWN = 5;
+
+export interface SessionUse {
+  readonly session: SessionView;
+  /** The task it was at, the reviewer it was, or its step. */
+  readonly about: string;
+  /** What tells it from the others: `reviewed`, `uncertain`. */
+  readonly marks: readonly string[];
+  /** `$2.48`, or its tokens where they have no price. `null` when it used nothing. */
+  readonly cost: string | null;
+  /**
+   * How many tokens of each kind its turns used. `null` is what nobody said: the turn under way
+   * says its kinds when it ends.
+   */
+  readonly counts: Readonly<Record<TokenKind, number | null>>;
+  /** `overflow · Opus 5.6 · High · visit 1 · reviewed`. */
+  readonly title: string;
+  /**
+   * What its row opens, a line each: its amounts, every kind of token to the last one, what it did,
+   * and the text it was given.
+   */
+  readonly lines: readonly string[];
+}
+
+/**
+ * What each session of the run used, the one that cost most first. One that counted nothing is left
+ * out. A screen starts with `SESSIONS_SHOWN` of them, and `showAll` is the button that brings the
+ * rest.
+ */
+export function bySession({ sessions, head_commit: head }: RunView): readonly SessionUse[] {
+  const used = (session: SessionView) => usedBy(session) ?? { cost: "0", tokens: 0 };
+  return sessions
+    .toSorted((one, other) => {
+      const [a, b] = [used(one), used(other)];
+      return microsOf(b.cost) - microsOf(a.cost) || b.tokens - a.tokens;
+    })
+    .flatMap((session) => useOf(session, head));
+}
+
+/** `Show all 28`, when there are more sessions than the ones shown first. */
+export function showAll(sessions: number): string | null {
+  return sessions > SESSIONS_SHOWN ? `Show all ${grouped(sessions)}` : null;
+}
+
+function useOf(session: SessionView, head: string): SessionUse[] {
+  const { accounting, node, visit } = session;
+  if (!accounting) return [];
+  const { meter, tokens, reasoning, prompt_bytes: bytes, prompt_parts: parts = {} } = accounting;
+  const used = usedBy(session);
+  const cost = used && (used.tokens > 0 || microsOf(used.cost) > 0) ? usedSays(used) : null;
+  const isAnOpenTurn = cost !== null && TOKEN_KINDS.every(({ tokens: of }) => of(tokens) === 0);
+  const counts = TOKEN_KINDS.map(
+    ({ kind, name, tokens: of }) => [kind, name, isAnOpenTurn ? null : of(tokens)] as const,
+  );
+  const about = accounting.task ?? accounting.review_role ?? node;
+  const marks = [
+    ...(accounting.reviewed_commit === head ? ["reviewed"] : []),
+    ...(accounting.uncertain ? ["uncertain"] : []),
+  ];
+  const amounts = meter ? partsOf(meter).map(({ name, says }) => [name, says] as const) : [];
+  const read = Object.entries(parts).map(([part, count]) => `${part} ${grouped(count)}`);
+  return [
+    {
+      session,
+      about,
+      marks,
+      cost,
+      counts: Object.fromEntries(counts.map(([kind, , count]) => [kind, count])) as Record<
+        TokenKind,
+        number | null
+      >,
+      title: [about, plainFigure(figureOf(alone(session))), `visit ${visit}`, ...marks].join(" · "),
+      lines: [
+        ...(amounts.length > 0 ? [inALine(amounts)] : []),
+        inALine([
+          ...counts.map(([, name, count]) => [name, countSays(count)] as const),
+          ["Reasoning", countSays(reasoning)],
+        ]),
+        inALine([
+          ["Turns", grouped(accounting.turns)],
+          ["Repairs", grouped(accounting.repair_turns)],
+          ["Tools", grouped(accounting.tool_calls)],
+          ["Tool errors", grouped(accounting.tool_errors)],
+        ]),
+        `Prompt ${grouped(bytes)} bytes${read.length > 0 ? `: ${read.join(", ")}` : ""}`,
+      ],
+    },
+  ];
+}
+
+function countSays(count: number | null | undefined): string {
+  return count == null ? "not reported" : grouped(count);
+}
+
+function inALine(named: readonly (readonly [string, string])[]): string {
+  return named
+    .map(([name, value], at) => `${at === 0 ? name : name.toLowerCase()} ${value}`)
+    .join(" · ");
+}
+
+// ---- Steps.
+
+/**
+ * How far the run is, over its steps: the tasks that passed, and the reviews of the commit it is at.
+ */
+export function stepsFacts({ tasks, route: { nodes } }: RunView): readonly RecordFact[] {
+  const passed = tasks.filter(({ status }) => status === "passed").length;
+  const reports = nodes
     .filter(({ in_walk }) => in_walk)
     .flatMap(({ review_roles }) => Object.values(review_roles ?? {}));
   const done = reports.filter(Boolean).length;
   return [
-    ...fact("Weighted tokens", grouped(spent)),
-    ...fact("Limit", cap > 0 ? `${grouped(cap)}, ${grouped(left)} left` : "None"),
-    ...fact("In progress", live > 0 ? grouped(live) : null),
-    ...fact("Reserved", reserved > 0 ? grouped(reserved) : null),
-    ...fact("Cost", costSays(shows, spent)),
-    ...fact("Tasks", run.tasks.length > 0 ? `${passed} of ${run.tasks.length} passed` : null),
+    ...fact("Tasks", tasks.length > 0 ? `${passed} of ${tasks.length} passed` : null),
     ...fact(
       "Review reports",
       reports.length > 0 ? `${done} of ${reports.length} on this candidate` : null,
     ),
   ];
 }
-
-/** The price of `tokens`. `shows` is `null` until the policy of this machine is read. */
-export function costSays(shows: boolean | null, tokens: number): string {
-  if (shows === null) return "Reading…";
-  if (!shows) return "Not shown on this machine";
-  if (tokens === 0) return "Nothing spent yet";
-  const cents = Math.floor(baselineCents(tokens));
-  const [dollars, rest] = [grouped(Math.floor(cents / 100)), String(cents % 100).padStart(2, "0")];
-  return `About $${dollars}.${rest}, at $3 per million weighted tokens`;
-}
-
-export interface SessionCounts {
-  readonly session: SessionView;
-  readonly accounting: SessionAccounting;
-  /** The task it was at, the reviewer it was, or its step. */
-  readonly about: string;
-  readonly marks: readonly string[];
-  /** In the order of `COUNT_NAMES`. `null` is what the provider did not say. */
-  readonly counts: readonly (number | null)[];
-  readonly prompt: string;
-}
-
-const COUNTS: readonly (readonly [
-  string,
-  (counts: SessionAccounting, session: SessionView) => number | null | undefined,
-])[] = [
-  ["Visit", (_, { visit }) => visit],
-  ["Turns", ({ turns }) => turns],
-  ["Repairs", ({ repair_turns }) => repair_turns],
-  ["Weighted", ({ tokens }) => tokens.weighted_tokens],
-  ["In progress", ({ in_flight_weighted }) => in_flight_weighted],
-  ["Reserved", ({ reserved_weighted }) => reserved_weighted ?? 0],
-  ["New input", ({ tokens }) => tokens.uncached_input],
-  ["Cache read", ({ tokens }) => tokens.cache_read],
-  ["Cache write", ({ tokens }) => tokens.cache_write],
-  ["Output", ({ tokens }) => tokens.output],
-  ["Reasoning", ({ reasoning }) => reasoning],
-  ["Tools", ({ tool_calls }) => tool_calls],
-  ["Tool errors", ({ tool_errors }) => tool_errors],
-];
-
-export const COUNT_NAMES: readonly string[] = COUNTS.map(([name]) => name);
-
-/** What each session of the run spent, in the order they started. */
-export function sessionCounts({ sessions, head_commit: head }: RunView): readonly SessionCounts[] {
-  return sessions.flatMap((session) => {
-    const { accounting: counts } = session;
-    if (!counts) return [];
-    const reviewed = counts.reviewed_commit === head;
-    return [
-      {
-        session,
-        accounting: counts,
-        about: counts.task ?? counts.review_role ?? session.node,
-        marks: [...(reviewed ? ["reviewed"] : []), ...(counts.uncertain ? ["uncertain"] : [])],
-        counts: COUNTS.map(([, count]) => count(counts, session) ?? null),
-        prompt: promptSays(counts),
-      },
-    ];
-  });
-}
-
-function promptSays({ prompt_bytes: bytes, prompt_parts: parts = {} }: SessionAccounting): string {
-  const each = Object.entries(parts).map(([part, count]) => `${part} ${grouped(count)}`);
-  return `Prompt ${grouped(bytes)} bytes${each.length > 0 ? `: ${each.join(", ")}` : ""}`;
-}
-
-// ---- Steps.
 
 /** The steps as the rail of the window has them, and after them the ones it leaves out. */
 export function stepsInOrder({ route: { nodes, stops = [] } }: RunView): readonly NodeRouteView[] {

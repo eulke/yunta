@@ -29,7 +29,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 use super::work::Caller;
 use super::workspaces::{denied, effective_access, permitted, role_access_cap, Catalog};
-use super::{now_epoch_ms, to_val, AuthContext, Dispatcher};
+use super::{now_epoch_ms, to_val, Answer, AuthContext, Dispatcher};
 
 /// Maximum characters preserved from a project's `README.md` heading as read-only diagnosis metadata.
 const MAX_README_METADATA_CHARS: usize = 160;
@@ -123,7 +123,7 @@ impl Dispatcher {
         &self,
         p: WorkspaceWorkflowsParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         let catalog = self.catalog()?;
         let workspace = trim_non_empty(p.workspace.as_deref());
         let caller = Caller::resolve(&catalog, auth, p.slack.as_ref(), workspace)?;
@@ -177,7 +177,7 @@ impl Dispatcher {
         &self,
         p: WorkDiagnoseParams,
         auth: &AuthContext,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<Answer, ProtocolError> {
         if p.request.trim().is_empty() {
             return Err(ProtocolError::invalid(
                 "work_request",
@@ -801,11 +801,9 @@ impl Dispatcher {
                 return DiagnosisAttempt::NotAttempted;
             }
             // Direct diagnosis calls are outside run and project spend accounting, so fall back
-            // deterministically whenever spend or per-run token ceilings are configured.
-            if policy.daily_spend_ceiling_cents.is_some()
-                || policy.monthly_spend_ceiling_cents.is_some()
-                || policy.max_tokens_per_run.is_some()
-            {
+            // deterministically whenever the organization limits what either may use.
+            let limits = [policy.per_run, policy.per_day, policy.per_month];
+            if limits.iter().any(|limit| !limit.is_none()) {
                 return DiagnosisAttempt::NotAttempted;
             }
         }

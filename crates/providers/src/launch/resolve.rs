@@ -607,9 +607,9 @@ fn pending_gateway(
     issues: &mut Vec<ProviderIssue>,
 ) -> PendingGateway {
     let name = provider.to_string();
-    let builtin = request.builtin_gateway.filter(|gateway| {
-        cli.and_then(|cli| cli.profile().builtin_gateway_api()) == Some(gateway.api)
-    });
+    let builtin = request
+        .builtin_gateway
+        .filter(|gateway| gateway.serves(cli));
     if let Some(builtin) = builtin {
         return match parse_and_validate_gateway_url(&builtin.url, GatewayAccess::Private) {
             Ok(url) => PendingGateway::Builtin(url),

@@ -95,10 +95,10 @@ export function Picker({
             {sheetTitle === undefined ? (
               <Dialog.Title className="sr-only">{label}</Dialog.Title>
             ) : (
-              <header className="picker-sheet-head">
+              <div className="picker-sheet-head">
                 <Dialog.Title>{sheetTitle}</Dialog.Title>
                 <Dialog.Close>Done</Dialog.Close>
-              </header>
+              </div>
             )}
             <OverKeyboard>{children}</OverKeyboard>
           </Dialog.Content>

@@ -137,10 +137,14 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5 flagged request" });
   const { evidence, reads, uncover, text } = runWindow(page);
 
-  // A cell that gives its room away to the other columns breaks a name by its letters.
+  // A row that gives its room away to the cost breaks a name by its letters.
   await reads("Usage");
-  const cell = evidence.getByRole("cell", { name: "Opus 5.6 then Haiku 5.5", exact: true });
-  const lines = await cell.getByText("Haiku 5.5").evaluate((it) => {
+  const session = evidence
+    .getByRole("region", { name: "By session" })
+    .getByRole("listitem")
+    .filter({ hasText: "tidy" });
+  await expect(session).toContainText(/Opus 5\.6\s*then\s*Haiku 5\.5\s*visit 1/);
+  const lines = await session.getByText("Haiku 5.5", { exact: true }).evaluate((it) => {
     const words = document.createRange();
     words.selectNodeContents(it.lastChild ?? it);
     return words.getClientRects().length;

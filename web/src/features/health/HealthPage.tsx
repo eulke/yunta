@@ -533,10 +533,10 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             step more than once.
           </p>
           <p>
-            History estimates cost at $3 per million weighted tokens. Cost per delivery includes all
-            runs. The system snapshot uses the daemon’s pricing and includes all workflows in the
-            selected project and period. Median duration comes from the daemon for finished runs
-            only.
+            Cost is what the tokens of a run are worth at API prices. It leaves out the tokens of a
+            model with no price. Cost per delivery includes all runs. The system snapshot includes
+            all workflows in the selected project and period. Median duration comes from the daemon
+            for finished runs only.
           </p>
         </div>
       </ModalDialog>

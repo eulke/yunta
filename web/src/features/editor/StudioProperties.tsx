@@ -2,7 +2,9 @@ import { X } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "../../components/ui";
 import type { WasmGraphNode, WorkflowEditOp } from "../../lib/domainWasm";
+import type { WorkflowUsageView } from "../../protocol/generated";
 import { hasRunner } from "./RunnerFields";
+import { LIMIT_KEYS, type LimitDraft, StudioLimit } from "./StudioLimit";
 
 const labels: Record<string, string> = {
   run: "Command",
@@ -11,7 +13,6 @@ const labels: Record<string, string> = {
   spec: "Specification",
   when: "Run when",
   knowledge_rag: "Knowledge sources",
-  max_weighted_tokens: "Weighted token limit",
 };
 
 const choices: Record<string, string[]> = {
@@ -58,9 +59,10 @@ export function StudioProperties({
   connections,
   node,
   properties,
+  past,
   peers,
   readOnly,
-  draft,
+  draft: open,
   setDraft,
   apply,
 }: {
@@ -69,14 +71,21 @@ export function StudioProperties({
   connections: ReactNode;
   node: WasmGraphNode | null;
   properties: [string, string | null][];
+  /** What its last runs used. `null` for a workflow that did not run, or while nobody knows. */
+  past: WorkflowUsageView | null;
   peers: string[];
   readOnly: boolean;
-  draft: PropertyDraft | null;
-  setDraft: (draft: PropertyDraft | null) => void;
+  draft: PropertyDraft | LimitDraft | null;
+  setDraft: (draft: PropertyDraft | LimitDraft | null) => void;
   apply: ApplyEdit;
 }) {
   const id = node?.id ?? null;
-  const fields = properties.filter(([key]) => !node || !hasRunner(node) || !RUNNER_KEYS.has(key));
+  const draft = open?.kind === "property" ? open : null;
+  const limitDraft = open?.kind === "limit" ? open : null;
+  const values = new Map(properties);
+  const fields = properties.filter(
+    ([key]) => !LIMIT_KEYS.includes(key) && (!node || !hasRunner(node) || !RUNNER_KEYS.has(key)),
+  );
   const keys = new Map(fields);
   const first = mainFields[node?.kind ?? ""] ?? [];
   const existing = fields.filter(([, value]) => value !== null).map(([key]) => key);
@@ -113,7 +122,7 @@ export function StudioProperties({
     const attrs = {
       "aria-label": name,
       value,
-      disabled: readOnly || (!!draft && !pending),
+      disabled: readOnly || (!!open && !pending),
       onChange: (
         event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
       ) => {
@@ -149,7 +158,7 @@ export function StudioProperties({
         <div className="flex items-center justify-between gap-1">
           <span className="font-medium text-ink-primary">{name}</span>
           {format && <span className="text-caption text-ink-muted">{format}</span>}
-          {!readOnly && !required && key !== adding && !draft && (
+          {!readOnly && !required && key !== adding && !open && (
             <Button
               size="sm"
               variant="ghost"
@@ -178,11 +187,7 @@ export function StudioProperties({
             }
           />
         ) : (
-          <input
-            {...attrs}
-            type={["attempts", "max_weighted_tokens"].includes(key) ? "number" : "text"}
-            min={0}
-          />
+          <input {...attrs} type={key === "attempts" ? "number" : "text"} min={0} />
         )}
         {replace && (
           <p className="text-caption text-ink-muted">
@@ -212,12 +217,26 @@ export function StudioProperties({
         </section>
       )}
       {connections}
+      {LIMIT_KEYS.every((key) => values.has(key)) ? (
+        <StudioLimit
+          node={node}
+          saved={{
+            max_cost: values.get("max_cost") ?? "",
+            max_tokens: values.get("max_tokens") ?? "",
+          }}
+          past={past}
+          disabled={readOnly || draft !== null}
+          draft={limitDraft}
+          setDraft={setDraft}
+          apply={apply}
+        />
+      ) : null}
       <section className="space-y-3">
         {remaining.map(field)}
         {!readOnly && absent.length > 0 && (
           <select
             aria-label="Add property"
-            disabled={!!draft}
+            disabled={!!open}
             value={adding ?? ""}
             onChange={(event) => {
               const key = event.target.value;

@@ -34,6 +34,7 @@ mod unix_pty_gate {
     use tempfile::TempDir;
     use yunta_domain::event::{Actor, EventBody, Surface};
     use yunta_domain::id::Timestamp;
+    use yunta_domain::spend::WrittenLimit;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
@@ -593,6 +594,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -614,6 +616,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1450,6 +1453,7 @@ fi
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,
@@ -1612,6 +1616,10 @@ fi
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        limit: WrittenLimit {
+                            tokens: Some("1M".into()),
+                            ..Default::default()
+                        },
                         models: Vec::new(),
                         idempotency_key: None,
                         project: None,
@@ -1658,6 +1666,7 @@ fi
                         delegated_actor: None,
                     },
                     Actor::person("alice", Surface::Cli),
+                    yunta_domain::spend::Prices::Shown,
                 )
                 .unwrap();
             // Then its words interrupt the agent, whose second turn talks.
@@ -1704,7 +1713,7 @@ fi
             });
             let _ = stage1_tx.send(());
             pty.wait_for("the limit somebody raised", |scr| {
-                (scr.contents()).contains("You granted the run 10,000 more tokens")
+                (scr.contents()).contains("You granted the run 10K more tokens")
             });
             let _ = stage2_tx.send(());
             pty.wait_for("what the agent says", |scr| {
@@ -1766,6 +1775,7 @@ fi
         let sock = tmp.path().join("cold-daemon.sock");
         let pack_dir = home.join(".yunta/packs/demo");
         std::fs::create_dir_all(pack_dir.join("workflows")).unwrap();
+        yunta_testkit::host::stay_offline(&home);
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
         std::fs::create_dir_all(&xdg_cfg).unwrap();
         std::fs::create_dir_all(&xdg_data).unwrap();
@@ -2063,6 +2073,7 @@ nodes:
         let proj = tmp.path().join("proj");
         let sock = tmp.path().join("maint-daemon.sock");
         std::fs::create_dir_all(&data_dir).unwrap();
+        yunta_testkit::host::stay_offline(&home);
         std::fs::create_dir_all(&xdg_cfg).unwrap();
         std::fs::create_dir_all(&xdg_data).unwrap();
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -2302,6 +2313,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    limit: Default::default(),
                     models: Vec::new(),
                     idempotency_key: None,
                     project: None,

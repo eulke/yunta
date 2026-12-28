@@ -1,10 +1,12 @@
 import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useRef } from "react";
+import { UsageMeter } from "../../../components/UsageMeter";
 import type { ThreadEntry } from "../../../protocol/generated";
 import { spoken } from "../../models/relay";
 import { emptySays, type Step } from "../evidenceWords";
 import { useRunScreen } from "../runScreen";
-import { attemptSays, span } from "../runWindow";
+import { attemptSays } from "../runWindow";
+import { span } from "../timeWords";
 import { useClock, useWindow } from "../useLiveRun";
 import { FindingRow } from "./FindingRow";
 import { Mark } from "./Mark";
@@ -36,10 +38,11 @@ export function StepRow({
         <Mark state={step.state} />
         <b>{step.label}</b>
         <span className="run-step-says">{says}</span>
-        <span className="run-step-when">
+        <span className="run-step-used">
           {step.model_changed && step.by && says !== step.by ? <ModelChanged by={step.by} /> : null}
-          <StepTime at={entry.at} step={step} />
+          <StepAmount step={step} />
         </span>
+        <StepTime at={entry.at} step={step} />
         <ChevronDown aria-hidden className="run-chevron" />
       </button>
       {shows ? <StepInside entry={entry.id} step={step} /> : null}
@@ -59,6 +62,20 @@ function ModelChanged({ by }: { by: string }) {
     <span role="img" className="run-model-changed" aria-label={words} title={words}>
       <ArrowRightLeft aria-hidden />
     </span>
+  );
+}
+
+/** What the step cost. One that works against a limit of its own shows how close it is to it. */
+function StepAmount({ step }: { step: Step }) {
+  const amount = useWindow(useRunScreen().live).stepAmount(step);
+  if (amount?.kind !== "of_its_limit") return amount?.says;
+  return (
+    <>
+      <span aria-hidden="true">
+        <UsageMeter of={amount.meter} size="line" />
+      </span>
+      <span className="sr-only">Used {amount.meter.reader}</span>
+    </>
   );
 }
 

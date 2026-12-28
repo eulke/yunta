@@ -7,11 +7,14 @@ use serde_json::{json, Value};
 use surco_cli::ColorWhen;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{NodePath, RunId};
+use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::spend::{Measure, Rate, SpendLimit, TokenTotals, Usd, Used};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
+use yunta_protocol::usage::{StepUsageView, UsageView};
 use yunta_protocol::views::{
     daemon_notices, DaemonStatusView, DaemonTrustView, NodeRouteView, ProviderStatusView,
-    RouteView, RunView, UsageView, WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
+    RouteView, RunView, WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
 };
 
 use super::*;
@@ -76,6 +79,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         stopped_on: None,
         status,
         stop_reason: None,
+        limit_reached: None,
         outcome: None,
         request: Some("Fix test".into()),
         base_sha: "abc123".into(),
@@ -319,8 +323,7 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
     .await;
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
 
-    // `yunta resume --grant` sends `run.grant` then `run.resume` with `grant_tokens: null`
-    // so the grant is never double-applied.
+    // `yunta resume --grant` carries the grant in the resume, so both are recorded or neither.
     let out = run_cli_with_context(
         &argv(&[
             "resume",
@@ -385,48 +388,313 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
             "amount": "50000"
         })
     );
-    assert_eq!(calls[1].0, Method::RunGrant);
+    assert_eq!(calls[1].0, Method::RunResume);
     assert_eq!(
         calls[1].1,
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "cap": "tokens",
-            "amount": "25000"
-        })
-    );
-    assert_eq!(calls[2].0, Method::RunResume);
-    assert_eq!(
-        calls[2].1,
-        json!({
-            "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "grant_tokens": null,
+            "grant": { "cap": "tokens", "amount": "25000" },
             "runner_override": "reviewer",
             "return_after_commit": true
         })
     );
-    assert_eq!(calls[3].0, Method::ProjectAdd);
-    assert_eq!(calls[3].1, json!({ "name": "demo", "path": "/tmp/demo" }));
-    assert_eq!(calls[4].0, Method::ProjectGet);
+    assert_eq!(calls[2].0, Method::ProjectAdd);
+    assert_eq!(calls[2].1, json!({ "name": "demo", "path": "/tmp/demo" }));
+    assert_eq!(calls[3].0, Method::ProjectGet);
+    assert_eq!(calls[3].1, json!({ "name": "demo" }));
+    assert_eq!(calls[4].0, Method::ProjectRemove);
     assert_eq!(calls[4].1, json!({ "name": "demo" }));
-    assert_eq!(calls[5].0, Method::ProjectRemove);
-    assert_eq!(calls[5].1, json!({ "name": "demo" }));
-    assert_eq!(calls[6], (Method::ConfigGet, json!({"scope":"person"})));
+    assert_eq!(calls[5], (Method::ConfigGet, json!({"scope":"person"})));
     assert_eq!(
-        calls[7],
+        calls[6],
         (
             Method::ConfigEdit,
             json!({"scope":"person","source":"version: 1\n","edits":[]})
         )
     );
-    assert_eq!(calls[8].0, Method::ConfigSave);
+    assert_eq!(calls[7].0, Method::ConfigSave);
     assert_eq!(
-        calls[8].1,
+        calls[7].1,
         json!({
             "scope": "person",
             "source": "version: 1\n",
             "expected": { "kind": "revision", "sha256": "abc123" }
         })
     );
+}
+
+/// A run of `model`s, a provider and what each one cost, limited to `$25` and working on `verify`.
+pub(super) fn run_that_cost(models: &[(&str, &str, &str)], status: RunStatus) -> RunView {
+    let used = |cost: &str| Used {
+        cost: Usd::parse(cost).unwrap(),
+        tokens: 2_000_000,
+        unpriced_tokens: 0,
+    };
+    let spent = models
+        .iter()
+        .fold(Used::default(), |all, (.., cost)| all.plus(used(cost)));
+    let models = models.iter().map(|(provider, name, cost)| {
+        serde_json::from_value(json!({
+            "provider": provider, "provider_name": provider, "model_name": name, "sessions": 1,
+            "tokens": TokenTotals::default(), "used": used(cost), "in_progress": Used::default(),
+            "sources": ["published"],
+        }))
+        .unwrap()
+    });
+    let mut run = sample_run_view(status);
+    run.usage = UsageView {
+        meter: Meter::read(Metered {
+            spent,
+            limit: SpendLimit::only(Measure::Cost, 25_000_000),
+            ended: status == RunStatus::Finished,
+            ..Metered::default()
+        }),
+        models: models.collect(),
+        ..UsageView::default()
+    };
+    run
+}
+
+const TWO_PROVIDERS: [(&str, &str, &str); 2] = [
+    ("Claude Code", "Fable 5.2", "16.75"),
+    ("Antigravity", "Gemini 4 Neon", "5.56"),
+];
+
+/// What a person writes of a limit reaches the daemon as they wrote it, and a run nobody limits
+/// says nothing of one.
+///
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/domain/src/spend.rs`
+#[tokio::test]
+async fn a_run_takes_the_limits_a_person_writes() {
+    let finished = json!(sample_run_view(RunStatus::Finished));
+    for (flags, limit) in [
+        (&[][..], Value::Null),
+        (&["--max-cost", "$25"], json!({ "cost": "$25" })),
+        (
+            &["--max-cost", "none", "--max-tokens", "600,000"],
+            json!({ "cost": "none", "tokens": "600,000" }),
+        ),
+    ] {
+        let tx = RecordingTransport::new(finished.clone());
+        let mut args = argv(&["--json", "run", "starter", "--detach"]);
+        args.extend(argv(flags));
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{flags:?}: {}", out.stderr);
+        let (method, sent) = tx.recorded().remove(0);
+        assert_eq!(method, Method::RunStart);
+        assert_eq!(sent["limit"], limit, "{flags:?}");
+    }
+}
+
+/// Reached by: `crates/domain/src/event.rs`
+#[tokio::test]
+async fn an_amount_in_dollars_raises_the_cost_and_any_other_the_tokens() {
+    let id = RunId::example();
+    let run = json!(run_that_cost(&TWO_PROVIDERS, RunStatus::Waiting));
+    let (grant, preview) = (Method::RunGrant, Method::RunGrantPreview);
+    for (words, method, sent) in [
+        (&["$7"][..], grant, json!({ "cap": "cost", "amount": "$7" })),
+        (&["10M"], grant, json!({ "cap": "tokens", "amount": "10M" })),
+        (
+            &["10m", "--cap", "wall_time", "--node", "plan"],
+            grant,
+            json!({ "cap": "wall_time", "amount": "10m", "node": "plan" }),
+        ),
+        (
+            &["$7", "--preview"],
+            preview,
+            json!({ "cap": "cost", "text": "$7" }),
+        ),
+        // Nobody has to know which limit the run is at to look at what can be granted.
+        (&["--preview"], preview, json!({ "cap": "cost" })),
+    ] {
+        let tx = RecordingTransport::new(run.clone());
+        let mut args = argv(&["--json", "grant", id.as_str()]);
+        args.extend(argv(words));
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{words:?}: {}", out.stderr);
+        let mut sent = sent;
+        sent["run_id"] = json!(id);
+        assert_eq!(tx.recorded().pop(), Some((method, sent)), "{words:?}");
+    }
+
+    let tx = RecordingTransport::new(run);
+    let nothing = argv(&["grant", id.as_str()]);
+    let out = run_cli_with_context(&nothing, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 2, "a grant without an amount is refused");
+    assert!(tx.recorded().is_empty());
+}
+
+/// `--json` has the daemon's answer whole, and `--tsv` a line for each thing it lists.
+///
+/// Reached by: `crates/protocol/src/usage.rs`
+#[tokio::test]
+async fn prices_plans_and_past_runs_answer_people_and_scripts() {
+    let rate = Rate {
+        input: Usd::parse("8").unwrap(),
+        cache_read: Usd::parse("0.20").unwrap(),
+        output: Usd::parse("40").unwrap(),
+        ..Rate::default()
+    };
+    let prices = json!({ "updates": true, "models": [
+        { "provider": "claude", "provider_name": "Claude Code", "model": "claude-fable-5-2",
+          "model_name": "Fable 5.2", "rate": rate, "source": "published" },
+        { "provider": "kiln", "provider_name": "kiln", "model": "kiln-2", "model_name": "kiln-2",
+          "source": "unpriced" },
+    ] });
+    let plans = json!({ "providers": [{
+        "provider": "claude", "provider_name": "Claude Code", "billing": "plan", "windows": [
+            { "id": "five_hour", "name": "5 hours", "used_percent": 84, "resets_at": 1_000 },
+        ],
+    }] });
+    let run = run_that_cost(&TWO_PROVIDERS, RunStatus::Finished);
+    let past = json!({ "steps": [], "runs": [{
+        "run": run.id, "started_at": 0, "status": "finished", "meter": run.usage.meter,
+    }] });
+    let past_line = format!("run\t{}\tfinished\t22.31\t4000000\n", run.id);
+    let cases = [
+        (
+            &["provider", "prices"][..],
+            (Method::ProviderPrices, json!({ "refresh": "when_old" })),
+            prices.clone(),
+            "claude\tclaude-fable-5-2\t\tpublished\t8\t0.2\t0\t0\t40\n\
+             kiln\tkiln-2\t\tunpriced\t\t\t\t\t\n",
+            "Fable 5.2",
+        ),
+        (
+            &["provider", "prices", "--refresh"],
+            (Method::ProviderPrices, json!({ "refresh": "now" })),
+            prices,
+            "claude\tclaude-fable-5-2\t\tpublished\t8\t0.2\t0\t0\t40\n\
+             kiln\tkiln-2\t\tunpriced\t\t\t\t\t\n",
+            "$0.20",
+        ),
+        (
+            &["provider", "plans"],
+            (Method::ProviderQuotas, json!({ "refresh": "when_old" })),
+            plans,
+            "claude\tfive_hour\t84\t1000\n",
+            "84% used",
+        ),
+        (
+            &["workflow", "usage", "yunta/fix"],
+            (Method::WorkflowUsage, json!({ "workflow": "yunta/fix" })),
+            past,
+            past_line.as_str(),
+            "$22.31",
+        ),
+    ];
+    for (words, call, answer, tsv, said) in cases {
+        let ask = |flag: &'static [&'static str]| {
+            let mut args = argv(flag);
+            args.extend(argv(words));
+            args
+        };
+        let tx = RecordingTransport::new(answer.clone());
+        let page = run_cli_with_context(&ask(&[]), &tx, StreamContext::non_tty()).await;
+        assert!(page.stdout.contains(said), "{words:?}: {page:?}");
+        assert_eq!(tx.recorded(), [call], "{words:?}");
+        let whole = run_cli_with_context(&ask(&["--json"]), &tx, StreamContext::non_tty()).await;
+        let whole: Value = serde_json::from_str(&whole.stdout).unwrap();
+        assert_eq!(whole, answer, "{words:?}");
+        let lines = run_cli_with_context(&ask(&["--tsv"]), &tx, StreamContext::non_tty()).await;
+        assert_eq!(lines.stdout, tsv, "{words:?}");
+    }
+}
+
+/// On a terminal, `status` draws the meter with what each model used, and a command that ends
+/// says what the run cost in one line. Nobody reads a dollar while prices are hidden.
+///
+/// Reached by: `crates/render/src/views.rs`, `crates/domain/src/meter.rs`
+#[tokio::test]
+async fn a_terminal_says_what_a_run_cost() {
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    tty.measured_columns = Some(80);
+    let id = RunId::example();
+    let run = run_that_cost(&TWO_PROVIDERS, RunStatus::Running);
+    let hidden = run.clone().without_prices();
+    let status = ["status", id.as_str(), "--no-tui", "--color", "never"];
+    let stop = ["stop", id.as_str(), "--color", "never"];
+    for (args, run, says) in [
+        (
+            &status[..],
+            &run,
+            &["! $22.31 of $25", "Fable 5.2, Claude Code"][..],
+        ),
+        (
+            &stop,
+            &run,
+            &["\nCost  $22.31, Claude Code $16.75 and Antigravity $5.56\n"],
+        ),
+        (
+            &status,
+            &hidden,
+            &["! 89% of its limit", "Fable 5.2, Claude Code"],
+        ),
+        (&stop, &hidden, &["\nCost  89% of its limit\n"]),
+    ] {
+        let tx = RecordingTransport::new(json!(run));
+        let out = run_cli_with_context(&argv(args), &tx, tty).await;
+        assert_eq!(out.exit_code, 0, "{args:?}: {}", out.stderr);
+        for words in says {
+            assert!(out.stdout.contains(words), "{args:?}: {}", out.stdout);
+        }
+        let priced = run
+            .usage
+            .models
+            .iter()
+            .any(|model| !model.sources.is_empty());
+        assert_eq!(out.stdout.contains('$'), priced, "{args:?}: {}", out.stdout);
+    }
+}
+
+/// The option grants the proposal by itself, so the command says how to write another amount.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/render/src/stories.rs`
+#[tokio::test]
+async fn a_decision_about_a_limit_says_how_to_grant_another_amount() {
+    let decision = yunta_render::stories::sample_limit_decision();
+    let (run, id) = (decision.run.to_string(), decision.id.to_string());
+    let how = format!("Grant another amount with yunta decide {run} grant --text '$5'\n");
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    tty.measured_columns = Some(80);
+    for stream in [StreamContext::non_tty(), tty] {
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(json!(decision)),
+            Ok(json!(sample_run_view(RunStatus::Waiting))),
+        ]);
+        let args = argv(&["decide", &run, "--decision", &id, "--color", "never"]);
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        for says in ["$10  New limit $35, $8.55 left", &how] {
+            assert!(out.stdout.contains(says), "{says}: {}", out.stdout);
+        }
+    }
+}
+
+/// Reached by: `crates/render/src/views.rs`
+#[tokio::test]
+async fn a_full_status_says_what_each_step_used() {
+    let id = RunId::example();
+    let mut run = run_that_cost(&TWO_PROVIDERS, RunStatus::Running);
+    run.usage.steps = vec![StepUsageView {
+        node: NodePath::parse("verify").unwrap(),
+        used: run.usage.models.first().unwrap().used,
+        in_progress: Used::default(),
+    }];
+    let tx = RecordingTransport::new(json!(run));
+    let ask = |more: &[&str]| {
+        let mut args = argv(&["status", id.as_str()]);
+        args.extend(argv(more));
+        args
+    };
+    let brief = run_cli_with_context(&ask(&[]), &tx, StreamContext::non_tty()).await;
+    let full = run_cli_with_context(&ask(&["--full"]), &tx, StreamContext::non_tty()).await;
+    assert!(brief.stdout.contains("$22.31 of $25"), "{}", brief.stdout);
+    assert!(!brief.stdout.contains("Cost by step"), "{}", brief.stdout);
+    assert!(full.stdout.contains("Cost by step"), "{}", full.stdout);
 }
 
 #[tokio::test]
@@ -1191,7 +1459,7 @@ async fn changes_go_to_the_daemon_as_they_were_typed() {
 fn asked_chat(id: &RunId, state: Value, answer: &str) -> Value {
     json!({
         "run": id, "answered_by": "haiku", "mark": answer, "suggestions": [],
-        "spent": { "weighted_tokens": 0 },
+        "spent": yunta_domain::spend::Used::default(),
         "exchanges": [{
             "id": 7, "asked_at": 1_767_225_600_000_i64, "moment": "Working",
             "question": "why did it stop?", "state": state, "answer": answer, "cites": [],
@@ -3373,6 +3641,7 @@ async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
         node: decision.node.clone(),
         open: true,
         about_the_checks: false,
+        limit_reached: None,
         can_resolve: Some(true),
         note_count: 0,
         resolved_option: None,
@@ -3476,6 +3745,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         node: NodePath::parse("untrusted-entry").unwrap(),
         open: true,
         about_the_checks: false,
+        limit_reached: None,
         can_resolve: Some(true),
         note_count: 0,
         resolved_option: None,
@@ -3527,6 +3797,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         })
         .unwrap()
     };
@@ -4619,7 +4890,7 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "if it can't run: spare, then GPT 6.3 Astra · High, then Latest Opus · Low",
         "Codex ran out of quota lately",
         "blocked: policy",
-        "credits are unknown",
+        "yunta provider plans",
         "--model",
         "yunta provider models",
         "--runner",
@@ -5036,8 +5307,23 @@ async fn a_resume_that_is_refused_grants_nothing() {
     assert_eq!(methods, [Method::RunResume]);
 }
 
-/// A grant is recorded before the run goes on, so one whose resume is refused says that it
-/// stands: the same command again would grant twice.
+/// The amount says which limit it raises when nobody names one, and the resume carries it.
+/// Reached by: `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn a_resume_raises_the_limit_its_amount_is_written_in() {
+    for (written, cap) in [("$7", "cost"), ("10M", "tokens"), ("500000", "tokens")] {
+        let tx = RecordingTransport::new(json!({}));
+        let args = argv(&["resume", RunId::example().as_str(), "--grant", written]);
+        run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let calls = tx.recorded();
+        assert_eq!(calls[0].0, Method::RunResume, "{written}");
+        let grant = json!({ "cap": cap, "amount": written });
+        assert_eq!(calls[0].1["grant"], grant, "{written}");
+    }
+}
+
+/// A grant of anything the resume cannot carry is recorded before the run goes on, so one whose
+/// resume is refused says that it stands: the same command again would grant twice.
 /// Reached by: `crates/cli/src/commands/runs.rs`
 #[tokio::test]
 async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
@@ -5050,7 +5336,8 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
     for json in [false, true] {
         let tx =
             RecordingTransport::with_responses(vec![Ok(granted.clone()), Err(refusal.clone())]);
-        let mut args = vec!["resume", run.as_str(), "--grant", "5", "--model", "opus-9"];
+        let mut args = vec!["resume", run.as_str(), "--grant", "5", "--cap", "visits"];
+        args.extend(["--model", "opus-9"]);
         args.extend(json.then_some("--json"));
         let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
         assert_eq!(out.exit_code, 2);
@@ -5067,8 +5354,8 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
 }
 
 /// A run that stopped on a session says the command that takes it on with a model that can run,
-/// and asks no CLI to find it. One that waits on a decision, or one this person cannot resume,
-/// says nothing.
+/// and asks no CLI to find it. One that waits on a decision, one this person cannot resume, or one
+/// that a limit of its project holds whatever the model, says nothing.
 /// Reached by: `crates/cli/src/commands/mod.rs`, `crates/cli/src/commands/models.rs`, `crates/render/src/next_model.rs`
 #[tokio::test]
 async fn a_stopped_run_says_how_to_go_on_with_another_model() {
@@ -5102,8 +5389,17 @@ async fn a_stopped_run_says_how_to_go_on_with_another_model() {
 
     let mut finished = run.clone();
     finished["stopped_on"] = Value::Null;
+    let mut held_by_its_project = run.clone();
+    held_by_its_project["stop_reason"] = json!({
+        "kind": "project_limit", "period": "day", "limit": { "cost": "50" },
+        "used": { "cost": "50.2", "tokens": 9_000_000 }, "starts_again_at": 1_798_416_000_000_i64,
+    });
     for (run, args) in [
         (finished, vec!["status", RunId::example().as_str()]),
+        (
+            held_by_its_project,
+            vec!["status", RunId::example().as_str()],
+        ),
         (run, vec!["--json", "status", RunId::example().as_str()]),
     ] {
         let tx = RecordingTransport::with_responses(vec![Ok(run)]);

@@ -10,7 +10,7 @@
 //! opens: a list that arrives later changes no name somebody already read.
 
 use yunta_domain::model::ModelPick;
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, StoppedSessionView};
 
 use super::writing::{button, Button, Press};
@@ -237,7 +237,7 @@ impl RunWindow {
 
     // What the daemon answers.
 
-    pub fn models_read(&mut self, refresh: ModelRefresh, lists: &[ProviderModelsView]) -> Reaction {
+    pub fn models_read(&mut self, refresh: Refresh, lists: &[ProviderModelsView]) -> Reaction {
         let next = self.every_next_model();
         let asks = next.filter_map(|next| next.models_listed(refresh, lists.to_vec()));
         Reaction {
@@ -247,7 +247,7 @@ impl RunWindow {
     }
 
     /// `provider.models` could not say. The person goes on with what is known.
-    pub fn models_unread(&mut self, refresh: ModelRefresh) -> Reaction {
+    pub fn models_unread(&mut self, refresh: Refresh) -> Reaction {
         self.every_next_model()
             .for_each(|next| next.models_unlisted(refresh));
         Reaction::default()

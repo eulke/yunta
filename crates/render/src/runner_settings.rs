@@ -36,7 +36,7 @@ use yunta_domain::config::{knows_effort, provider_name, KnownCli};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
-use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView};
 
 use crate::model_picker::{
@@ -145,7 +145,7 @@ pub struct RunnersReaction {
     /// For the draft of the layer, in order.
     pub edits: Vec<ConfigEdit>,
     /// The `provider.models` to send.
-    pub ask: Option<ModelRefresh>,
+    pub ask: Option<Refresh>,
 }
 
 /// One line of the table.
@@ -379,7 +379,7 @@ impl RunnerSettings {
 
     /// The runners come on screen. Gives the `provider.models` to send.
     #[must_use]
-    pub fn shown(&mut self) -> Option<ModelRefresh> {
+    pub fn shown(&mut self) -> Option<Refresh> {
         self.lists.opened()
     }
 
@@ -388,14 +388,14 @@ impl RunnerSettings {
     #[must_use]
     pub fn models_listed(
         &mut self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Vec<ProviderModelsView>,
-    ) -> Option<ModelRefresh> {
+    ) -> Option<Refresh> {
         self.lists.listed(refresh, lists)
     }
 
     /// The `provider.models` sent with `refresh` got an error. The screen keeps what it has.
-    pub fn models_unlisted(&mut self, refresh: ModelRefresh) {
+    pub fn models_unlisted(&mut self, refresh: Refresh) {
         self.lists.unanswered(refresh);
     }
 

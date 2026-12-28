@@ -17,6 +17,8 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
     WorkflowName,
 };
+use yunta_domain::project_limit::LimitPeriod;
+use yunta_domain::spend::{Cost, ModelSpend, Rate, Spend, SpendLimit, TokenTotals, Usd, Used};
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
 use yunta_store::postgres::{
@@ -1694,6 +1696,18 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     assert!(!post.pending_projection_rebuild);
 }
 
+fn unpriced(tokens: u64) -> Spend {
+    std::iter::once(ModelSpend {
+        model: Some("nobody-prices-it".to_string()),
+        tokens: TokenTotals {
+            output: tokens,
+            ..TokenTotals::default()
+        },
+        cost: Cost::Unpriced,
+    })
+    .collect()
+}
+
 /// A run at the boundary contributes to exactly one period in its own project.
 /// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/postgres/learning_metrics.rs`
 fn check_period_boundaries(store: &yunta_store::backend::ControlStore) {
@@ -1728,7 +1742,7 @@ fn check_period_boundaries(store: &yunta_store::backend::ControlStore) {
         (flow.total_runs, flow.finished_runs, flow.median_duration_ms),
         (1, 0, 0)
     );
-    assert_eq!(current.economics.unwrap().estimated_cost_cents, 0);
+    assert_eq!(current.economics.unwrap().cost, Usd::ZERO);
     assert_eq!(period(None, 0, 20).flow.unwrap().total_runs, 4);
     assert_eq!(period(Some("other"), 0, 10).flow.unwrap().total_runs, 0);
 }
@@ -1755,8 +1769,8 @@ fn postgres_metrics_periods_are_disjoint_and_project_scoped() {
     check_period_boundaries(&store);
 }
 
-/// Two drivers compute the same balance before either writes. A restart sees
-/// the single winning debit until the owning session supplies final usage.
+/// Two drivers read the same log before either writes. A restart sees what the one that won set
+/// aside until its session says what it used.
 /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/domain/src/fold.rs`
 fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
     use yunta_domain::{
@@ -1766,10 +1780,11 @@ fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
     };
     for reverse in [false, true] {
         let run = RunId::from_parts(1_700_000_100_000, 1 + u128::from(reverse));
-        let mut seed = run_created_event(&run);
-        if let EventBody::RunCreated { config, .. } = &mut seed.body {
-            config.limits.weighted_tokens_per_run = 1_094_778;
-        }
+        let seed = run_created_event(&run);
+        let reserved = SpendLimit {
+            cost: Some(Usd::from_micros(6_000_000)),
+            tokens: Some(600_000),
+        };
         open().append(&seed).unwrap();
         let writers = [open(), open()];
         let ready = std::sync::Barrier::new(2);
@@ -1794,7 +1809,7 @@ fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
                             task: None,
                             role: None,
                             implementation: false,
-                            tokens: 600_000,
+                            reserved,
                         }),
                         session: SessionId::from_parts(1_700_000_100_000, index as u128 + 1),
                         step: StepId::example(),
@@ -1832,11 +1847,10 @@ fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
                 .fold(RunState::default(), fold)
         };
         let state = snapshot();
-        assert_eq!(
-            state.effective_token_cap() - state.committed_and_reserved(&Default::default()),
-            494_778
-        );
-        let (owner, (start, _)) = state.allocations.iter().next().unwrap();
+        assert_eq!(state.spent(), Spend::default());
+        let [(owner, (start, allocation))] =
+            <[_; 1]>::try_from(state.allocations.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(allocation.reserved, reserved);
         let receipt = |count, unsettled| {
             (
                 Actor::engine(),
@@ -1847,10 +1861,7 @@ fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
                         unsettled,
                         ..Default::default()
                     }),
-                    usage: yunta_domain::document::TokenTotals {
-                        weighted_tokens: count,
-                        ..Default::default()
-                    },
+                    spent: unpriced(count),
                     stop_reason: "ended".into(),
                 },
             )
@@ -1864,16 +1875,15 @@ fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(snapshot().committed_and_reserved(&Default::default()), 40);
+        let state = snapshot();
+        assert_eq!(state.spent(), unpriced(40));
+        assert!(state.allocations.is_empty());
         let aggregate = store
             .compute_metrics_summary_for_project_since(None, None)
             .unwrap()
             .economics
             .unwrap();
-        assert_eq!(
-            aggregate.total_weighted_tokens,
-            if reverse { 80 } else { 40 }
-        );
+        assert_eq!(aggregate.tokens, if reverse { 80 } else { 40 });
     }
 }
 
@@ -2206,13 +2216,12 @@ fn postgres_voice_is_kept_beside_the_log_and_goes_with_its_run() {
 /// What two people ask about two runs, over one store that is opened again and again.
 ///
 /// One question of a person is open in a run at a time, and one lost to its daemon gives way to
-/// the next. An exchange is written only while it is open and in its time. Its reservation
-/// counts against the person's day until its cost takes its place. The words go with the run,
-/// with what the gateway counted under their id; the charge stays until its day is over.
+/// the next. An exchange is written only while it is open and in its time. Its charge starts at
+/// nothing and is replaced each time its CLI says what it used so far. A person asks until what
+/// they were charged reaches either measure of their day. The words go with the run, with what
+/// the gateway counted under their id; the charge stays until its day is over.
 fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
-    use yunta_store::side_chat::{
-        SideChatCharge, SideChatDay, SideChatKey, SideChatLimits, SideChatOpening, SideQuestion,
-    };
+    use yunta_store::side_chat::{SideChatKey, SideChatLimits, SideChatOpening, SideQuestion};
 
     /// 2 minutes: how long this test lets a question stay open.
     const TURN_MS: i64 = 120_000;
@@ -2227,7 +2236,7 @@ fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
         person: person.to_string(),
     };
     let lost_before = |at: i64| Timestamp::from_millis(at - TURN_MS);
-    let ask = |chat: &SideChatKey, at: i64, n: u32, ceiling: Option<u64>| {
+    let ask = |chat: &SideChatKey, at: i64, n: u32, day: SpendLimit| {
         open()
             .open_side_exchange(&SideQuestion {
                 chat: chat.clone(),
@@ -2237,27 +2246,29 @@ fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
                 limits: SideChatLimits {
                     lost_before: lost_before(at),
                     day_start: Timestamp::from_millis(at - DAY_MS),
-                    day: SideChatDay {
-                        ceiling,
-                        question: 60,
-                        least: 50,
-                    },
+                    day,
                 },
             })
             .unwrap()
     };
-    let opened = |id, reserved| SideChatOpening::Opened { id, reserved };
+    let opened = |id| SideChatOpening::Opened { id };
+    let used = |cost_micros, tokens| Used {
+        cost: Usd::from_micros(cost_micros),
+        tokens,
+        unpriced_tokens: 0,
+    };
+    let no_limit = SpendLimit::NONE;
     let ana = chat(&first, "ana");
     let ben = chat(&first, "ben");
     let ana_elsewhere = chat(&second, "ana");
 
-    assert_eq!(ask(&ana, start, 1, None), SideChatOpening::RunGone);
+    assert_eq!(ask(&ana, start, 1, no_limit), SideChatOpening::RunGone);
     open().append(&run_created_event(&first)).unwrap();
     open().append(&run_created_event(&second)).unwrap();
 
-    assert_eq!(ask(&ana, start, 1, None), opened(1, 60));
-    assert_eq!(ask(&ana, start + 1, 2, None), SideChatOpening::Busy);
-    assert_eq!(ask(&ben, start + 1, 2, None), opened(1, 60));
+    assert_eq!(ask(&ana, start, 1, no_limit), opened(1));
+    assert_eq!(ask(&ana, start + 1, 2, no_limit), SideChatOpening::Busy);
+    assert_eq!(ask(&ben, start + 1, 2, no_limit), opened(1));
     assert_eq!(
         open().open_side_chats(&first).unwrap(),
         [ana.clone(), ben.clone()]
@@ -2267,27 +2278,43 @@ fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
         assert_eq!(open().side_ledger_is_open(&ledger(n), at).unwrap(), live);
     }
 
-    // The reservation of the open question takes the room the second one needs. Once its cost
-    // takes its place, the second one goes on with what is left.
-    assert_eq!(
-        ask(&ana_elsewhere, start + 2, 4, Some(95)),
-        SideChatOpening::OverCeiling
-    );
-    let cost = SideChatCharge {
-        weighted_tokens: 40,
-        cost_usd: Some(0.25),
+    // An open question takes from the day what its CLI said so far, and nothing before that.
+    let since = Timestamp::from_millis(start);
+    let day_of = |person: &str| open().side_chat_day(person, since).unwrap();
+    assert_eq!(day_of("ana"), Used::default());
+    for so_far in [used(60_000, 10), used(250_000, 40)] {
+        open().charge_side_exchange(&ana, 1, &so_far).unwrap();
+        assert_eq!(day_of("ana"), so_far);
+    }
+    assert_eq!(day_of("ben"), Used::default());
+    let limit = |cost: Option<u64>, tokens| SpendLimit {
+        cost: cost.map(Usd::from_micros),
+        tokens,
     };
-    open().charge_side_exchange(&ana, 1, cost).unwrap();
-    assert_eq!(ask(&ana_elsewhere, start + 2, 4, Some(95)), opened(1, 55));
-    assert_eq!(
-        open()
-            .side_chat_charges("ana", Timestamp::from_millis(start))
-            .unwrap(),
-        [
-            (Timestamp::from_millis(start), 40),
-            (Timestamp::from_millis(start + 2), 55),
-        ]
-    );
+    for reached in [
+        limit(None, Some(40)),
+        limit(Some(250_000), None),
+        limit(Some(250_000), Some(41)),
+        limit(Some(250_001), Some(40)),
+    ] {
+        assert_eq!(
+            ask(&ana_elsewhere, start + 2, 4, reached),
+            SideChatOpening::DayLimitReached,
+            "{reached:?}"
+        );
+    }
+    let room = limit(Some(250_001), Some(41));
+    assert_eq!(ask(&ana_elsewhere, start + 2, 4, room), opened(1));
+    let cost = used(250_000, 40);
+    let charges = [
+        (since, cost),
+        (Timestamp::from_millis(start + 2), used(0, 15)),
+    ];
+    open()
+        .charge_side_exchange(&ana_elsewhere, 1, &used(0, 15))
+        .unwrap();
+    assert_eq!(open().side_chat_charges("ana", since).unwrap(), charges);
+    assert_eq!(day_of("ana"), used(250_000, 55));
 
     let write = |chat: &SideChatKey, id, body: &str, still, at| {
         open()
@@ -2306,18 +2333,24 @@ fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
     let [first_of_ana] = <[_; 1]>::try_from(kept).unwrap();
     assert_eq!((first_of_ana.id, first_of_ana.open), (1, false));
     assert_eq!(
-        (first_of_ana.body.as_str(), first_of_ana.charge),
+        (first_of_ana.body.as_str(), first_of_ana.used),
         ("whole", cost)
     );
 
-    // The question of a daemon that died stops nobody, and keeps what it reserved.
+    // The question of a daemon that died stops nobody, and keeps what it was charged.
+    open()
+        .charge_side_exchange(&ben, 1, &used(9_000, 60))
+        .unwrap();
     let later = start + 1 + TURN_MS + 1;
-    assert_eq!(ask(&ben, later, 5, None), opened(2, 60));
+    assert_eq!(ask(&ben, later, 5, no_limit), opened(2));
     let kept = open().side_exchanges(&ben).unwrap();
     let [lost, asked_again] = <[_; 2]>::try_from(kept).unwrap();
     assert_eq!((lost.open, asked_again.open), (false, true));
     assert_eq!(lost.body, "question 2");
-    assert_eq!(lost.charge.weighted_tokens, 60);
+    assert_eq!(
+        (lost.used, asked_again.used),
+        (used(9_000, 60), Used::default())
+    );
 
     let store = open();
     store
@@ -2346,18 +2379,18 @@ fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
     assert_eq!(open().side_exchanges(&ana_elsewhere).unwrap().len(), 1);
     assert_eq!(open().get_gateway_run_usage(ledger(1).as_str()).unwrap(), 0);
     assert!(!write(&ben, 2, "outlives its run", false, later));
-    let since = Timestamp::from_millis(start);
-    assert_eq!(open().side_chat_charges("ana", since).unwrap().len(), 2);
+    assert_eq!(open().side_chat_charges("ana", since).unwrap(), charges);
 
     // A day later the charge of the run that is gone counts for nobody, and is dropped. The one
     // of a run that is still here stays with its exchange.
     let next_day = start + DAY_MS + 3;
-    assert_eq!(ask(&ana_elsewhere, next_day, 6, None), opened(2, 60));
+    assert_eq!(ask(&ana_elsewhere, next_day, 6, room), opened(2));
+    let [_, still_here] = charges;
     assert_eq!(
         open().side_chat_charges("ana", since).unwrap(),
         [
-            (Timestamp::from_millis(start + 2), 55),
-            (Timestamp::from_millis(next_day), 60),
+            still_here,
+            (Timestamp::from_millis(next_day), Used::default()),
         ]
     );
 }
@@ -2386,4 +2419,458 @@ fn postgres_side_chats_are_paid_from_the_day_and_go_with_their_run() {
         })
         .unwrap()
     });
+}
+
+/// A day and a month of a project add up what is recorded in them, also from two servers at once,
+/// and answer what they hold after each record.
+/// Reached by: `crates/store/src/server_state.rs`, `crates/store/src/postgres/server_state.rs`
+fn days_and_months_add_up(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    /// Turns each of two servers records at once: enough for a lost update to show.
+    const TURNS: u64 = 20;
+    let nothing = Used::default();
+    let first = Used {
+        cost: Usd::from_micros(1_500_000),
+        tokens: 900,
+        unpriced_tokens: 100,
+    };
+    let second = Used {
+        cost: Usd::from_micros(3),
+        tokens: 50,
+        unpriced_tokens: 0,
+    };
+    let store = open();
+    let record = |day: &str, used: &Used| store.record_spend("shop", day, "2026-12", used);
+    assert_eq!(
+        store.get_spend("shop", "2026-12-26", "2026-12").unwrap(),
+        (nothing, nothing)
+    );
+    assert_eq!(record("2026-12-26", &first).unwrap(), (first, first));
+    assert_eq!(
+        record("2026-12-27", &second).unwrap(),
+        (second, first.plus(second))
+    );
+    drop(store);
+    let read = |project: &str, day: &str, month: &str| open().get_spend(project, day, month);
+    assert_eq!(
+        read("shop", "2026-12-26", "2026-12").unwrap(),
+        (first, first.plus(second))
+    );
+    assert_eq!(
+        read("shop", "2027-01-01", "2027-01").unwrap(),
+        (nothing, nothing)
+    );
+    assert_eq!(
+        read("other", "2026-12-26", "2026-12").unwrap(),
+        (nothing, nothing)
+    );
+
+    let servers = [open(), open()];
+    std::thread::scope(|scope| {
+        for server in &servers {
+            scope.spawn(move || {
+                for _ in 0..TURNS {
+                    server
+                        .record_spend("busy", "2026-12-27", "2026-12", &second)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let all = Used {
+        cost: Usd::from_micros(3 * 2 * TURNS),
+        tokens: 50 * 2 * TURNS,
+        unpriced_tokens: 0,
+    };
+    assert_eq!(read("busy", "2026-12-27", "2026-12").unwrap(), (all, all));
+
+    let everyone = |period, key: &str| open().spend_by_project(period, key).unwrap();
+    let named = |project: &str, used| (project.to_string(), used);
+    assert_eq!(
+        everyone(LimitPeriod::Day, "2026-12-27"),
+        [named("busy", all), named("shop", second)]
+    );
+    assert_eq!(
+        everyone(LimitPeriod::Month, "2026-12"),
+        [named("busy", all), named("shop", first.plus(second))]
+    );
+    assert_eq!(everyone(LimitPeriod::Day, "2026-12"), []);
+}
+
+#[test]
+fn sqlite_days_and_months_add_up_what_was_spent() {
+    let tmp = tempfile::tempdir().unwrap();
+    days_and_months_add_up(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("spend.db")).unwrap()
+    });
+}
+
+#[test]
+fn postgres_days_and_months_add_up_what_was_spent() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("spend");
+    days_and_months_add_up(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}
+
+/// Ten turns that each cost less than half a millionth of a dollar cost together what all their
+/// tokens do. A turn counts once however often its receipt arrives, and one still going does not
+/// count yet. A run nobody can price adds its tokens and does not lower the average of a run.
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/postgres/mod.rs`,
+/// `crates/domain/src/fold.rs`, `crates/domain/src/spend.rs`
+fn tiny_turns_cost_what_their_tokens_do(store: &yunta_store::backend::ControlStore) {
+    use yunta_domain::event::{TurnAllocation, TurnMetrics};
+    use yunta_domain::fold::{fold, RunState};
+    use yunta_domain::id::SessionId;
+
+    let priced = RunId::from_parts(1_700_000_300_000, 1);
+    let unknown = RunId::from_parts(1_700_000_300_000, 2);
+    let at = Timestamp::from_millis(1_700_000_300_000);
+    // Ten cents a million: these four tokens cost four tenths of a millionth.
+    let small = ModelSpend {
+        model: Some("small".to_string()),
+        tokens: TokenTotals {
+            cache_read: 4,
+            ..TokenTotals::default()
+        },
+        cost: Cost::Published {
+            rate: Rate {
+                cache_read: Usd::from_micros(100_000),
+                ..Rate::default()
+            },
+        },
+    };
+    assert_eq!(small.amount(), Some(Usd::ZERO));
+    let mut spent = unpriced(3);
+    spent.add(small);
+    let finished = |session: &SessionId, start: u64, unsettled: bool| {
+        (
+            Actor::engine(),
+            EventBody::TurnFinished {
+                session: session.clone(),
+                metrics: Some(TurnMetrics {
+                    start: Some(start),
+                    unsettled,
+                    ..TurnMetrics::default()
+                }),
+                spent: spent.clone(),
+                stop_reason: "ended".into(),
+            },
+        )
+    };
+    store.append(&run_created_event(&priced)).unwrap();
+    for turn in 0..10_u64 {
+        let session = SessionId::from_parts(1_700_000_300_000, u128::from(turn) + 1);
+        let start = 2 + turn * 4;
+        let started = EventBody::TurnStarted {
+            allocation: Some(TurnAllocation {
+                node: NodePath::parse("fix").unwrap(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: true,
+                reserved: SpendLimit::NONE,
+            }),
+            session: session.clone(),
+            step: StepId::example(),
+            carried_messages: vec![],
+        };
+        store
+            .append_next_batch(
+                &priced,
+                at,
+                vec![
+                    (Actor::engine(), started),
+                    finished(&session, start, true),
+                    finished(&session, start, false),
+                    finished(&session, start, false),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+    }
+    store.append(&run_created_event(&unknown)).unwrap();
+    store
+        .append_next_batch(
+            &unknown,
+            at,
+            vec![(
+                Actor::engine(),
+                EventBody::TurnFinished {
+                    session: SessionId::example(),
+                    metrics: None,
+                    spent: unpriced(1_000),
+                    stop_reason: "ended".into(),
+                },
+            )],
+        )
+        .unwrap()
+        .unwrap();
+
+    let folded = store
+        .events_for_run(&priced)
+        .unwrap()
+        .iter()
+        .fold(RunState::default(), fold);
+    assert_eq!(
+        folded.spent().used(),
+        Used {
+            cost: Usd::from_micros(4),
+            tokens: 70,
+            unpriced_tokens: 30,
+        }
+    );
+    let economics = || {
+        store
+            .compute_metrics_summary_for_project_since(None, None)
+            .unwrap()
+            .economics
+            .unwrap()
+    };
+    let kept = economics();
+    assert_eq!(
+        (kept.cost, kept.avg_cost_per_run),
+        (Usd::from_micros(4), Usd::from_micros(4))
+    );
+    assert_eq!((kept.tokens, kept.unpriced_tokens), (1_070, 1_030));
+    assert_eq!((kept.input_tokens, kept.cache_read_tokens), (40, 40));
+    store.rebuild_projections().unwrap();
+    assert_eq!(economics(), kept);
+}
+
+#[test]
+fn sqlite_tiny_turns_cost_what_their_tokens_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store =
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("tiny.db")).unwrap();
+    tiny_turns_cost_what_their_tokens_do(&store);
+}
+
+#[test]
+fn postgres_tiny_turns_cost_what_their_tokens_do() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("tiny"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    tiny_turns_cost_what_their_tokens_do(&store);
+}
+
+/// The rows of a store whose figures are weighted tokens and cents, as both backends take them:
+/// a run whose turns set tokens aside, with a partial receipt, a final one and its repetition,
+/// and a run whose only turn has no start.
+fn rows_in_weighted_tokens_and_cents() -> String {
+    let project_of = |run: &RunId, project: &str| {
+        let mut event = run_created_event(run);
+        if let EventBody::RunCreated { spend_project, .. } = &mut event.body {
+            *spend_project = Some(project.to_owned());
+        }
+        serde_json::to_string(&event.body).unwrap()
+    };
+    let [shop, other] = weighted_runs();
+    let started = r#"{"kind":"turn_started","session":"01M9V4H00V00000000000004A1","step":"fix@1:turn:1","carried_messages":[],"allocation":{"node":"fix","visit":1,"implementation":true,"tokens":600000}}"#;
+    let finished = |usage: &str, unsettled: &str| {
+        format!(
+            r#"{{"kind":"turn_finished","session":"01M9V4H00V00000000000004A1","usage":{{{usage}}},"metrics":{{"start":2{unsettled},"prompt_bytes":2048,"tool_calls":3,"tool_errors":0,"repair":false}},"stop_reason":"end_turn"}}"#
+        )
+    };
+    let whole = r#""uncached_input":120,"cache_write":200,"cache_read":5000,"output":80,"weighted_tokens":1270"#;
+    let part = r#""uncached_input":100,"cache_write":200,"cache_read":3000,"output":50,"weighted_tokens":900"#;
+    let without_start = r#"{"kind":"turn_finished","session":"01M9WSM48K00000000000005A1","usage":{"uncached_input":81,"cache_write":389612,"cache_read":1424398,"output":2373,"weighted_tokens":641400},"stop_reason":"error: "}"#;
+    let mut sql = String::new();
+    for (run, project, log) in [
+        (
+            &shop,
+            "shop",
+            vec![
+                ("run_created", project_of(&shop, "shop")),
+                ("turn_started", started.to_string()),
+                ("turn_finished", finished(part, r#","unsettled":true"#)),
+                ("turn_finished", finished(whole, "")),
+                ("turn_finished", finished(whole, "")),
+            ],
+        ),
+        (
+            &other,
+            "other",
+            vec![
+                ("run_created", project_of(&other, "other")),
+                ("turn_finished", without_start.to_string()),
+            ],
+        ),
+    ] {
+        let last_seq = log.len();
+        for (index, (kind, body)) in log.into_iter().enumerate() {
+            let seq = index + 1;
+            let actor = serde_json::to_string(&Actor::engine()).unwrap();
+            sql.push_str(&format!(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES ('{run}', {seq}, 1700000000000, '{kind}', '{actor}', '{body}');"
+            ));
+        }
+        sql.push_str(&format!(
+            "INSERT INTO runs (run_id, project_id, workflow, status, last_seq, created_at_ms,
+                               updated_at_ms, weighted_tokens, cache_read_tokens, estimated_cost_cents)
+             VALUES ('{run}', '{project}', 'fix', 'running', {last_seq}, 1700000000000,
+                     1700000000000, 1270, 5000, 33);
+             INSERT INTO gateway_run_usage (run_id, weighted_tokens, reserved_tokens, updated_at_ms)
+             VALUES ('{run}', 950, 20, 1700000000000);"
+        ));
+    }
+    sql.push_str(&format!(
+        "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
+         VALUES ('shop', 'day', '2026-12-27', 512), ('shop', 'month', '2026-12', 9120);
+         INSERT INTO side_chat (run_id, person, id, at, open, body, ledger)
+         VALUES ('{shop}', 'ana', 1, 1700000000000, FALSE, 'why', '01J00000000000000000000101');
+         INSERT INTO side_chat_spending (run_id, person, id, at, weighted_tokens, cost_usd)
+         VALUES ('{shop}', 'ana', 1, 1700000000000, 40, 0.25);"
+    ));
+    sql
+}
+
+fn weighted_runs() -> [RunId; 2] {
+    [1, 2].map(|n| RunId::from_parts(1_700_000_000_000, n))
+}
+
+/// Each run holds the tokens its log counted, all without a price. What no log can turn into
+/// tokens starts from nothing, and the words of a question stay.
+fn holds_real_tokens(store: &yunta_store::backend::ControlStore) {
+    use yunta_store::side_chat::SideChatKey;
+
+    let [shop, other] = weighted_runs();
+    for (project, tokens, input, cache_read) in [
+        ("shop", 5_400, 5_320, 5_000),
+        ("other", 1_816_464, 1_814_091, 1_424_398),
+    ] {
+        let economics = store
+            .compute_metrics_summary_for_project_since(Some(project), None)
+            .unwrap()
+            .economics
+            .unwrap();
+        assert_eq!(
+            (economics.cost, economics.avg_cost_per_run),
+            (Usd::ZERO, Usd::ZERO)
+        );
+        assert_eq!(
+            (economics.tokens, economics.unpriced_tokens),
+            (tokens, tokens)
+        );
+        assert_eq!(
+            (economics.input_tokens, economics.cache_read_tokens),
+            (input, cache_read)
+        );
+    }
+    for run in [&shop, &other] {
+        assert_eq!(store.get_gateway_run_usage(run.as_str()).unwrap(), 0);
+    }
+    assert_eq!(
+        store.get_spend("shop", "2026-12-27", "2026-12").unwrap(),
+        (Used::default(), Used::default())
+    );
+    let asked = store
+        .side_exchanges(&SideChatKey {
+            run: shop,
+            person: "ana".to_string(),
+        })
+        .unwrap();
+    let [asked] = <[_; 1]>::try_from(asked).unwrap();
+    assert_eq!((asked.body.as_str(), asked.used), ("why", Used::default()));
+}
+
+/// Reached by: `crates/store/src/migrations.rs`, `crates/store/src/sqlite.rs`,
+/// `crates/domain/src/event.rs`, `crates/domain/src/spend.rs`
+#[test]
+fn sqlite_weighted_tokens_and_cents_become_real_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("weighted.db");
+    let mut conn = Connection::open(&path).unwrap();
+    sqlite_migrations().to_version(&mut conn, 13).unwrap();
+    conn.execute_batch(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '13'), ('projection_version', '3');",
+    )
+    .unwrap();
+    conn.execute_batch(&rows_in_weighted_tokens_and_cents())
+        .unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        holds_real_tokens(&yunta_store::backend::ControlStore::open_sqlite(&path).unwrap());
+    }
+}
+
+/// A server that will not serve the store as it is leaves it to those of the earlier release that
+/// do. The operator's migration changes it whole.
+/// Reached by: `crates/store/src/postgres/migrations.rs`, `crates/store/src/postgres/mod.rs`,
+/// `crates/domain/src/event.rs`, `crates/domain/src/spend.rs`
+#[test]
+fn postgres_weighted_tokens_and_cents_become_real_tokens() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("weighted");
+    let config = PostgresConfig {
+        dsn: dsn.clone(),
+        schema: schema.clone(),
+        ..PostgresConfig::default()
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = runtime.block_on(async {
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; SET search_path TO {schema};"
+            ))
+            .await
+            .unwrap();
+        for (version, sql) in yunta_store::postgres::migrations::POSTGRES_MIGRATIONS {
+            if *version < 10 {
+                client.batch_execute(sql).await.unwrap();
+            }
+        }
+        client
+            .batch_execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '9'), ('projection_version', '3');",
+            )
+            .await
+            .unwrap();
+        client
+            .batch_execute(&rows_in_weighted_tokens_and_cents())
+            .await
+            .unwrap();
+        client
+    });
+
+    let refused = PostgresStore::connect(config.clone()).err();
+    assert!(
+        matches!(
+            refused,
+            Some(StoreError::MaintenanceRequired {
+                pending_rebuild_events: 7,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let cents: i64 = runtime
+        .block_on(client.query_one("SELECT SUM(cents)::BIGINT FROM spend_totals", &[]))
+        .unwrap()
+        .get(0);
+    assert_eq!(cents, 9_632);
+
+    PostgresStore::apply_admin_migrations(config.clone(), true).unwrap();
+    let store = yunta_store::backend::ControlStore::connect_postgres(config).unwrap();
+    holds_real_tokens(&store);
 }

@@ -60,7 +60,9 @@ mod tests {
     use yunta_protocol::error::{ErrorCode, ProtocolError};
 
     use crate::geometry::display_width;
+    use crate::views::tests::usage_cases::from_the_cache;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
+    use yunta_domain::spend::Usd;
 
     fn press_code(app: &mut TuiApp, code: KeyCode) -> Vec<Effect> {
         app.handle_key(KeyEvent::plain(code), false).effects
@@ -689,11 +691,12 @@ mod tests {
                 engine_faults: 0,
             }),
             economics: Some(EconomicsMetrics {
-                cost_basis: None,
-                total_weighted_tokens: 180_000,
-                total_cache_read_tokens: 112_000,
-                avg_weighted_tokens_per_run: 15_000,
-                estimated_cost_cents: 42,
+                cost: Usd::from_micros(50_400_000),
+                tokens: 180_000_000,
+                unpriced_tokens: 1_500_000,
+                input_tokens: 160_000_000,
+                cache_read_tokens: 112_000_000,
+                avg_cost_per_run: Usd::from_micros(4_200_000),
             }),
         })));
 
@@ -894,19 +897,19 @@ nodes:
         let mut app = seeded_app();
         let template = app.runs[0].clone();
         app.runs.clear();
-        // 32 runs -> 2 runs per bucket across 16 buckets; bucket 0 holds 80% + 40% cache hit -> exact 60.0% mean.
+        // 32 runs -> 2 runs per bucket across 16 buckets; bucket 0 read 80% and 40% of its input from the cache -> exact 60.0% mean.
         for idx in 0u64..32 {
             let mut run = template.clone();
             run.id = yunta_domain::id::RunId::from_parts(
                 1_700_000_000_000 + idx * 1000,
                 u128::from(idx + 1),
             );
-            run.usage.weighted_tokens = 1_000;
-            run.usage.cache_hit_rate = match idx {
-                0 => 0.80,
-                1 => 0.40,
-                _ => 0.50,
+            let from_cache = match idx {
+                0 => 800,
+                1 => 400,
+                _ => 500,
             };
+            run.usage = from_the_cache("2", 1_000, from_cache);
             run.delivery = vec![yunta_protocol::views::DeliveryView {
                 commit: format!("c{idx:06}"),
                 passed: idx < 2,
@@ -921,8 +924,8 @@ nodes:
         let rows = app.health_metric_rows();
         let cache_row = rows
             .iter()
-            .find(|r| r.name == "cache hit rate")
-            .expect("cache hit rate row");
+            .find(|r| r.name == "cache reads")
+            .expect("cache reads row");
         assert_eq!(cache_row.buckets[0], Some(60.0));
         assert_eq!(cache_row.buckets[1], Some(50.0));
         let clean_row = rows
@@ -931,13 +934,13 @@ nodes:
             .expect("clean delivery row");
         assert_eq!(clean_row.buckets[0], Some(100.0));
         assert_eq!(clean_row.buckets[15], Some(0.0));
-        // `avg tokens/run` bucket must be the per-bucket mean (1_000.0), NOT sum (2_000.0)!
-        let tok_row = rows
+        // `cost per run` bucket must be the per-bucket mean ($2), NOT sum ($4)!
+        let cost_row = rows
             .iter()
-            .find(|r| r.name == "avg tokens/run")
-            .expect("avg tokens/run row");
-        assert_eq!(tok_row.buckets[0], Some(1_000.0));
-        assert_eq!(tok_row.buckets[15], Some(1_000.0));
+            .find(|r| r.name == "cost per run")
+            .expect("cost per run row");
+        assert_eq!(cost_row.buckets[0], Some(2.0));
+        assert_eq!(cost_row.buckets[15], Some(2.0));
 
         // A stop that is no fault must NOT inflate `refusals & faults` buckets,
         // and non-zero policy_refusals audit counts must suppress misleading all-zero buckets.
@@ -1648,7 +1651,7 @@ nodes:
     #[test]
     fn providers_says_each_list_by_family_and_why_there_is_none() {
         use yunta_domain::model::{ModelFamily, ModelRule};
-        use yunta_protocol::methods::ModelRefresh;
+        use yunta_protocol::methods::Refresh;
         use yunta_protocol::views::RunnerModelView;
         use yunta_testkit::model_picker::{CaseLists, ListChange, ModelPickerScript};
 
@@ -1699,7 +1702,7 @@ nodes:
         app.now = script.now;
         let asked = app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
         let never = Effect::GetProviderModels {
-            refresh: ModelRefresh::Never,
+            refresh: Refresh::Never,
         };
         assert!(asked.effects.contains(&never), "{:?}", asked.effects);
         let _ = app.apply_news(News::ProvidersLoaded(statuses));
@@ -1710,12 +1713,12 @@ nodes:
                 lists: lists.clone(),
             })
         };
-        let next = listed(&mut app, ModelRefresh::Never);
+        let next = listed(&mut app, Refresh::Never);
         let when_old = Effect::GetProviderModels {
-            refresh: ModelRefresh::WhenOld,
+            refresh: Refresh::WhenOld,
         };
         assert_eq!(next, [when_old]);
-        assert_eq!(listed(&mut app, ModelRefresh::WhenOld), []);
+        assert_eq!(listed(&mut app, Refresh::WhenOld), []);
 
         let expected: [&[&str]; 3] = [
             &[
@@ -1756,7 +1759,7 @@ nodes:
 
         let looks = press_code(&mut app, KeyCode::Char('r'));
         let now = Effect::GetProviderModels {
-            refresh: ModelRefresh::Now,
+            refresh: Refresh::Now,
         };
         assert!(looks.contains(&now), "{looks:?}");
     }

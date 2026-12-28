@@ -11,6 +11,7 @@ use std::rc::Rc;
 use gpui::SharedString;
 use yunta_domain::document::{Part, Passage, PlanChoice};
 use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
+use yunta_domain::meter::Meter;
 use yunta_domain::relay::Figure;
 use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
 use yunta_protocol::views::FindingView;
@@ -19,6 +20,7 @@ use yunta_render::run_window::{
     Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, Quoting, ToolRow,
     WaitingDecision,
 };
+use yunta_render::usage::{ModelRow, StepRow};
 
 use super::evidence::code::CodeLine;
 use super::record::Narrowed;
@@ -41,8 +43,13 @@ pub(super) enum Does {
         row: SharedString,
         open: bool,
     },
-    /// The same, for a row that is all there is to read of a place of the plan: opening it marks
-    /// the place as opened.
+    /// Opens a list that showed only its start, and goes to `first`, the first row that brings.
+    ShowTheRest {
+        row: SharedString,
+        first: SharedString,
+    },
+    /// The same as [`Does::Turn`], for a row that is all there is to read of a place of the plan:
+    /// opening it marks the place as opened.
     Unfold {
         row: SharedString,
         open: bool,
@@ -149,6 +156,38 @@ pub(super) struct StepLine {
     pub(super) state: StepState,
     pub(super) began: Timestamp,
     pub(super) ended: Option<Timestamp>,
+    pub(super) used: Option<StepUsed>,
+    pub(super) open: bool,
+}
+
+/// What a step used, beside its time.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum StepUsed {
+    Cost(SharedString),
+    /// What its agent, at work, used of a limit of its own.
+    OfItsLimit(Box<Meter>),
+}
+
+impl StepUsed {
+    pub(super) fn heard(&self) -> &str {
+        match self {
+            Self::Cost(cost) => cost,
+            Self::OfItsLimit(meter) => &meter.reader,
+        }
+    }
+}
+
+/// What one session used, in a row that opens into its counts.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SessionLine {
+    pub(super) about: SharedString,
+    pub(super) figure: Figure,
+    pub(super) visit: SharedString,
+    pub(super) cost: SharedString,
+    /// The longest cost of all the sessions, which says how wide their column is.
+    pub(super) widest: SharedString,
+    /// The whole of it, as somebody hears it.
+    pub(super) heard: SharedString,
     pub(super) open: bool,
 }
 
@@ -345,6 +384,33 @@ pub(super) enum Piece {
         severity: SharedString,
         bad: bool,
         beside: SharedString,
+    },
+
+    // What the run used.
+    Meter(Box<Meter>),
+    /// A heading over bars of tokens, with the shade of each kind.
+    KindsHeading(SharedString),
+    /// A heading with a way to the rest of what is under it.
+    HeadingAnd {
+        words: SharedString,
+        label: SharedString,
+        does: Does,
+    },
+    /// `widest` is the longest amount of all the rows it is one of, here and in a step.
+    ModelUsed {
+        row: Box<ModelRow>,
+        widest: SharedString,
+    },
+    StepUsed {
+        row: Box<StepRow>,
+        widest: SharedString,
+    },
+    SessionUsed(Box<SessionLine>),
+    /// A line of a table: what it is about, then its figures. One that `titles` stands over
+    /// others.
+    Figures {
+        cells: Vec<SharedString>,
+        titles: bool,
     },
 
     // The side chat.
@@ -561,6 +627,21 @@ impl<'a> Telling<'a> {
 
     pub(super) fn heading(&mut self, name: &str, above: f32, words: impl Into<SharedString>) {
         self.put(name, above, Piece::Heading(words.into()));
+    }
+
+    pub(super) fn heading_and(
+        &mut self,
+        name: &str,
+        above: f32,
+        words: impl Into<SharedString>,
+        label: SharedString,
+        does: Does,
+    ) {
+        let words = words.into();
+        let piece = Piece::HeadingAnd { words, label, does };
+        let row = self.row(name, above, piece);
+        let id = format!("{}/0", row.key);
+        self.add(row.control(id));
     }
 
     /// One thing under the other, each with a mark of its own.

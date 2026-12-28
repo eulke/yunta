@@ -82,6 +82,10 @@ export interface Clis {
   flagged?: string;
   /** The ID of the model that goes on. Haiku 5.5 when none is said. */
   standIn?: string;
+  /** The tokens each session of Claude Code uses, which says that a million of them cost $10. */
+  uses?: number;
+  /** How much of its week the plan of Claude Code has used, in percent. It says nothing when absent. */
+  weekUsed?: number;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
   /**
@@ -115,15 +119,21 @@ export function plantClis(homeDir: string, clis: Clis = {}): string {
   return dir;
 }
 
-function plantClaude(dir: string, { spent, flagged, standIn = "claude-haiku-5-5" }: Clis): void {
+function plantClaude(
+  dir: string,
+  { spent, flagged, standIn = "claude-haiku-5-5", uses, weekUsed }: Clis,
+): void {
+  const quota = weekUsed === undefined ? [] : [{ lasts: "week", used_percent: weekUsed }];
   const sessionOf = (id: string | undefined): Session | unknown[] => {
     if (id && id === spent) return "out of quota";
-    return id && id === flagged ? goesOnWith(standIn) : "hands in";
+    if (id && id === flagged) return goesOnWith(standIn);
+    return uses ? [{ action: "usage", input: uses, output: 0, cached: 0 }, HANDS_IN] : "hands in";
   };
   for (const model of [null, ...CLAUDE_MODELS]) {
     writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {
       models: CLAUDE_MODELS,
       resolved_model: model?.id ?? null,
+      quota,
       session: sessionOf(model?.id),
     });
   }
@@ -180,6 +190,7 @@ exec '${dir}/fake-codex' --script "$script" "$@"`,
     path.join(yuntaHome, "config.yaml"),
     `secrets: { KEY: { exec: [echo, sk-double] } }
 providers: { codex: { cli: codex, secrets: [{ OPENAI_API_KEY: KEY }] } }
+prices: { source: off }
 `,
   );
 }
@@ -189,7 +200,13 @@ function writeScript(
   {
     session,
     ...script
-  }: { models: DoubleModel[]; resolved_model: string | null; session: Session | unknown[] },
+  }: {
+    models: DoubleModel[];
+    resolved_model: string | null;
+    /** `DoubleWindow` of `crates/testkit/src/quota.rs`. */
+    quota?: { lasts: string; used_percent: number }[];
+    session: Session | unknown[];
+  },
 ): void {
   const turn = Array.isArray(session) ? session : TURNS[session];
   fs.writeFileSync(file, JSON.stringify({ session_id: "double", ...script, turns: [turn] }));

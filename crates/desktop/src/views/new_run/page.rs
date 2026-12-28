@@ -14,6 +14,7 @@ use yunta_render::new_run::{
     DETAILS, HIDE_DETAILS, RECENT_RUNS,
 };
 
+use super::limit::{low_plans, noticed};
 use super::pickers::{Choosing, Value};
 use super::{control_of, way_out_id, NewRunView, Picker};
 use crate::new_run::StartAccess;
@@ -651,6 +652,7 @@ impl NewRunView {
             (_, PillKind::Workflow) => Some(Icon::Workflow),
             (_, PillKind::Model) => pill.marks.is_empty().then_some(Icon::Agent),
             (_, PillKind::Decisions) => Some(Icon::Waiting),
+            (_, PillKind::Limit) => Some(Icon::Gauge),
             (_, PillKind::Options) => Some(Icon::Options),
         };
         let plain = pill.state == PillState::Default;
@@ -750,22 +752,13 @@ impl NewRunView {
     ) -> Option<Div> {
         let does = (run.outline()).map(|outline| self.what_it_does(run, outline, t, cx));
         let warnings = run.warnings(now);
-        if does.is_none() && warnings.is_empty() {
+        let low = run.low_plans(now);
+        if does.is_none() && low.is_none() && warnings.is_empty() {
             return None;
         }
         let warnings = warnings.into_iter().enumerate().map(|(at, warning)| {
-            let sign = Icon::Warning.draw(t, 16., t.tone_warning_fg());
-            div()
-                .mt(t.scaled(10.))
-                .flex()
-                .gap(t.scaled(8.))
-                .text_color(t.ink_body())
-                .child(div().flex_shrink_0().mt(t.scaled(2.)).child(sign))
-                .child(
-                    words(format!("new-run-warning-{at}"), "", &warning)
-                        .flex_1()
-                        .min_w_0(),
-                )
+            let id = format!("new-run-warning-{at}");
+            noticed(id, &warning, t.ink_body(), t).mt(t.scaled(10.))
         });
         Some(
             div()
@@ -776,6 +769,7 @@ impl NewRunView {
                 .line_height(t.scaled(20.))
                 .text_color(t.ink_muted())
                 .children(does)
+                .children(low.map(|low| low_plans(&low, now, t)))
                 .children(warnings),
         )
     }

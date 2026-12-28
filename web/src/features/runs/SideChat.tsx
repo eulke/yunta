@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { LevelMark, LimitBar, MeterAmount } from "../../components/UsageMeter";
 import { GrowingText } from "../../components/WritingBox";
 import type { RunReference } from "../../protocol/generated";
 import { CopyValue } from "./CopyValue";
@@ -17,7 +18,7 @@ import { Status } from "./Header";
 import { PlainText } from "./PlainText";
 import { keepFocus } from "./presses";
 import { useRunScreen } from "./runScreen";
-import { type ChatAct, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
+import { type ChatAct, type ChatCost, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
 import { useClock, useWindow } from "./useLiveRun";
 
 /** The id of the text a question is written in. */
@@ -297,8 +298,22 @@ function AskBox({ act }: { act: (act: ChatAct) => void }) {
         </button>
       </div>
       <p id={why} className="run-cost" data-off={off !== null}>
-        {off ?? box.cost}
+        {off ?? (box.cost ? <Cost of={box.cost} /> : null)}
       </p>
+    </>
+  );
+}
+
+function Cost({ of: { answeredBy, amount, level, bar, reader } }: { of: ChatCost }) {
+  return (
+    <>
+      <span aria-hidden="true" className="run-cost-says">
+        <span>{answeredBy}</span>
+        {bar ? <LimitBar parts={bar} limit={bar.limit} level={level} size="line" /> : null}
+        <LevelMark level={level} />
+        {amount === null ? null : <MeterAmount of={{ amount }} />}
+      </span>
+      <span className="sr-only">{reader}</span>
     </>
   );
 }

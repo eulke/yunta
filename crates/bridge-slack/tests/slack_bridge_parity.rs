@@ -160,6 +160,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        limit: Default::default(),
         models: Vec::new(),
         idempotency_key: Some("slack-parity-1".into()),
         project: None,
@@ -1022,8 +1023,8 @@ async fn a_message_slack_refuses_changes_nothing_of_its_command() {
     assert_eq!(slack.writes("Ev-refused", refused).await, 200);
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let text = "invalid [invalid_cap]: /yunta grant 5 --cap bananas\n\
-                fix: unknown cap `bananas`; expected one of tokens, session_tokens, wall_time, \
-                visits, memory, processes, disk";
+                fix: unknown cap `bananas`; expected one of cost, tokens, session_cost, \
+                session_tokens, wall_time, visits, memory, processes, disk";
     assert_eq!(said, Some(text.into()));
     assert_eq!(slack.writes("Ev-refused", refused).await, 409);
     refuses.notify_waiters();
@@ -2096,6 +2097,7 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
                 base: None,
                 with_changes: false,
                 runners: BTreeMap::new(),
+                limit: Default::default(),
                 models: Vec::new(),
                 idempotency_key: None,
                 project: None,
@@ -2375,6 +2377,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        limit: Default::default(),
         models: Vec::new(),
         idempotency_key: Some("slack-canonical-1".into()),
         project: None,

@@ -10,7 +10,7 @@ use crate::check::CheckedWorkflow;
 use crate::document::{DocumentKind, FindingSeverity};
 use crate::event::{
     Actor, CapKind, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
-    EventBody, Failure, RunOutcome, RunStatus,
+    EventBody, Failure, LimitStop, RunOutcome, RunStatus,
 };
 use crate::expr::{
     eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv, RefPath, ValueEnv,
@@ -21,6 +21,7 @@ use crate::id::{
     DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
     StepId, StepKind, Timestamp,
 };
+use crate::spend::Prices;
 use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind, WorkflowInput};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
@@ -370,7 +371,6 @@ pub fn project_call_state(
         active_sessions,
         active_leases: root_state.active_leases.clone(),
         deadlines: root_state.deadlines.clone(),
-        tokens: root_state.tokens,
         grants,
         open_findings: root_state.open_findings.clone(),
         delivery_judgments: frame.delivery_judgments.clone(),
@@ -378,6 +378,8 @@ pub fn project_call_state(
         red_checks: None,
         allocations: root_state.allocations.clone(),
         partial_usage: root_state.partial_usage.clone(),
+        // The whole run's, which is what its limit counts.
+        sessions: root_state.sessions.clone(),
         expired_decisions,
         total_node_visits: root_state.total_node_visits,
         writer_lease_held_by,
@@ -745,11 +747,11 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
             if !matches!(node.kind, NodeKind::Gate(_)) {
                 let visits_cap = state.effective_visits_cap(Some(&path));
                 if state.total_node_visits >= visits_cap {
-                    let failure = Failure::Cap {
-                        cap: CapKind::Visits,
-                        used: u64::from(state.total_node_visits),
-                        allowed: u64::from(visits_cap),
-                    };
+                    let failure = Failure::Cap(LimitStop::at(
+                        CapKind::Visits,
+                        u64::from(state.total_node_visits),
+                        u64::from(visits_cap),
+                    ));
                     let default_ns = crate::fold::NodeVisitState::default();
                     return vec![open_failure_decision_step(
                         &path,
@@ -821,11 +823,11 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                 if !ready_steps.is_empty() {
                     break;
                 }
-                let failure = Failure::Cap {
-                    cap: CapKind::Visits,
-                    used: u64::from(state.total_node_visits),
-                    allowed: u64::from(visits_cap),
-                };
+                let failure = Failure::Cap(LimitStop::at(
+                    CapKind::Visits,
+                    u64::from(state.total_node_visits),
+                    u64::from(visits_cap),
+                ));
                 let default_ns = crate::fold::NodeVisitState::default();
                 return vec![open_failure_decision_step(
                     &path,
@@ -1568,9 +1570,9 @@ fn open_failure_decision_step(
         })
     };
     let mut menu = Vec::new();
-    if let Failure::Cap { cap, used, allowed } = failure {
-        let proposal = GrantProposal::for_cap(*cap, *used, *allowed, path);
-        menu.extend(option("grant", proposal.label()));
+    if let Failure::Cap(stop) = failure {
+        let proposal = GrantProposal::for_cap(stop, path);
+        menu.extend(option("grant", proposal.label(Prices::Shown)));
     } else {
         menu.extend(option("retry", "Retry step".to_string()));
         if node.runs_session() {
@@ -2726,7 +2728,7 @@ nodes:
                 let frame = state.active_calls.get(&call).unwrap();
                 next_for_call(&project_call_state(&state, &call, frame), &plan)
             };
-            let stops = |steps: &[Step]| matches!(steps, [Step::OpenFailureDecision { node, failure: Failure::Cap { cap: CapKind::Visits, .. }, .. }] if node == &x);
+            let stops = |steps: &[Step]| matches!(steps, [Step::OpenFailureDecision { node, failure: Failure::Cap(LimitStop { cap: CapKind::Visits, .. }), .. }] if node == &x);
             let runs =
                 |steps: &[Step]| matches!(steps, [Step::RunCommand { node, .. }] if node == &x);
 

@@ -46,6 +46,7 @@ use yunta_client::bridge::{
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_domain::grant::who_reached;
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
@@ -57,8 +58,8 @@ use yunta_protocol::methods::{
     PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
-use yunta_render::plan::lines_after_command;
-use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
+use yunta_render::plan::{limit_to_raise, lines_after_command};
+use yunta_render::views::{checks_failed, failure_summary, what_it_does};
 
 pub use adf::markdown_to_adf;
 pub use api::{
@@ -244,14 +245,15 @@ fn jira_review(
     review_link: Option<&str>,
 ) -> String {
     let failure = decision.kind == DecisionKind::Failure;
-    let title = if failure {
-        "Yunta check failed at"
+    let title = if let Some(grant) = limit_to_raise(decision) {
+        who_reached(grant.cap, decision.node.as_str())
+    } else if failure {
+        format!("Yunta check failed at `{}`", decision.node)
     } else {
-        "Yunta gate waiting at"
+        format!("Yunta gate waiting at `{}`", decision.node)
     };
     let mut md = format!(
-        "### {title} `{}`\n\n- **Run** `{}`\n- **Decision** `{}`\n",
-        decision.node,
+        "### {title}\n\n- **Run** `{}`\n- **Decision** `{}`\n",
         decision.run.short_id(),
         decision.id
     );
@@ -274,6 +276,10 @@ fn jira_review(
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
         md.push_str(&code_items(&brief.choices));
+    }
+    if !brief.amounts.is_empty() {
+        md.push_str("\n**You can grant**, with the amount after `grant`\n\n");
+        md.push_str(&code_items(&brief.amounts));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");
@@ -380,7 +386,7 @@ fn open_jira_code_fence_closer(md: &str) -> Option<String> {
 /// Formats a [`Receipt`] as Jira Markdown (converted via [`markdown_to_adf`]).
 #[must_use]
 pub fn format_jira_receipt_markdown(receipt: &Receipt) -> String {
-    let doc = yunta_render::views::render_receipt(receipt);
+    let doc = yunta_render::views::render_receipt_comment(receipt);
     surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
 }
 
@@ -1370,6 +1376,7 @@ async fn submit_jira_envelope(
 fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
     match cmd {
         BridgeCommand::Run { .. } => "run",
+        BridgeCommand::Status => "status",
         BridgeCommand::Say { .. } => "say",
         BridgeCommand::Decide { .. } => "decide",
         BridgeCommand::Note { .. } => "note",
@@ -1502,8 +1509,8 @@ fn jira_status(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut text = format!(
-                "### Yunta run stopped\n\nRun `{id}` stopped because of {}.",
-                stop_reason_label(reason)
+                "### Yunta run stopped\n\nRun `{id}` · {}.",
+                what_it_does(run)
             );
             if let Some(detail) = failure_summary(run, None) {
                 text.push_str(&format!("\n\nLast failed step · {detail}"));
@@ -2141,6 +2148,28 @@ async fn handle_jira_http_webhook(
 mod tests {
     use super::*;
 
+    /// Reached by: `crates/domain/src/grant.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_run_at_its_limit_says_so_with_the_amounts_to_grant() {
+        let decision = yunta_render::stories::sample_limit_decision();
+        let comment = format_jira_decision_markdown(&decision, None);
+        let says = [
+            "### The run reached its limit\n",
+            "$26.45, over the run's limit of $25.",
+            "- `1. Grant the run $7 more (grant) · New limit $32, $5.55 left`\n",
+            "**You can grant**, with the amount after `grant`\n\n- `$5: New limit $30, $3.55 left`\n",
+            "- `$25: New limit $50, $23.55 left`\n",
+            &format!("`/yunta decide --decision {} <option>`", decision.id),
+        ];
+        let mut rest = comment.as_str();
+        for words in says {
+            let Some((_, after)) = rest.split_once(words) else {
+                panic!("`{words}` is not next in:\n{comment}");
+            };
+            rest = after;
+        }
+    }
+
     #[test]
     fn parses_jira_cloud_paginated_groups_items_and_flat_arrays() {
         let cloud_payload = json!({
@@ -2249,6 +2278,7 @@ mod tests {
             workflow: "fix".into(),
             status: yunta_domain::event::RunStatus::Finished,
             stop_reason: None,
+            limit_reached: None,
             outcome: None,
             request: None,
             base_sha: "abc1234".into(),
@@ -2259,12 +2289,7 @@ mod tests {
             decisions: Vec::new(),
             findings: Vec::new(),
             sessions: Vec::new(),
-            usage: yunta_protocol::views::UsageView {
-                tokens: Default::default(),
-                weighted_tokens: 0,
-                cap: 0,
-                cache_hit_rate: 0.0,
-            },
+            usage: yunta_protocol::usage::UsageView::default(),
             trees: Vec::new(),
             delivery: Vec::new(),
             pull_request: None,
@@ -2629,6 +2654,7 @@ mod tests {
                 workflow: "fix".into(),
                 status,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -2639,12 +2665,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,

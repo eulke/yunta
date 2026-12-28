@@ -8,7 +8,7 @@ use crate::migrations::PROJECTION_VERSION;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 9;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 10;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -578,7 +578,8 @@ WHERE fingerprint NOT LIKE 'proj:%'
 const POSTGRES_MIGRATION_6_SQL: &str =
     "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens BIGINT NOT NULL DEFAULT 0;";
 
-const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
+/// Every schema change by its version, in the order they apply.
+pub const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (1, POSTGRES_MIGRATION_1_SQL),
     (2, POSTGRES_MIGRATION_2_SQL),
     (3, POSTGRES_MIGRATION_3_SQL),
@@ -588,6 +589,7 @@ const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (7, crate::migrations::WORKSPACE_EVENTS_SQL),
     (8, crate::migrations::RUN_VOICE_SQL),
     (9, crate::migrations::SIDE_CHAT_SQL),
+    (10, crate::migrations::REAL_SPEND_SQL),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -861,6 +863,12 @@ pub(crate) async fn apply_migrations_locked(
         });
     }
 
+    if projection_version > 0 && !allow_pending_projection_rebuild {
+        // Servers of the earlier release may still write the schema as it is, so one that will
+        // not serve leaves it alone.
+        refuse_pending_rebuild(client, projection_version, target_projection_version).await?;
+    }
+
     let now_ms = jiff::Timestamp::now().as_millisecond();
     for &(version, sql) in POSTGRES_MIGRATIONS {
         if version <= current_version {
@@ -976,22 +984,33 @@ pub(crate) async fn apply_migrations_locked(
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
         projection_version = stamped;
     }
-    if projection_version < target_projection_version && !allow_pending_projection_rebuild {
-        let raw_events: i64 = client
-            .query_one("SELECT COUNT(*) FROM events", &[])
-            .await
-            .map_err(|e| StoreError::Postgres(e.to_string()))?
-            .get(0);
-        let pending_rebuild_events = u64::try_from(raw_events).unwrap_or(0);
-        return Err(StoreError::MaintenanceRequired {
-            reason: format!(
-                "PostgreSQL projection version {projection_version} requires explicit operator rebuild to version {target_projection_version}; run `yunta migrate --apply --postgres-url <DSN>` during a maintenance window"
-            ),
-            pending_rebuild_events,
-        });
+    if !allow_pending_projection_rebuild {
+        refuse_pending_rebuild(client, projection_version, target_projection_version).await?;
     }
 
     Ok(())
+}
+
+/// Only an operator rebuilds the projections of a server that other replicas share.
+async fn refuse_pending_rebuild(
+    client: &Client,
+    projection_version: u32,
+    target_projection_version: u32,
+) -> Result<(), StoreError> {
+    if projection_version >= target_projection_version {
+        return Ok(());
+    }
+    let raw_events: i64 = client
+        .query_one("SELECT COUNT(*) FROM events", &[])
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?
+        .get(0);
+    Err(StoreError::MaintenanceRequired {
+        reason: format!(
+            "PostgreSQL projection version {projection_version} requires explicit operator rebuild to version {target_projection_version}; run `yunta migrate --apply --postgres-url <DSN>` during a maintenance window"
+        ),
+        pending_rebuild_events: u64::try_from(raw_events).unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -1037,6 +1056,10 @@ mod tests {
             (
                 9u32,
                 "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
+            ),
+            (
+                10u32,
+                "d05f7d0ff6b8367258e231894516ff62b366d1c22a7b357617cf3fcb74fae9ca",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

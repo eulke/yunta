@@ -17,7 +17,12 @@ import {
 import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
-import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import type {
+  Config,
+  DaemonStatusView,
+  InitializeResult,
+  WorkflowUsageView,
+} from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 import * as studioLayout from "./studioLayout";
 import { type EditorSearchParams, WorkflowStudioPage } from "./WorkflowStudioPage";
@@ -57,6 +62,8 @@ const ADMIN_INIT: InitializeResult = {
   actor_id: "alice",
 };
 
+const NEVER_RAN: WorkflowUsageView = { runs: [], steps: [] };
+
 const READY_STATUS: DaemonStatusView = {
   version: "0.1.0",
   uptime_secs: 10,
@@ -75,7 +82,7 @@ const SAMPLE_CONFIG = {
     edit_branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
     worktree_template: `${"$"}{project.slug}/${"$"}{run.short_id}`,
   },
-  limits: { weighted_tokens_per_run: 0 },
+  limits: {},
 } as unknown as Config;
 
 function renderStudio(
@@ -2549,6 +2556,7 @@ describe("WorkflowStudioPage", () => {
           inputs: [],
         } as never;
       }
+      if (method === "workflow.usage") return NEVER_RAN as never;
       return {} as never;
     });
 
@@ -2941,6 +2949,7 @@ describe("WorkflowStudioPage", () => {
         savedRevs.push((params as { expected?: unknown } | undefined)?.expected);
         return { name: "fragua", place: { kind: "project" }, revision: "rev-proj-C" } as never;
       }
+      if (method === "workflow.usage") return NEVER_RAN as never;
       return {} as never;
     });
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -3253,6 +3262,7 @@ describe("WorkflowStudioPage", () => {
         }
         return { name: "fragua", place: { kind: "project" }, revision: "draft-pr#42" } as never;
       }
+      if (method === "workflow.usage") return NEVER_RAN as never;
       return {} as never;
     });
 
@@ -3320,6 +3330,7 @@ describe("WorkflowStudioPage", () => {
       if (method === "workflow.save") {
         return (await savePromise) as never;
       }
+      if (method === "workflow.usage") return NEVER_RAN as never;
       return {} as never;
     });
 
@@ -3404,6 +3415,7 @@ describe("WorkflowStudioPage", () => {
       if (method === "workflow.save") {
         return (await savePromise) as never;
       }
+      if (method === "workflow.usage") return NEVER_RAN as never;
       return {} as never;
     });
 

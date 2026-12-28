@@ -467,12 +467,22 @@ pub(crate) struct Look {
     pub(crate) glyphs: GlyphSet,
 }
 
+/// The cells of what the steps of a run cost and of how long they took. One column for all of
+/// them, so a person compares them going down it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StepColumns {
+    pub(crate) amount: usize,
+    pub(crate) time: usize,
+}
+
 /// What decides how a piece looks besides what the run says: what is folded in it, and what the
 /// window offers there.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum How {
     /// Nothing in it folds.
     Still,
+    /// The line of a step that ended.
+    Step(StepColumns),
     Whole(bool),
     Relay {
         counts: bool,

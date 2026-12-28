@@ -6,29 +6,12 @@
 use yunta_domain::config::KnownCli;
 use yunta_domain::model::ListedModel;
 
-use super::{failure, NoList, Offer, Question};
-use crate::probe::run_confined_oneshot;
+use super::Offer;
+use crate::question::{NoAnswer, Question};
 
-pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoList> {
-    // The launch's own arguments belong to a session, and this command refuses them.
-    let args = ["models".to_owned()];
-    let printed = run_confined_oneshot(
-        &question.launch.confinement,
-        &question.launch.program,
-        &args,
-        question.process_mark,
-        question.bound,
-    )
-    .await
-    .map_err(|why| failure(&why, question.redactor))?;
-    if printed.timed_out {
-        return Err(NoList::TooSlow);
-    }
-    if printed.exit_code != Some(0) {
-        return Err(question.ended(printed.exit_code, &printed.stderr));
-    }
+pub(super) async fn ask(question: &Question<'_>) -> Result<Offer, NoAnswer> {
     Ok(Offer {
-        models: read(&printed.stdout),
+        models: read(&question.print(&["models"]).await?),
         default: None,
     })
 }

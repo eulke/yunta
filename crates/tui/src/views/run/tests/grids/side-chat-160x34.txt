@@ -1,12 +1,12 @@
  yunta / Runs / ECB43W                                                                                                                                Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow                                │ Side chat                            Esc Close
-      Needs you  Nothing is written until you answer                                            r Record       │────────────────────────────────────────────────
+      Needs you  Nothing is written until you answer                                    $0.06   r Record       │────────────────────────────────────────────────
       ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ── review ── tests ── ◆ ship ── pr                       │ Ask what it's doing, why, or what comes next.
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────│ This chat reads the run and can't change it.
       › Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow                              │ Only you see it.
                                                                                                                │
-      ✓ plan 3 tasks, each with a proof                                                           23 s ▾       │ › Why 30 seconds and not 60?
-      ✓ spec Proofs for 3 tasks                                                                   10 s ▾       │ The request says so. Nothing in the repository
+      ✓ plan 3 tasks, each with a proof                                                    $0.03  23 s ▾       │ › Why 30 seconds and not 60?
+      ✓ spec Proofs for 3 tasks                                                            $0.03  10 s ▾       │ The request says so. Nothing in the repository
                                                                                                                │ asks for another limit, and the provider gives
       Plan 3 tasks · 2 choices                                                                                 │ up after a minute.
       Every wait goes through one capped function, and attempt 64 stops overflowing.                           │ [src/retry.rs]
@@ -30,5 +30,5 @@
      │   3 tasks, and 2 choices it made for you.                                                        │      │┌──────────────────────────────────────────────┐
      │ What should change in the plan?                                                                  │      ││ Ask about this run…                          │
      │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │      │└──────────────────────────────────────────────┘
-     └──────────────────────────────────────────────────────────────────────────────────────────────────┘      │ haiku · about $0.01, outside the run's budget
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘      │ haiku · $0.01
   ↑ Suggestions  Tab To the run  Esc Back to the run

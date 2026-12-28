@@ -8,6 +8,13 @@
 //! cap, injects the server-side provider credential, and forwards HTTP/HTTPS
 //! requests (including live `text/event-stream` SSE responses) to the upstream
 //! model endpoint without following redirects.
+//!
+//! A cap counts tokens as the run does: what was sent, what the cache wrote and read, and what
+//! was written. A run with no limit in tokens has a token with no cap, which its claims say with
+//! a `null`; claims that say nothing of a cap are refused, so one that was lost on the way never
+//! reads as none. Under a cap a request sets aside what it may write before it leaves, or all that
+//! is left when it does not say, and an answer that never says what it used is charged that. With
+//! no cap there is nothing to set aside, and only what an answer says is counted.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
@@ -60,7 +67,10 @@ pub struct RunTokenClaims {
     pub actor_id: String,
     pub project: String,
     pub allowed_models: Vec<String>,
-    pub max_tokens: u64,
+    /// What the run may use in tokens, all its sessions together. `None` when it has no limit in
+    /// tokens, which the token says: one without this claim is refused.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub max_tokens: Option<u64>,
     pub expires_at_ms: i64,
     pub key_id: String,
 }
@@ -1087,15 +1097,18 @@ impl GatewayState {
 
         let requested_max = extract_requested_max_tokens(obj)?;
 
-        if claims.max_tokens == 0 {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                Some("gateway_token_cap_required"),
-                "gateway run token must specify a positive max_tokens cap",
-            ));
-        }
-
         let attached_store = self.attached_store();
+        let Some(cap) = claims.max_tokens else {
+            return Ok(RunTokenBudgetGuard {
+                tracker: Arc::clone(&self.usage_by_run),
+                store: attached_store,
+                run_id: claims.run_id.clone(),
+                reserved: 0,
+                observed: 0,
+                durable_reserved: false,
+                settled: false,
+            });
+        };
         if let Some(ref db) = attached_store {
             let now_ms = jiff::Timestamp::now().as_millisecond();
             let durable_used = db.get_gateway_run_usage(&claims.run_id).map_err(|err| {
@@ -1105,32 +1118,31 @@ impl GatewayState {
                     format!("failed reading durable gateway run token usage: {err}"),
                 )
             })?;
-            if durable_used >= claims.max_tokens {
+            if durable_used >= cap {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("gateway_token_cap_exceeded"),
                     format!(
-                        "run `{}` reached its gateway token cap ({durable_used} / {})",
-                        claims.run_id, claims.max_tokens
+                        "run `{}` reached its gateway token cap ({durable_used} / {cap})",
+                        claims.run_id
                     ),
                 ));
             }
-            let remaining = claims.max_tokens.saturating_sub(durable_used);
+            let remaining = cap.saturating_sub(durable_used);
             if let Some(req_max) = requested_max {
                 if req_max > remaining {
                     return Err(ProtocolError::new(
                         ErrorCode::Forbidden,
                         Some("gateway_token_cap_exceeded"),
                         format!(
-                            "requested max_tokens ({req_max}) exceeds remaining run token cap ({remaining} / {})",
-                            claims.max_tokens
+                            "requested max_tokens ({req_max}) exceeds remaining run token cap ({remaining} / {cap})"
                         ),
                     ));
                 }
             }
             let reserve = requested_max.unwrap_or(remaining);
             let (after_total, allowed) = db
-                .add_gateway_run_usage(&claims.run_id, reserve, now_ms, Some(claims.max_tokens))
+                .add_gateway_run_usage(&claims.run_id, reserve, now_ms, Some(cap))
                 .map_err(|err| {
                     ProtocolError::new(
                         ErrorCode::Unavailable,
@@ -1143,8 +1155,8 @@ impl GatewayState {
                     ErrorCode::Forbidden,
                     Some("gateway_token_cap_exceeded"),
                     format!(
-                        "run `{}` reached its gateway token cap ({after_total} / {})",
-                        claims.run_id, claims.max_tokens
+                        "run `{}` reached its gateway token cap ({after_total} / {cap})",
+                        claims.run_id
                     ),
                 ));
             }
@@ -1169,25 +1181,24 @@ impl GatewayState {
             })?;
             let entry = guard.entry(claims.run_id.clone()).or_default();
             let committed = entry.used.saturating_add(entry.in_flight);
-            if committed >= claims.max_tokens {
+            if committed >= cap {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("gateway_token_cap_exceeded"),
                     format!(
-                        "run `{}` reached its gateway token cap ({committed} / {})",
-                        claims.run_id, claims.max_tokens
+                        "run `{}` reached its gateway token cap ({committed} / {cap})",
+                        claims.run_id
                     ),
                 ));
             }
-            let remaining = claims.max_tokens.saturating_sub(committed);
+            let remaining = cap.saturating_sub(committed);
             if let Some(req_max) = requested_max {
                 if req_max > remaining {
                     return Err(ProtocolError::new(
                         ErrorCode::Forbidden,
                         Some("gateway_token_cap_exceeded"),
                         format!(
-                            "requested max_tokens ({req_max}) exceeds remaining run token cap ({remaining} / {})",
-                            claims.max_tokens
+                            "requested max_tokens ({req_max}) exceeds remaining run token cap ({remaining} / {cap})"
                         ),
                     ));
                 }
@@ -1452,7 +1463,7 @@ fn extract_usage_tokens(val: &Value) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use yunta_providers::launch::ModelApi;
@@ -1463,7 +1474,7 @@ mod tests {
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
-            max_tokens: 1_000,
+            max_tokens: Some(1_000),
             expires_at_ms: 1_700_000_060_000,
             key_id: "kid-1".into(),
         }
@@ -1556,18 +1567,15 @@ mod tests {
                 .unwrap_err();
         assert_eq!(wrong_err.code, ErrorCode::Unauthenticated);
 
-        // `max_tokens == 0` is refused fail-closed when reserving budget.
+        // A cap of nothing is reached before anything is used.
         let gw = GatewayState::new();
-        let mut uncapped = claims.clone();
-        uncapped.max_tokens = 0;
-        let uncapped_err = gw
-            .validate_and_reserve_budget(&uncapped, br#"{"model":"claude-sonnet-4-6"}"#)
+        let mut spent = claims.clone();
+        spent.max_tokens = Some(0);
+        let refused = gw
+            .validate_and_reserve_budget(&spent, br#"{"model":"claude-sonnet-4-6"}"#)
             .err()
-            .expect("uncapped token must be refused");
-        assert_eq!(
-            uncapped_err.rule.as_deref(),
-            Some("gateway_token_cap_required")
-        );
+            .expect("a run with nothing left must be refused");
+        assert_eq!(refused.rule.as_deref(), Some("gateway_token_cap_exceeded"));
 
         // The API an upstream path speaks is read from its last segments, slash-prefixed or not;
         // a chat-completions upstream speaks no API a catalog CLI speaks.
@@ -1593,6 +1601,140 @@ mod tests {
             GatewayState::verify_run_token(&alg_none, &kp.public_key_bytes(), 1_700_000_000_000)
                 .unwrap_err();
         assert_eq!(err.code, ErrorCode::Unauthenticated);
+    }
+
+    /// The payload of `token`, changed by `change`, between the header and the signature it had.
+    fn altered(token: &str, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
+        let parts: Vec<&str> = token.split('.').collect();
+        let [header, payload, signature] = parts.as_slice() else {
+            panic!("a token has three parts: {token}");
+        };
+        let mut claims: serde_json::Map<String, Value> =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        change(&mut claims);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        format!("{header}.{payload}.{signature}")
+    }
+
+    /// The cap of a run is part of what is signed, and so is that a run has none.
+    #[test]
+    fn a_token_is_refused_once_its_cap_was_altered() {
+        let kp = PolicyKeyPair::from_seed("kid-1", [7u8; 32]);
+        let read = |token: &str| {
+            GatewayState::verify_run_token(token, &kp.public_key_bytes(), 1_700_000_000_000)
+        };
+        let capped = GatewayState::issue_run_token(&kp, &test_claims());
+        let uncapped = RunTokenClaims {
+            max_tokens: None,
+            ..test_claims()
+        };
+        let uncapped_token = GatewayState::issue_run_token(&kp, &uncapped);
+        assert_eq!(read(&uncapped_token).unwrap(), uncapped);
+        assert_eq!(read(&altered(&capped, |_| ())).unwrap(), test_claims());
+
+        for (token, cap) in [
+            (&capped, json!(2_000_000)),
+            (&capped, Value::Null),
+            (&uncapped_token, json!(1)),
+        ] {
+            let refused = read(&altered(token, |claims| {
+                claims.insert("max_tokens".into(), cap.clone());
+            }));
+            let refused = refused.expect_err("an altered cap must be refused");
+            assert_eq!(refused.code, ErrorCode::Unauthenticated);
+            assert_eq!(
+                refused.rule.as_deref(),
+                Some("invalid_run_token_signature"),
+                "{cap}"
+            );
+        }
+        let refused = read(&altered(&capped, |claims| {
+            claims.remove("max_tokens");
+        }));
+        let refused = refused.expect_err("a cap taken out must be refused");
+        assert_eq!(refused.rule.as_deref(), Some("invalid_run_token_signature"));
+    }
+
+    /// Even one this daemon's key signed: a cap that is missing or cannot be read is never none.
+    #[test]
+    fn a_token_that_does_not_say_whether_it_has_a_cap_is_refused() {
+        let kp = PolicyKeyPair::from_seed("kid-1", [7u8; 32]);
+        let signed = |cap: Option<Value>| {
+            let mut claims = json!({
+                "run_id": "run-1",
+                "actor_id": "alice",
+                "project": "default",
+                "allowed_models": [],
+                "expires_at_ms": 1_700_000_060_000i64,
+                "key_id": "kid-1",
+                "iss": GATEWAY_JWT_ISSUER,
+                "aud": GATEWAY_JWT_AUDIENCE,
+                "token_use": GATEWAY_JWT_TOKEN_USE,
+                "exp": 1_700_000_060i64,
+                "sub": "alice",
+            });
+            if let (Some(cap), Some(claims)) = (cap, claims.as_object_mut()) {
+                claims.insert("max_tokens".into(), cap);
+            }
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("kid-1".to_string());
+            let pkcs8 = Zeroizing::new(kp.ed25519_pkcs8_der());
+            let key = EncodingKey::from_ed_der(pkcs8.as_ref());
+            let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+            GatewayState::verify_run_token(&token, &kp.public_key_bytes(), 1_700_000_000_000)
+                .map(|claims| claims.max_tokens)
+                .map_err(|refused| refused.rule)
+        };
+        assert_eq!(signed(Some(json!(1_000))), Ok(Some(1_000)));
+        assert_eq!(signed(Some(Value::Null)), Ok(None));
+        for unreadable in [None, Some(json!("none")), Some(json!(-1)), Some(json!(1.5))] {
+            let refused = signed(unreadable.clone());
+            assert_eq!(
+                refused,
+                Err(Some("invalid_run_token".into())),
+                "{unreadable:?}"
+            );
+        }
+    }
+
+    /// A run with no limit in tokens asks for as much as it wants, sets nothing aside, and counts
+    /// what each answer says, with a store and without one.
+    #[test]
+    fn a_run_with_no_cap_is_never_refused_and_still_counted() {
+        let uncapped = RunTokenClaims {
+            max_tokens: None,
+            allowed_models: Vec::new(),
+            ..test_claims()
+        };
+        let run = &uncapped.run_id;
+        let with_store = GatewayState::new();
+        let store = yunta_store::sqlite::SqliteStore::open_in_memory().unwrap();
+        with_store.attach_store(Arc::new(ControlStore::from(store)));
+        for gateway in [GatewayState::new(), with_store] {
+            gateway.reconcile_run_usage(run, 90_000_000).unwrap();
+            let ask = |body: &[u8]| {
+                gateway
+                    .validate_and_reserve_budget(&uncapped, body)
+                    .unwrap()
+            };
+            let named = ask(br#"{"max_tokens":64000}"#);
+            let unnamed = ask(b"{}");
+            let cut = ask(b"{}");
+            assert_eq!(gateway.recorded_tokens(run), 90_000_000);
+            named.settle_checked(1_200).unwrap();
+            unnamed.settle_checked(300).unwrap();
+            drop(cut);
+            assert_eq!(gateway.recorded_tokens(run), 90_001_500);
+
+            // The limit a person sets later counts what was used without one.
+            let capped = RunTokenClaims {
+                max_tokens: Some(90_001_600),
+                ..uncapped.clone()
+            };
+            let left = |body: &[u8]| gateway.validate_and_reserve_budget(&capped, body);
+            assert!(left(br#"{"max_tokens":101}"#).is_err());
+            left(br#"{"max_tokens":100}"#).unwrap().cancel();
+        }
     }
 
     #[test]

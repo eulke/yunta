@@ -1,4 +1,12 @@
-import type { Part, RunnerChangeView, RunStatus, RunView, StopReason } from "../protocol/generated";
+import type {
+  Part,
+  RunnerChangeView,
+  RunStatus,
+  RunView,
+  SpendLimit,
+  StopReason,
+  Usd,
+} from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** As many letters as git itself shows, which tell the commits of a repository apart. */
@@ -82,6 +90,36 @@ export function formatRelativeExpiry(
   return `Expires in ${Math.round(hrs / 24)}d`;
 }
 
+/** In how many days a day of the week still says which one it is. */
+const DAYS_OF_A_NAME = 6;
+
+/** The day of an instant beside today's: `today`, `on Friday`, `on January 12`. */
+export function formatDay(timestampMs: number, nowMs = Date.now()): string {
+  const midnight = (at: number) => new Date(at).setHours(0, 0, 0, 0);
+  const apart = Math.abs(midnight(timestampMs) - midnight(nowMs));
+  if (apart === 0) return "today";
+  const days = Math.round(apart / (24 * 60 * 60 * 1000));
+  return `on ${new Date(timestampMs).toLocaleDateString(
+    "en-US",
+    days <= DAYS_OF_A_NAME ? { weekday: "long" } : { month: "long", day: "numeric" },
+  )}`;
+}
+
+/** `18:00`, where the person is. */
+export function formatTimeOfDay(timestampMs: number): string {
+  return new Date(timestampMs).toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
+
+/** When something comes, beside now: `at 18:00`, `on Friday at 18:00`. */
+export function formatWhen(timestampMs: number, nowMs = Date.now()): string {
+  const day = formatDay(timestampMs, nowMs);
+  return `${day === "today" ? "" : `${day} `}at ${formatTimeOfDay(timestampMs)}`;
+}
+
 export function formatUptime(secs: number): string {
   if (secs < 60) {
     return `${secs}s`;
@@ -98,14 +136,90 @@ export function formatUptime(secs: number): string {
   return `${days}d ${hrs % 24}h`;
 }
 
+export const MICROS_IN_A_DOLLAR = 1_000_000;
+const MICROS_IN_A_CENT = 10_000;
+/** From here on an amount reads in whole dollars. */
+const CENTS_OF_WHOLE_DOLLARS = 100_000;
+const FIGURES_OF_A_COUNT = 3;
+const COUNT_UNITS = [
+  [1_000_000_000, "B"],
+  [1_000_000, "M"],
+  [1_000, "K"],
+] as const;
+
+/** The millionths of a dollar in an amount of the daemon, which add up without losing any. */
+export function microsOf(amount: Usd): number {
+  const [dollars = "0", decimals = ""] = amount.split(".");
+  return Number(dollars) * MICROS_IN_A_DOLLAR + Number(decimals.padEnd(6, "0"));
+}
+
+/**
+ * What was used, in dollars: `$3.95`, `<$0.01`, `$1,244`. Not the words of a meter, which the
+ * daemon writes, nor a limit, which has the decimals its author wrote.
+ */
+export function formatDollars(micros: number): string {
+  const whole = Math.round(micros);
+  if (whole > 0 && whole < MICROS_IN_A_CENT) return "<$0.01";
+  const cents = halfUp(whole, MICROS_IN_A_CENT);
+  return cents < CENTS_OF_WHOLE_DOLLARS
+    ? `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`
+    : `$${formatCount(halfUp(whole, MICROS_IN_A_DOLLAR))}`;
+}
+
+/** A count of tokens in three figures: `950`, `35.2K`, `8.68M`. */
 export function formatTokens(count: number): string {
-  if (count >= 1_000_000) {
-    return `${(count / 1_000_000).toFixed(2)}M`;
-  }
-  if (count >= 1_000) {
-    return `${(count / 1_000).toFixed(1)}k`;
-  }
-  return String(count);
+  const whole = Math.round(count);
+  const dropped = String(whole).length - FIGURES_OF_A_COUNT;
+  if (dropped <= 0) return String(whole);
+  const step = 10 ** dropped;
+  const shown = halfUp(whole, step) * step;
+  const [size, unit] = COUNT_UNITS.find(([size]) => shown >= size) ?? [1, ""];
+  const decimals = Math.max(0, FIGURES_OF_A_COUNT - String(Math.floor(shown / size)).length);
+  const figures = (shown / size).toLocaleString("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+  return `${figures}${unit}`;
+}
+
+/** Every figure of a count, for a detail: `8,679,906`. */
+export function formatCount(count: number): string {
+  return Math.round(count).toLocaleString("en-US");
+}
+
+/**
+ * A limit or a price in dollars, as its author writes it: `$25`, `$0.50`, `$0.0375`. Not what was
+ * used, which always has its cents.
+ */
+export function writeDollars(micros: number): string {
+  const dollars = Math.floor(micros / MICROS_IN_A_DOLLAR);
+  const decimals = String(micros % MICROS_IN_A_DOLLAR)
+    .padStart(6, "0")
+    .replace(/0+$/, "");
+  return `$${formatCount(dollars)}${decimals ? `.${decimals.padEnd(2, "0")}` : ""}`;
+}
+
+/** A limit in tokens, as its author writes it: `40M`, `1.5M`, `600K`, `8,679,906`. */
+export function writeTokens(count: number): string {
+  // A unit serves when two decimals of it say the whole count.
+  const [size, unit] = COUNT_UNITS.find(
+    ([size]) => count >= size && count % (size / 100) === 0,
+  ) ?? [1, ""];
+  return `${(count / size).toLocaleString("en-US", { maximumFractionDigits: 2 })}${unit}`;
+}
+
+/** What limits something: `$25`, `40M tokens`, `$25 or 40M tokens`. `null` for no limit. */
+export function formatLimit({ cost, tokens }: SpendLimit): string | null {
+  const amounts = [
+    cost != null ? writeDollars(microsOf(cost)) : null,
+    tokens != null ? `${writeTokens(tokens)} tokens` : null,
+  ];
+  return amounts.filter(Boolean).join(" or ") || null;
+}
+
+/** `amount` in units of `step`, a half of one rounded up. */
+function halfUp(amount: number, step: number): number {
+  return Math.floor((amount + step / 2) / step);
 }
 
 export function formatBytes(bytes: number): string {
@@ -128,8 +242,10 @@ export function formatStopReason(reason: StopReason | null | undefined): string 
   switch (reason.kind) {
     case "person":
       return "Stopped by person";
+    // Its run says who reached it, in `limit_reached`.
     case "cap":
-      return `Hit ${reason.cap} cap`;
+    case "project_limit":
+      return "Stopped at a limit";
     case "provider_limit":
       return `Provider rate limit until ${new Date(reason.come_back_at).toLocaleTimeString()}`;
     case "engine_fault":

@@ -206,6 +206,7 @@ impl Asked {
                         cause,
                         *attempt,
                         from.remote,
+                        from.prices,
                     )));
                     said.extend(words::fix(cause, from.remote));
                 }

@@ -12,12 +12,14 @@ mod tests;
 mod values;
 
 pub(crate) use crate::settings::local_value;
-use crate::settings::{field_choices, Choices};
+use crate::settings::{field_choices, full_label, Choices};
 use controls::ordered;
 pub(crate) use controls::Selection;
 use runners::{runner_line, RUNNERS};
-use values::{cycle_unit, json_value, typed_value};
+use values::{cycle_unit, json_value, typed_price, typed_value};
 use yunta_domain::id::CommandName;
+
+use std::ops::Range;
 
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
@@ -73,6 +75,7 @@ impl Edit {
         match self {
             Self::Name(RUNNERS) => "Runner name".into(),
             Self::Name("commands") => "Command name".into(),
+            Self::Name(PRICES) => "Model to price, by its ID".into(),
             Self::Name(_) => "Dotted field path".into(),
             Self::Search(_) => "Find a setting".into(),
             Self::Pick { field, .. } => field.label.clone(),
@@ -87,11 +90,22 @@ impl Edit {
                 group: "commands",
                 name,
             } => format!("Command for {name}"),
+            Self::New {
+                group: PRICES,
+                name,
+            } => format!("Input and output of {name}, in dollars for a million tokens"),
             Self::New { name, .. } => format!("JSON value for {name}"),
             Self::Remove { path, .. } => format!("Remove {}? Enter confirms", path.join(".")),
-            Self::Field(field) => field.label.clone(),
+            Self::Field(field) => full_label(field),
         }
     }
+}
+
+/// The setting with the prices a person sets.
+const PRICES: &str = "prices";
+
+fn price_of(model: &str) -> Vec<String> {
+    [PRICES, "models", model].map(str::to_owned).to_vec()
 }
 
 fn layer(scope: SettingsScope) -> Option<ConfigScope> {
@@ -158,6 +172,34 @@ impl Fields {
     }
 }
 
+/// The fields on the line of the one at `index`: the ones around it that share its row.
+pub(crate) fn line_at(fields: &[ConfigField], index: usize) -> Range<usize> {
+    let alone = index..index + 1;
+    let Some(at) = fields.get(index).filter(|field| field.row.is_some()) else {
+        return alone;
+    };
+    let (before, after) = fields.split_at(index);
+    let beside = |field: &&ConfigField| field.row == at.row && field.section == at.section;
+    let first = before.iter().rev().take_while(beside).count();
+    let rest = after.iter().take_while(beside).count();
+    index - first..index + rest
+}
+
+/// The field on the line under or over the one at `index`, in the same place along it.
+fn on_the_next_line(fields: &[ConfigField], index: usize, down: bool) -> usize {
+    let here = line_at(fields, index);
+    let next = if down {
+        Some(here.end).filter(|at| *at < fields.len())
+    } else {
+        here.start.checked_sub(1)
+    };
+    let Some(next) = next else {
+        return index;
+    };
+    let line = line_at(fields, next);
+    (line.start + (index - here.start)).min(line.end - 1)
+}
+
 pub(crate) fn value_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -169,6 +211,7 @@ fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigFie
     ConfigField {
         path,
         label: label.into(),
+        row: None,
         section: section.into(),
         kind: kind.into(),
         description: String::new(),
@@ -375,10 +418,10 @@ impl TuiApp {
                     CommandName::parse(&name)
                         .map_err(|_| "Use a command name such as cargo-test.")?;
                 }
-                let path = if group.is_empty() {
-                    name.split('.').map(str::to_owned).collect()
-                } else {
-                    vec![group.to_owned(), name.clone()]
+                let path = match group {
+                    "" => name.split('.').map(str::to_owned).collect(),
+                    PRICES => price_of(&name),
+                    _ => vec![group.to_owned(), name.clone()],
                 };
                 if path.iter().any(|k| k.trim().is_empty())
                     || path.first().is_some_and(|k| k == "version")
@@ -406,6 +449,10 @@ impl TuiApp {
                     "commands" => ConfigEdit::Set {
                         path: vec![group.into(), name],
                         value: json!({"cmd":text}),
+                    },
+                    PRICES => ConfigEdit::Set {
+                        path: price_of(&name),
+                        value: typed_price(&text)?,
                     },
                     _ => ConfigEdit::Set {
                         path: name.split('.').map(str::to_owned).collect(),
@@ -555,6 +602,12 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('+') => return self.add_runner(),
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
+            KeyCode::Char('p') if self.settings_scope == SettingsScope::Person => {
+                self.open_setting(Edit::Name(PRICES), String::new());
+            }
+            KeyCode::Char('p') => {
+                return Err("A project sets no price. Tab goes to your own settings.".into())
+            }
             KeyCode::Char('a') => self.open_setting(Edit::Name(""), String::new()),
             KeyCode::Char('x') => {
                 if value.is_none() {
@@ -564,6 +617,10 @@ impl TuiApp {
                 let group = match path.as_slice() {
                     [g, n] if g == "commands" => Some(vec![g.clone(), n.clone()]),
                     [g, n, k] if g == "commands" && k == "cmd" => Some(vec![g.clone(), n.clone()]),
+                    // A price says at least what the input and the output cost.
+                    [g, _, n, k] if g == PRICES && matches!(k.as_str(), "input" | "output") => {
+                        Some(price_of(n))
+                    }
                     _ => None,
                 };
                 if let Some(path) = group {
@@ -624,11 +681,15 @@ impl TuiApp {
             }
             let fields = &self.config_state(scope).fields;
             let cursor = fields.cursor;
-            let total = fields.form.as_ref()?.fields.len();
+            let all = &fields.form.as_ref()?.fields;
+            let total = all.len();
+            let line = line_at(all, cursor);
             let half = usize::from((self.viewport.1 / 2).max(4));
             let next = match key.code {
-                KeyCode::Down | KeyCode::Char('j') => Some(cursor + 1),
-                KeyCode::Up | KeyCode::Char('k') => Some(cursor.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => Some(on_the_next_line(all, cursor, true)),
+                KeyCode::Up | KeyCode::Char('k') => Some(on_the_next_line(all, cursor, false)),
+                KeyCode::Right if line.len() > 1 => Some((cursor + 1).min(line.end - 1)),
+                KeyCode::Left if line.len() > 1 => Some(cursor.saturating_sub(1).max(line.start)),
                 KeyCode::PageDown => Some(cursor + half),
                 KeyCode::PageUp => Some(cursor.saturating_sub(half)),
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -639,7 +700,7 @@ impl TuiApp {
                 }
                 KeyCode::Home | KeyCode::Char('g') => Some(0),
                 KeyCode::End | KeyCode::Char('G') => Some(total.saturating_sub(1)),
-                KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a') => None,
+                KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a' | 'p') => None,
                 _ => return None,
             };
             if let Some(next) = next {

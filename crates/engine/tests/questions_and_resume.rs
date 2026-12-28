@@ -29,7 +29,7 @@ use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
     ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+    SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, TurnUsage,
 };
 use yunta_workspace::git::HermeticGit;
 
@@ -297,7 +297,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                             .send(SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: ProviderStopReason::EndTurn,
-                                usage: Some(Usage::default()),
+                                usage: Some(TurnUsage::default()),
                                 response_text: "Asked questions and waiting for person.".into(),
                             })
                             .await;
@@ -328,7 +328,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                             .send(SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: ProviderStopReason::EndTurn,
-                                usage: Some(Usage::default()),
+                                usage: Some(TurnUsage::default()),
                                 response_text: "Completed visit with person answers.".into(),
                             })
                             .await;
@@ -1695,7 +1695,7 @@ nodes:
                 run_id: waiting2.id.clone(),
                 runner_override: Some(yunta_domain::id::RunnerName::parse("backup").unwrap()),
                 model: None,
-                grant_tokens: None,
+                grant: None,
                 delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),

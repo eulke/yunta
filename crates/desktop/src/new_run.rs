@@ -20,7 +20,8 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_domain::workspaces::Access;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Method, ModelRefresh};
+use yunta_protocol::methods::{Method, Refresh};
+use yunta_protocol::usage::WorkflowUsageView;
 use yunta_protocol::views::{
     PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunView,
     WorkflowSummaryView,
@@ -476,7 +477,7 @@ impl DesktopStore {
     pub(crate) fn new_run_models_listed(
         &mut self,
         place: &NewRunPlace,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         lists: Option<Vec<ProviderModelsView>>,
     ) -> Reaction {
         let Some(screen) = self.new_runs.screens.get_mut(place) else {
@@ -488,6 +489,22 @@ impl DesktopStore {
                 screen.run.models_unlisted(refresh);
                 Reaction::default()
             }
+        }
+    }
+
+    /// The daemon answered what the last runs of `workflow` used, or could not say it.
+    pub(crate) fn new_run_usage_read(
+        &mut self,
+        place: &NewRunPlace,
+        workflow: &str,
+        usage: Option<WorkflowUsageView>,
+    ) {
+        let Some(screen) = self.new_runs.screens.get_mut(place) else {
+            return;
+        };
+        match usage {
+            Some(usage) => screen.run.usage_read(workflow, usage),
+            None => screen.run.usage_unread(workflow),
         }
     }
 
@@ -523,6 +540,7 @@ impl DesktopStore {
                 match call {
                     Call::Preflight { question, .. } => screen.withhold(question),
                     Call::ListModels(params) => screen.run.models_unlisted(params.refresh),
+                    Call::ReadUsage(params) => screen.run.usage_unread(&params.workflow),
                     Call::Start(_) => {}
                 }
             }

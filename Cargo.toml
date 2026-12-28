@@ -185,13 +185,13 @@ shlex = "2"
 slack-blocks = "0.25"
 slug = "0.1"
 subtle = "2"
-surco-tokens = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
-surco-core = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
-surco-term = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
-surco-tty = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
-surco-cli = { git = "https://github.com/eulke/surco", tag = "v1.0.0", default-features = false }
-surco-markdown = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
-surco-test = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
+surco-tokens = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
+surco-core = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
+surco-term = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
+surco-tty = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
+surco-cli = { git = "https://github.com/eulke/surco", tag = "v2.0.1", default-features = false }
+surco-markdown = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
+surco-test = { git = "https://github.com/eulke/surco", tag = "v2.0.1" }
 syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tar = "0.4"

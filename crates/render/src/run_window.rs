@@ -14,10 +14,12 @@
 //! - `going_on`: the model a run goes on with after a session of it stopped.
 //! - `listening`: what the agents say, kept rows and live frames as one conversation.
 //! - `asking`: the side chat, which reads the run and never touches it.
+//! - `spending`: what the run uses: the card of its meter, the plans behind it, and each step's
+//!   amount.
 //! - `saying`: the words of the thread's entries that the daemon sends as facts.
 //! - [`evidence`]: what stands beside the thread says: a task and its proof, a finding, the round
 //!   before.
-//! - [`record`]: what the record of the run says: what it spent, its steps, its receipt.
+//! - [`record`]: what the record of the run says: its sessions, its steps, its receipt.
 //!
 //! The daemon decides who can do what: a reader writes to the addressees `run.thread` lists and
 //! to nobody else. What a person typed stays with its addressee, so an entry that arrives, a
@@ -43,6 +45,7 @@ mod going_on;
 mod listening;
 pub mod record;
 mod saying;
+mod spending;
 mod writing;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,16 +54,18 @@ use std::fmt;
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
+use yunta_domain::meter::Meter;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionSubmission, Method,
-    ModelRefresh, ResumeSubmission, Role, RunActionParams, RunDeleteParams, RunGrantParams,
-    RunIdParams, RunStartParams, RunSyncParams, RunVoiceParams, SessionMessageParams,
-    SideChatAskParams, SideChatGetParams,
+    ProviderQuotasParams, Refresh, ResumeSubmission, Role, RunActionParams, RunDeleteParams,
+    RunGrantParams, RunGrantPreviewParams, RunIdParams, RunStartParams, RunSyncParams,
+    RunVoiceParams, SessionMessageParams, SideChatAskParams, SideChatGetParams,
 };
 use yunta_protocol::thread::{
     Addressee, AddresseeKind, DecisionState, RunThread, ThreadEntry, ThreadEntryBody,
 };
+use yunta_protocol::usage::{LimitReachedView, LimitRoom};
 use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::next_model::NextModel;
@@ -73,8 +78,12 @@ use listening::Listening;
 use writing::{Drafts, Outgoing, SentStart};
 
 pub(crate) use asking::written_by;
-pub use asking::{side_chat_cost, ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
-pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS};
+pub use asking::{
+    side_chat_cost, ChatAct, ChatBox, ChatCost, ChatRow, ExchangeView, SIDE_CHAT_INTRO,
+};
+pub use confirming::{
+    limit_to_raise, Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS,
+};
 pub use deciding::{
     KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
 };
@@ -85,9 +94,10 @@ pub use saying::{
     lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
     span, unread_says,
 };
+pub use spending::{StepAmount, UsageAct, UsageCard, OPEN_USAGE, RAISE_THE_LIMIT};
 pub use writing::{
-    AmountField, Asks, Button, MessageState, OutgoingMessage, Press, Quoted, Quoting, Recipient,
-    Writing, WritingBox,
+    AmountChoice, AmountField, Asks, Button, Granted, MessageState, OutgoingMessage, PlanFit,
+    Press, Quoted, Quoting, Recipient, Writing, WritingBox,
 };
 
 /// The button of the row of an open decision that is not in the box.
@@ -179,6 +189,8 @@ pub enum Action {
     StopListening(SessionId),
     ReadFurtherBack(SessionId),
     Chat(ChatAct),
+    /// The card of the header's meter.
+    Usage(UsageAct),
 }
 
 /// An entry of the header's menu.
@@ -246,9 +258,15 @@ pub enum Call {
     StopChat(RunIdParams),
     /// `provider.models`, answered by [`RunWindow::models_read`]. Its error goes to
     /// [`RunWindow::models_unread`].
-    ReadModels(ModelRefresh),
+    ReadModels(Refresh),
     /// `provider.status`, answered by [`RunWindow::providers_read`]. Nothing waits for its answer.
     ReadProviders,
+    /// `provider.quotas`, answered by [`RunWindow::quotas_read`]. Its error goes to
+    /// [`RunWindow::quotas_unread`].
+    ReadQuotas(ProviderQuotasParams),
+    /// `run.grant_preview`, answered by [`RunWindow::grant_previewed`]. Its error goes to
+    /// [`RunWindow::grant_unpreviewed`].
+    PreviewGrant(Ticket, RunGrantPreviewParams),
 }
 
 impl Call {
@@ -323,6 +341,8 @@ pub enum Opens {
     NewRun { follows: RunId, request: String },
     /// The run is gone, and its window with it.
     Runs,
+    /// The record of this run, at its usage.
+    Usage,
 }
 
 /// How a line reads. Its words already say it.
@@ -403,6 +423,9 @@ pub struct Header {
     pub standing: Standing,
     /// Whether the run needs the reader and when. Empty until the thread arrives.
     pub calm: String,
+    /// What the run used, always in sight. Its card opens with [`UsageAct::Open`]. Absent when it
+    /// used nothing and nothing limits it.
+    pub meter: Option<Meter>,
     pub menu: Vec<MenuItem>,
     /// What is wrong between the reader and the run, one line each.
     pub lines: Vec<TonedLine>,
@@ -497,6 +520,7 @@ pub struct RunWindow {
     /// The model each session that stopped goes on with, and the stop its lists were asked at.
     next_models: Vec<(Stop, NextModel)>,
     chat: asking::SideChatPane,
+    spending: spending::Spending,
     tickets: u64,
 }
 
@@ -529,6 +553,7 @@ impl RunWindow {
             listening: BTreeMap::new(),
             next_models: Vec::new(),
             chat: asking::SideChatPane::default(),
+            spending: spending::Spending::default(),
             tickets: 0,
         }
     }
@@ -559,6 +584,7 @@ impl RunWindow {
                 self.open = false;
                 self.back_to_the_box();
                 self.chat.rest();
+                self.spending.close();
                 Reaction::default()
             }
             Action::GoTo(decision) => self.go_to(&decision),
@@ -607,6 +633,7 @@ impl RunWindow {
             }
             Action::ReadFurtherBack(session) => self.read_further_back(&session),
             Action::Chat(act) => self.chat_act(act),
+            Action::Usage(act) => self.usage_act(act, now),
         }
     }
 
@@ -730,6 +757,7 @@ impl RunWindow {
             listening.forget_the_read();
         }
         self.chat.forget_the_read();
+        self.spending.forget_the_read();
         self.show()
     }
 
@@ -764,6 +792,7 @@ impl RunWindow {
             title: title.to_string(),
             standing,
             calm: self.calm(standing, now),
+            meter: run.usage.meter.clone(),
             menu: self.menu(),
             lines,
             offers_checkpoint,
@@ -947,6 +976,7 @@ impl RunWindow {
         reaction
             .and(self.ask_for_models_again())
             .and(self.chat_wakes())
+            .and(self.read_the_plans())
     }
 
     /// What follows from what the box shows now: the places of its decision count as opened, and
@@ -1061,27 +1091,52 @@ impl RunWindow {
     }
 }
 
-/// Why a run stopped, as the box says it under `This run is stopped.` The thread says who stopped
-/// it when a person did.
-fn stop_words(reason: &StopReason, now: Timestamp) -> Option<String> {
-    Some(match reason {
-        StopReason::Person => return None,
-        StopReason::Cap { cap } => {
-            format!("It reached its limit of {}.", cap.noun())
+/// Why a run stopped, as the box says it under `This run is stopped.`, one line each. The thread
+/// says who stopped it when a person did.
+fn stop_words(run: &RunView, now: Timestamp) -> Vec<String> {
+    let line = match &run.stop_reason {
+        None | Some(StopReason::Person) => return Vec::new(),
+        Some(StopReason::Cap { .. } | StopReason::ProjectLimit(_)) => {
+            let Some(limit) = &run.limit_reached else {
+                return vec!["It reached a limit.".to_string()];
+            };
+            let mut says = vec![format!("{}.", limit.in_a_line())];
+            if let LimitRoom::NextPeriod { starts_at } = &limit.room {
+                says.push(if *starts_at > now {
+                    format!("It starts again {}.", saying::due(*starts_at, now))
+                } else {
+                    "It started again, so the run can go on.".to_string()
+                });
+            }
+            return says;
         }
-        StopReason::ProviderLimit { come_back_at }
-            if come_back_at.as_millis() > now.as_millis() =>
-        {
+        Some(StopReason::ProviderLimit { come_back_at }) if *come_back_at > now => {
             format!(
                 "Its provider has quota again {}.",
                 saying::due(*come_back_at, now)
             )
         }
-        StopReason::ProviderLimit { .. } => "Its provider had no quota left.".to_string(),
-        StopReason::EngineFault { fault_id } => {
+        Some(StopReason::ProviderLimit { .. }) => "Its provider had no quota left.".to_string(),
+        Some(StopReason::EngineFault { fault_id }) => {
             format!("Something failed inside Yunta ({fault_id}).")
         }
-    })
+    };
+    vec![line]
+}
+
+/// What to know before resuming a run whose limit still has no room.
+fn stops_again(limit: &LimitReachedView, now: Timestamp) -> Option<String> {
+    let title = &limit.title;
+    match &limit.room {
+        LimitRoom::Grant { given: false, .. } => {
+            Some(format!("{title}. Raise it first, or it stops there again."))
+        }
+        LimitRoom::NextPeriod { starts_at } if *starts_at > now => Some(format!(
+            "{title}. It starts again {}, and until then the run stops there again.",
+            saying::due(*starts_at, now)
+        )),
+        LimitRoom::Grant { given: true, .. } | LimitRoom::NextPeriod { .. } => None,
+    }
 }
 
 /// The places a person opened, by the names `decision.mark_opened` takes.

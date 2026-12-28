@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 surco-cli.workspace = true
+surco-core.workspace = true
 surco-term.workspace = true
 surco-tokens.workspace = true
 surco-tty.workspace = true

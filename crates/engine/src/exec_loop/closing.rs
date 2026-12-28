@@ -15,7 +15,7 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure,
-    NoteKey,
+    LimitStop, NoteKey,
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
@@ -1097,11 +1097,8 @@ pub(crate) async fn evaluate_closing_judgment(
         .await
         .unwrap_or(0);
         if used_bytes > limit_bytes {
-            return Ok(ClosingVerdict::Terminal(Failure::Cap {
-                cap: CapKind::Disk,
-                used: used_bytes,
-                allowed: limit_bytes,
-            }));
+            let stop = LimitStop::at(CapKind::Disk, used_bytes, limit_bytes);
+            return Ok(ClosingVerdict::Terminal(Failure::Cap(stop)));
         }
     }
 

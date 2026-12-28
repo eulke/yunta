@@ -1,10 +1,24 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { RouteStop } from "../protocol/generated";
 import { RouteRail } from "./RouteRail";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+// The keys scroll nothing they cannot reach.
+it.each([
+  [400, 0],
+  [200, -1],
+])("is within reach of the keys when its stops take %i of 200 pixels", (width, tabIndex) => {
+  vi.spyOn(Element.prototype, "scrollWidth", "get").mockReturnValue(width);
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(200);
+  render(<RouteRail stops={[{ kind: "agent", label: "sort", mark: "ahead" }]} />);
+  expect(screen.getByRole("list", { name: "Steps" }).tabIndex).toBe(tabIndex);
+});
 
 /** The stops in their order, each as a screen reader is told it. */
 function read(): string[] {

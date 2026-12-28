@@ -86,6 +86,7 @@ fn row(entry: &ThreadEntry) -> Block {
             summary,
             output,
             findings,
+            cost,
             ..
         } => {
             let (word, tone) = step_state(*state);
@@ -98,7 +99,11 @@ fn row(entry: &ThreadEntry) -> Block {
             if !findings.is_empty() {
                 says.push(list_block(false, findings.iter().map(finding).collect()));
             }
-            says.push(note(line([by.as_deref().unwrap_or_default(), &at])));
+            says.push(note(line([
+                by.as_deref().unwrap_or_default(),
+                cost.as_deref().unwrap_or_default(),
+                &at,
+            ])));
             section_toned(tone, line([label, word]), says)
         }
         ThreadEntryBody::Message {
@@ -337,6 +342,7 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
         branch,
         pull_request,
         receipt,
+        cost,
         ..
     } = body
     else {
@@ -360,6 +366,7 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
         facts.push(kv("checks", checks));
     }
     facts.push(kv("took", Notation::Duration.write(*took_ms)));
+    facts.extend(cost.as_ref().map(|cost| kv("cost", cost)));
     facts.push(kv("decisions by you", decisions_by_reader.to_string()));
     facts.extend(
         receipt

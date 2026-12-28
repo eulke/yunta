@@ -1,10 +1,12 @@
 import { ArrowRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
+import { formatCount } from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import type { Inspection } from "./HealthRuns";
 import { Change, HealthTrends } from "./HealthTrends";
 import { extractProjectName, type HealthDerivedData } from "./healthData";
 import {
+  cacheSays,
   cards,
   display,
   extraVisits,
@@ -13,6 +15,7 @@ import {
   type Report,
   type Totals,
   totals,
+  unpricedNote,
 } from "./healthHistory";
 
 type Inspect = (selection: Inspection) => void;
@@ -102,6 +105,7 @@ function Detail({
   denied: Set<string>;
 }) {
   const quality = report === "Quality";
+  const unpriced = unpricedNote(stats.used?.unpriced);
   const metricLink = (title: string, value: number | null, match: (run: RunView) => boolean) =>
     value ? (
       <button
@@ -150,14 +154,13 @@ function Detail({
             <Breakdown
               title="Token use"
               rows={{
-                "Weighted tokens": stats.tokens?.toLocaleString(),
-                "Cache read tokens": stats.cache?.toLocaleString(),
-                "Average per run":
-                  stats.avg == null ? null : Math.round(stats.avg).toLocaleString(),
+                Total: stats.used && formatCount(stats.used.tokens),
+                "Cache reads": stats.used && cacheSays(stats.used.cached, stats.used.input),
+                "Average per run": stats.avg == null ? null : formatCount(stats.avg),
               }}
             />
             <Breakdown
-              title="Estimate"
+              title="Cost"
               rows={{
                 Total: display("cost", stats.cost),
                 Deliveries: stats.delivered,
@@ -165,10 +168,7 @@ function Detail({
               }}
             />
           </div>
-          <p>
-            History uses $3 per million weighted tokens. The system snapshot uses recorded amounts
-            when available.
-          </p>
+          {unpriced ? <p>{unpriced}</p> : null}
         </>
       )}
       {!denied.has("quality_rework") && (
@@ -181,7 +181,7 @@ function Detail({
                   <th scope="col">Route</th>
                   <th scope="col">Runs</th>
                   <th scope="col">Delivery</th>
-                  {!denied.has("economics") && <th scope="col">Est. / delivery</th>}
+                  {!denied.has("economics") && <th scope="col">Cost / delivery</th>}
                 </tr>
               </thead>
               <tbody>
@@ -275,7 +275,7 @@ export function HealthOverview({
               onClick={() => onMetric(key)}
             >
               <span>{metrics[key][0]}</span>
-              <strong>{display(key, stats[key], base)}</strong>
+              <strong>{display(key, stats[key])}</strong>
               <Change metric={key} value={stats[key]} previous={base} />
               <small>{metrics[key][1]}</small>
             </button>
@@ -399,7 +399,7 @@ export function HealthOverview({
                   <th scope="col">Runs</th>
                   <th scope="col">Delivered</th>
                   <th scope="col">Waiting</th>
-                  {!denied.has("economics") && <th scope="col">Weighted tokens</th>}
+                  {!denied.has("economics") && <th scope="col">Tokens</th>}
                 </tr>
               </thead>
               <tbody>

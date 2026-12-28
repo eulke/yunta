@@ -6,7 +6,7 @@
 
 use gpui::{App, Context};
 use yunta_domain::id::RunId;
-use yunta_protocol::methods::{ConfigGetParams, Method, ModelRefresh, ProviderModelsParams};
+use yunta_protocol::methods::{ConfigGetParams, Method, ProviderModelsParams, Refresh};
 use yunta_protocol::views::{ConfigGetResult, ProviderModelsView};
 use yunta_render::project_runners::ProjectRunners;
 
@@ -20,7 +20,7 @@ impl DaemonConnection {
     /// runs inside this call, so a view can ask while it changes.
     pub(crate) fn list_models(
         &self,
-        refresh: ModelRefresh,
+        refresh: Refresh,
         cx: &mut Context<Self>,
         take: impl FnOnce(Option<Vec<ProviderModelsView>>, &mut App) + 'static,
     ) {
@@ -132,7 +132,7 @@ impl DaemonConnection {
         self.open_settings(ConfigScope::Project, cx);
     }
 
-    fn ask_provider_models(&self, refresh: ModelRefresh, cx: &mut Context<Self>) {
+    fn ask_provider_models(&self, refresh: Refresh, cx: &mut Context<Self>) {
         let connection = cx.weak_entity();
         self.list_models(refresh, cx, move |lists, cx| {
             // best-effort: the connection lives as long as the app.

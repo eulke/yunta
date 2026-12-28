@@ -1,0 +1,259 @@
+== 100 columns, no limit
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;44mNo limit^[[0;1;90;44m ▾^[[0m                        ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;90mNo limit^[[0m                                                   ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m███████^[[0m                                                        ^[[0;1m$3.15^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;94m█████████^[[0m                                                      ^[[0;1m$3.95^[[0m ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m████████████████████████████████████████████████████████████^[[0m  ^[[0;1m$26.45^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, a limit of a person
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;94;44m$15 limit^[[0;1;90;44m ▾^[[0m                       ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;44m$15^[[0m                                                        ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m███████^[[0m                           ^[[0;1m┃^[[0m                            ^[[0;1m$3.15^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;94m█████████^[[0m                         ^[[0;1m┃^[[0m                            ^[[0;1m$3.95^[[0m ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m██████████████████████████████████^[[0;1m┃^[[0;94m█████████████████████████^[[0m  ^[[0;1m$26.45^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                   ^[[0;90m┃ Limit $15^[[0m                        ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, a limit in tokens
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;94;44m40M tokens limit^[[0;1;90;44m ▾^[[0m                ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;90mNo limit^[[0m                                                   ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;90m  Tokens  ^[[0m40M                                                        ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build used. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m███^[[0m                                                  ^[[0;1m┃^[[0m  ^[[0;1m2.10M tokens^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;94m████████████^[[0m                                         ^[[0;1m┃^[[0m  ^[[0;1m8.90M tokens^[[0m ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m█████████████████████████████████████^[[0m                ^[[0;1m┃^[[0m  ^[[0;1m27.1M tokens^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                     ^[[0;90mLimit 40M tokens ┃^[[0m               ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, set by others
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;44m$25 or 40M tokens^[[0;1;90;44m ▾^[[0m               ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;44m$25^[[0m           ^[[0;90mSet by your organization^[[0m                     ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;90m  Tokens  ^[[0m40M           ^[[0;90mSet by the workflow^[[0m                          ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m███████^[[0m                                                 ^[[0;1m┃^[[0m      ^[[0;1m$3.15^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;94m█████████^[[0m                                               ^[[0;1m┃^[[0m      ^[[0;1m$3.95^[[0m ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m████████████████████████████████████████████████████████^[[0;1m┃^[[0;94m███^[[0m  ^[[0;1m$26.45^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                         ^[[0;90m┃ Limit $25^[[0m  ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, more than the organization allows
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;94;44m$50 limit^[[0;1;90;44m ▾^[[0m                       ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;44m$100^[[0m          ^[[0;90mYour organization allows $50 at most.^[[0m        ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m████^[[0m                                                       ^[[0;1m┃^[[0m   ^[[0;1m$3.15^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;94m█████^[[0m                                                      ^[[0;1m┃^[[0m   ^[[0;1m$3.95^[[0m ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m████████████████████████████████^[[0m                           ^[[0;1m┃^[[0m  ^[[0;1m$26.45^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                  ^[[0;90mLimit $50 ┃^[[0m         ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, an amount nobody can read
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   ^[[0;1;33;44m! Limit^[[0;1;90;44m ▾^[[0m                         ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;1;44msoon^[[0m                                                       ^[[0;96m│^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps^[[0;96m│^[[0m ^[[0;33m          soon is not an amount of dollars. Write it as $25 or 0.50,^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m ^[[0;33m          or none for no limit.^[[0m                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m│^[[0m ^[[0;90mWhat the last 3 runs of acme/build cost. None of them finished yet.^[[0m  ^[[0;96m│^[[0m
+     Weekly check of the in^[[0;96m│^[[0m ^[[0;94m███████^[[0m                                                        ^[[0;1m$3.15^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m ^[[0;94m█████████^[[0m                                                      ^[[0;1m$3.95^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m ^[[0;94m████████████████████████████████████████████████████████████^[[0m  ^[[0;1m$26.45^[[0m ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, runs with no price
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mWhat to tidy^[[0m                                                                                  ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  tidy^[[0;90m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;90m ▾^[[0m   ^[[0;1;44mNo limit^[[0;1;90;44m ▾^[[0m   Options^[[0;90m ▾^[[0m                             ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;90mNo limit^[[0m                                                   ^[[0;96m│^[[0m
+   ^[[0;90mtidy^[[0m                    ^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+                           ^[[0;96m│^[[0m                                                                      ^[[0;96m│^[[0m
+   ^[[0;90mStart from a recent run^[[0m ^[[0;96m│^[[0m ^[[0;90mWhat the last run of tidy used.^[[0m                                      ^[[0;96m│^[[0m
+     Round refunds to the c^[[0;96m│^[[0m ^[[0;94m██████████████████████████████████████████████████████^[[0m  ^[[0;1m4.10M tokens^[[0m ^[[0;96m│^[[0m
+     Tidy the payment docs ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+     Weekly check of the introduction                                                       ^[[0;90mcheck^[[0m
+
+
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, nobody ran it
+
+ ^[[0;90m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾ ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mticket ^[[0m  ^[[0;90mThe ticket the change answers^[[0m                                                        ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;90mconfirm^[[0m  ^[[0;90mSelect… ▾^[[0m                                                                            ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ^[[0;94m+ Add a note for the agents^[[0m                                                                   ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m                                                                                                ^[[0;90m│^[[0m
+ ^[[0;90m│^[[0m  ship^[[0;90m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;90m ▾^[[0m   ^[[0;1;44mNo limit^[[0;1;90;44m ▾^[[0m   Options^[[0;90m ▾^[[0m                              ^[[0;90m│^[[0m
+ ^[[0;90m└─────────────────────────^[[0;96m┌^[[0;1m Limit for this run ^[[0;96m──────────────────────────────────────────────────┐^[[0m
+   Edits in its own worktre^[[0;96m│^[[0m ^[[0;1m▸ Cost    ^[[0;90mNo limit^[[0m                                                   ^[[0;96m│^[[0m
+   ^[[0;90mchange ──^[[0m ^[[0;90mpr^[[0m            ^[[0;96m│^[[0m ^[[0;90m  Tokens  No limit^[[0m                                                   ^[[0;96m│^[[0m
+                           ^[[0;96m└──────────────────────────────────────────────────────────────────────┘^[[0m
+   ^[[0;90mStart from a recent run^[[0m
+     Round refunds to the cent                                                         ^[[0;90macme/build^[[0m
+     Tidy the payment docs                                                                   ^[[0;90mtidy^[[0m
+     Weekly check of the introduction                                                       ^[[0;90mcheck^[[0m
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m done^[[0;1m  Tab^[[0m cost or tokens^[[0;1m  Ctrl+S^[[0m start^[[0;1m  Esc^[[0m close
+
+== 100 columns, a limit, closed
+
+ ^[[0;96m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾^[[0;96m ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m  ^[[0;90mWhat do you want to build^[[0m                                                                     ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m  acme/build^[[0;90m ▾^[[0m   Opus 5.6 and 2 more^[[0;90m ▾^[[0m   Asks when needed^[[0;90m ▾^[[0m   $25 limit^[[0;90m ▾^[[0m                       ^[[0;96m│^[[0m
+ ^[[0;96m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+   Edits in its own worktree, runs tests and asks you before opening a PR to main. ^[[0;94mDetails^[[0m
+   ^[[0;90mplan ──^[[0m ^[[0;90mdepth ──^[[0m ^[[0;90m( steps depend on depth ) ──^[[0m ^[[0;90mimplement ──^[[0m ^[[0;90mreview ──^[[0m ^[[0;90mtests ──^[[0m ^[[0;1m◆ ship^[[0;90m ──^[[0m ^[[0;90mpr^[[0m
+
+   ^[[0;90mStart from a recent run^[[0m
+     Round refunds to the cent                                                         ^[[0;90macme/build^[[0m
+     Tidy the payment docs                                                                   ^[[0;90mtidy^[[0m
+     Weekly check of the introduction                                                       ^[[0;90mcheck^[[0m
+
+
+
+
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m start^[[0;1m  Ctrl+N^[[0m new line^[[0;1m  Tab^[[0m options^[[0;1m  /^[[0m workflows^[[0;1m  Esc^[[0m back
+
+== 100 columns, a plan nearly used
+
+ ^[[0;96m┌^[[0;1m New run in payments-api^[[0;90m ▾^[[0;1m  from main^[[0;90m ▾^[[0;96m ────────────────────────────────────────────────────────┐^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│▸^[[0m ^[[0;1mticket ^[[0m  ^[[0;90mThe ticket the change answers^[[0m                                                        ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m  ^[[0;90mconfirm^[[0m  ^[[0;90mSelect… ▾^[[0m                                                                            ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m  ^[[0;94m+ Add a note for the agents^[[0m                                                                   ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m                                                                                                ^[[0;96m│^[[0m
+ ^[[0;96m│^[[0m  ship^[[0;90m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;90m ▾^[[0m   No limit^[[0;90m ▾^[[0m   Options^[[0;90m ▾^[[0m                              ^[[0;96m│^[[0m
+ ^[[0;96m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
+   Edits in its own worktree and opens a PR to main. ^[[0;94mDetails^[[0m
+   ^[[0;33m! ^[[0m91% of the 5 hours is used in Codex. This run may not fit. You can start anyway, or pick
+   ^[[0;33m  ^[[0manother model.
+   ^[[0;90mchange ──^[[0m ^[[0;90mpr^[[0m
+
+   ^[[0;90mStart from a recent run^[[0m
+     Round refunds to the cent                                                         ^[[0;90macme/build^[[0m
+     Tidy the payment docs                                                                   ^[[0;90mtidy^[[0m
+     Weekly check of the introduction                                                       ^[[0;90mcheck^[[0m
+
+
+
+
+^[[0;1;44m NEW RUN ^[[0;1m  Enter^[[0m start^[[0;1m  Tab^[[0m next^[[0;1m  Esc^[[0m back

@@ -1,12 +1,12 @@
 import { Link } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { UsageMeter } from "../../components/UsageMeter";
 import { Button, ModalDialog } from "../../components/ui";
-import { decodeUlidTimestampMs, formatTokens, shortRunId } from "../../lib/format";
+import { decodeUlidTimestampMs, shortRunId } from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { extractProjectName } from "./healthData";
 import {
-  baselineCents,
   contributes,
   dateLabel,
   display,
@@ -14,6 +14,8 @@ import {
   type Metric,
   metrics,
   totals,
+  unpricedNote,
+  usedBy,
 } from "./healthHistory";
 
 export interface Inspection {
@@ -56,10 +58,17 @@ export function HealthRuns({
   const matching = metric ? runs.filter((run) => contributes(metric, run)) : runs;
   const excluded = runs.length - matching.length;
   const scope = all ? runs : matching;
-  const rows = scope.filter((r) => !pending || r.status === "waiting" || r.status === "stopped");
+  const found = scope.filter((r) => !pending || r.status === "waiting" || r.status === "stopped");
   const economic = !denied.has("economics");
-  if (costOrder && economic) rows.sort((a, b) => b.usage.weighted_tokens - a.usage.weighted_tokens);
+  const rows =
+    costOrder && economic
+      ? found
+          .map((run) => ({ run, used: usedBy([run]) }))
+          .sort((a, b) => b.used.cost - a.used.cost || b.used.tokens - a.used.tokens)
+          .map(({ run }) => run)
+      : found;
   const stats = totals(scope, denied);
+  const unpriced = unpricedNote(stats.used?.unpriced);
   const pages = Math.ceil(rows.length / 12);
   const index = Math.max(0, Math.min(page, pages - 1));
   return (
@@ -93,8 +102,12 @@ export function HealthRuns({
           <p>
             {display("cost", stats.cost)} across {scope.length} runs ·{" "}
             {stats.delivered ? `${display("unit", stats.unit)} per delivery` : "No deliveries"}
-            <br />
-            Estimates use $3 per million weighted tokens.
+            {unpriced ? (
+              <>
+                <br />
+                {unpriced}
+              </>
+            ) : null}
           </p>
         )}
         <div className="flex flex-wrap gap-2">
@@ -143,14 +156,15 @@ export function HealthRuns({
                       {time !== null ? ` · ${dateLabel(time)}` : ""}
                       {visits ? ` · ${visits} extra visits` : ""}
                     </small>
-                    {economic && (
-                      <small>
-                        {display("cost", baselineCents(run.usage.weighted_tokens))} ·{" "}
-                        {formatTokens(run.usage.weighted_tokens)} weighted tokens
-                      </small>
-                    )}
                   </span>
-                  <span>{(run.outcome ?? run.status).replaceAll("_", " ")}</span>
+                  {economic && run.usage.meter ? (
+                    <span className="health-run-usage">
+                      <UsageMeter of={run.usage.meter} />
+                    </span>
+                  ) : null}
+                  <span className="health-run-state">
+                    {(run.outcome ?? run.status).replaceAll("_", " ")}
+                  </span>
                   <ChevronRight size={14} />
                 </Link>
               </li>

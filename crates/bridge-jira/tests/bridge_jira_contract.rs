@@ -908,7 +908,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         .await
         .iter()
         .filter(|(issue, body)| {
-            issue == "PAY-77" && body["body"].to_string().contains("?tab=receipt")
+            issue == "PAY-77" && body["body"].to_string().contains("?record=receipt")
         })
         .count();
     assert_eq!(
@@ -1076,6 +1076,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         launch_issues: Vec::new(),
         config_drift: None,
         stopped_on: None,
+        may_not_fit: None,
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));
@@ -1410,6 +1411,7 @@ nodes:
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        limit: Default::default(),
         models: Vec::new(),
         idempotency_key: Some("jira-canonical-1".into()),
         project: None,
@@ -2099,8 +2101,8 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let lines = [
         "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
-        "fix: unknown cap 'bananas'; expected one of tokens, session_tokens, wall_time, visits, \
-         memory, processes, disk",
+        "fix: unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
+         wall_time, visits, memory, processes, disk",
     ];
     assert_eq!(said, Some(jira.comment("ev-refused", &lines)));
     assert_eq!(jira.comments("ev-refused", refused).await, 409);

@@ -60,12 +60,12 @@ use yunta_protocol::methods::{
     Applied, DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
-use yunta_protocol::views::{DecisionView, Page, RunView};
-use yunta_render::plan::{applied_lines, lines_after_command};
+use yunta_protocol::views::{DecisionView, Page, RunView, WrittenAmount};
+use yunta_render::plan::{applied_lines, limit_to_raise, lines_after_command};
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
 pub use blocks::{
-    build_confirmation_modal, build_decision_card, build_receipt_blocks, build_run_status_blocks,
+    build_confirmation_modal, build_decision_card, build_receipt_blocks, build_run_message,
     decision_review_places, markdown_section_block, truncate_slack_label,
     SLACK_CONFIRM_NOTE_ACTION_ID, SLACK_CONFIRM_NOTE_BLOCK_ID, SLACK_LABEL_MAX_CHARS,
 };
@@ -1056,53 +1056,28 @@ async fn prepare_slack_public_event(
             }))
         }
         "run_finished" | "run_stopped" | "run_closed" => {
-            let (mut plain, mut blocks) = if ev.kind == "run_finished" {
-                match client
-                    .call::<_, Receipt>(
-                        "run.receipt",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(receipt) => build_receipt_blocks(&receipt),
-                    Err(_) => {
-                        let run: RunView = client
-                            .call(
-                                "run.get",
-                                &RunIdParams {
-                                    run_id: ev.run_id.clone(),
-                                },
-                            )
-                            .await?;
-                        build_run_status_blocks(&run)
-                    }
-                }
-            } else {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                let (mut text, mut sections) = build_run_status_blocks(&run);
-                if run.status == RunStatus::Stopped {
-                    let action="Run stopped. Inspect the cause before resuming. To test a new commit, prepare a correction.";
-                    text = format!("{action}\n{text}");
-                    sections.insert(0, markdown_section_block(action));
-                }
-                (text, sections)
+            let params = RunIdParams {
+                run_id: ev.run_id.clone(),
             };
-            append_run_link(
-                &mut plain,
-                &mut blocks,
-                public_url,
-                &ev.run_id,
-                ev.kind == "run_finished",
-            );
+            let receipt: Option<Receipt> = if ev.kind == "run_finished" {
+                client.call("run.receipt", &params).await.ok()
+            } else {
+                None
+            };
+            let (plain, blocks) = if let Some(receipt) = receipt {
+                let (mut plain, mut blocks) = build_receipt_blocks(&receipt);
+                append_run_link(&mut plain, &mut blocks, public_url, &ev.run_id, true);
+                (plain, blocks)
+            } else {
+                let run: RunView = client.call("run.get", &params).await?;
+                let (mut plain, mut blocks) = build_run_message(&run, None, public_url);
+                if run.status == RunStatus::Stopped {
+                    let action = "Run stopped. Inspect the cause before resuming. To test a new commit, prepare a correction.";
+                    plain = format!("{action}\n{plain}");
+                    blocks.insert(0, markdown_section_block(action));
+                }
+                (plain, blocks)
+            };
             Ok(Some(PreparedSlackPost {
                 channel,
                 thread_ts,
@@ -1126,11 +1101,12 @@ struct Answer {
 }
 
 impl Answer {
-    /// A button and a shortcut say an option and nothing else.
-    const fn of(option: OptionId) -> Self {
+    /// A shortcut says an option and nothing else. A button says the amount too, when the option
+    /// grants one.
+    const fn of(option: OptionId, amount: Option<String>) -> Self {
         Self {
             option,
-            text: None,
+            text: amount,
             model: None,
         }
     }
@@ -2483,13 +2459,10 @@ async fn handle_slack_events(
     let Some(command) = command else {
         return relay_plain_reply(&state, run, ev.text.trim(), person).await;
     };
-    let tell = |outcome| {
-        let lines = slack_lines(command, outcome);
-        tell_in_thread(&state, channel, thread_ts, user, lines);
-    };
+    let tell = |lines| tell_in_thread(&state, channel, thread_ts, user, lines);
     match relay_thread_command(&state, run.as_ref(), command, &person).await {
-        Ok((run_id, applied)) => {
-            tell(Ok(&applied));
+        Ok((run_id, lines)) => {
+            tell(lines);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
@@ -2498,7 +2471,7 @@ async fn handle_slack_events(
         }
         Err(refused) => match refusal_to_tell(&state.client, &person, refused).await {
             Ok(refused) => {
-                tell(Err(&refused));
+                tell(slack_lines(command, Err(&refused)));
                 (
                     StatusCode::OK,
                     Json(json!({ "ok": true, "relayed": false, "refused": refused })),
@@ -2537,13 +2510,14 @@ async fn relay_plain_reply(
     }
 }
 
-/// Runs the `command` a person wrote in a thread on `run`, the run of the thread.
+/// Runs the `command` a person wrote in a thread on `run`, the run of the thread, and says what
+/// they read of it.
 async fn relay_thread_command(
     state: &SlackServerState,
     run: Option<&RunId>,
     command: &str,
     person: &DelegatedActor,
-) -> Result<(RunId, Applied), ProtocolError> {
+) -> Result<(RunId, Vec<String>), ProtocolError> {
     let cmd = parse_written_command(command)?;
     let run_id = run.ok_or_else(|| run_not_found(NO_RUN_IN_THREAD))?;
     if matches!(cmd, BridgeCommand::Decide { .. }) {
@@ -2552,9 +2526,13 @@ async fn relay_thread_command(
             "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
         ));
     }
+    if cmd == BridgeCommand::Status {
+        let (plain, _) = message_of_run(state, run_id).await?;
+        return Ok((run_id.clone(), vec![blocks::escape_slack_text(&plain)]));
+    }
     let person = Some(person.clone());
     let applied = execute_bridge_command(&state.client, run_id, cmd, person, None).await?;
-    Ok((run_id.clone(), applied))
+    Ok((run_id.clone(), slack_lines(command, Ok(&applied))))
 }
 
 /// Tells `user` in private, in the thread of the command they wrote, what became of it. The event
@@ -2664,6 +2642,33 @@ async fn handle_slack_commands(
 fn ephemeral_reply(lines: &[String]) -> Response {
     let reply = json!({ "response_type": "ephemeral", "text": lines.join("\n") });
     (StatusCode::OK, Json(reply)).into_response()
+}
+
+/// The run `run_id` as a message, with the decision it waits for when it waits for one.
+async fn message_of_run(
+    state: &SlackServerState,
+    run_id: &RunId,
+) -> Result<(String, Vec<Block<'static>>), ProtocolError> {
+    let run_id = run_id.clone();
+    let run: RunView = state
+        .client
+        .call("run.get", &RunIdParams { run_id })
+        .await?;
+    let waits_for = run.decisions.iter().find(|held| held.open);
+    let asks: Option<DecisionView> = match waits_for {
+        Some(held) => {
+            let decision = DecisionGetParams {
+                run_id: run.id.clone(),
+                decision_id: held.id.clone(),
+                text: None,
+                notes: Vec::new(),
+            };
+            Some(state.client.call("decision.get", &decision).await?)
+        }
+        None => None,
+    };
+    let public_url = state.config.public_url.as_deref();
+    Ok(build_run_message(&run, asks.as_ref(), public_url))
 }
 
 /// Runs the slash command of `form` and answers it. An error is why it is refused.
@@ -2831,6 +2836,14 @@ async fn run_slash_command(
                 "slash",
             )
             .await
+        }
+        BridgeCommand::Status => {
+            let run_id = run_of_slash_command(state, form, explicit_run.as_deref()).await?;
+            let (plain, blocks) = message_of_run(state, &run_id).await?;
+            let reply = json!({
+                "response_type": "ephemeral", "text": plain, "blocks": blocks, "run_id": run_id,
+            });
+            Ok((StatusCode::OK, Json(reply)).into_response())
         }
         live_cmd => {
             let run_id = run_of_slash_command(state, form, explicit_run.as_deref()).await?;
@@ -3041,7 +3054,7 @@ async fn handle_slack_message_shortcut(
         payload.user.id,
         run_id,
         decision_id,
-        Answer::of(option),
+        Answer::of(option, None),
         Some(trigger_id.to_string()),
         "shortcut",
     )
@@ -3094,6 +3107,10 @@ async fn handle_slack_block_action(
             .into_response();
     }
 
+    if action.action_id.starts_with(blocks::SLACK_LINK_ACTION) {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+
     let Some(rest) = action.action_id.strip_prefix("yunta:decide:") else {
         return map_err_response(ProtocolError::invalid(
             "unknown_slack_action",
@@ -3103,10 +3120,10 @@ async fn handle_slack_block_action(
     let Some(raw_val) = action.value.as_deref() else {
         return map_err_response(ProtocolError::invalid(
             "invalid_slack_action_value",
-            "missing action value (`<run_id>:<decision_id>:<option>`)",
+            "missing action value (`<run_id>:<decision_id>:<option>[:<amount>]`)",
         ));
     };
-    let mut parts = raw_val.splitn(3, ':');
+    let mut parts = raw_val.splitn(4, ':');
     let (Some(run_str), Some(dec_str), Some(opt_str)) = (parts.next(), parts.next(), parts.next())
     else {
         return map_err_response(ProtocolError::invalid(
@@ -3114,6 +3131,7 @@ async fn handle_slack_block_action(
             format!("invalid action value `{raw_val}` (action `{rest}`)"),
         ));
     };
+    let amount = parts.next();
     let (Ok(run_id), Ok(decision_id), Ok(option)) = (
         RunId::parse(run_str),
         DecisionId::parse(dec_str),
@@ -3135,7 +3153,7 @@ async fn handle_slack_block_action(
         payload.user.id,
         run_id,
         decision_id,
-        Answer::of(option),
+        Answer::of(option, amount.map(str::to_owned)),
         payload.trigger_id,
         action_suffix,
     )
@@ -3202,7 +3220,8 @@ async fn open_slack_confirmation_modal(
             &DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
-                text: None,
+                // Each option then says what it does with this text: a grant, what the amount gives.
+                text: answer.text.clone(),
                 notes: Vec::new(),
             },
         )
@@ -3246,6 +3265,12 @@ async fn open_slack_confirmation_modal(
             "option_not_offered",
             format!("option `{option}` is not offered for decision `{decision_id}`"),
         ));
+    }
+    let written = limit_to_raise(&decision).and_then(|grant| grant.written.as_ref());
+    if let Some(WrittenAmount::Refused { reason }) = written.filter(|_| option.as_str() == "grant")
+    {
+        state.in_flight_opens.lock().await.remove(&debounce_key);
+        return Err(ProtocolError::invalid("grant_amount", reason));
     }
 
     let mut actor_opened = state
@@ -3673,6 +3698,7 @@ mod tests {
                 workflow: "fix".into(),
                 status,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -3683,12 +3709,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,
@@ -3845,6 +3866,7 @@ mod tests {
                 workflow: "fix".into(),
                 status,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -3855,12 +3877,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,
@@ -4542,6 +4559,7 @@ mod tests {
                 workflow: "fix".into(),
                 status,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -4552,12 +4570,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,
@@ -4851,6 +4864,7 @@ mod tests {
                 workflow: "fix".into(),
                 status,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -4861,12 +4875,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,
@@ -6115,6 +6124,7 @@ mod tests {
                 workflow: "fix".into(),
                 status: RunStatus::Running,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -6125,12 +6135,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,
@@ -6371,6 +6376,7 @@ mod tests {
                 workflow: "fix".into(),
                 status: RunStatus::Running,
                 stop_reason: None,
+                limit_reached: None,
                 outcome: None,
                 request: None,
                 base_sha: "abc1234".into(),
@@ -6381,12 +6387,7 @@ mod tests {
                 decisions: Vec::new(),
                 findings: Vec::new(),
                 sessions: Vec::new(),
-                usage: yunta_protocol::views::UsageView {
-                    tokens: Default::default(),
-                    weighted_tokens: 0,
-                    cap: 0,
-                    cache_hit_rate: 0.0,
-                },
+                usage: yunta_protocol::usage::UsageView::default(),
                 trees: Vec::new(),
                 delivery: Vec::new(),
                 pull_request: None,

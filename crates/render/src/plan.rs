@@ -21,14 +21,16 @@ use yunta_protocol::methods::{Applied, DecisionResolveResult};
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
-    FindingView, LaunchIssueView, NoteDestination, NoteState, NoteView, PartDiffState,
-    PreflightReport, RecommendationView, RoundComparisonView, RunnerChangeView,
+    FindingView, GrantProposalView, LaunchIssueView, NoteDestination, NoteState, NoteView,
+    PartDiffState, PreflightReport, RecommendationView, RoundComparisonView, RunnerChangeView,
+    WrittenAmount,
 };
 
 use crate::blocks::{
     fix_line, kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
 };
 use crate::method_views::truncate_preview;
+use crate::method_views::usage::{grant_choices, plan_fit_blocks};
 use crate::model_picker::ModelChoice;
 use crate::run_window::evidence::finding_is_about;
 use crate::views::{decision_kind_label, error_title};
@@ -245,6 +247,8 @@ pub struct ReviewBrief {
     pub question: String,
     pub attention: Vec<String>,
     pub choices: Vec<String>,
+    /// At a limit, the amounts a person can grant and where each one leaves it.
+    pub amounts: Vec<String>,
     pub needs_answers: bool,
 }
 
@@ -256,6 +260,10 @@ impl ReviewBrief {
         for line in self.attention.iter().chain(&self.choices) {
             doc = doc.with(prose(line));
         }
+        if !self.amounts.is_empty() {
+            let amounts = list_block(false, self.amounts.clone());
+            doc = doc.with(section("You can grant", vec![amounts]));
+        }
         doc
     }
 }
@@ -263,13 +271,20 @@ impl ReviewBrief {
 /// Limits a preview to a few lines while leaving room for choices in narrow clients.
 const BRIEF_LINE_CHARS: usize = 240;
 
-fn brief_line(raw: &str) -> String {
+pub(crate) fn brief_line(raw: &str) -> String {
     let mut text: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = text.char_indices().nth(BRIEF_LINE_CHARS) {
         text.truncate(end);
         text.push('…');
     }
     text
+}
+
+/// What the decision offers to grant, when a limit is what the run stopped at.
+#[must_use]
+pub fn limit_to_raise(view: &DecisionView) -> Option<&GrantProposalView> {
+    let mut offered = view.menu.iter().filter(|entry| entry.offered);
+    offered.find_map(|entry| entry.grant.as_ref())
 }
 
 /// Summarizes the risk before the choices. An approval and an observed check are
@@ -300,6 +315,9 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             attention.push(format!("Check first · {}", brief_line(&finding.summary)));
             attention.push("Review the open findings and the candidate before approving.".into());
         }
+    }
+    if let Some(fit) = &view.may_not_fit {
+        attention.push(fit.line.clone());
     }
     let required = view
         .questions
@@ -334,6 +352,9 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
                 choice.recommended = false;
             }
             let mut line = format_menu_entry(index + 1, &choice, view);
+            if let Some(leads) = where_a_grant_leads(&choice) {
+                line.push_str(&format!(" · {leads}"));
+            }
             if failure {
                 match entry.option.as_str() {
                     "retry" => line.push_str(" · Retry on the same base"),
@@ -344,10 +365,17 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             line
         })
         .collect();
+    let amounts = limit_to_raise(view)
+        .filter(|_| view.open)
+        .iter()
+        .flat_map(|grant| &grant.choices)
+        .map(|choice| format!("{}: {}", choice.amount, choice.line))
+        .collect();
     ReviewBrief {
         question,
         attention,
         choices,
+        amounts,
         needs_answers: required > 0,
     }
 }
@@ -411,6 +439,14 @@ pub fn render_decision(view: &DecisionView) -> Document {
 
     if !view.notes.is_empty() {
         doc = doc.with(build_notes_block(&view.notes));
+    }
+
+    if let Some(fit) = &view.may_not_fit {
+        doc = doc.with(section_toned(
+            Tone::Warning,
+            "the plan may not fit",
+            plan_fit_blocks(fit),
+        ));
     }
 
     doc.with(build_decision_foot_block(view))
@@ -1055,6 +1091,7 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
     let mut children = Vec::new();
     for (idx, entry) in view.menu.iter().enumerate() {
         children.push(note(format_menu_entry(idx + 1, entry, view)));
+        children.extend(entry.grant.as_ref().and_then(grant_choices));
     }
     if let Some(resolved) = &view.resolved_option {
         let mut rows = vec![kv("chosen", resolved.as_str())];
@@ -1139,6 +1176,15 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
     parts.join(" - ")
 }
 
+/// Where the amount `entry` proposes leaves its limit: `New limit $32, $5.55 left`. `None` for an
+/// option that grants nothing, or whose amount a person has to write.
+fn where_a_grant_leads(entry: &DecisionMenuEntry) -> Option<&str> {
+    let grant = entry.grant.as_ref()?;
+    let mut choices = grant.choices.iter();
+    let proposed = choices.find(|choice| choice.amount == grant.amount)?;
+    Some(&proposed.line)
+}
+
 /// What a note is on, with the lines it quotes.
 #[must_use]
 pub fn note_anchor(part: &Part, passage: Option<Passage>) -> String {
@@ -1183,8 +1229,9 @@ pub(crate) fn what_a_retry_repeats(view: &DecisionView) -> String {
     }
 }
 
-/// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, what
-/// it repeats, where each note goes, the findings it accepts and what of the plan stayed unread.
+/// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, the
+/// amount it grants, what it repeats, where each note goes, the findings it accepts and what of the
+/// plan stayed unread.
 #[must_use]
 pub fn format_confirm_consequences(
     ordinal: usize,
@@ -1192,7 +1239,25 @@ pub fn format_confirm_consequences(
     view: &DecisionView,
     unopened_places: &[String],
 ) -> Vec<String> {
-    let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    let written = entry
+        .grant
+        .as_ref()
+        .and_then(|grant| grant.written.as_ref());
+    let mut lines = match written {
+        Some(WrittenAmount::Grants { label, line, .. }) => {
+            let chosen = DecisionMenuEntry {
+                label: label.clone(),
+                ..entry.clone()
+            };
+            vec![format_menu_entry(ordinal, &chosen, view), line.clone()]
+        }
+        Some(WrittenAmount::Refused { reason }) => vec![format!("Grants nothing: {reason}")],
+        None => {
+            let leads = where_a_grant_leads(entry).map(str::to_owned);
+            let option = format_menu_entry(ordinal, entry, view);
+            [option].into_iter().chain(leads).collect()
+        }
+    };
     if view.kind == yunta_domain::event::DecisionKind::Failure {
         match entry.option.as_str() {
             "retry" => lines.push(what_a_retry_repeats(view)),
@@ -1452,6 +1517,7 @@ mod tests {
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
+            may_not_fit: None,
         };
 
         let doc = render_decision(&view);

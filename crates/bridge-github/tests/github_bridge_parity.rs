@@ -180,6 +180,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        limit: Default::default(),
         models: Vec::new(),
         idempotency_key: Some("gh-parity-1".into()),
         project: None,
@@ -518,7 +519,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     })
     .await;
 
-    let receipt_link = format!("https://review.example/runs/{run_b_id}?tab=receipt");
+    let receipt_link = format!("https://review.example/runs/{run_b_id}?record=receipt");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
         loop {
@@ -1478,6 +1479,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        limit: Default::default(),
         models: Vec::new(),
         idempotency_key: Some("gh-full-canonical-1".into()),
         project: None,
@@ -2159,8 +2161,8 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let lines = [
         "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
-        "fix: unknown cap 'bananas'; expected one of tokens, session_tokens, wall_time, visits, \
-         memory, processes, disk",
+        "fix: unknown cap 'bananas'; expected one of cost, tokens, session_cost, \
+         session_tokens, wall_time, visits, memory, processes, disk",
     ];
     assert_eq!(said, Some(answer(&lines)));
     assert_eq!(github.comments(3, refused).await, 409);

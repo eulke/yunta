@@ -1,6 +1,6 @@
  yunta / Runs / ECB43W                                                                              Connected
       Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
-      Running  Nothing for you until ship                                          r Record  a Side chat
+      Running  Nothing for you until ship                                  $0.16   r Record  a Side chat
       ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ── review ── tests ── ◆ ship ── pr
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Cap the delay at 30 seconds 1 of 4                                                       Esc Close
