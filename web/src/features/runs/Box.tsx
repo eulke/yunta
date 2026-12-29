@@ -31,6 +31,7 @@ import { useRunScreen } from "./runScreen";
 import {
   AN_AMOUNT,
   type Button,
+  isAnAgent,
   type KeptNote,
   NOBODY_WORKS,
   type PlanFit,
@@ -107,7 +108,7 @@ function usePaintIn(delay: number): void {
  */
 function WritingParts({ box, hint }: { box: Writing | null; hint: string }) {
   const { live } = useRunScreen();
-  const agent = box?.to.kind === "session" || box?.to.kind === "next_agent";
+  const agent = box && isAnAgent(box.to);
   const primary = agent ? (box.buttons.find(({ main }) => main) ?? null) : null;
   const privateQuestion = primary?.press.kind === "ask_in_side_chat";
   const placeholder = privateQuestion ? "Ask in side chat…" : (box?.placeholder ?? hint);
@@ -421,7 +422,7 @@ function Recipients({
                 aria-label={label}
                 onSelect={() =>
                   live.act(
-                    privateQuestion && id === current.id
+                    id === current.id && isAnAgent(to)
                       ? { kind: "address_message", audience: "agent" }
                       : { kind: "write_to", to },
                   )

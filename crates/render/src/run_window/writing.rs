@@ -234,6 +234,11 @@ impl Draft {
         self.text.trim().is_empty() && self.quote.is_none() && self.marked.is_empty()
     }
 
+    /// A recipient reserves the box before the first word, but cannot enable Send.
+    fn is_unused(&self) -> bool {
+        self.audience.is_none() && self.is_empty()
+    }
+
     pub(super) fn take_message(&mut self) -> String {
         self.audience = None;
         std::mem::take(&mut self.text)
@@ -911,6 +916,11 @@ impl RunWindow {
             return Reaction::default();
         }
         self.chosen = Some(key(to));
+        if is_an_agent(to) {
+            if let Some(draft) = self.draft_in_the_box().filter(|draft| draft.is_unused()) {
+                draft.audience = Some(Audience::Agent);
+            }
+        }
         Reaction::focus(Focus::Text).and(self.the_box_shows())
     }
 
@@ -933,9 +943,9 @@ impl RunWindow {
             .iter()
             .any(|to| matches!(to.to, AddresseeKind::Decision { .. }) && !held(to));
         let writes_to_an_agent = self.agent_in_the_box().is_some();
-        let empty =
-            (self.addressee()).is_none_or(|to| self.draft(&to.to).is_none_or(Draft::is_empty));
-        if opened && writes_to_an_agent && empty {
+        let unused =
+            (self.addressee()).is_none_or(|to| self.draft(&to.to).is_none_or(Draft::is_unused));
+        if opened && writes_to_an_agent && unused {
             self.chosen = None;
         }
     }
@@ -979,9 +989,6 @@ impl RunWindow {
     pub(super) fn write(&mut self, text: String) -> Reaction {
         if self.confirming.is_none() {
             if let Some(draft) = self.draft_in_the_box() {
-                if text.is_empty() {
-                    draft.audience = None;
-                }
                 draft.text = text;
             }
         }
@@ -1535,10 +1542,10 @@ impl RunWindow {
                 }
                 let goes_on = self.drafts.entry(agent_key);
                 let goes_on = goes_on.or_insert_with(|| Draft::new(&agent));
+                if goes_on.is_unused() || draft.audience == Some(Audience::SideChat) {
+                    goes_on.audience = draft.audience;
+                }
                 if !draft.is_empty() {
-                    if goes_on.is_empty() || draft.audience == Some(Audience::SideChat) {
-                        goes_on.audience = draft.audience.or(goes_on.audience);
-                    }
                     goes_on.append(&draft.text);
                 }
                 continue;

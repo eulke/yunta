@@ -979,6 +979,8 @@ interface WrittenQuestion {
 /** What a page keeps of a window over a reload, which drops every connection it had. */
 export interface Written {
   readonly drafts: Readonly<Record<string, Draft>>;
+  /** Which addressed draft is in the box, even before the first word. */
+  readonly chosen: string | null;
   /** By decision. */
   readonly answers: Readonly<Record<string, WrittenAnswer>>;
   readonly notSent: readonly WrittenMessage[];
@@ -1450,6 +1452,11 @@ function isEmpty(draft: Draft | undefined): boolean {
   return !draft || (!draft.text.trim() && draft.quote === null && draft.marked.length === 0);
 }
 
+/** A recipient reserves the box before the first word, but cannot enable Send. */
+function isUnused(draft: Draft | undefined): boolean {
+  return !draft?.audience && isEmpty(draft);
+}
+
 /** What of `draft` did not go with `answer`. What `answer` says of a place can be several notes. */
 function whatStays(draft: Draft, { text, notes = [] }: DecisionResolveParams): Draft {
   const { quote, marked } = draft;
@@ -1491,7 +1498,7 @@ const QUOTES_IN: Readonly<Record<AddresseeKind["kind"], string>> = {
   next_run: "request",
 };
 
-function isAnAgent({ kind }: AddresseeKind): boolean {
+export function isAnAgent({ kind }: AddresseeKind): boolean {
   return kind === "session" || kind === "next_agent";
 }
 
@@ -2732,10 +2739,7 @@ export class RunWindow {
       }
       case "write": {
         const draft = this.confirming ? null : this.draftInTheBox();
-        if (draft) {
-          draft.text = action.text;
-          if (!action.text) delete draft.audience;
-        }
+        if (draft) draft.text = action.text;
         return NOTHING;
       }
       case "quote":
@@ -3440,6 +3444,10 @@ export class RunWindow {
       return NOTHING;
     }
     this.chosen = at;
+    if (isAnAgent(to)) {
+      const draft = this.draftInTheBox();
+      if (draft && isUnused(draft)) draft.audience = "agent";
+    }
     return all(focus("text"), this.theBoxShows());
   }
 
@@ -3456,8 +3464,8 @@ export class RunWindow {
     const held = new Set(before.addressees.map(({ to }) => keyOf(to)));
     const opened = this.addressees.some(({ to }) => to.kind === "decision" && !held.has(keyOf(to)));
     const to = this.addressee();
-    const empty = !to || isEmpty(this.drafts.get(keyOf(to.to)));
-    if (opened && this.agentInTheBox() !== null && empty) this.chosen = null;
+    const unused = !to || isUnused(this.drafts.get(keyOf(to.to)));
+    if (opened && this.agentInTheBox() !== null && unused) this.chosen = null;
   }
 
   /**
@@ -3882,12 +3890,10 @@ export class RunWindow {
       const key = keyOf(agent.to);
       if (this.chosen === at) this.chosen = key;
       const goesOn = this.drafts.get(key) ?? draftFor(agent);
-      if (!isEmpty(draft)) {
-        if (draft.audience && (isEmpty(goesOn) || draft.audience === "side_chat")) {
-          goesOn.audience = draft.audience;
-        }
-        append(goesOn, draft.text);
+      if (draft.audience && (isUnused(goesOn) || draft.audience === "side_chat")) {
+        goesOn.audience = draft.audience;
       }
+      if (!isEmpty(draft)) append(goesOn, draft.text);
       this.drafts.set(key, goesOn);
     }
   }
@@ -5961,7 +5967,7 @@ export class RunWindow {
   written(): Written | null {
     const words = this.confirming?.signed?.words;
     const drafts = [...this.drafts].filter(
-      ([at, draft]) => at !== words?.to && (!isEmpty(draft) || draft.aside.length > 0),
+      ([at, draft]) => at !== words?.to && (!isUnused(draft) || draft.aside.length > 0),
     );
     const answers = [...this.desks].flatMap(([decision, desk]) => {
       const { answers, unsent, amount, picked, went } = desk;
@@ -5984,8 +5990,10 @@ export class RunWindow {
     const question = text.trim() || about || asked ? { text, about, asked } : null;
     const nothing = !drafts.length && !answers.length && !notSent.length && !start && !question;
     if (nothing) return null;
+    const kept = Object.fromEntries(drafts);
     return {
-      drafts: Object.fromEntries(drafts),
+      drafts: kept,
+      chosen: this.chosen && kept[this.chosen]?.audience ? this.chosen : null,
       answers: Object.fromEntries(answers),
       notSent,
       start,
@@ -5994,7 +6002,8 @@ export class RunWindow {
   }
 
   /** Starts a new window from what `written` gave before the page reloaded. */
-  restore({ drafts, answers, notSent, start, question }: Written) {
+  restore({ drafts, chosen, answers, notSent, start, question }: Written) {
+    this.chosen = chosen ?? null;
     for (const { reason, ...message } of notSent) {
       const state = { kind: "not_sent" as const, reason };
       this.outgoing_.push({ ...message, ticket: this.ticket(), state });

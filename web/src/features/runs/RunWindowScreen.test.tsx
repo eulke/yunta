@@ -3,7 +3,7 @@
 // while the run goes on, what opens beside it, where the focus goes, what its keys do, and what a
 // person wrote is still there after. `RunWindow.script.test.tsx` runs the script on the same page.
 //
-// Reached by: `web/src/routes/router.tsx`, `web/src/lib/settleAfterPress.ts`.
+// Reached by: `web/src/routes/router.tsx`, `web/src/lib/settleAfterPress.ts`, `web/src/features/runs/Box.tsx`, `web/src/features/runs/runWindow.ts`.
 
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -265,6 +265,53 @@ describe("the thread under the person who reads", () => {
     expect(daemon.sent).toMatchObject([
       { method: "session.steer", params: { message: "Can you add a test?" } },
     ]);
+    await user.type(message(), "What changed?");
+    expect(button("Recipient: Side chat")).toBeTruthy();
+  });
+
+  it("keeps an empty private draft when the agent starts and a decision opens", async () => {
+    const app = await open("before_building");
+    await app.user.click(button(/^Recipient:/));
+    await app.user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await moves(app, "scope_asked");
+    expect(button("Recipient: Side chat")).toBeTruthy();
+    await app.user.type(message(), "Explain the risk.");
+    await app.user.keyboard("{Control>}{Enter}{/Control}");
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
+  });
+
+  it("restores the recipient of an empty draft for the second agent after a reload", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To overflow · builder" }));
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    cleanup();
+    renderRunApp(daemon, RUN_ADDRESS);
+    await settle();
+    expect(button("Recipient: Side chat")).toBeTruthy();
+    await user.type(message(), "Explain the risks.");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
+    expect(button("Recipient: To overflow · builder")).toBeTruthy();
+  });
+
+  it("sends to another chosen agent without redirecting the first private draft", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await user.type(message(), "Explain the change.");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To overflow · builder" }));
+    await user.type(message(), "Can you add a test?");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "session.steer", params: { session_id: "01J000000000000000000S0VER" } },
+    ]);
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
+    expect(message().value).toBe("Explain the change.");
+    expect(button("Recipient: Side chat")).toBeTruthy();
   });
 
   it("keeps an existing question out of the run if the side chat stops answering", async () => {

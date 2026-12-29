@@ -414,6 +414,47 @@ fn a_question_goes_to_the_agent_chosen_before_writing() -> Outcome {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, Method::SessionSteer);
     assert_eq!(sent[0].params["message"], words);
+    seen.desk.write("run-text", "What changed?")?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    Ok(())
+}
+
+/// A decision waits outside a box addressed to the side chat before the agent starts.
+/// Reached by: `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_recipient_stays_when_a_decision_opens_before_the_first_word() -> Outcome {
+    let mut seen = Seen::at("before_building", SHORT)?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.daemon.goes_to("scope_asked")?;
+    let run = seen.desk.daemon.served().at.run.clone();
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
+    seen.desk.write("run-text", "Explain the risk.")?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    Ok(())
+}
+
+/// Switching agents addresses the new message and leaves the other draft private.
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`
+#[test]
+fn a_question_goes_to_another_agent_without_redirecting_the_first_draft() -> Outcome {
+    let mut seen = Seen::at("building", SHORT)?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.write("run-text", "Explain the change.")?;
+    seen.desk.pick("run-recipient", "To overflow · builder")?;
+    seen.desk.write("run-text", "Can you add a test?")?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SessionSteer);
+    assert_eq!(sent[0].params["session_id"], "01J000000000000000000S0VER");
+    seen.desk.pick("run-recipient", "To cap · builder")?;
+    assert_eq!(seen.text().value, "Explain the change.");
+    assert_eq!(seen.desk.at("run-recipient")?.value, "Side chat");
     Ok(())
 }
 

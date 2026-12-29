@@ -777,7 +777,7 @@ impl RunWindowView {
             .recipients
             .iter()
             .map(|recipient| {
-                let select = if private && recipient.chosen {
+                let select = if audience.is_some() && recipient.chosen {
                     Action::AddressMessage(Audience::Agent)
                 } else {
                     Action::WriteTo(recipient.to.clone())

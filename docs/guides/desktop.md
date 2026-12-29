@@ -64,7 +64,9 @@ To send a plan back, write a note and choose **Request changes**. Review the not
 
 The box shows how much the run uses. If the run has a limit, the ring shows the share used and the amount sits beside the limit. Select the amount to see the breakdown. Press **Esc** to return to the box. When another tab covers the run, the status bar shows its usage.
 
-The name below your message shows who receives it. A question can select **Side chat** automatically. To send it to the agent, select **Side chat** and choose the agent. Your text stays in the box. To end an agent's turn, select its name and choose **Interrupt turn…**.
+The name below your message shows who receives it. If you let Yunta choose, a question can select **Side chat**. To send it to the agent, select **Side chat** and choose the agent. Your choice stays with the draft until you send it or choose again, even if you erase all the text.
+
+To end an agent's turn, select its name and choose **Interrupt turn…**.
 
 You can also open [Side chat](web.md#ask-about-a-run) from the question bubble beside **⋯**. Choose **⋯ › Record** or press **[** to open the record.
 

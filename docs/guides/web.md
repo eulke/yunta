@@ -262,7 +262,7 @@ Press the question bubble beside **⋯** or press **a** to open **Side chat**. A
 
 - To ask about a passage, choose its lines and then **Ask about this**.
 - The chat can draft a note, a message to an agent or a follow-up request. A button such as **Add to my note** puts the draft in the box. You send it.
-- When you write a question to an agent, the box can select **Side chat** for you. The lock marks a private question. To send it to the agent instead, press **Side chat** and choose the agent. Changing the recipient leaves the message in the box until you send it.
+- If you let Yunta choose the recipient, a question can select **Side chat**. The lock marks a private question. To send it to the agent, press **Side chat** and choose the agent. Your choice stays with the draft until you send it or choose again, even if you erase all the text.
 - Only you see your questions. The line under an answer says which model wrote it and what it cost. That cost is yours and never counts for the run. When you have a limit for the day, the chat shows how much of it you used.
 
 [Choose who answers and how much a day can cost](configure.md#set-up-the-side-chat) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
