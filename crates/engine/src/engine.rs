@@ -1908,6 +1908,7 @@ pub struct Engine {
     host_paths: HostPaths,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
+    run_usage_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
     gateway_token_hook: Arc<Mutex<Option<GatewayTokenHook>>>,
     builtin_gateway_info_hook: Arc<Mutex<Option<BuiltinGatewayInfoHook>>>,
@@ -2145,6 +2146,7 @@ impl Engine {
             host_paths,
             voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
+            run_usage_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
             gateway_token_hook: Arc::new(Mutex::new(None)),
             builtin_gateway_info_hook: Arc::new(Mutex::new(None)),
@@ -2261,6 +2263,7 @@ impl Engine {
             host_paths: self.host_paths.clone(),
             voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
+            run_usage_sink: Arc::clone(&self.run_usage_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
             gateway_token_hook: Arc::clone(&self.gateway_token_hook),
             builtin_gateway_info_hook: Arc::clone(&self.builtin_gateway_info_hook),
@@ -2339,9 +2342,16 @@ impl Engine {
         self.gaps.pass(gap);
     }
 
-    /// Registers a reader of changes to the run, including usage reported during a turn.
+    /// Registers a reader of new entries in the run log.
     pub fn set_run_event_sink(&self, sink: RunEventSink) {
         if let Ok(mut guard) = self.run_event_sink.lock() {
+            *guard = Some(sink);
+        }
+    }
+
+    /// Registers a reader of usage while a turn is open. Only the final totals enter the log.
+    pub fn set_run_usage_sink(&self, sink: RunEventSink) {
+        if let Ok(mut guard) = self.run_usage_sink.lock() {
             *guard = Some(sink);
         }
     }
@@ -2594,11 +2604,14 @@ impl Engine {
 
     pub(crate) fn emit_run_event(&self, run_id: &RunId) {
         self.run_wakes.wake(run_id);
-        self.publish_run_view(run_id);
+        let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = sink {
+            f(run_id);
+        }
     }
 
-    pub(crate) fn publish_run_view(&self, run_id: &RunId) {
-        let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
+    pub(crate) fn emit_run_usage(&self, run_id: &RunId) {
+        let sink = self.run_usage_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
         }

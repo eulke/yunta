@@ -1647,7 +1647,7 @@ impl OpenTaskSession {
                             let _ = self.session.control.interrupt().await;
                         }
                         if changed {
-                            engine.publish_run_view(&self.inv.run_id);
+                            engine.emit_run_usage(&self.inv.run_id);
                         }
                     }
                     SessionEvent::CapabilityDegraded(deg) => {

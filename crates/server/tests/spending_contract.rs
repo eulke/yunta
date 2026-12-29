@@ -390,6 +390,36 @@ async fn a_run_subscriber_hears_what_an_open_turn_uses() {
     assert_eq!(amounts.last(), Some(&used("$0.30", 300_000)));
 }
 
+/// A delivery worker hears the log advance once even when the open turn reports usage.
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_meter_update_does_not_wake_log_readers() {
+    let world = World::opens("{}", 1.0).await;
+    world.agents(|_| Does::IsAtWork(request_of(300_000)));
+    let revisions = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&revisions);
+    let engine = Arc::downgrade(world.disp.engine());
+    world.disp.engine().set_run_event_sink(Arc::new(move |id| {
+        let run = engine.upgrade().unwrap().get_run(id).unwrap();
+        seen.lock().unwrap().push(run.revision);
+    }));
+    let stop = async {
+        let active = world.run_at_work().await;
+        let recorded = revisions.lock().unwrap().clone();
+        world
+            .as_admin("run.stop", json!({ "run_id": active.id }))
+            .await;
+        recorded
+            .iter()
+            .filter(|rev| **rev == active.revision)
+            .count()
+    };
+    let shop = of("shop", Role::Runner);
+    let (started, notices) = tokio::join!(world.call(&shop, "run.start", work()), stop);
+    assert_eq!(read::<RunView>(started.unwrap()).status, RunStatus::Stopped);
+    assert_eq!(notices, 1);
+}
+
 /// `policy.status` counts the turn under way, and who may not read a project learns neither its
 /// name nor what it used: a token for another project, and a person whose workspaces lack it.
 ///

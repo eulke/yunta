@@ -2468,6 +2468,46 @@
       "entries": ["request", "planning"],
       "addressees": ["planner"]
     },
+    "planning_with_usage": {
+      "run": {
+        "revision": 3,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J00000000000000000S0P1AN",
+            "node": "plan",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "standing": "running",
+            "backend": "seatbelt"
+          }
+        ],
+        "usage": {
+          "meter": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.76", "tokens": 1190000 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": {},
+            "measure": "cost",
+            "level": "clear",
+            "amount": "$4.76",
+            "reader": "$4.76"
+          },
+          "models": [],
+          "steps": []
+        }
+      },
+      "outlook": { "text": "Nothing for you until the plan is ready" },
+      "says": "Planning",
+      "entries": ["request", "planning"],
+      "addressees": ["planner"]
+    },
     "plan_gate": {
       "run": {
         "revision": 10,
@@ -12995,6 +13035,19 @@
       "rule": "Nothing was used and nothing limits it, so there is nothing to say.",
       "at": "building",
       "steps": [{ "step": "open" }, { "step": "no_meter" }, { "step": "no_usage_card" }]
+    },
+    {
+      "name": "the_meter_advances_during_a_turn",
+      "rule": "A request can report usage before the log advances. An earlier read at the same revision cannot take it back.",
+      "at": "planning",
+      "steps": [
+        { "step": "open" },
+        { "step": "no_meter" },
+        { "step": "run_moves", "to": "planning_with_usage" },
+        { "step": "meter_shows", "amount": "$4.76", "level": "clear" },
+        { "step": "late_answer", "of": "planning" },
+        { "step": "meter_shows", "amount": "$4.76", "level": "clear" }
+      ]
     },
     {
       "name": "the_meter_opens_into_what_it_is_made_of",

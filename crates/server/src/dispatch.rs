@@ -594,39 +594,51 @@ impl Dispatcher {
             };
             publish_voice_frame(&voice_cb, &voice_tx_cb, &redactor, msg);
         }));
+        let publish = {
+            let engine = Arc::downgrade(&engine);
+            let events = shared.events_tx.clone();
+            let tracker = Arc::clone(&last_published_rev);
+            let gateway = Arc::clone(&gateway);
+            let policy = Arc::clone(&policy);
+            move |id: &RunId| {
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                let Ok(run) = engine.get_run(id) else {
+                    return;
+                };
+                if run.status.is_final() {
+                    gateway.evict_run(run.id.as_str());
+                }
+                broadcast_run_change(&events, &tracker, &run, false, policy.prices());
+            }
+        };
+        let usage = publish.clone();
+        let subscribers = shared.events_tx.clone();
+        engine.set_run_usage_sink(Arc::new(move |id| {
+            if subscribers.receiver_count() > 0 {
+                usage(id);
+            }
+        }));
         let engine_weak = Arc::downgrade(&engine);
         let run_events_tx = shared.events_tx.clone();
         let run_rev_tracker = Arc::clone(&last_published_rev);
         let outbox_cb = Arc::clone(&outbox);
         let gateway_cb = Arc::clone(&gateway);
-        let policy_cb = Arc::clone(&policy);
         engine.set_run_event_sink(Arc::new(move |run_id| {
             outbox_cb.notify_deliveries();
-            if run_events_tx.receiver_count() == 0 {
-                if let Ok(mut tracker) = run_rev_tracker.lock() {
-                    tracker.remove(run_id);
-                }
-                if let Some(eng) = engine_weak.upgrade() {
-                    if let Ok(Some(status)) = eng.store_arc().get_run_status(run_id.as_str()) {
-                        if matches!(status.as_str(), "finished" | "closed") {
-                            gateway_cb.evict_run(run_id.as_str());
-                        }
-                    }
-                }
+            if run_events_tx.receiver_count() > 0 {
+                publish(run_id);
                 return;
             }
+            if let Ok(mut tracker) = run_rev_tracker.lock() {
+                tracker.remove(run_id);
+            }
             if let Some(eng) = engine_weak.upgrade() {
-                if let Ok(run) = eng.get_run(run_id) {
-                    if run.status.is_final() {
-                        gateway_cb.evict_run(run.id.as_str());
+                if let Ok(Some(status)) = eng.store_arc().get_run_status(run_id.as_str()) {
+                    if matches!(status.as_str(), "finished" | "closed") {
+                        gateway_cb.evict_run(run_id.as_str());
                     }
-                    broadcast_run_change(
-                        &run_events_tx,
-                        &run_rev_tracker,
-                        &run,
-                        false,
-                        policy_cb.prices(),
-                    );
                 }
             }
         }));
