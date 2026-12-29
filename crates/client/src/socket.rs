@@ -1994,9 +1994,8 @@ mod tests {
             .expect_err("missing file must fail");
         assert_eq!(err.code, ErrorCode::NotFound);
 
-        let dir = std::env::temp_dir().join(format!("yunta-ed-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let tricky = dir.join("-c!echo");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let tricky = dir.path().join("-c!echo");
         std::fs::write(&tricky, "hello").expect("write tricky file");
         let canon = std::fs::canonicalize(&tricky).expect("canonicalize tricky file");
         assert!(
@@ -2004,15 +2003,14 @@ mod tests {
             "canonical path must be absolute and never start with `-`: {}",
             canon.display()
         );
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// A socket nothing listens on is a daemon no call reached, so a caller tries no second
     /// call there; a connection that drops once the request left is one a daemon may have read.
     #[tokio::test]
     async fn a_socket_nothing_listens_on_is_a_daemon_no_call_reached() {
-        let missing =
-            std::env::temp_dir().join(format!("yunta-no-daemon-{}.sock", std::process::id()));
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let missing = dir.path().join("missing.sock");
         let err = UnixSocketClient::connect(
             &missing,
             "yunta",
@@ -2057,16 +2055,11 @@ mod tests {
     fn strip_deleted_suffix_and_compute_exe_fingerprint_follow_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "yunta-fp-test-{}-{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let bin = dir.join("yunta");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let bin = dir.path().join("yunta");
         std::fs::write(&bin, "#!/bin/sh\necho ok\n").expect("write bin");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let link = dir.join("yunta-link");
+        let link = dir.path().join("yunta-link");
         std::os::unix::fs::symlink(&bin, &link).expect("symlink");
 
         let deleted_path = PathBuf::from(format!("{} (deleted)", bin.display()));
@@ -2099,22 +2092,12 @@ mod tests {
 
         // Explicit path with trailing `" (deleted)"` strips the suffix cleanly.
         assert_eq!(resolve_yunta_binary(Some(&deleted_path)), bin);
-
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
     fn spawn_lock_serializes_concurrent_cold_starts() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "yunta-spawn-lock-test-{}-{nanos}",
-            std::process::id(),
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let sock = dir.join("daemon.sock");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let sock = dir.path().join("daemon.sock");
 
         let first = try_acquire_spawn_lock(&sock);
         let SpawnLockAttempt::Acquired(guard) = first else {
@@ -2129,26 +2112,17 @@ mod tests {
             matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Acquired(_)),
             "caller must acquire spawn lock after first guard drops"
         );
-
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
     fn local_project_root_resolves_git_toplevel_and_guards_filesystem_root() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "yunta-project-root-test-{}-{nanos}",
-            std::process::id(),
-        ));
-        let repo = dir.join("repo-a");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let repo = dir.path().join("repo-a");
         let nested = repo.join("crates/sub/deep");
         std::fs::create_dir_all(repo.join(".git")).expect("create .git dir");
         std::fs::create_dir_all(&nested).expect("create nested subdir");
 
-        let wt = dir.join("worktree-b");
+        let wt = dir.path().join("worktree-b");
         let wt_nested = wt.join("src");
         std::fs::create_dir_all(&wt_nested).expect("create worktree subdir");
         std::fs::write(wt.join(".git"), "gitdir: ../repo-a/.git/worktrees/b\n")
@@ -2172,25 +2146,14 @@ mod tests {
             safe_daemon_spawn_dir(Some(&expected_repo)),
             Some(expected_repo)
         );
-
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]
     async fn socket_connect_classifier_distinguishes_missing_stale_locked_and_permission_denied() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "yt-sc-{}-{:x}",
-            std::process::id(),
-            nanos & 0xffff_ffff
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = tempfile::tempdir().expect("create temp dir");
 
         // 1. Missing socket -> DAEMON_UNREACHABLE without raw `os error`.
-        let missing = dir.join("missing.sock");
+        let missing = dir.path().join("missing.sock");
         let missing_err = UnixSocketClient::connect(
             &missing,
             "yunta",
@@ -2207,7 +2170,7 @@ mod tests {
         assert!(crate::reached_no_daemon(&missing_err));
 
         // 2. Stale socket (listener dropped, no `<socket>.lock`) -> DAEMON_STALE_SOCKET.
-        let stale = dir.join("stale.sock");
+        let stale = dir.path().join("stale.sock");
         {
             let listener = tokio::net::UnixListener::bind(&stale).expect("bind stale socket");
             drop(listener);
@@ -2228,7 +2191,7 @@ mod tests {
         assert!(crate::reached_no_daemon(&stale_err));
 
         // 3. ConnectionRefused while `<socket>.lock` is held -> DAEMON_UNREACHABLE (busy/starting).
-        let locked_sock = dir.join("locked.sock");
+        let locked_sock = dir.path().join("locked.sock");
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2258,8 +2221,6 @@ mod tests {
         );
         assert!(!perm_err.problem.contains("os error"));
         assert!(crate::reached_no_daemon(&perm_err));
-
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]
@@ -2380,18 +2341,9 @@ mod tests {
     async fn auto_start_early_exit_captures_bounded_startup_log_tail_without_pipes() {
         use std::os::unix::fs::PermissionsExt;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "yt-ad-{}-{:x}",
-            std::process::id(),
-            nanos & 0xffff_ffff
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let sock = dir.join("daemon.sock");
-        let fake_bin = dir.join("fake-yunta.sh");
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let sock = dir.path().join("daemon.sock");
+        let fake_bin = dir.path().join("fake-yunta.sh");
         let script = concat!(
             "#!/bin/sh\n",
             "i=0\n",
@@ -2439,7 +2391,5 @@ mod tests {
                 .is_some_and(|f| f.contains("yunta doctor") && f.contains(".start.log")),
             "{timeout_err:?}"
         );
-
-        drop(std::fs::remove_dir_all(&dir));
     }
 }
