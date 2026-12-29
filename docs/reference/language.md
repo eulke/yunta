@@ -261,7 +261,9 @@ Choose a built-in icon in **Settings → Runners**. The terminal shows its name 
 
 Yunta trims surrounding whitespace and accepts up to 2,000 Unicode characters. Blank text clears the personality. Yunta sends the text literally at the start of a conversation and on a fresh handoff. Resuming the same conversation keeps its context. The guidance grants no permissions and changes no workflow rules. Side chat uses its own instructions.
 
-Keep secrets out. The provider receives the guidance and the local run record stores it. A run keeps the definition it starts with. A [rebind](../guides/recovery.md#rebind-a-runner-after-an-account-failure) can apply a new personality. An icon change alone takes effect on the next run.
+A run keeps the definition it starts with. A [rebind](../guides/recovery.md#rebind-a-runner-after-an-account-failure) can apply a new personality. If that runner is waiting for an answer, it reads the answer in a fresh conversation with the new instructions. Other runners keep their conversations. An icon change alone takes effect on the next run.
+
+Keep secrets out. The provider receives the guidance and the local run record stores it.
 
 ### Fallbacks and picks
 

@@ -3152,21 +3152,24 @@ async fn run_assigned_session(
             // A reviewer starts another conversation: what the one before read can be of other
             // inputs than the ones its review is counted on.
             let is_a_review = review.is_some();
-            let mut why = "another runner goes on";
-            if let Next::Same { handle } = &cut.next {
-                pending_native_handle = handle.clone().filter(|_| !is_a_review);
-                if handle.is_none() && !is_a_review {
-                    push_pending_degraded(
-                        &mut pending_degraded,
-                        "resume",
-                        format!(
-                            "session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                            cut.session
-                        ),
-                    );
+            let why = match &cut.next {
+                Next::Same { handle } => {
+                    pending_native_handle = handle.clone().filter(|_| !is_a_review);
+                    if handle.is_none() && !is_a_review {
+                        push_pending_degraded(
+                            &mut pending_degraded,
+                            "resume",
+                            format!(
+                                "session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                                cut.session
+                            ),
+                        );
+                    }
+                    "its conversation does not go on"
                 }
-                why = "its conversation does not go on";
-            }
+                Next::Rebound => "the runner's configuration changed",
+                Next::Other | Next::After { .. } => "another runner goes on",
+            };
             if pending_native_handle.is_none() {
                 handover = Some(build_handover_digest(
                     engine,
