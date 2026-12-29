@@ -360,42 +360,14 @@ export interface RecentRun {
   readonly workflow: string;
 }
 
-/** Stable per-intent idempotency key state for an ordinary draft start. */
-interface DraftIntent {
-  readonly sendsAs: string;
-  next: number;
-  current: { readonly request: RunRequest; readonly key: string } | null;
-}
-
-let nextDraftSeed = 1;
-
-function newDraftIntent(sendsAs?: string): DraftIntent {
-  const seq = nextDraftSeed++;
-  const entropy =
-    typeof globalThis.crypto?.randomUUID === "function"
-      ? globalThis.crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(16).slice(2, 10);
-  return {
-    sendsAs: sendsAs ?? `draft-${entropy}-${seq}`,
-    next: 0,
-    current: null,
-  };
-}
-
-function draftKeyFor(intent: DraftIntent, request: RunRequest): string {
-  if (intent.current && same(intent.current.request, request)) {
-    return intent.current.key;
-  }
-  const id = intent.next++;
-  const key = `${intent.sendsAs}-${id}`;
-  intent.current = { request, key };
-  return key;
-}
-
-/** What the screen starts. */
+/** A draft keeps only the last start until an edit or a successful reply. */
 type Subject =
-  /** A run of the workflow picked, or of the first offered. */
-  { readonly kind: "draft"; picked: string | null; readonly intent: DraftIntent } | Followed;
+  | {
+      readonly kind: "draft";
+      picked: string | null;
+      sent: { readonly request: RunRequest; readonly key: string } | null;
+    }
+  | Followed;
 
 /** The earlier run this one follows. Its workflow is the one the screen starts. */
 interface Followed {
@@ -431,7 +403,15 @@ interface Followed {
  * The daemon answers a key it knows with the run it has, whatever the request says now, so each
  * request has its own, and keeps it when it goes again.
  */
-function keyFor({ sendsAs, sent }: Followed, request: RunRequest): string {
+function keyFor(subject: Subject, request: RunRequest): string {
+  if (subject.kind === "draft") {
+    if (!subject.sent || !same(subject.sent.request, request)) {
+      const key = `draft-${crypto.getRandomValues(new Uint32Array(4)).join("-")}`;
+      subject.sent = { request, key };
+    }
+    return subject.sent.key;
+  }
+  const { sendsAs, sent } = subject;
   const at = sent.findIndex((held) => same(held, request));
   return `${sendsAs}-${at < 0 ? sent.push(request) - 1 : at}`;
 }
@@ -552,12 +532,7 @@ export class NewRun {
 
   /** The screen of `target` with nothing picked. */
   static of(target: Target): NewRun {
-    return new NewRun(target, { kind: "draft", picked: null, intent: newDraftIntent() }, "");
-  }
-
-  /** The screen of `target` with nothing picked, naming its idempotency keys from `sendsAs`. */
-  static draft(target: Target, sendsAs: string): NewRun {
-    return new NewRun(target, { kind: "draft", picked: null, intent: newDraftIntent(sendsAs) }, "");
+    return new NewRun(target, { kind: "draft", picked: null, sent: null }, "");
   }
 
   /**
@@ -674,17 +649,14 @@ export class NewRun {
     return { send: [...this.ask(), ...reads], focus };
   }
 
-  /**
-   * Drops the retained draft idempotency key once the current draft diverges from it so a
-   * subsequent edit mints a fresh key instead of reusing an earlier intent's key.
-   */
+  /** Editing the request and then undoing the edit still asks for a new run. */
   private invalidateStaleDraftKey(): void {
-    if (this.subject.kind !== "draft" || this.subject.intent.current === null) {
+    if (this.subject.kind !== "draft" || this.subject.sent === null) {
       return;
     }
     const current = this.request();
-    if (!same(current, this.subject.intent.current.request)) {
-      this.subject.intent.current = null;
+    if (!same(current, this.subject.sent.request)) {
+      this.subject.sent = null;
     }
   }
 
@@ -1130,10 +1102,7 @@ export class NewRun {
     }
     this.start = { kind: "in_flight", run };
     const earlier = this.followed();
-    const idempotency_key =
-      this.subject.kind === "next"
-        ? keyFor(this.subject, run)
-        : draftKeyFor(this.subject.intent, run);
+    const idempotency_key = keyFor(this.subject, run);
     const follows = earlier ? { follows: earlier.run } : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
     // checked.
@@ -1326,7 +1295,7 @@ export class NewRun {
     }
     this.setups.delete(this.start.run.workflow);
     if (this.subject.kind === "draft") {
-      this.subject.intent.current = null;
+      this.subject.sent = null;
     }
     this.start = { kind: "ready" };
     this.text = "";

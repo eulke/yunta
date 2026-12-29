@@ -2113,11 +2113,7 @@ fn an_answer_with_no_start_in_flight_changes_nothing() {
 
 #[test]
 fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completion() {
-    let mut screen = Screen::of(
-        script(),
-        NewRun::draft(Target::default(), "draft-test".into()),
-    );
-    screen.act(Action::PickWorkflow("tidy".into()));
+    let mut screen = Screen::on("tidy");
     screen.write(Field::Text, "Fix the crash");
     screen.act(Action::LeaveField);
     screen.act(Action::Start);
@@ -2127,7 +2123,7 @@ fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completio
         .idempotency_key
         .clone()
         .expect("draft start carries idempotency_key");
-    assert_eq!(first_key, "draft-test-0");
+    assert!(!first_key.is_empty());
 
     // Retrying the same failed intent reuses the exact same key.
     let pre_send = ProtocolError::new(
@@ -2150,7 +2146,7 @@ fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completio
     );
     screen.act(Action::Take(Remedy::TryAgain));
     let retried = screen.start.take().expect("retried start");
-    assert_eq!(retried.run.idempotency_key.as_deref(), Some("draft-test-0"));
+    assert_eq!(retried.run.idempotency_key.as_ref(), Some(&first_key));
 
     // Editing the request away and back resets the intent so a fresh key is minted.
     let failed = screen.model.start_failed(ProtocolError::internal("retry"));
@@ -2161,8 +2157,7 @@ fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completio
     screen.act(Action::LeaveField);
     screen.act(Action::Start);
     let edited = screen.start.take().expect("edited start");
-    assert_ne!(edited.run.idempotency_key, Some(first_key));
-    assert_eq!(edited.run.idempotency_key.as_deref(), Some("draft-test-1"));
+    assert_ne!(edited.run.idempotency_key.unwrap(), first_key);
 
     // Completing a run resets the retained key even if the next run has an identical request.
     screen.model.started();
@@ -2174,7 +2169,10 @@ fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completio
     screen.act(Action::Open);
     screen.act(Action::Start);
     let check_2 = screen.start.take().expect("second check start");
-    assert_ne!(check_1.run.idempotency_key, check_2.run.idempotency_key);
+    assert_ne!(
+        check_1.run.idempotency_key.unwrap(),
+        check_2.run.idempotency_key.unwrap()
+    );
 }
 
 #[test]

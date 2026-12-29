@@ -1498,13 +1498,13 @@ describe("what the daemon answers", () => {
   });
 
   it("retains per-intent idempotency key on draft starts and resets on edit or completion", () => {
-    const model = opened(NewRun.draft(TARGET, "draft-test"));
+    const model = opened(NewRun.of(TARGET));
     model.act({ kind: "pick_workflow", workflow: "tidy" });
     model.act({ kind: "type", field: TEXT, text: "Fix the crash" });
     model.act({ kind: "leave_field" });
     const first = sentBy(model.act({ kind: "start" }));
     const firstKey = first?.params.idempotency_key;
-    expect(firstKey).toBe("draft-test-0");
+    expect(firstKey).toBeTruthy();
 
     // Retrying the same failed intent reuses the exact same key.
     model.startFailed({
@@ -1521,7 +1521,7 @@ describe("what the daemon answers", () => {
     ]);
     expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual(["Try again"]);
     const retried = sentBy(model.act({ kind: "take", remedy: { kind: "try_again" } }));
-    expect(retried?.params.idempotency_key).toBe("draft-test-0");
+    expect(retried?.params.idempotency_key).toBe(firstKey);
 
     // Editing the request away and back resets the intent so a fresh key is minted.
     model.startFailed({ code: "internal", problem: "retry" });
@@ -1531,7 +1531,7 @@ describe("what the daemon answers", () => {
     model.act({ kind: "leave_field" });
     const edited = sentBy(model.act({ kind: "start" }));
     expect(edited?.params.idempotency_key).not.toBe(firstKey);
-    expect(edited?.params.idempotency_key).toBe("draft-test-1");
+    expect(edited?.params.idempotency_key).toBeTruthy();
 
     // Completing a run resets the retained key even if the next run has an identical request.
     model.started();
@@ -1670,7 +1670,7 @@ describe("what the daemon answers", () => {
         .mockImplementation((method, params, options) => client.call(method, params, options));
 
       try {
-        const model = opened(NewRun.draft(TARGET, "draft-http"));
+        const model = opened(NewRun.of(TARGET));
         const draft = new Draft(model, "alice", new QueryClient());
         draft.act({ kind: "pick_workflow", workflow: "tidy" });
         draft.act({ kind: "type", field: TEXT, text: "Fix the crash" });
@@ -1685,11 +1685,13 @@ describe("what the daemon answers", () => {
             },
           ]);
         });
-        expect(sentKeys).toEqual(["draft-http-0"]);
+        expect(sentKeys).toHaveLength(1);
+        const [firstKey] = sentKeys;
+        expect(firstKey).toBeTruthy();
 
         draft.act({ kind: "take", remedy: { kind: "try_again" } });
         await vi.waitFor(() => {
-          expect(sentKeys).toEqual(["draft-http-0", "draft-http-0"]);
+          expect(sentKeys).toEqual([firstKey, firstKey]);
         });
       } finally {
         callSpy.mockRestore();

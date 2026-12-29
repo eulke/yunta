@@ -357,8 +357,8 @@ pub struct NewRun {
     start: Start,
 }
 
-/// Monotonic counter so each [`NewRun`] draft instance gets a distinct idempotency prefix.
-static NEXT_DRAFT_SEED: AtomicU64 = AtomicU64::new(1);
+/// Distinguishes starts in this process even when the draft contents match.
+static NEXT_DRAFT_START: AtomicU64 = AtomicU64::new(1);
 
 /// A start can create a run even when its reply is lost.
 pub(crate) fn present_start_error(error: &ProtocolError) -> PresentedError {
@@ -386,48 +386,35 @@ enum Subject {
     /// A run of the workflow picked, or of the first offered.
     Draft {
         picked: Option<String>,
-        intent: DraftIntent,
+        /// A draft keeps the last start until an edit or a successful reply.
+        sent: Option<DraftStart>,
     },
     Next(Followed),
 }
 
-/// Stable per-intent idempotency key state for an ordinary [`Subject::Draft`] start.
 #[derive(Debug, Clone)]
-struct DraftIntent {
-    sends_as: String,
-    next: u64,
-    current: Option<(RunRequest, String)>,
+struct DraftStart {
+    request: RunRequest,
+    key: String,
 }
 
-impl DraftIntent {
-    fn new(sends_as: Option<String>) -> Self {
-        let sends_as = sends_as.unwrap_or_else(|| {
-            let seq = NEXT_DRAFT_SEED.fetch_add(1, Ordering::Relaxed);
-            let entropy = RandomState::new().hash_one(seq);
-            format!("draft-{entropy:016x}-{seq}")
-        });
-        Self {
-            sends_as,
-            next: 0,
-            current: None,
-        }
-    }
-
+impl Subject {
     fn key_for(&mut self, request: &RunRequest) -> String {
-        if let Some((prev, key)) = &self.current {
-            if prev == request {
-                return key.clone();
+        match self {
+            Self::Next(earlier) => earlier.key_for(request),
+            Self::Draft { sent, .. } => {
+                sent.take_if(|start| start.request != *request);
+                let start = sent.get_or_insert_with(|| {
+                    let seq = NEXT_DRAFT_START.fetch_add(1, Ordering::Relaxed);
+                    let entropy = RandomState::new().hash_one(seq);
+                    DraftStart {
+                        request: request.clone(),
+                        key: format!("draft-{entropy:016x}-{seq}"),
+                    }
+                });
+                start.key.clone()
             }
         }
-        let id = self.next;
-        self.next = self.next.saturating_add(1);
-        let key = format!("{}-{id}", self.sends_as);
-        self.current = Some((request.clone(), key.clone()));
-        key
-    }
-
-    fn reset(&mut self) {
-        self.current = None;
     }
 }
 
@@ -552,20 +539,7 @@ impl NewRun {
             target,
             Subject::Draft {
                 picked: None,
-                intent: DraftIntent::new(None),
-            },
-            String::new(),
-        )
-    }
-
-    /// The screen of `target` with nothing picked, naming its idempotency keys from `sends_as`.
-    #[must_use]
-    pub fn draft(target: Target, sends_as: String) -> Self {
-        Self::of(
-            target,
-            Subject::Draft {
-                picked: None,
-                intent: DraftIntent::new(Some(sends_as)),
+                sent: None,
             },
             String::new(),
         )
@@ -720,15 +694,17 @@ impl NewRun {
         }
     }
 
-    /// Drops the retained draft idempotency key once the current draft diverges from it so a
-    /// subsequent edit mints a fresh key instead of reusing an earlier intent's key.
+    /// Editing the request and then undoing the edit still asks for a new run.
     fn invalidate_stale_draft_key(&mut self) {
-        let current = self.request();
-        if let Subject::Draft { intent, .. } = &mut self.subject {
-            if let Some((prev, _)) = &intent.current {
-                if current.as_ref() != Some(prev) {
-                    intent.reset();
-                }
+        let Subject::Draft {
+            sent: Some(start), ..
+        } = &self.subject
+        else {
+            return;
+        };
+        if self.request().as_ref() != Some(&start.request) {
+            if let Subject::Draft { sent, .. } = &mut self.subject {
+                *sent = None;
             }
         }
     }
@@ -1252,10 +1228,7 @@ impl NewRun {
                 focus: stop,
             };
         }
-        let idempotency_key = match &mut self.subject {
-            Subject::Next(earlier) => Some(earlier.key_for(&run)),
-            Subject::Draft { intent, .. } => Some(intent.key_for(&run)),
-        };
+        let idempotency_key = Some(self.subject.key_for(&run));
         // The branch can move before the daemon has the start, so a correction names the commit it
         // checked.
         let base = match (self.stopped_commit(), self.last_answer()) {
@@ -1433,8 +1406,8 @@ impl NewRun {
             return;
         };
         self.setups.remove(&run.workflow);
-        if let Subject::Draft { intent, .. } = &mut self.subject {
-            intent.reset();
+        if let Subject::Draft { sent, .. } = &mut self.subject {
+            *sent = None;
         }
         self.start = Start::Ready;
         self.text.clear();
