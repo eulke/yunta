@@ -1595,7 +1595,7 @@ impl OpenTaskSession {
                         self.say(engine, frame);
                     }
                     SessionEvent::Usage(request) => {
-                        turn.hears(request, self.runs(), &engine.pricing());
+                        let changed = turn.hears(request, self.runs(), &engine.pricing());
                         let passed = match self.passes_a_limit(engine, &active, &turn) {
                             Ok(passed) => passed,
                             Err(err) => {
@@ -1607,6 +1607,9 @@ impl OpenTaskSession {
                             is_cut = true;
                             // best-effort: signal interrupt to provider when a limit is passed.
                             let _ = self.session.control.interrupt().await;
+                        }
+                        if changed {
+                            engine.publish_run_view(&self.inv.run_id);
                         }
                     }
                     SessionEvent::CapabilityDegraded(deg) => {

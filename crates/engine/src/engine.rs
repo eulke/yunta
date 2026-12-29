@@ -2348,7 +2348,7 @@ impl Engine {
         self.gaps.pass(gap);
     }
 
-    /// Registers a live run-event sink invoked after each durable event commit.
+    /// Registers a reader of changes to the run, including usage reported during a turn.
     pub fn set_run_event_sink(&self, sink: RunEventSink) {
         if let Ok(mut guard) = self.run_event_sink.lock() {
             *guard = Some(sink);
@@ -2603,6 +2603,10 @@ impl Engine {
 
     pub(crate) fn emit_run_event(&self, run_id: &RunId) {
         self.run_wakes.wake(run_id);
+        self.publish_run_view(run_id);
+    }
+
+    pub(crate) fn publish_run_view(&self, run_id: &RunId) {
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);

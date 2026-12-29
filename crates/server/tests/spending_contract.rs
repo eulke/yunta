@@ -32,7 +32,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::usage::{LimitRoom, WorkflowUsageView};
-use yunta_protocol::views::{PreflightReport, RunView};
+use yunta_protocol::views::{PreflightReport, RunView, SubscriptionEvent};
 use yunta_providers::port::BoxFuture;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -356,6 +356,38 @@ async fn the_past_of_a_folder_reads_the_same_under_each_of_its_names() {
     let its_own: WorkflowUsageView = read(its_own);
     let its_own: Vec<_> = its_own.runs.into_iter().map(|of| of.run).collect();
     assert_eq!(its_own, [shop]);
+}
+
+/// A reader sees a request's cost before the turn ends, without reloading the run.
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/budget.rs`, `crates/server/src/dispatch.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn a_run_subscriber_hears_what_an_open_turn_uses() {
+    let world = World::opens("{}", 1.0).await;
+    world.agents(|_| Does::IsAtWork(request_of(300_000)));
+    let mut news = world.disp.subscribe_notifications();
+    let stop = async {
+        let active = world.run_at_work().await;
+        world
+            .as_admin("run.stop", json!({ "run_id": active.id }))
+            .await;
+        active
+    };
+    let shop = of("shop", Role::Runner);
+    let (started, active) = tokio::join!(world.call(&shop, "run.start", work()), stop);
+    assert_eq!(read::<RunView>(started.unwrap()).status, RunStatus::Stopped);
+    let mut amounts = Vec::new();
+    while let Ok(notice) = news.try_recv() {
+        if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+            SubscriptionEvent::from_notification(&notice)
+        {
+            if change.run_id == active.id && change.revision == active.revision {
+                if let Some(meter) = change.snapshot.usage.meter {
+                    amounts.push(meter.in_progress);
+                }
+            }
+        }
+    }
+    assert_eq!(amounts.last(), Some(&used("$0.30", 300_000)));
 }
 
 /// `policy.status` counts the turn under way, and who may not read a project learns neither its

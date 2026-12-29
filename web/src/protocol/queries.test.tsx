@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { meterOf } from "../components/usageCases";
 import { yuntaClient } from "./client";
 import type { InitializeResult, RunView } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
@@ -455,6 +456,19 @@ describe("RealtimeProvider", () => {
     moves({ ...RUN_A, revision: 2 });
     await answers([RUN_A], RUN_A);
     expect(shown()).toEqual({ list: ["1 at 3"], run: "1 at 3" });
+  });
+
+  it("keeps live usage when a slower read of the same revision arrives", async () => {
+    const { queryClient, moves, answers } = await aPageThatWaits();
+    const meter = meterOf("working");
+    const active = { ...RUN_A, usage: { ...RUN_A.usage, meter } };
+    moves(active);
+    moves(RUN_A);
+    await answers([RUN_A], RUN_A);
+    const cached = () => queryClient.getQueryData<RunView>(queryKeys.run(RUN_A.id));
+    expect(cached()?.usage.meter).toEqual(meter);
+    moves({ ...RUN_A, revision: 2 });
+    expect(cached()?.usage.meter).toBeUndefined();
   });
 
   it("keeps a pull request merged at the revision it was open at", async () => {

@@ -39,11 +39,16 @@ pub(crate) struct TurnSpend {
 }
 
 impl TurnSpend {
-    /// Adds a request. `runs` is the model the session runs, which is the one that answered when
-    /// the CLI names none.
-    pub(crate) fn hears(&mut self, request: RequestUsage, runs: Option<&str>, pricing: &Pricing) {
+    /// Adds a request and reports whether the turn's usage grew. `runs` supplies the model
+    /// when the CLI names none.
+    pub(crate) fn hears(
+        &mut self,
+        request: RequestUsage,
+        runs: Option<&str>,
+        pricing: &Pricing,
+    ) -> bool {
         if request.tokens.is_zero() {
-            return;
+            return false;
         }
         let model = request.model.as_deref().or(runs);
         let cost = pricing.cost(model, None, request.context, request.speed);
@@ -59,6 +64,7 @@ impl TurnSpend {
                 .push((request.model, std::iter::once(spent).collect())),
         }
         self.told = Told::Part;
+        true
     }
 
     /// Takes in what the CLI counted as the turn ended. A count with no tokens in it that the CLI

@@ -165,22 +165,12 @@ impl ChecksPut {
 
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
-    run_rev: u64,
-    /// The only part of a view that can change at the revision told: the forge goes on answering
-    /// about the pull request of a run whose log is closed.
+    progress: yunta_protocol::views::RunProgress,
     pull_request: Option<yunta_protocol::views::PullRequestView>,
     decisions_rev: Option<u64>,
     open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
     is_final: bool,
     order_seq: u64,
-}
-
-impl PublishedRunEntry {
-    /// Whether `run` was read before what was told.
-    fn is_newer_than(&self, run: &yunta_protocol::views::RunView) -> bool {
-        yunta_protocol::views::RunProgress::of(self.run_rev, self.pull_request.as_ref())
-            > run.progress()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -9163,9 +9153,10 @@ fn broadcast_run_change(
         return;
     }
     let prev = tracker.entries.get(&run.id);
-    if let Some(newest) = prev.filter(|told| told.is_newer_than(run)) {
-        if force_decisions && newest.decisions_rev != Some(newest.run_rev) {
-            let (revision, decisions) = (newest.run_rev, newest.open_decisions.clone());
+    let progress = run.progress();
+    if let Some(newest) = prev.filter(|told| told.progress > progress) {
+        if force_decisions && newest.decisions_rev != Some(newest.progress.revision) {
+            let (revision, decisions) = (newest.progress.revision, newest.open_decisions.clone());
             if let Some(entry) = tracker.entries.get_mut(&run.id) {
                 entry.decisions_rev = Some(revision);
             }
@@ -9173,8 +9164,7 @@ fn broadcast_run_change(
         }
         return;
     }
-    let emit_run =
-        prev.is_none_or(|p| p.run_rev < run.revision || p.pull_request != run.pull_request);
+    let emit_run = prev.is_none_or(|p| p.progress < progress || p.pull_request != run.pull_request);
     let already_sent_decisions = prev.is_some_and(|p| {
         p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
     });
@@ -9196,7 +9186,7 @@ fn broadcast_run_change(
     tracker.entries.insert(
         run.id.clone(),
         PublishedRunEntry {
-            run_rev: run.revision,
+            progress,
             pull_request: run.pull_request.clone(),
             decisions_rev,
             open_decisions: open_decisions.clone(),
@@ -10217,6 +10207,31 @@ mod run_change_tests {
 
         broadcast_run_change(&tx, &tracker, &run_at(4, false), false, Prices::Shown);
         assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
+    }
+
+    /// Reached by: `crates/protocol/src/views.rs`
+    #[test]
+    fn an_open_turn_only_advances_usage_at_one_revision() {
+        use yunta_domain::meter::{Meter, Metered};
+        use yunta_domain::spend::Used;
+
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        for (revision, tokens) in [(3, 0), (3, 47), (3, 47), (3, 70), (3, 47), (4, 0)] {
+            let mut run = run_at(revision, false);
+            run.usage.meter = Meter::read(Metered {
+                in_progress: Used {
+                    tokens,
+                    ..Used::default()
+                },
+                ..Metered::default()
+            });
+            broadcast_run_change(&tx, &tracker, &run, false, Prices::Hidden);
+        }
+        assert_eq!(
+            told(&mut rx),
+            ["run at 3", "run at 3", "run at 3", "run at 4"]
+        );
     }
 
     /// The pull request of a finished run goes on after its last event, so whoever follows the

@@ -100,7 +100,7 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 
 - The line under the title says what the run is doing and whether it needs you. When it waits for a day, it says when it goes on, in your time. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
-- Usage stays beside the actions at the bottom of the message box, even when you confirm a decision. A ring fills as the run approaches its limit. If the run has no limit or ends, **Used** shows the total. Press the amount to see usage by model, work in progress, your plans, and **Raise the limit**. Each step shows its cost beside its time.
+- Usage stays beside the actions at the bottom of the message box, even when you confirm a decision. The total includes work in progress as the provider reports it. A ring fills as the run approaches its limit. If the run has no limit or ends, **Used** shows the total. Press the amount to see usage by model, work in progress, your plans, and **Raise the limit**. Each step shows its cost beside its time.
 - Press a step of the plan, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
