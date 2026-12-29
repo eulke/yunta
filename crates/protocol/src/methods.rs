@@ -761,6 +761,19 @@ pub struct InitializeParams {
     pub project_root: Option<String>,
 }
 
+impl InitializeParams {
+    /// Both normal and maintenance connections negotiate the protocol before any other work.
+    pub fn check_protocol_version(&self) -> Result<(), ProtocolError> {
+        if self.protocol_version == PROTOCOL_VERSION {
+            return Ok(());
+        }
+        Err(ProtocolError::version_mismatch(format!(
+            "Client protocol {} does not match daemon protocol {PROTOCOL_VERSION}.",
+            self.protocol_version
+        )))
+    }
+}
+
 /// Result of `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitializeResult {
@@ -1226,7 +1239,7 @@ pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), Protocol
             "invalid_note_address",
             format!("note address `{raw}` is invalid: {e}"),
         )
-        .with_fix("Use a note address such as `plan`, `task:id`, or `line@path`.")
+        .with_fix("Use a note address such as `plan`, `step:global-flag`, or `4-6@step:global-flag:crates/cli/src/pack.rs`.")
     })?;
     Ok((part, passage))
 }

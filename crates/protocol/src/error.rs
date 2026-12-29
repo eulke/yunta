@@ -76,8 +76,8 @@ impl ErrorCode {
 
 /// Known protocol, bridge, and client-transport rule identifiers.
 ///
-/// The wire `rule` field stays `Option<String>` so unrecognized daemon rules degrade gracefully by
-/// [`ErrorCode`] when a peer does not match a specific constant.
+/// The optional rule stays an open string so clients can fall back to [`ErrorCode`]
+/// when the daemon sends a rule they do not recognize.
 pub mod rule {
     // Protocol / RPC
     pub const UNKNOWN_METHOD: &str = "unknown_method";
@@ -133,6 +133,7 @@ pub mod rule {
     pub const TLS_UNTRUSTED: &str = "tls_untrusted";
     pub const TLS_PEM_IO: &str = "tls_pem_io";
     pub const INVALID_CLIENT_IDENTITY: &str = "invalid_client_identity";
+    pub const HTTP_BODY: &str = "http_body";
     pub const REQUEST_TIMEOUT: &str = "request_timeout";
     pub const NETWORK_UNREACHABLE: &str = "network_unreachable";
     pub const HTTP_STATUS: &str = "http_status";
@@ -190,8 +191,8 @@ pub struct ProtocolErrorData {
 
 /// Structured error returned by every daemon RPC method.
 ///
-/// Stores its fields in a single `Box` so `Result<T, ProtocolError>` remains pointer-sized
-/// (`size_of::<usize>()`) on the stack while serializing transparently on the wire.
+/// Boxing the payload keeps the error pointer-sized in nested futures. The wire
+/// representation is the payload itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProtocolError(Box<ProtocolErrorData>);
@@ -257,6 +258,11 @@ impl ProtocolError {
             data: Box::new(serde_json::Value::Null),
             without_prices: None,
         }))
+    }
+
+    pub(crate) fn version_mismatch(problem: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Incompatible, Some("protocol_version"), problem)
+            .with_fix("Use matching versions of the client and daemon, then restart the daemon.")
     }
 
     /// Says `problem` to who may not see prices, in the place of one that holds an amount of

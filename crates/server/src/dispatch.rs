@@ -2023,16 +2023,7 @@ impl Dispatcher {
         match method {
             "initialize" => {
                 let p: InitializeParams = parse_params(params)?;
-                if p.protocol_version != PROTOCOL_VERSION {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Incompatible,
-                        Some("protocol_version"),
-                        format!(
-                            "client protocol {} does not match server protocol {PROTOCOL_VERSION}",
-                            p.protocol_version
-                        ),
-                    ));
-                }
+                p.check_protocol_version()?;
                 let validated_local_root = if let Some(ref raw_root) = p.project_root {
                     if auth.remote || !allow_local_project_root {
                         return Err(ProtocolError::new(

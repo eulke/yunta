@@ -230,7 +230,8 @@ impl UnixSocketClient {
                         // best-effort: caller may not have active notification listeners yet.
                         let _ = notif_reader.send(notif);
                     }
-                    Ok(RpcFrame::Request(_)) | Err(_) => {}
+                    // A malformed reply cannot be matched to a caller. Release all waiters.
+                    Ok(RpcFrame::Request(_)) | Err(_) => break,
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
