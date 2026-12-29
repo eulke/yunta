@@ -187,7 +187,7 @@ yunta_domain::marks! {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use yunta_domain::event::DecisionKind;
     use yunta_testkit::run_thread::RecordedRun;

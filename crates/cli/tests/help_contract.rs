@@ -252,7 +252,9 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     let provider_usage = format!("Usage: {bin_label} provider");
     let provider_models_usage = format!("Usage: {bin_label} provider models");
     let doctor_usage = format!("Usage: {bin_label} doctor");
-    let mut help_cases: Vec<(&[&str], Vec<&str>)> = vec![
+    #[cfg(unix)]
+    let restore_usage = format!("Usage: {bin_label} restore");
+    let help_cases: Vec<(&[&str], Vec<&str>)> = vec![
         (
             &["migrate", "--help"],
             vec![
@@ -301,11 +303,9 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         ),
         (&["decide", "--help"], vec!["--model", "retry"]),
         (&["doctor", "--help"], vec![doctor_usage.as_str()]),
+        #[cfg(unix)]
+        (&["restore", "--help"], vec![restore_usage.as_str()]),
     ];
-    #[cfg(unix)]
-    let restore_usage = format!("Usage: {bin_label} restore");
-    #[cfg(unix)]
-    help_cases.push((&["restore", "--help"], vec![restore_usage.as_str()]));
 
     for (args, expected_tokens) in help_cases {
         let out = Command::new(bin).args(args).output().unwrap();

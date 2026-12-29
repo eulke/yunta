@@ -207,7 +207,7 @@ impl Key {
     }
 
     /// What a terminal reports for each key of the entry.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn events(&self) -> Vec<KeyEvent> {
         let events = self.chords.iter().map(|chord| KeyEvent {
             modifiers: chord.modifiers,
