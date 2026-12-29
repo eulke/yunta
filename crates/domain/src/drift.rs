@@ -108,7 +108,24 @@ pub fn runner_change(
         });
     }
     let reached = now.runners_from(roots).into_iter();
-    let changed = reached.filter(|(name, now)| frozen.runners.get(*name) != Some(*now));
+    let changed = reached.filter(|(name, now)| {
+        // Rebinding drops a person's model picks. A new face alone cannot warrant that.
+        frozen.runners.get(*name).is_none_or(|old| {
+            let RunnerConfig {
+                provider,
+                model,
+                effort,
+                fallback,
+                personality,
+                icon: _,
+            } = old;
+            provider != &now.provider
+                || model != &now.model
+                || effort != &now.effort
+                || fallback != &now.fallback
+                || personality != &now.personality
+        })
+    });
     let change: BTreeMap<RunnerName, RunnerConfig> = changed
         .map(|(name, now)| (name.clone(), now.clone()))
         .collect();
@@ -145,15 +162,34 @@ mod tests {
 
     fn runner(provider: &str, model: &str, fallback: &[&str]) -> RunnerConfig {
         RunnerConfig {
-            provider: ProviderId::parse(provider).unwrap(),
             model: Some(model.into()),
-            effort: None,
             fallback: fallback.iter().map(|each| each.parse().unwrap()).collect(),
+            ..RunnerConfig::new(ProviderId::parse(provider).unwrap())
         }
     }
 
     fn name(raw: &str) -> RunnerName {
         RunnerName::parse(raw).unwrap()
+    }
+
+    /// Changing the drawing alone cannot drop the model a person picked. Changing how the
+    /// runner works gives them a choice to apply the new instructions.
+    #[test]
+    fn runner_identity_only_requires_rebind_for_a_change_in_behavior() {
+        let mut frozen = RunConfig::default();
+        let key = name("builder");
+        frozen
+            .runners
+            .insert(key.clone(), runner("claude", "opus", &[]));
+        let mut now = frozen.clone();
+        now.runners.get_mut(&key).unwrap().icon = Some(crate::config::RunnerIcon::Cat);
+        assert_eq!(
+            runner_change(&frozen, &now, &[]),
+            Err(NoRunnerChange::Unchanged)
+        );
+        now.runners.get_mut(&key).unwrap().personality =
+            Some("Check the evidence.".parse().unwrap());
+        assert_eq!(runner_change(&frozen, &now, &[]).unwrap(), now.runners);
     }
 
     /// The change holds the node's runner and the fallback its new definition names, never a

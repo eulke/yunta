@@ -29,6 +29,7 @@ import type {
   ProviderModelsView,
   ProviderStatusView,
   Refresh,
+  RunnerIcon,
   RunView,
   StoppedSessionView,
 } from "../../protocol/generated";
@@ -72,6 +73,9 @@ export function sameModelButton(run: RunView): "Retry" | "Resume" {
 
 /** The control that opens the picker, as it reads while the picker is closed. */
 export interface ModelPill {
+  /** The runner the retry picks for, even when the last session ran a fallback. */
+  readonly runner: string;
+  readonly icon: RunnerIcon | null;
   /** `GPT 6.2 Sol · Medium`, or `CHOOSE_A_MODEL` while nothing says one that can run. */
   readonly label: string;
   /** The provider of that model, to read after the label where a screen draws no mark. */
@@ -233,12 +237,22 @@ export class NextModel {
   }
 
   pill(): ModelPill {
+    const { runner, icon = null } = this.stoppedOn;
     const choice = this.goesOnWith();
     if (!choice) {
-      return { label: CHOOSE_A_MODEL, provider: null, cli: null, spoken: CHOOSE_A_MODEL };
+      return {
+        runner,
+        icon,
+        label: CHOOSE_A_MODEL,
+        provider: null,
+        cli: null,
+        spoken: CHOOSE_A_MODEL,
+      };
     }
     const provider = this.providerName(choice);
     return {
+      runner,
+      icon,
       label: modelWords(choice),
       provider,
       cli: choice.cli,

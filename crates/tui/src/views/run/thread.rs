@@ -12,6 +12,7 @@
 //! What is asked in the box is not told here twice: an open decision shows its questions, or the
 //! way to it while another one is in the box.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ratatui::style::Style;
@@ -22,10 +23,11 @@ use yunta_domain::document::FindingSeverity;
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_domain::mark::{Mark, Marked};
+use yunta_domain::outline::step_name;
 use yunta_protocol::thread::{
     ChangedFile, ChecksState, DecisionState, ThreadEntry, ThreadEntryBody, VisitState, VisitsSign,
 };
-use yunta_protocol::views::FindingView;
+use yunta_protocol::views::{FindingView, SessionView};
 use yunta_render::mark::tone_of;
 use yunta_render::relay::{Along, Relay, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::evidence::{
@@ -50,6 +52,7 @@ use crate::geometry::{display_width, keep_end};
 use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, StepColumns, Stop};
 use crate::state::run::plan::PlanEntry;
 use crate::state::run::{has_something_inside, Fold, RunScreen};
+use crate::theme::{with_runner, with_runner_icon};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
 /// about, with the thread still in sight under it.
@@ -80,6 +83,7 @@ const ANSWER_ROWS: usize = 3;
 pub(super) fn tell(screen: &RunScreen, memo: &mut Memo, pen: Pen<'_>) -> Roll {
     let telling = Telling {
         screen,
+        agents: &agents(screen),
         pen,
         inset: INSIDE,
         columns: StepColumns::of(screen, pen),
@@ -141,6 +145,7 @@ pub(super) fn talk(
     let mut pieces = Vec::new();
     let telling = Telling {
         screen,
+        agents: &agents(screen),
         pen,
         inset: INSIDE,
         columns: StepColumns::default(),
@@ -153,9 +158,23 @@ fn space(id: PieceId) -> Arc<Piece> {
     Arc::new(Piece::new(id, vec![Row::default()]))
 }
 
+/// Index only the configured marks once per frame. Entries and messages name their
+/// own sessions, even while the run and its thread arrive separately.
+fn agents(screen: &RunScreen) -> BTreeMap<&SessionId, &SessionView> {
+    screen
+        .window
+        .run()
+        .into_iter()
+        .flat_map(|run| &run.sessions)
+        .filter(|s| s.icon.is_some() && !s.runner.is_empty())
+        .map(|s| (&s.id, s))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 struct Telling<'a> {
     screen: &'a RunScreen,
+    agents: &'a BTreeMap<&'a SessionId, &'a SessionView>,
     pen: Pen<'a>,
     /// The cells what a row has inside starts at. More of them in a row that is inside another.
     inset: usize,
@@ -236,6 +255,7 @@ impl Telling<'_> {
                 memo.entry(entry, How::Whole(whole), paint).to_vec()
             }
             ThreadEntryBody::Message {
+                session,
                 to,
                 by,
                 text,
@@ -243,6 +263,7 @@ impl Telling<'_> {
                 ..
             } => {
                 let whole = open(Fold::Words(id.clone()));
+                let agent = self.agents.get(session).copied();
                 let paint = || {
                     let mut rows = self.words(id, text, whole);
                     let who = if by == "you" {
@@ -250,23 +271,30 @@ impl Telling<'_> {
                     } else {
                         format!("{by} · ")
                     };
-                    let says = format!("{who}{}", message_says(to, *interrupts));
+                    let to = self.by(agent, to);
+                    let says = format!("{who}{}", message_says(&to, *interrupts));
                     rows.extend(self.under(&says));
                     vec![Piece::new(PieceId::Entry(id.clone()), rows).counted()]
                 };
-                memo.entry(entry, How::Whole(whole), paint).to_vec()
+                let how = How::Message(whole, agent.and_then(|it| it.icon));
+                memo.entry(entry, how, paint).to_vec()
             }
-            ThreadEntryBody::Step { state, .. } => {
+            ThreadEntryBody::Step {
+                state, sessions, ..
+            } => {
+                let agent = sessions.last().and_then(|id| self.agents.get(id)).copied();
                 if self.screen.is_entry_open(entry) {
-                    let mut pieces = vec![Arc::new(self.step_line(entry, true))];
+                    let mut pieces = vec![Arc::new(self.step_line(entry, agent, true))];
                     self.inside_of_step(entry, memo, &mut pieces);
                     self.visits(entry, memo, &mut pieces);
                     pieces
                 } else if *state == VisitState::Running {
-                    vec![Arc::new(self.step_line(entry, false))]
+                    vec![Arc::new(self.step_line(entry, agent, false))]
                 } else {
-                    let paint = || vec![self.step_line(entry, false)];
-                    memo.entry(entry, How::Step(self.columns), paint).to_vec()
+                    let paint = || vec![self.step_line(entry, agent, false)];
+                    let icon = agent.and_then(|it| it.icon);
+                    memo.entry(entry, How::Step(self.columns, icon), paint)
+                        .to_vec()
                 }
             }
             ThreadEntryBody::Plan {
@@ -423,12 +451,21 @@ impl Telling<'_> {
 
     // The work.
 
+    fn by(&self, agent: Option<&SessionView>, words: &str) -> String {
+        let Some(agent) = agent else {
+            return words.to_owned();
+        };
+        let role = self.screen.session_role(agent);
+        with_runner(words, Some(role), &agent.runner, agent.icon)
+    }
+
     /// The one line of a step: how it goes, its name, what came of it, what it cost and how long
     /// it took.
-    fn step_line(&self, entry: &ThreadEntry, open: bool) -> Piece {
+    fn step_line(&self, entry: &ThreadEntry, agent: Option<&SessionView>, open: bool) -> Piece {
         let theme = self.pen.theme;
         let mut rows = Vec::new();
         if let ThreadEntryBody::Step {
+            node,
             label,
             by,
             state,
@@ -438,13 +475,21 @@ impl Telling<'_> {
             ..
         } = &entry.body
         {
-            let by = by.as_deref().unwrap_or_default();
-            let says = match (open, by, summary.as_str()) {
-                (true, "", says) | (false, says, "") | (true, says, _) | (false, _, says) => says,
+            let by = by
+                .as_deref()
+                .filter(|s| !s.is_empty() && (open || summary.is_empty()));
+            // Both the label and the byline name a reviewer. Keep its role just once so
+            // even a fallback and its model fit beside it on a narrow terminal.
+            let review = agent.and_then(|s| s.accounting.as_ref()?.review_role.as_ref());
+            let label = match (review, by) {
+                (Some(_), Some(_)) => step_name(node),
+                (Some(_), None) => self.by(agent, label),
+                _ => label.clone(),
             };
+            let says = by.map_or_else(|| summary.clone(), |by| self.by(agent, by));
             let stop = Stop::Row(entry.id.clone());
-            let left = self.named(state.mark(), Some(stop), label, sign.as_ref(), *over);
-            let left = left.gap(1).all(self.pen.line(says, theme.muted()));
+            let left = self.named(state.mark(), Some(stop), &label, sign.as_ref(), *over);
+            let left = left.gap(1).all(self.pen.line(&says, theme.muted()));
             let right = self.ends(entry, open);
             rows.push(self.pen.between(left, right));
         }
@@ -648,8 +693,16 @@ impl Telling<'_> {
         }
         let came = match &row.body {
             // Open, its words are under it, so it says what is not there, as any other step.
-            ThreadEntryBody::Step { by, summary, .. } if open => by.as_ref().unwrap_or(summary),
-            _ => &says.came,
+            ThreadEntryBody::Step {
+                by: Some(by),
+                sessions,
+                ..
+            } if open => self.by(
+                sessions.last().and_then(|id| self.agents.get(id)).copied(),
+                by,
+            ),
+            ThreadEntryBody::Step { summary, .. } if open => summary.clone(),
+            _ => says.came.clone(),
         };
         let left = (self.pen.row().say(column, theme.muted()))
             .stop(
@@ -658,7 +711,7 @@ impl Telling<'_> {
                 theme.body(),
             )
             .gap(1)
-            .all(self.pen.line(came, theme.muted()));
+            .all(self.pen.line(&came, theme.muted()));
         let row = self.pen.between(left, self.ends(row, open));
         Piece::new(id, vec![row])
     }
@@ -717,7 +770,12 @@ impl Telling<'_> {
                     TalkLine::Relay(relay, _) => self.relay(pen, relay, entry),
                     TalkLine::Said { said, by, along } => {
                         let said = match said {
-                            Said::Prose { text, .. } => signed(pen, text.trim(), by.as_deref()),
+                            Said::Prose { text, .. } => signed(
+                                pen,
+                                text.trim(),
+                                by.as_deref(),
+                                self.agents.get(session).copied(),
+                            ),
                             Said::Output { text, .. } => rows(pen.verbatim(text, theme.muted())),
                             Said::Tools(group) => self.tools(pen, session, group, at_work),
                         };
@@ -793,7 +851,12 @@ impl Telling<'_> {
         let at = RelayAt::of(relay, entry);
         let open = self.screen.is_open(&Fold::Relay(at.clone()), false);
         let sign = Span::styled(self.fold_sign(open), theme.muted());
-        let figure = explained(&relay.figure, sign, pen.cells, Inks::of(theme), theme);
+        let who = relay
+            .runner
+            .as_ref()
+            .zip(relay.icon)
+            .map(|(name, icon)| pen.short(&with_runner_icon(name, Some(icon))));
+        let figure = explained(&relay.figure, who, sign, pen.cells, Inks::of(theme), theme);
         let mut painted = rows(figure);
         if let Some(first) = painted.first_mut() {
             *first = pressing(Stop::Relay(at.clone()), std::mem::take(first));
@@ -1430,13 +1493,24 @@ fn beside(side: &Span<'static>, rows: Vec<Row>) -> Vec<Row> {
 
 /// The words of an answer, and at the end of them the model that wrote it where the person picked
 /// another one.
-fn signed(pen: Pen<'_>, text: &str, by: Option<&str>) -> Vec<Row> {
+fn signed(pen: Pen<'_>, text: &str, by: Option<&str>, agent: Option<&SessionView>) -> Vec<Row> {
     let mut painted = rows(pen.body(text));
     let Some(by) = by else {
         return painted;
     };
     let theme = pen.theme;
-    let name = keep_end(&theme.words(by), pen.cells, theme.ellipsis());
+    let prefix = agent
+        .map(|s| {
+            let name = with_runner_icon(&s.runner, s.icon);
+            format!(
+                "{} {} ",
+                pen.narrower(pen.cells / 2).short(&name),
+                theme.sep()
+            )
+        })
+        .unwrap_or_default();
+    let room = pen.cells.saturating_sub(display_width(&prefix));
+    let name = prefix + &keep_end(&theme.words(by), room, theme.ellipsis());
     let name = pen.row().say(name, theme.muted());
     let fits = |last: &mut Row| last.line.width() + SIDES_GAP + name.used <= pen.cells;
     let ends = painted.pop_if(fits).unwrap_or_default();

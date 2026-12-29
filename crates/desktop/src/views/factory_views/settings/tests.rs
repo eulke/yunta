@@ -2,16 +2,43 @@
 
 use super::*;
 use crate::{DaemonTarget, TargetDesktopTransport};
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use serde_json::json;
 use std::sync::Arc;
 
 mod leeway;
+mod runners;
+
+/// What a screen reader gets of one thing of the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Heard {
+    id: String,
+    role: String,
+    label: String,
+    description: String,
+    value: String,
+    is_on: bool,
+    expanded: Option<bool>,
+    is_focused: bool,
+}
 
 struct Settings {
     ui: VisualTestContext,
     store: Entity<DesktopStore>,
     _runtime: tokio::runtime::Runtime,
+}
+
+/// The same key context as the main and detached windows, with the whole pane for Settings.
+struct SettingsWindow(Entity<FactoryWorkspaceView>);
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("Workspace")
+            .flex()
+            .size_full()
+            .child(self.0.clone())
+    }
 }
 
 impl Settings {
@@ -54,9 +81,11 @@ impl Settings {
         });
         let window = cx.add_window(|window, cx| {
             cx.bind_keys(crate::build_keybindings());
-            let mut view = FactoryWorkspaceView::new(store.clone(), connection, window, cx);
-            view.bind_section(FactorySection::Settings, cx);
-            view
+            SettingsWindow(cx.new(|cx| {
+                let mut view = FactoryWorkspaceView::new(store.clone(), connection, window, cx);
+                view.bind_section(FactorySection::Settings, cx);
+                view
+            }))
         });
         let ui = VisualTestContext::from_window(window.into(), cx);
         ui.simulate_resize(gpui::size(px(1190.), px(1110.)));
@@ -83,6 +112,67 @@ impl Settings {
         self.ui.simulate_keystrokes("home shift-end backspace");
         if !text.is_empty() {
             self.ui.simulate_input(text);
+        }
+        self.ui.run_until_parked();
+    }
+
+    fn heard(&mut self) -> Vec<Heard> {
+        self.ui.run_until_parked();
+        let tree = self
+            .ui
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("the window has an accessibility tree");
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let word = |of: &Value| of.as_str().unwrap_or_default().to_string();
+        let nodes = tree["nodes"].as_object().unwrap().iter();
+        let heard = nodes.map(|(key, node)| {
+            let aria = &node["aria"];
+            let id = word(&node["element_id"]);
+            let named = id.strip_prefix("Name(\"");
+            let named = named.and_then(|id| id.strip_suffix("\")"));
+            Heard {
+                id: named.unwrap_or(&id).to_string(),
+                role: word(&aria["role"]),
+                label: word(&aria["label"]),
+                description: word(&aria["description"]),
+                value: word(&aria["value"]),
+                is_on: aria["toggled"] == "True",
+                expanded: aria["expanded"].as_bool(),
+                is_focused: tree["gpui_focus"] == key.as_str(),
+            }
+        });
+        heard.collect()
+    }
+
+    fn hears(&mut self, id: &str) -> Heard {
+        let heard = self.heard().into_iter().find(|it| it.id == id);
+        heard.unwrap_or_else(|| panic!("nobody hears {id}"))
+    }
+
+    fn says(&mut self, id: &str) -> Option<String> {
+        let heard = self.heard().into_iter().find(|it| it.id == id);
+        heard.map(|it| it.label)
+    }
+
+    /// The options that are picked, which is one.
+    fn picked(&mut self) -> Vec<String> {
+        let heard = self.heard().into_iter();
+        let picked = heard.filter(|it| it.role == "RadioButton" && it.is_on);
+        picked.map(|it| it.id).collect()
+    }
+
+    fn focused(&mut self) -> Heard {
+        let heard = self.heard().into_iter().find(|it| it.is_focused);
+        heard.expect("the focus is on something with a name")
+    }
+
+    /// Presses `keys` and lets them go: a control does what it does as Enter comes up.
+    fn keys(&mut self, keys: &str) {
+        let os = self.ui.read(|cx| cx.platform_info().os);
+        for key in keys.split(' ') {
+            self.ui.simulate_keystrokes(key);
+            let keystroke = Keystroke::parse_with_os(key, os).expect("a key");
+            self.ui.simulate_event(KeyUpEvent { keystroke });
         }
         self.ui.run_until_parked();
     }

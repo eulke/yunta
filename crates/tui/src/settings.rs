@@ -46,6 +46,7 @@ fn follows_latest(
         family: newest.family.clone(),
     };
     RunnerModelView {
+        icon: None,
         label: rule.label(&list.provider_name),
         rule,
         today: Some(ExactModel {

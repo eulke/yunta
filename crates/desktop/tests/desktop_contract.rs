@@ -7931,6 +7931,7 @@ mod new_run_script {
             node: NodePath::parse(node).unwrap(),
             visit,
             runner: runner.to_string(),
+            icon: None,
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
             model: "gpt-6.2-sol".to_string(),
@@ -10268,8 +10269,7 @@ mod new_run_script {
     /// The limit stays beside Start run even when the choices wrap. A picker leaves the start
     /// in sight, and the box keeps its width and its place across the page as the run opens.
     ///
-    /// Reached by: `crates/desktop/src/views/new_run/page.rs`,
-    /// `crates/desktop/src/views/picker.rs`, `crates/desktop/src/views/run_window/writing.rs`
+    /// Reached by: `crates/desktop/src/views/new_run/page.rs`, `crates/desktop/src/views/picker.rs`, `crates/desktop/src/views/run_window/writing.rs`, `crates/desktop/src/views/writing_box.rs`
     #[gpui::test]
     fn the_limit_stays_by_start_and_the_box_keeps_its_width(cx: &mut TestAppContext) {
         for (width, height) in [(1200., 860.), (728., 520.), (380., 680.)] {

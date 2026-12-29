@@ -6496,6 +6496,7 @@ impl Engine {
             let rule = ModelRule::read(runner.model.as_deref(), &offered);
             let provider = yunta_domain::config::provider_name(&id, runner.known_cli(config));
             let model = RunnerModelView {
+                icon: runner.icon,
                 label: rule.label(&provider),
                 today: offered.exact(runner),
                 newer: offered.newer_than(&rule).map(|model| model.name.clone()),
@@ -20539,10 +20540,20 @@ fn runner_change_view(
         }
         words
     };
+    let mut destination = words(to);
+    if let Some(previous) = from {
+        if previous.personality != to.personality {
+            destination.push_str(match (&previous.personality, &to.personality) {
+                (_, None) => " · Personality removed",
+                (None, _) => " · Personality added",
+                _ => " · Personality updated",
+            });
+        }
+    }
     RunnerChangeView {
         runner: runner.clone(),
         from: from.map(words),
-        to: words(to),
+        to: destination,
     }
 }
 

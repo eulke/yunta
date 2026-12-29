@@ -1,5 +1,5 @@
 // The runners in Settings: what the screen of one configuration layer holds while a person chooses
-// the model that plays each runner. No RPC, no clock and no painting.
+// each runner's identity, model and fallbacks. No RPC, no clock and no painting.
 //
 // `crates/render/src/runner_settings.rs` is its twin, and
 // `crates/testkit/data/model_picker_script.json` the script that proves both.
@@ -18,7 +18,7 @@
 // 2. `runners` to paint the table, under `lead`.
 // 3. `act` for each thing the person does. Its `edits` go to the draft at once, the way the screen
 //    applies any other edit, and the form the daemon gives back for that draft goes to `formRead`
-//    again.
+//    again. Keep the text draft in the editor and apply both identity fields with `set_identity`.
 // 4. `openView` to paint what is open, if anything is: the rule of a runner or its fallbacks.
 // 5. Before it saves, a `create_runner`, whose edits write the runner being added. `canSave` says
 //    whether that runner is complete.
@@ -27,16 +27,18 @@
 // the entry of this layer is the one in force, and a runner of another layer is written whole here
 // the first time it is edited.
 
-import type {
-  ConfigEdit,
-  ConfigForm,
-  ConfigRunnerChoice,
-  KnownCli,
-  Model,
-  ModelRule,
-  ProviderModelsView,
-  ProviderStatusView,
-  Refresh,
+import {
+  type ConfigEdit,
+  type ConfigForm,
+  type ConfigRunnerChoice,
+  type KnownCli,
+  type Model,
+  type ModelRule,
+  type ProviderModelsView,
+  type ProviderStatusView,
+  type Refresh,
+  RUNNER_ICONS,
+  type RunnerIcon,
 } from "../../protocol/generated";
 import {
   defaultOf,
@@ -138,6 +140,13 @@ export const RULE_TABS: Readonly<Record<RuleTab, string>> = {
 
 /** What a person does with the runners. */
 export type RunnersAction =
+  /** Applies the editor's draft. A null icon or blank personality clears that field. */
+  | {
+      readonly kind: "set_identity";
+      readonly runner: RunnerRef;
+      readonly icon: RunnerIcon | null;
+      readonly personality: string;
+    }
   /** Opens the rule of a runner, on the tab in force. */
   | { readonly kind: "open_model"; readonly runner: RunnerRef }
   /** Opens what a run does without the runner. */
@@ -180,8 +189,13 @@ export interface RunnersReaction {
   readonly ask: Refresh | null;
 }
 
+interface RunnerIdentity {
+  readonly icon: RunnerIcon | null;
+  readonly personality: string | null;
+}
+
 /** One line of the table. */
-export interface RunnerRow {
+export interface RunnerRow extends RunnerIdentity {
   readonly runner: RunnerRef;
   /** The text of the field for the one being added. */
   readonly name: string;
@@ -266,6 +280,8 @@ export interface FallbackList {
 export interface FallbackRow {
   /** Another runner, whose model stands beside its name, or a model, which is all it shows. */
   readonly kind: "runner" | "model";
+  /** An inline model keeps the icon of the runner that lists it. */
+  readonly icon: RunnerIcon | null;
   /** `reviewer` or `GPT 6.3 Astra`: what the table calls it, and what is done with it. */
   readonly name: string;
   /** `GPT 6.3 Astra · High`. `null` for a runner nobody defines. */
@@ -294,7 +310,7 @@ interface ListSoFar {
 }
 
 /** One runner as a layer writes it. What is not text there reads as absent. */
-interface Entry {
+interface Entry extends RunnerIdentity {
   readonly provider: string | null;
   readonly model: string | null;
   readonly effort: string | null;
@@ -308,7 +324,14 @@ const CHOOSES_WHEN_FLAGGED: Readonly<Record<KnownCli, boolean>> = {
   antigravity: false,
 };
 
-const NO_ENTRY: Entry = { provider: null, model: null, effort: null, fallback: [] };
+const NO_ENTRY: Entry = {
+  provider: null,
+  model: null,
+  effort: null,
+  fallback: [],
+  icon: null,
+  personality: null,
+};
 
 const NOTHING: RunnersReaction = { edits: [], ask: null };
 
@@ -352,7 +375,7 @@ export class RunnerSettings {
   /** What the screen says before the table. */
   lead(): string {
     const place = this.project === null ? "in every project" : `in ${this.project}`;
-    return `Workflows ask for a runner by name. Here you choose the model that plays it ${place}.`;
+    return `Workflows use runners by name. Choose each runner's icon, personality, and model ${place}.`;
   }
 
   /**
@@ -405,6 +428,15 @@ export class RunnerSettings {
   /** Takes a step. One the screen does not offer now does nothing. */
   act(action: RunnersAction): RunnersReaction {
     switch (action.kind) {
+      case "set_identity": {
+        const { runner, icon, personality } = action;
+        const entry = this.entry(runner);
+        if (!entry) {
+          return NOTHING;
+        }
+        const after = { ...entry, icon, personality: personality.trim() || null };
+        return { edits: this.write(runner, after), ask: null };
+      }
       case "open_model": {
         const entry = this.entry(action.runner);
         if (!entry) {
@@ -492,6 +524,8 @@ export class RunnerSettings {
       return {
         runner: runnerNamed(name),
         name,
+        icon: entry.icon,
+        personality: entry.personality,
         model: this.wordsOf(entry),
         fallbacks: fallbacks.map((each) => each.name).join(", ") || STOP_THE_RUN,
         inherited: !this.written.has(name),
@@ -508,6 +542,8 @@ export class RunnerSettings {
       {
         runner: NEW_RUNNER,
         name,
+        icon: entry.icon,
+        personality: entry.personality,
         model: this.wordsOf(entry),
         fallbacks: null,
         inherited: false,
@@ -545,6 +581,7 @@ export class RunnerSettings {
       others: others.map(([name, other]) => ({
         kind: "runner",
         name,
+        icon: other.icon,
         model: this.wordsOf(other),
         problem: null,
       })),
@@ -854,10 +891,10 @@ export class RunnerSettings {
       open.tab = tabOf(rule);
     }
     return this.write(open.of, {
+      ...before,
       provider: had ?? this.lists.toWrite(rule.provider),
       model: ruleText(rule.rule),
       effort,
-      fallback: before.fallback,
     });
   }
 
@@ -1047,7 +1084,13 @@ export class RunnerSettings {
     } else if (rule) {
       problem = this.startsAgain(list, rule, found.effort);
     }
-    return { kind: "runner", name: next, model: found && this.wordsOf(found), problem };
+    return {
+      kind: "runner",
+      name: next,
+      icon: found?.icon ?? null,
+      model: found && this.wordsOf(found),
+      problem,
+    };
   }
 
   private modelRow(list: ListSoFar, next: FallbackModel): FallbackRow {
@@ -1061,7 +1104,13 @@ export class RunnerSettings {
     } else {
       problem = this.startsAgain(list, rule, effort);
     }
-    return { kind: "model", name: label, model: this.words(rule, effort), problem };
+    return {
+      kind: "model",
+      name: label,
+      icon: list.entry.icon,
+      model: this.words(rule, effort),
+      problem,
+    };
   }
 
   /**
@@ -1358,6 +1407,8 @@ function entryWritten(value: unknown): Entry {
     model: text("model"),
     effort: text("effort"),
     fallback: entriesIn(fallback.filter((each) => typeof each === "string")),
+    icon: RUNNER_ICONS.find((icon) => icon === entry.icon) ?? null,
+    personality: text("personality"),
   };
 }
 
@@ -1370,29 +1421,47 @@ function hasRunner(list: ReadonlyArray<Fallback>, name: string): boolean {
   return list.some((each) => each.kind === "runner" && each.name === name);
 }
 
-function entryChosen({ provider, model, effort, fallback }: ConfigRunnerChoice): Entry {
+function entryChosen({
+  provider,
+  model,
+  effort,
+  fallback,
+  icon,
+  personality,
+}: ConfigRunnerChoice): Entry {
   return {
     provider: provider || null,
     model: model ?? null,
     effort: effort ?? null,
     fallback: entriesIn(fallback),
+    icon: icon ?? null,
+    personality: personality ?? null,
   };
 }
 
 /** The keys an entry has, in the order the configuration writes them. */
-function keysOf({ provider, model, effort, fallback }: Entry): Record<string, unknown> {
+function keysOf({
+  provider,
+  model,
+  effort,
+  fallback,
+  icon,
+  personality,
+}: Entry): Record<string, unknown> {
   return {
     ...(provider === null ? {} : { provider }),
     ...(model === null ? {} : { model }),
     ...(effort === null ? {} : { effort }),
     ...(fallback.length === 0 ? {} : { fallback: fallback.map(fallbackText) }),
+    ...(icon === null ? {} : { icon }),
+    ...(personality === null ? {} : { personality }),
   };
 }
 
 /** The edits of the runner `name` that turn `before` into `after`, one for each key that changes. */
 function editsTo(before: Entry, after: Entry, name: string): ReadonlyArray<ConfigEdit> {
   const [was, is] = [keysOf(before), keysOf(after)];
-  return ["provider", "model", "effort", "fallback"].flatMap((key): ConfigEdit[] => {
+  return Object.keys(after).flatMap((key): ConfigEdit[] => {
     const path = ["runners", name, key];
     if (sameValue(was[key], is[key])) {
       return [];

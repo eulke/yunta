@@ -347,6 +347,31 @@
   flex: 1;
   min-width: 0;
 }
+@container (width < 520px) {
+  .run-meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    row-gap: 0;
+  }
+  .run-meta > .run-status {
+    grid-area: 1 / 1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .run-meta > .run-status:has(+ button) {
+    grid-row: 1 / 3;
+  }
+  .run-meta > .run-calm {
+    grid-area: 2 / 1;
+    overflow-wrap: anywhere;
+  }
+  .run-meta > button {
+    grid-row: 1 / 3;
+  }
+  .run-meta > .run-menu-button {
+    grid-column: 3;
+  }
+}
 .run-opens-chat > svg,
 .run-menu-button > svg {
   width: 18px;
@@ -604,6 +629,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+@container (width < 520px) {
+  .run-step-says:has(.run-step-by) {
+    /* A step with its own limit uses the second row for the meter. */
+    grid-row: 3;
+    grid-column: 2 / -1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 .run-step > button > .run-time {
   grid-column: 5;
   text-align: right;
@@ -632,7 +666,7 @@
   max-width: 68ch;
   padding: 7px 0 2px 24px;
 }
-.run-inside > :is(.run-output, .run-findings, div) {
+.run-inside > :is(.run-output, .run-findings, .run-talk, div) {
   width: 100%;
 }
 .run-inside h3 {
@@ -721,6 +755,11 @@ button.run-earlier-line:hover {
 }
 .run-talk:empty {
   display: none;
+}
+.run-author {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--s-ink-body);
 }
 .run-said {
   position: relative;
@@ -1574,9 +1613,6 @@ button.run-to:hover,
   height: 25px;
   color: var(--s-tone-accent-fg);
 }
-.run-avatar[data-alternate="true"] {
-  color: var(--s-tone-success-fg);
-}
 .run-avatar.run-private,
 .run-delivery[data-private="true"] .run-to {
   color: var(--private);
@@ -1682,9 +1718,9 @@ button.run-to:hover,
   filter: brightness(0.92);
 }
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .run-hat {
+  :root:not([data-reduced-motion="true"]) .run-to:is(:hover, :focus-visible) .runner-face {
     transform-origin: 24% 38%;
-    animation: run-tip-hat 600ms var(--s-ease-standard);
+    animation: run-greet 600ms var(--s-ease-standard);
   }
   :root:not([data-reduced-motion="true"]) .run-send > span {
     transition: transform var(--s-motion-fast) var(--s-ease-standard);
@@ -1693,7 +1729,7 @@ button.run-to:hover,
     transform: scale(0.93);
   }
 }
-@keyframes run-tip-hat {
+@keyframes run-greet {
   30%,
   50% {
     transform: translateY(-1px) rotate(-8deg);

@@ -9,7 +9,7 @@ use serde_json::json;
 use yunta_desktop::run_window::Evidence;
 use yunta_desktop::workspace::StatusNotice;
 use yunta_desktop::WindowOrigin;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerIcon};
 use yunta_domain::document::Receipt;
 use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
 use yunta_domain::launch::SessionLaunch;
@@ -435,6 +435,51 @@ fn a_private_recipient_stays_when_a_decision_opens_before_the_first_word() -> Ou
     let sent = seen.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, Method::SideChatAsk);
+    Ok(())
+}
+
+/// Two agents on one model keep their session runners in the thread and the recipient list.
+/// A private question names neither runner.
+///
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`,
+/// `crates/desktop/src/views/run_window/thread/step.rs`
+#[test]
+fn the_recipient_and_its_step_name_the_same_runner() -> Outcome {
+    let mut seen = Seen::after("building", TALL, |daemon| {
+        let mut served = daemon.served();
+        let sessions = &mut served.at.run.sessions;
+        sessions.reverse();
+        for session in sessions {
+            if session.id.as_str() == "01J000000000000000000S0VER" {
+                session.runner = "reviewer".into();
+                session.icon = Some(RunnerIcon::Owl);
+            } else {
+                session.icon = Some(RunnerIcon::Helmet);
+            }
+        }
+    })?;
+    let desk = &mut seen.desk;
+    let reviewer = |desk: &mut Desk, id: &str| -> Outcome {
+        let face = desk.bounds(id).ok_or("the reviewer has a face")?;
+        assert_eq!(desk.label(id), "Runner: reviewer");
+        desk.cx
+            .simulate_mouse_move(face.center(), None, gpui::Modifiers::none());
+        desk.passes(600)?;
+        assert_eq!(desk.label("tip"), "Runner: reviewer");
+        Ok(())
+    };
+    assert_eq!(desk.label("step:build:cap/runner"), "Runner: builder");
+    reviewer(desk, "step:build:overflow/runner")?;
+    let recipient = "run-recipient";
+    assert_eq!(desk.at(recipient)?.description, "Runner: builder");
+    desk.click(recipient)?;
+    reviewer(desk, "run-recipient-value-1/runner")?;
+    desk.pick(recipient, "To overflow · builder")?;
+    assert_eq!(desk.at(recipient)?.description, "Runner: reviewer");
+    desk.pick(recipient, "Side chat")?;
+    let private = desk.at(recipient)?;
+    assert_eq!(private.value, "Side chat");
+    assert_eq!(private.description, "Only you can see this question.");
     Ok(())
 }
 
@@ -1207,6 +1252,36 @@ fn the_picker_of_models_keeps_its_letters() -> Outcome {
     Ok(())
 }
 
+/// Changing the model leaves the runner that receives the retry beside the pick.
+///
+/// Reached by: `crates/render/src/next_model.rs`, `crates/desktop/src/views/run_window/going_on.rs`
+#[test]
+fn choosing_another_model_keeps_the_stopped_runner() -> Outcome {
+    let mut seen = Seen::after("stopped", SMALLEST.1, |daemon| {
+        let mut served = daemon.served();
+        let stopped = served
+            .at
+            .run
+            .stopped_on
+            .as_mut()
+            .expect("the stopped session");
+        stopped.icon = Some(RunnerIcon::Cat);
+    })?;
+    let desk = &mut seen.desk;
+    desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let model = desk.label(PILL);
+    let runner = "run-model-pill/runner";
+    assert_eq!(desk.label(runner), "Runner: builder");
+    desk.click(PILL)?;
+    desk.press("down escape")?;
+    assert_ne!(desk.label(PILL), model);
+    assert_eq!(desk.label(runner), "Runner: builder");
+    assert!(
+        desk.bounds(runner).ok_or("runner")?.right() < desk.bounds(PILL).ok_or("model")?.left()
+    );
+    Ok(())
+}
+
 /// In the smallest window the model and its button stand whole, and so does the picker.
 #[test]
 fn the_smallest_window_shows_the_way_on() -> Outcome {
@@ -1278,11 +1353,12 @@ fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
 /// Record › Steps says the models of each step: the ones it starts with, then the one its agents
 /// run, after the one it took over from.
 ///
-/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
+/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`,
+/// `crates/desktop/src/views/run_window/record/steps.rs`
 #[test]
 fn the_record_says_the_models_of_the_steps() -> Outcome {
     let seats = json!([
-        {"role": "reviewer", "runner": "reviewer", "cli": "claude",
+        {"role": "reviewer", "runner": "reviewer", "icon": "owl", "cli": "claude",
             "model": "Opus 5.6 · High", "picked": false},
         {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
             "model": "Antigravity default", "picked": true},
@@ -1302,7 +1378,8 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     seen.desk.click("run-record-steps")?;
     let models = |desk: &mut Desk| {
         let painted = desk.painted().into_iter();
-        let models = painted.filter(|at| at.id.contains("step:review/model/"));
+        let models =
+            painted.filter(|at| at.role == "Label" && at.id.contains("step:review/model/"));
         models.map(|at| at.label).collect::<Vec<_>>()
     };
     let starts = [
@@ -1310,6 +1387,9 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         "reviewer-alt: Antigravity default",
     ];
     assert_eq!(models(&mut seen.desk), starts);
+    let mark = "page/step:review/model/0/runner";
+    assert_eq!(seen.desk.label(mark), "Runner: reviewer");
+    assert!(!seen.desk.shows("page/step:review/model/1/runner"));
 
     let run = {
         let mut served = seen.desk.daemon.served();
@@ -1322,6 +1402,8 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         let goes_on = SessionView {
             id: SessionId::from_parts(7, 2),
             goes_on_from: Some(stopped.id.clone()),
+            runner: "backup".to_owned(),
+            icon: Some(RunnerIcon::Fox),
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
             model_name: "GPT 6.2 Sol".to_string(),
@@ -1344,6 +1426,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     seen.desk.settle()?;
     let runs = "Opus 5.6 then GPT 6.2 Sol, out of quota";
     assert_eq!(models(&mut seen.desk), [runs]);
+    assert_eq!(seen.desk.label(mark), "Runner: backup");
     Ok(())
 }
 

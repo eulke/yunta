@@ -1185,6 +1185,72 @@ describe("the window of a run, by its script", () => {
   });
 });
 
+function recipientsOf(model: RunWindow) {
+  const box = model.writingBox(SCRIPT.now);
+  if (box.kind !== "writing") throw new Error("the box accepts messages");
+  return box.shownRecipients;
+}
+
+it("addresses the selected session through a handoff even when runners share a model", () => {
+  const { run, thread } = momentCalled("building");
+  const [cap, overflow] = run.sessions;
+  const [toCap] = thread.addressees;
+  if (!cap || !overflow || !toCap) throw new Error("two tasks are at work");
+  cap.icon = "cat";
+  overflow.runner = "reserve";
+  overflow.icon = "owl";
+  thread.addressees.reverse();
+  const model = new RunWindow(run.id, "approver", "window");
+  model.runRead(run, SCRIPT.now);
+  model.threadRead(thread);
+  model.act({ kind: "write_to", to: toCap.to }, SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([
+    { runner: "reserve", icon: "owl", chosen: false },
+    { runner: "builder", icon: "cat", chosen: true },
+  ]);
+
+  const after = momentCalled("capping_on_sol");
+  after.thread.addressees.reverse();
+  const fallback = after.run.sessions.find((session) => session.goes_on_from === cap.id);
+  if (!fallback) throw new Error("another runner takes over");
+  fallback.icon = "fox";
+  const chosen = () => recipientsOf(model).find((recipient) => recipient.chosen);
+  model.threadRead(after.thread);
+  expect(chosen()).toMatchObject({ runner: null, icon: null });
+  model.runRead(after.run, SCRIPT.now);
+  expect(chosen()).toMatchObject({ runner: "second", icon: "fox" });
+});
+
+it("addresses the next agent by its single seat while other recipients stay neutral", () => {
+  const { run, thread } = momentCalled("before_building");
+  const node = run.route.nodes.find(({ path }) => path === "build");
+  if (!node) throw new Error("the build step is on the route");
+  const seat = {
+    role: "worker",
+    runner: "maker",
+    icon: "sprout",
+    model: "Opus 5.6",
+    picked: true,
+  } as const;
+  const model = new RunWindow(run.id, "approver", "window");
+  model.runRead(structuredClone(run), SCRIPT.now);
+  model.threadRead(thread);
+  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  node.seats = [seat];
+  model.runRead(structuredClone(run), SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([{ runner: "maker", icon: "sprout" }]);
+  node.seats.push({ ...seat, role: "reader", runner: "other" });
+  model.runRead(run, SCRIPT.now);
+  expect(recipientsOf(model)).toMatchObject([{ runner: null, icon: null }]);
+  const stopped = momentCalled("stopped_at_the_failure");
+  model.runRead(stopped.run, SCRIPT.now);
+  model.threadRead(stopped.thread);
+  expect(recipientsOf(model)).toMatchObject([
+    { runner: null, icon: null },
+    { runner: null, icon: null },
+  ]);
+});
+
 const PLAN = "01J0000000000000000000P1AN";
 const ASKS = "01J0000000000000000000ASKS";
 const CAP = {

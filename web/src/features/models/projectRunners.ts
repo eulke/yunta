@@ -11,6 +11,7 @@ import type {
   ProviderModelsView,
   Refresh,
   RunnerConfig,
+  RunnerIcon,
 } from "../../protocol/generated";
 import {
   effortFor,
@@ -26,6 +27,7 @@ import { listed } from "./words";
 
 export interface ProjectRunner {
   readonly name: string;
+  readonly icon: RunnerIcon | null;
   /** The CLI that runs it, for its mark. `null` for an agent Yunta knows nothing about. */
   readonly cli: KnownCli | null;
   /** `Claude Code`, for who does not see the mark. */
@@ -106,7 +108,10 @@ export class ProjectRunners {
     return `In ${this.place()} ${runs} ${listed([...models])}. Another project can use other models without touching this workflow.`;
   }
 
-  private read(name: string, { provider, model, effort = null }: RunnerConfig): ProjectRunner {
+  private read(
+    name: string,
+    { provider, model, effort = null, icon = null }: RunnerConfig,
+  ): ProjectRunner {
     const list = this.lists.of(provider);
     const cli = list ? (list.cli ?? null) : this.cliOf(provider);
     const offered = {
@@ -122,6 +127,7 @@ export class ProjectRunners {
     const exact = today?.name ?? label;
     return {
       name,
+      icon,
       cli,
       provider: provided,
       rule: modelWords({ name: label, effort: level }),

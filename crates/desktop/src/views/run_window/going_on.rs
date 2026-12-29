@@ -13,7 +13,7 @@ use yunta_render::run_window::{Action, ModelAct};
 
 use super::RunWindowView;
 use crate::theme::DesktopTheme;
-use crate::views::components::{agent_mark, Icon};
+use crate::views::components::{agent_mark, Icon, RunnerMark};
 use crate::views::model_picker::{
     self, least_height, model_panel, HoldsModelPicker, ModelPanel, Shown,
 };
@@ -64,6 +64,7 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let runner = RunnerMark::new(pill.runner.as_str(), pill.icon);
         div()
             .min_w_0()
             .max_w_full()
@@ -71,6 +72,7 @@ impl RunWindowView {
             .items_center()
             .gap(t.scaled(6.))
             .when(narrow, Styled::w_full)
+            .children(runner.map(|runner| runner.draw(PILL, t, 20.)))
             .child(self.model_pill(pill, off, t, cx))
             .child(button)
     }

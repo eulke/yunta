@@ -24,9 +24,9 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::{provider_name, KnownCli};
+use yunta_domain::config::{provider_name, KnownCli, RunnerIcon};
 use yunta_domain::event::StopReason;
-use yunta_domain::id::{ProviderId, Timestamp};
+use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::ModelPick;
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, StoppedSessionView};
@@ -66,6 +66,9 @@ pub fn same_model_button(run: &RunView) -> &'static str {
 /// The control that opens the picker, as it reads while the picker is closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPill {
+    /// The runner the retry picks for, even when the last session ran a fallback.
+    pub runner: RunnerName,
+    pub icon: Option<RunnerIcon>,
     /// `GPT 6.2 Sol · Medium`, or [`CHOOSE_A_MODEL`] while nothing says one that can run.
     pub label: String,
     /// The provider of that model, to read after the label where a screen draws no mark.
@@ -245,8 +248,12 @@ impl NextModel {
 
     #[must_use]
     pub fn pill(&self) -> ModelPill {
+        let runner = self.stopped.runner.clone();
+        let icon = self.stopped.icon;
         let Some(choice) = self.goes_on_with() else {
             return ModelPill {
+                runner,
+                icon,
                 label: CHOOSE_A_MODEL.to_owned(),
                 provider: None,
                 cli: None,
@@ -255,6 +262,8 @@ impl NextModel {
         };
         let provider = self.provider_name(&choice);
         ModelPill {
+            runner,
+            icon,
             label: choice.to_string(),
             spoken: format!("Model: {}", choice.spoken(&provider)),
             provider: Some(provider),
@@ -405,6 +414,7 @@ mod tests {
         NextModel::new(StoppedSessionView {
             step: "sort".parse().expect("a step"),
             runner: "triage".parse().expect("a runner"),
+            icon: None,
             role: None,
             provider: "claude".parse().expect("a provider"),
             model: Some(ExactModel {
@@ -497,6 +507,36 @@ mod tests {
         assert!(!model.keeps_its_model());
         model.picked = Some(had);
         assert!(model.keeps_its_model());
+    }
+
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/testkit/data/model_picker_script.json`
+    #[cfg(unix)]
+    #[test]
+    fn the_pill_keeps_the_runner_when_a_reviewer_picks_another_provider() {
+        let script = yunta_testkit::model_picker::ModelPickerScript::load().expect("picker lists");
+        let mut model = NextModel::new(StoppedSessionView {
+            role: Some("reader".parse().expect("a role")),
+            icon: Some(RunnerIcon::Owl),
+            model: None,
+            ..stopped().stopped
+        });
+        let before = model.pill();
+        assert_eq!(before.runner.as_str(), "triage");
+        assert_eq!(before.icon, Some(RunnerIcon::Owl));
+        assert_eq!(before.cli, None);
+        let refresh = model.open().expect("the picker asks for models");
+        let _ = model.models_listed(refresh, script.lists);
+        let _ = model.act(PickerAction::Pick(ModelRef {
+            provider: "codex".parse().expect("a provider"),
+            id: Some("gpt-6.2-sol".into()),
+        }));
+        model.close();
+        let after = model.pill();
+        assert_eq!((after.runner, after.icon), (before.runner, before.icon));
+        assert_eq!(after.cli, Some(KnownCli::Codex));
+        let pick = model.pick().expect("the model changes");
+        assert_eq!(pick.runner.expect("a role").as_str(), "reader");
+        assert_eq!(pick.model, "gpt-6.2-sol");
     }
 
     #[test]

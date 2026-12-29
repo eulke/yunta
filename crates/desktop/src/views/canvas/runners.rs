@@ -20,7 +20,7 @@ use yunta_render::project_runners::ProjectRunner;
 use super::{CanvasNode, WorkflowCanvasView, WorkflowGraph};
 use crate::actions::DismissOverlay;
 use crate::theme::DesktopTheme;
-use crate::views::components::{marked, Icon};
+use crate::views::components::{marked, runner_face, Icon};
 use crate::views::picker::{
     self, beside, entering, field_outline, focus_ring, icon_place, panel_body, panel_heading,
     runner_line, text_link, walk_stops, Room,
@@ -298,10 +298,10 @@ impl WorkflowCanvasView {
     ) -> AnyElement {
         let found = name.map(|name| (name, find(name, self.store.read(cx))));
         let mut says = slot.title().to_owned();
-        let runs = match &found {
+        let (icon, runs) = match &found {
             None => {
                 says = format!("{says}: {NO_RUNNER}");
-                None
+                (None, None)
             }
             Some((name, found)) => {
                 let default = if by_default {
@@ -314,13 +314,17 @@ impl WorkflowCanvasView {
                     Found::Here(runner) => {
                         let runs = runner.runs();
                         says = format!("{says}, {runs}, {}", runner.provider);
-                        Some(marked(runner.cli, runs, 14., t).text_color(t.ink_muted()))
+                        let model = marked(runner.cli, runs, 14., t).text_color(t.ink_muted());
+                        (runner.icon, Some(model))
                     }
                     Found::NotHere => {
                         says = format!("{says}. {NOT_HERE}");
-                        Some(div().text_color(t.tone_warning_fg()).child(NOT_HERE))
+                        (
+                            None,
+                            Some(div().text_color(t.tone_warning_fg()).child(NOT_HERE)),
+                        )
                     }
-                    Found::Unread => None,
+                    Found::Unread => (None, None),
                 }
             }
         };
@@ -328,6 +332,7 @@ impl WorkflowCanvasView {
         let is_named = name.is_some() && !by_default;
         self.opening(slot, says, t, cx, |control| {
             control
+                .children(icon.map(|icon| runner_face(Some(icon), t, 18.)))
                 .child(
                     div()
                         .flex_1()
@@ -629,10 +634,11 @@ impl Row {
         cx: &Context<WorkflowCanvasView>,
     ) -> AnyElement {
         let runs = self.runs.as_ref();
+        let icon = runs.and_then(|of| of.icon);
         let runs = runs.map(|of| (of.cli, of.rule.as_str(), of.provider.as_str()));
         let lacks = self.name.is_some() && runs.is_none();
         let name = self.name.clone();
-        runner_line(self.id(), &self.words, runs, t)
+        runner_line(self.id(), &self.words, icon, runs, t)
             .role(Role::RadioButton)
             .aria_toggled(self.picked.into())
             .track_focus(handle)

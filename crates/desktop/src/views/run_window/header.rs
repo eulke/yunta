@@ -319,6 +319,7 @@ impl RunWindowView {
         }
         let mut values = vec![Value {
             label: "Record".into(),
+            runner: None,
             picked: false,
             does: OPEN_RECORD,
         }];
@@ -326,6 +327,7 @@ impl RunWindowView {
             let does = self.picks(item.does, cx)?;
             Some(Value {
                 label: item.label.into(),
+                runner: None,
                 picked: false,
                 does,
             })

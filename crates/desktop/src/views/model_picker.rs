@@ -31,7 +31,7 @@ use yunta_render::model_picker::{
 use yunta_render::new_run::CHOOSE_BY_STEP;
 use yunta_render::runner_settings::Tab;
 
-use super::components::{agent_mark, Icon};
+use super::components::{agent_mark, Icon, RunnerMark};
 use super::picker::{self, entering, focus_ring, panel_body, Room};
 use super::text_input::{TextInput, TextInputEvent};
 use super::writing_box::turning;
@@ -116,6 +116,7 @@ pub(crate) enum Head {
     /// Whose models these are, with the way back to the list of steps when there is one.
     Steps {
         title: String,
+        runner: Option<RunnerMark>,
         goes_back: bool,
         by_step: bool,
     },
@@ -365,9 +366,10 @@ pub(crate) fn model_panel<V: HoldsModelPicker>(
     let head = shown.head.map(|head| match head {
         Head::Steps {
             title,
+            runner,
             goes_back,
             by_step,
-        } => steps_head(view, &title, goes_back, by_step, t, cx),
+        } => steps_head(view, &title, runner, goes_back, by_step, t, cx),
         Head::Tabs(tab) => tabs(view, tab, t, cx),
     });
     let search = shown
@@ -537,6 +539,7 @@ pub(crate) fn search_row<V: HoldsModelPicker>(
 fn steps_head<V: HoldsModelPicker>(
     view: &mut V,
     title: &str,
+    runner: Option<RunnerMark>,
     goes_back: bool,
     by_step: bool,
     t: &DesktopTheme,
@@ -564,6 +567,7 @@ fn steps_head<V: HoldsModelPicker>(
         .border_color(t.border_default())
         .text_size(t.scaled(12.))
         .children(back)
+        .children(runner.map(|runner| runner.draw("model-title", t, 18.)))
         .child(
             div()
                 .flex_1()

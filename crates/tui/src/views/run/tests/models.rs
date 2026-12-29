@@ -4,14 +4,17 @@
 //! How the steps map:
 //!
 //! - The run is the recorded one that a person stopped, with the session of the case.
-//! - `goes_on_with` reads the pill, which says the model alone: the provider is in the picker. The
-//!   open picker can cover it, so it is read from a copy of the terminal that closes the picker.
+//! - `goes_on_with` reads the model on the pill. The picker always shows the provider, and a
+//!   marked runner also has it on the pill where it fits. The open picker can cover the pill, so
+//!   it is read from a copy of the terminal that closes the picker.
 //! - `pick_sent` presses the button after the pill and signs, on a copy too, and reads the model of
 //!   the `run.resume` it sends.
 
 use std::collections::{BTreeMap, VecDeque};
 
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::event::{RunStatus, StopReason};
+use yunta_domain::id::SessionId;
 use yunta_domain::model::ModelPick;
 use yunta_protocol::methods::{Refresh, Role};
 use yunta_protocol::views::StoppedSessionView;
@@ -582,6 +585,39 @@ fn a_run_offers_another_model_only_where_it_can_go_on() {
 /// Whether the box paints the sign of something that opens.
 fn seen_glyph(seen: &Seen) -> bool {
     seen.the_box().contains(seen.theme.opens_glyph())
+}
+
+/// What the retry offers is the runner that owns the choice, even after a fallback.
+///
+/// Reached by: `crates/render/src/next_model.rs`, `crates/render/src/run_window/writing.rs`
+#[test]
+fn runner_icons_tell_the_stopped_run_from_its_retry() {
+    let mut run = RecordedRun::in_state("stopped").unwrap();
+    run.run.stopped_on.as_mut().unwrap().icon = Some(RunnerIcon::Owl);
+    let previous = run.run.sessions.last_mut().unwrap();
+    let mut start = previous.clone();
+    start.id = SessionId::from_parts(1_900_000_000_000, 1);
+    previous.goes_on_from = Some(start.id.clone());
+    previous.runner = "rescue".into();
+    previous.icon = Some(RunnerIcon::Fox);
+    run.run.sessions.insert(0, start);
+    let mut watched = Watched::open_run(run, SMALL, &TuiTheme::plain_ascii());
+    let grid = watched.at.look().grid();
+    assert!(grid.contains("[Fox] rescue"), "{grid}");
+    assert!(
+        grid.contains("[Owl] builder - Opus 5.6 - High - Claude Code"),
+        "{grid}"
+    );
+    watched.letter('o');
+    let picker = watched.at.look().grid();
+    assert!(picker.contains("Model for [Owl] builder"), "{picker}");
+    watched.press(KeyCode::End);
+    watched.press(KeyCode::Enter);
+    let picked = watched.at.look().grid();
+    assert!(
+        picked.contains("[Owl] builder - Gemini Carbon - High - Antigravity"),
+        "{picked}"
+    );
 }
 
 /// A model picked for one stopped run is not carried to another, and waits where it was picked.

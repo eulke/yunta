@@ -1821,6 +1821,7 @@ mod tests {
         let claude = ProviderId::parse("claude").unwrap();
         let runner = |name: &str, model: Option<&str>| ExecutionRunner {
             name: RunnerName::parse(name).unwrap(),
+            icon: None,
             provider: claude.clone(),
             rule: name.to_string(),
             model: model.map(|id| ExactModel {

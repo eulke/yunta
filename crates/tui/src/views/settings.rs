@@ -22,7 +22,7 @@ use crate::views::{cell_at, leeway, render_cockpit_header, render_status_bar, ru
 use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::Prices;
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
-use yunta_render::runner_settings::{RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
+use yunta_render::runner_settings::{RunnerRef, RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
 use yunta_render::usage::{parts, PartName, PRICES_HIDDEN};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
@@ -342,10 +342,12 @@ pub(crate) fn render_settings(
             Edit::Name("runners") => "Enter choose its model  Esc cancel",
             _ => "Enter keep · Esc cancel · Ctrl+U clear",
         }
-    } else if structured && is_admin && cfg.fields.selected().and_then(runner_line).is_some() {
-        "Enter open  ←→ model, fallbacks  + add  x remove  w save  ? keys"
     } else if structured && is_admin {
-        "Enter edit  x reset  w save  Tab scope  ? keys"
+        match cfg.fields.selected().and_then(runner_line) {
+            Some(RunnerLine::Runner(_)) => "Enter open  f identity  w save  ? keys",
+            Some(RunnerLine::Add) => "Enter add runner  w save  Tab scope  ? keys",
+            None => "Enter edit  x reset  w save  Tab scope  ? keys",
+        }
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
         "y fields  e $EDITOR  w save  Tab scope  ? keys"
     } else if app.editing_settings {
@@ -590,7 +592,7 @@ fn render_fields(
         }
     }
     let edits = app.editing_field.as_ref();
-    if let Some(edit) = edits.filter(|edit| !matches!(edit, Edit::Leeway(_))) {
+    if let Some(edit) = edits.filter(|edit| !matches!(edit, Edit::Leeway(_) | Edit::Identity(_))) {
         let accent = theme.tone(Tone::Accent);
         if let Edit::Order {
             items,
@@ -743,6 +745,13 @@ fn render_fields(
         }
     } else {
         if runner_line(field).is_some() {
+            if let Some(row) = row_of(field).filter(|_| app.is_admin()) {
+                let hint = match row.runner {
+                    RunnerRef::New => "←→ name or model   f icon and personality",
+                    RunnerRef::Named(_) => "←→ model or fallbacks   f icon and personality",
+                };
+                bottom.push(Line::styled(with_keys(hint, theme), theme.muted()));
+            }
             if row_of(field).is_some_and(|row| row.inherited) {
                 bottom.push(Line::styled(FROM_OTHER_LAYERS, theme.muted()));
             }
@@ -768,10 +777,15 @@ fn render_fields(
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
         if app.is_admin() {
-            let keys = if app.settings_scope == SettingsScope::Person {
-                "/ find   + runner   c command   p price   a field   y YAML"
-            } else {
-                "/ find   + runner   c command   a field   y YAML"
+            let keys = match row_of(field) {
+                Some(row) if row.runner == RunnerRef::New => {
+                    "/ find   x cancel runner   Tab scope   y YAML"
+                }
+                Some(row) if !row.inherited => "/ find   + runner   x remove   Tab scope   y YAML",
+                _ if app.settings_scope == SettingsScope::Person => {
+                    "/ find   + runner   c command   p price   a field   y YAML"
+                }
+                _ => "/ find   + runner   c command   a field   y YAML",
             };
             bottom.push(Line::styled(
                 truncate_to_width(keys, width, theme.ellipsis()),

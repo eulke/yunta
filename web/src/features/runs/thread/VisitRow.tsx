@@ -31,7 +31,7 @@ export function VisitRow({
   label: string;
   visits: VisitsSign | null | undefined;
   over: boolean | undefined;
-  says: string | null | undefined;
+  says: ReactNode;
   /** What it cost, and whether another model came in. */
   used?: ReactNode;
   when: ReactNode;

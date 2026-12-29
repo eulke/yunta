@@ -1294,6 +1294,7 @@ impl RunWindowView {
         };
         let steps = every("All steps", steps).map(|(label, step)| Value {
             label,
+            runner: None,
             picked: step == narrow.step,
             does: Does::Narrow(Narrowed {
                 step,
@@ -1302,6 +1303,7 @@ impl RunWindowView {
         });
         let kinds = every("All events", kinds).map(|(label, kind)| Value {
             label,
+            runner: None,
             picked: kind == narrow.kind,
             does: Does::Narrow(Narrowed {
                 kind,

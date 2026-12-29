@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ConfigEdit,
   ConfigForm,
+  ConfigRunnerChoice,
   LaunchIssueView,
   Model,
   ModelPick,
@@ -282,18 +283,15 @@ export function formOf(place: SettingsPlace, written: Record<string, unknown>): 
         efforts: [],
       })),
       runners: inForce.map(([name, value]) => {
-        const entry = value as {
-          provider?: string;
-          model?: string;
-          effort?: string;
-          fallback?: string[];
-        };
+        const entry = value as Partial<ConfigRunnerChoice>;
         return {
           name,
           provider: entry.provider ?? "",
           model: entry.model ?? null,
           effort: entry.effort ?? null,
           fallback: entry.fallback ?? [],
+          icon: entry.icon,
+          personality: entry.personality,
         };
       }),
     },

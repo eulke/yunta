@@ -21,7 +21,7 @@ use super::page::words;
 use super::{control_of, NewRunView, OpenList, Picker, StartsAt, Stop};
 use crate::actions::DismissOverlay;
 use crate::theme::DesktopTheme;
-use crate::views::components::{agent_mark, Icon};
+use crate::views::components::{agent_mark, Icon, RunnerMark};
 use crate::views::model_picker::{
     least_height, model_panel, reach, text_link, Head, HoldsModelPicker, Shown,
 };
@@ -577,13 +577,17 @@ impl NewRunView {
             ModelPicker::Models(models) => {
                 let RowModels {
                     title,
+                    runner,
+                    icon,
                     goes_back,
                     by_step,
                     models,
                 } = *models;
+                let runner = runner.and_then(|name| RunnerMark::new(name.as_str(), icon));
                 let shown = Shown {
-                    head: (goes_back || by_step).then_some(Head::Steps {
+                    head: (goes_back || by_step || runner.is_some()).then_some(Head::Steps {
                         title,
+                        runner,
                         goes_back,
                         by_step,
                     }),
@@ -654,6 +658,10 @@ impl NewRunView {
         let selector = id.to_string();
         let sessions = row.sessions.clone();
         let entered = id.clone();
+        let runner = row
+            .runner
+            .as_ref()
+            .and_then(|name| RunnerMark::new(name.as_str(), row.icon));
         let said = [row.changed.then(|| "Changed".to_string()), row.stop.clone()];
         let said = said.into_iter().flatten().collect::<Vec<_>>().join(". ");
         let ink = match (&row.model, row.changed) {
@@ -682,6 +690,7 @@ impl NewRunView {
             .cursor_pointer()
             .hover(|line| line.bg(t.control_active()))
             .focus_visible(|line| line.shadow(focus_ring(t)))
+            .children(runner.map(|runner| runner.draw(&entered, t, 18.)))
             .child(
                 div()
                     .flex_1()
@@ -920,6 +929,7 @@ impl NewRunView {
                 let row = select_option(
                     id.into(),
                     value.label.clone(),
+                    None,
                     value.picked,
                     at == open.active,
                     &t,

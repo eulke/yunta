@@ -42,7 +42,7 @@ use std::fmt;
 use std::path::Path;
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerIcon};
 use yunta_domain::event::{RunOutcome, RunStatus};
 use yunta_domain::id::{
     GateId, NodePath, OptionId, ProjectId, ProviderId, RunId, RunnerName, Timestamp,
@@ -2651,6 +2651,8 @@ impl NewRun {
         };
         let several = rows.len() > 1;
         Some(ModelPicker::Models(Box::new(RowModels {
+            runner: row.map(|row| row.runner.clone()),
+            icon: row.and_then(|row| self.declared(row.runner)?.icon),
             title: match row {
                 None => ALL_STEPS.to_string(),
                 Some(row) if several => row.label(),
@@ -2676,6 +2678,8 @@ impl NewRun {
             let model = self.shared(&together);
             StepRow {
                 sessions: Sessions::All,
+                runner: None,
+                icon: None,
                 label: ALL_STEPS.to_string(),
                 reads: (model.as_ref())
                     .map_or_else(|| CHOOSE_ONE_FOR_ALL.to_string(), ToString::to_string),
@@ -2693,6 +2697,8 @@ impl NewRun {
                     let model = self.model_of(row);
                     StepRow {
                         sessions: row.sessions.clone(),
+                        runner: Some(row.runner.clone()),
+                        icon: self.declared(row.runner).and_then(|runner| runner.icon),
                         label: row.label(),
                         reads: (model.as_ref())
                             .map_or_else(|| CHOOSE_A_MODEL.to_string(), ToString::to_string),
@@ -3043,6 +3049,9 @@ pub struct StepModels {
 pub struct StepRow {
     /// What [`ModelsAction::Enter`] takes.
     pub sessions: Sessions,
+    /// Whose model this picks. All steps can span runners even when they share a model.
+    pub runner: Option<RunnerName>,
+    pub icon: Option<RunnerIcon>,
     /// Their steps: `plan, implement`, `review, second reviewer`.
     pub label: String,
     /// `None` when the steps differ, or nobody chose one.
@@ -3057,6 +3066,8 @@ pub struct StepRow {
 /// The models one row can take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowModels {
+    pub runner: Option<RunnerName>,
+    pub icon: Option<RunnerIcon>,
     /// `Model` for a run with one row, else the row's label.
     pub title: String,
     /// Whether there are rows to go back to.

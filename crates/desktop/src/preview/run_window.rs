@@ -144,7 +144,22 @@ fn one_run(mut state: Value, at: usize, now: i64) -> serde_json::Result<Recorded
         let shared: String = id.chars().take(SHARED_ID).collect();
         text.replace(id, &format!("{shared}{at:02}"))
     });
-    serde_json::from_str(&text)
+    let mut sample: RecordedRun = serde_json::from_str(&text)?;
+    for session in &mut sample.run.sessions {
+        session.icon = models::icon(&session.runner);
+    }
+    let nodes = sample.run.route.nodes.iter_mut();
+    for seat in nodes.flat_map(|node| &mut node.seats) {
+        seat.icon = models::icon(seat.runner.as_str());
+    }
+    let decision = sample
+        .decision
+        .as_mut()
+        .and_then(|it| it.stopped_on.as_mut());
+    for stopped in sample.run.stopped_on.iter_mut().chain(decision) {
+        stopped.icon = models::icon(stopped.runner.as_str());
+    }
+    Ok(sample)
 }
 
 fn each_moment(value: &mut Value, moves: &mut impl FnMut(&mut i64)) {
@@ -413,9 +428,11 @@ mod tests {
 
     /// Its models are written over the recording by the names of its steps.
     ///
-    /// Reached by: `crates/testkit/data/run_thread.json`
+    /// Reached by: `crates/testkit/data/run_thread.json`, `crates/desktop/src/preview/relays.rs`, `crates/desktop/src/preview/models.rs`
     #[test]
     fn other_models_come_in_to_a_run_at_work() {
+        use yunta_domain::config::RunnerIcon::{Helmet, Owl};
+
         let held = read(RECORDED, 1_900_000_000_000).expect("the recording reads");
         let of_others = held.iter().find(|held| held.words() == "Another model");
         let of_others = of_others.expect("a run where another model comes in");
@@ -432,6 +449,16 @@ mod tests {
             .filter(|it| !it.earlier_stand_ins.is_empty());
         let stays = sessions.iter().filter(|it| it.stand_in.is_some());
         let took_over = sessions.iter().filter(|it| it.took_over.is_some());
+        let last = took_over.clone().next().expect("a runner takes over");
+        let first = sessions
+            .iter()
+            .find(|it| Some(&it.id) == last.goes_on_from.as_ref());
+        let first = first.expect("the session that hands over");
+        assert_eq!(
+            (first.runner.as_str(), first.icon),
+            ("builder", Some(Helmet))
+        );
+        assert_eq!((last.runner.as_str(), last.icon), ("reviewer", Some(Owl)));
         assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
 
         let works = of_others.thread.entries.iter().filter_map(|entry| {

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy};
+use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy, RunnerIcon};
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
@@ -282,6 +282,8 @@ pub struct SeatView {
     /// Which reviewer it is, or its runner when the step has one session.
     pub role: RunnerName,
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
@@ -422,6 +424,8 @@ pub struct StoppedSessionView {
     pub step: NodePath,
     /// The runner the workflow asks for, whose sessions the pick is for.
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The one reviewer the pick is for, when it cannot be for every session of `runner`: the step
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -984,6 +988,9 @@ pub struct SessionView {
     pub node: NodePath,
     pub visit: u32,
     pub runner: String,
+    /// The runner's icon when this session opens. A rebind leaves earlier sessions alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: String,
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1796,6 +1803,8 @@ pub struct ProviderStatusView {
 /// The model of one runner: what its configuration says and what that is today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerModelView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub rule: ModelRule,
     /// The rule in words: `Latest Opus`.
     pub label: String,
@@ -2244,6 +2253,8 @@ pub struct ExecutionSeat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionRunner {
     pub name: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: ProviderId,
     /// What its configuration says, in words: `Latest Opus`.
     pub rule: String,
@@ -3026,6 +3037,7 @@ mod tests {
             node: NodePath::parse("sort").unwrap(),
             visit: 1,
             runner: "builder".to_string(),
+            icon: None,
             provider: "claude".to_string(),
             cli: None,
             model: "claude-opus-5-6".to_string(),

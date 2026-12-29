@@ -12762,7 +12762,7 @@
               "kind": "relay",
               "models": "Opus 5.6 → GPT 6.2 Sol",
               "label": "flagged request",
-              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.2 Sol, which gets the files as they are and a summary.",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. second takes over as builder with GPT 6.2 Sol, which gets the files as they are and a summary.",
               "along": "through"
             },
             {

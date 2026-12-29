@@ -563,6 +563,32 @@ describe("under a hand and a keyboard", () => {
     expect(document.activeElement).toBe(pill);
   });
 
+  it("keeps the runner of a step on a model override, and leaves a shared pick unnamed", async () => {
+    const { daemon } = await open("/new", {}, null);
+    const asked = daemon.sentTo("run.preflight").at(-1);
+    if (!asked) throw new Error("no check to answer");
+    const report = reportOf(asked.params, "readiness", {});
+    const builder = report.execution?.runners.find(({ name }) => name === "builder");
+    if (!builder) throw new Error("the workflow needs a builder");
+    builder.icon = "fox";
+    asked.resolve(report);
+    await settle();
+    await openModels();
+    const row = () => screen.getByRole("button", { name: /^implement: / });
+    expect(within(row()).getByText("builder")).toBeTruthy();
+    expect(row().querySelector('[data-face="fox"]')).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /^All steps:/ }).querySelector("[data-face]"),
+    ).toBeNull();
+    await user.click(row());
+    const picker = within(screen.getByRole("dialog", { name: "Model" }));
+    expect(picker.getByText("builder")).toBeTruthy();
+    await user.click(picker.getByRole("radio", { name: /^Opus 5.6/ }));
+    await user.click(picker.getByRole("button", { name: "Back to every step" }));
+    expect(row().textContent).toContain("Opus 5.6");
+    expect(row().querySelector('[data-face="fox"]')).toBeTruthy();
+  });
+
   // The mark of a CLI is a drawing, so a screen reader hears the provider in words.
   it("tells a screen reader the provider in words", async () => {
     await open("/new?workflow=tidy");

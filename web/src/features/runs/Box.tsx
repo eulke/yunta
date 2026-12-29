@@ -14,6 +14,7 @@ import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 
 import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
+import { RunnerFace } from "../../components/RunnerFace";
 import { LevelMark, UsageBar } from "../../components/UsageMeter";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import { markOf } from "../../lib/marks";
@@ -369,11 +370,13 @@ function Recipients({
   const interrupt = box.buttons.find(({ press }) => press.kind === "interrupt");
   const label = privateQuestion ? "Side chat" : current.label;
   const name = label.replace(/^To /, "").split(" · ")[0];
-  const avatar = privateQuestion ? "private" : recipients.indexOf(current);
+  const avatar = privateQuestion ? <PrivateChatMark /> : <RecipientMark recipient={current} />;
+  const description = privateQuestion ? "Only you" : runnerDescription(current);
+  const change = interrupt ? "Change recipient or interrupt turn" : "Change recipient";
   if (recipients.length === 1 && !mayAsk && !interrupt) {
     return (
-      <span className="run-to">
-        <Avatar of={avatar} />
+      <span className="run-to" title={description}>
+        {avatar}
         {label}
       </span>
     );
@@ -385,15 +388,14 @@ function Recipients({
           type="button"
           className="run-to"
           aria-label={`Recipient: ${label}`}
+          aria-description={description}
           title={
             privateQuestion
               ? "Side chat · Only you"
-              : interrupt
-                ? "Change recipient or interrupt turn"
-                : "Change recipient"
+              : [description, change].filter(Boolean).join(". ")
           }
         >
-          <Avatar of={avatar} />
+          {avatar}
           <span>{name}</span>
           <ChevronDown aria-hidden />
         </button>
@@ -415,26 +417,32 @@ function Recipients({
         >
           <DropdownMenu.Label>Send to</DropdownMenu.Label>
           <DropdownMenu.RadioGroup value={privateQuestion ? "side_chat" : current.id}>
-            {recipients.map(({ id, label, to }, index) => (
-              <DropdownMenu.RadioItem
-                key={id}
-                value={id}
-                aria-label={label}
-                onSelect={() =>
-                  live.act(
-                    id === current.id && isAnAgent(to)
-                      ? { kind: "address_message", audience: "agent" }
-                      : { kind: "write_to", to },
-                  )
-                }
-              >
-                <Avatar of={index} />
-                <span>{label.replace(/^To /, "")}</span>
-                <DropdownMenu.ItemIndicator>
-                  <Check aria-hidden />
-                </DropdownMenu.ItemIndicator>
-              </DropdownMenu.RadioItem>
-            ))}
+            {recipients.map((recipient) => {
+              const { id, label, to } = recipient;
+              const details = runnerDescription(recipient);
+              return (
+                <DropdownMenu.RadioItem
+                  key={id}
+                  value={id}
+                  aria-label={label}
+                  aria-description={details}
+                  title={details}
+                  onSelect={() =>
+                    live.act(
+                      id === current.id && isAnAgent(to)
+                        ? { kind: "address_message", audience: "agent" }
+                        : { kind: "write_to", to },
+                    )
+                  }
+                >
+                  <RecipientMark recipient={recipient} />
+                  <span>{label.replace(/^To /, "")}</span>
+                  <DropdownMenu.ItemIndicator>
+                    <Check aria-hidden />
+                  </DropdownMenu.ItemIndicator>
+                </DropdownMenu.RadioItem>
+              );
+            })}
             {mayAsk ? (
               <DropdownMenu.RadioItem
                 value="side_chat"
@@ -442,7 +450,7 @@ function Recipients({
                 aria-description="Only you"
                 onSelect={() => live.act({ kind: "address_message", audience: "side_chat" })}
               >
-                <Avatar of="private" />
+                <PrivateChatMark />
                 Side chat <small>Only you</small>
                 <DropdownMenu.ItemIndicator>
                   <Check aria-hidden />
@@ -470,55 +478,30 @@ function Recipients({
   );
 }
 
-function Avatar({ of }: { of: number | "private" }) {
-  if (of === "private") {
-    return (
-      <svg aria-hidden className="run-avatar run-private" viewBox="0 0 28 28" fill="currentColor">
-        <path d="M14 2.8c7 0 11.8 4.2 11.8 10.4 0 6.5-5.9 10.7-12.8 10.4-1.2-.1-2.6-.5-3.5-.8-1.7 1.2-4 1.9-6 2.1a.96.96 0 0 1-.9-1.5c1.1-1.9 1.6-3.5 1.7-4.7a10.5 10.5 0 0 1-2.1-6C2.2 7 7.7 2.8 14 2.8Z" />
-        <path
-          d="M11.4 12.5v-1.8a2.7 2.7 0 0 1 5.4 0v1.8"
-          fill="none"
-          stroke="var(--s-surface-base)"
-          strokeWidth="1.9"
-        />
-        <rect fill="var(--s-surface-base)" x="9.9" y="12" width="8.4" height="6.3" rx="1.6" />
-      </svg>
-    );
-  }
-  const alternate = of % 2 === 1;
+function runnerDescription({ runner, icon }: Recipient) {
+  if (!runner) return undefined;
+  return icon ? `Runner ${runner} · ${icon}` : `Runner ${runner}`;
+}
+
+function RecipientMark({ recipient }: { recipient: Recipient }) {
+  return isAnAgent(recipient.to) ? (
+    <RunnerFace icon={recipient.icon} size={25} />
+  ) : (
+    <GitBranch aria-hidden />
+  );
+}
+
+function PrivateChatMark() {
   return (
-    <svg
-      aria-hidden
-      className="run-avatar"
-      data-alternate={alternate}
-      viewBox="0 0 28 28"
-      fill="currentColor"
-    >
-      <g className="run-hat">
-        {alternate ? (
-          <>
-            <rect x="9" y="1" width="9" height="3.5" rx="1.7" />
-            <path d="M12 3h3v4h-3zM5.1 12.6V9.4c0-2.2 1.7-3.5 3.9-3.5h9.9A4.2 4.2 0 0 1 23 10v2.6zM1 15h3v6H1zM24 15h3v6h-3z" />
-          </>
-        ) : (
-          <>
-            <path d="M4 11.7v-1a8.6 8.6 0 0 1 8.8-8.4c4.8-.3 8.8 3.2 9.7 7.4l3.3.2c1.3.1 1.5 1.8-.1 2.1L4 13.4z" />
-            <path
-              d="M7.6 9.2a6.6 6.6 0 0 1 3.6-4.1"
-              stroke="var(--s-surface-base)"
-              opacity=".47"
-              strokeWidth="1.3"
-              fill="none"
-              strokeLinecap="round"
-            />
-          </>
-        )}
-      </g>
-      <path d="M4.2 14.8c6.4-.4 13.1-.8 19.1-1.1.4 1.1.6 2 .6 3.6 0 5.2-3.5 8.1-9.7 8.1C8 25.4 4 22.8 4 17.1c0-.8.1-1.6.2-2.3Z" />
-      <g fill="var(--s-surface-base)">
-        <rect x="10.2" y="16.5" width="2.45" height="4.6" rx="1.23" />
-        <rect x="17.2" y="16.1" width="2.45" height="4.6" rx="1.23" />
-      </g>
+    <svg aria-hidden className="run-avatar run-private" viewBox="0 0 28 28" fill="currentColor">
+      <path d="M14 2.8c7 0 11.8 4.2 11.8 10.4 0 6.5-5.9 10.7-12.8 10.4-1.2-.1-2.6-.5-3.5-.8-1.7 1.2-4 1.9-6 2.1a.96.96 0 0 1-.9-1.5c1.1-1.9 1.6-3.5 1.7-4.7a10.5 10.5 0 0 1-2.1-6C2.2 7 7.7 2.8 14 2.8Z" />
+      <path
+        d="M11.4 12.5v-1.8a2.7 2.7 0 0 1 5.4 0v1.8"
+        fill="none"
+        stroke="var(--s-surface-base)"
+        strokeWidth="1.9"
+      />
+      <rect fill="var(--s-surface-base)" x="9.9" y="12" width="8.4" height="6.3" rx="1.6" />
     </svg>
   );
 }
@@ -560,7 +543,7 @@ function BoxButton({ button, box, send }: { button: Button; box: Writing; send?:
         </span>
       ) : asks ? (
         <>
-          <Avatar of="private" />
+          <PrivateChatMark />
           {main ? label : null}
         </>
       ) : (
@@ -612,10 +595,15 @@ function NextModelPill({ pill, off }: { pill: ModelPill; off: string | null }) {
           className="pill"
           data-pill="open"
           aria-disabled={off !== null}
-          title={off ?? undefined}
+          title={off ?? (pill.icon ? `Model for ${pill.runner}` : undefined)}
           aria-label={pill.spoken}
+          aria-description={pill.icon ? `Runner ${pill.runner} · ${pill.icon}` : undefined}
         >
-          {pill.provider === null ? null : <ProviderMark cli={pill.cli} />}
+          {pill.icon ? (
+            <RunnerFace icon={pill.icon} size={19} />
+          ) : pill.provider ? (
+            <ProviderMark cli={pill.cli} />
+          ) : null}
           <span>{pill.label}</span>
           <ChevronDown aria-hidden />
         </button>

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use yunta_domain::config::{
-    provider_name, HostConfig, KnownCli, LoadsPolicy, RunConfig, RunnerConfig,
+    provider_name, HostConfig, KnownCli, LoadsPolicy, RunConfig, RunnerConfig, RunnerIcon,
 };
 use yunta_domain::event::{DecisionKind, Event, EventBody, SessionFailureCause, StopReason};
 use yunta_domain::fold::{fold, RunState};
@@ -293,6 +293,11 @@ fn could_not_go_on(lost: &SessionModel, cause: &SessionFailureCause) -> TookOver
     }
 }
 
+/// A bare provider has no runner icon.
+pub(crate) fn runner_icon(state: &RunState, name: &RunnerName) -> Option<RunnerIcon> {
+    state.config.runners.get(name)?.icon
+}
+
 /// The sessions a visit of `node`, at `step`, opens in the run of `state`, each with the model it
 /// starts with.
 pub(crate) fn seat_views(
@@ -309,6 +314,7 @@ pub(crate) fn seat_views(
             cli: model.cli,
             model: model.to_string(),
             role: seat.role,
+            icon: runner_icon(state, &seat.runner),
             runner: seat.runner,
             picked,
         })
@@ -665,6 +671,7 @@ pub(crate) fn stopped_on(
     Some(StoppedSessionView {
         step: step.clone(),
         runner: seat.runner.clone(),
+        icon: runner_icon(state, &seat.runner),
         role: is_one_of_several.then(|| seat.role.clone()),
         provider,
         model: model.map(listed),

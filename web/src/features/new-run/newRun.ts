@@ -2430,15 +2430,17 @@ export class NewRun {
     const offer = this.offer(at, now);
     const sections = picker.sections(offer);
     const row = rows.find(({ sessions }) => same(sessions, at));
+    const runner = row && this.declared(row.runner);
     const several = rows.length > 1;
     const title = row ? (several ? labelOf(row) : PILL_NAMES.model) : ALL_STEPS;
     const nothingPicked =
-      row && !this.declared(row.runner)
+      row && !runner
         ? `The configuration declares no runner ${row.runner}. Pick a model for this run.`
         : "Pick a model to use it in every step.";
     return {
       kind: "models",
       title,
+      runner: runner ?? null,
       goesBack: several,
       byStep: at.kind === "of_runner" && (row?.seats.length ?? 0) > 1,
       models: {
@@ -2459,6 +2461,7 @@ export class NewRun {
       together.length > 1
         ? {
             sessions: EVERY_STEP,
+            runner: null,
             label: ALL_STEPS,
             model,
             reads: model ? modelWords(model) : CHOOSE_ONE_FOR_ALL,
@@ -2472,6 +2475,7 @@ export class NewRun {
         const own = this.modelOf(row);
         return {
           sessions: row.sessions,
+          runner: this.declared(row.runner),
           label: labelOf(row),
           model: own,
           reads: own ? modelWords(own) : CHOOSE_A_MODEL,
@@ -2721,6 +2725,8 @@ export interface StepModels {
 export interface StepRow {
   /** What an `enter` takes. */
   readonly sessions: Sessions;
+  /** A pick for all steps has no single runner. */
+  readonly runner: Pick<ExecutionRunner, "name" | "icon"> | null;
   /** Their steps: `plan, implement`, `review, second reviewer`. */
   readonly label: string;
   /** `null` when the steps differ, or nobody chose one. */
@@ -2736,6 +2742,7 @@ export interface StepRow {
 export interface RowModels {
   /** `Model` for a run with one row, else the row's label. */
   readonly title: string;
+  readonly runner: StepRow["runner"];
   /** Whether there are rows to go back to. */
   readonly goesBack: boolean;
   /** Whether `CHOOSE_BY_STEP` is offered. */

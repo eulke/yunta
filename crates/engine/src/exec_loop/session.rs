@@ -26,7 +26,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
+    Digest, GateId, NodePath, OptionId, OutputName, RunId, RunnerName, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
@@ -1107,7 +1107,7 @@ pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
     live_check_ctx: Arc<Mutex<(String, super::tasks::ClosedTasks)>>,
     session_id: SessionId,
-    runner_name: String,
+    runner_name: RunnerName,
     provider_id: yunta_domain::id::ProviderId,
     /// Whether the model it says is the one its provider runs by default in this run.
     runs_the_default: bool,
@@ -4086,7 +4086,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         "provider does not support session resume",
                         &[],
                         &[],
@@ -4118,7 +4118,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         &format!("native resume failed: {err}"),
                         &[],
                         &[],
@@ -4169,7 +4169,7 @@ async fn run_assigned_session(
                 model_name,
                 cli: runner.declaration.builtin,
                 effort: requested_effort.clone(),
-                runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
+                runner_name: Some(runner.name.clone()),
                 resume_handle: opened_handle,
                 launch: session_launch,
             }];
@@ -4265,6 +4265,7 @@ async fn run_assigned_session(
                 // `SessionSpec.system_prompt` above).
                 build_compiled_visit_prompt(
                     &inv,
+                    &runner.name,
                     draft.as_deref(),
                     &knowledge.markdown,
                     handover.as_ref(),
@@ -4367,7 +4368,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         &detail,
                         &open.last_green_criteria,
                         &open.last_red_criteria,
@@ -4401,7 +4402,7 @@ async fn run_assigned_session(
                 handover = Some(build_handover_digest(
                     engine,
                     &open.inv,
-                    &runner.name,
+                    runner.name.as_str(),
                     &format!("native resume failed on first turn: {err_detail}"),
                     &open.last_green_criteria,
                     &open.last_red_criteria,
@@ -4515,7 +4516,7 @@ mod tests {
     use super::*;
     use yunta_domain::document::{FindingLocation, FindingSeverity};
     use yunta_domain::event::{ActorKind, TurnAllocation};
-    use yunta_domain::id::{FindingId, RunnerName, Seq, Timestamp};
+    use yunta_domain::id::{FindingId, Seq, Timestamp};
 
     /// A native resume finds the session that first recorded its handle for the same provider,
     /// whether that session was opened with the handle or learned it before it closed; a handle

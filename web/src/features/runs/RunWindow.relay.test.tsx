@@ -4,12 +4,18 @@
 // the way to who takes over the next time and back.
 //
 // Reached by: `web/src/features/models/relay.ts`, `web/src/features/runs/runWindow.ts`,
-// `crates/protocol/src/thread.rs`.
+// `crates/protocol/src/thread.rs`, `crates/protocol/src/views.rs`.
 
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Role, RunThread, StandInView, VoiceMessage } from "../../protocol/generated";
+import type {
+  Role,
+  RunThread,
+  SessionView,
+  StandInView,
+  VoiceMessage,
+} from "../../protocol/generated";
 import {
   Layout,
   offScreen,
@@ -83,7 +89,7 @@ class CapDaemon extends RunDaemon {
     await this.sends({ ...callOf(seq, command), kind: "tool_incomplete" });
   }
 
-  private async sends(said: Pick<VoiceMessage, "seq" | "kind" | "text"> & Partial<VoiceMessage>) {
+  async sends(said: Pick<VoiceMessage, "seq" | "kind" | "text"> & Partial<VoiceMessage>) {
     const run_id = SCRIPT.run.id;
     const message = { run_id, session_id: CAP, turn: 1, first_seq: said.seq, at: SCRIPT.now };
     await act(async () => {
@@ -162,6 +168,37 @@ it("names the other model after its words, and nobody after the ones of the pers
   expect(own?.textContent).toBe("I read the policy first.");
   expect(other?.lastElementChild?.className).toBe("run-by");
   expect(other?.lastElementChild?.textContent).toBe("Opus 4.8");
+});
+
+it("keeps each runner with its own words when a fallback uses the same model", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new CapDaemon("capping_on_sol");
+  const { run } = daemon.at;
+  run.sessions = run.sessions
+    .map<SessionView>((session) => {
+      if (session.id === CAP) return { ...session, icon: "fox" };
+      if (session.id !== SOL) return session;
+      return {
+        ...session,
+        icon: "owl",
+        provider: "claude",
+        cli: "claude",
+        model: "claude-opus-5-6",
+        model_name: "Opus 5.6",
+      };
+    })
+    .reverse();
+  renderRunApp(daemon, RUN_ADDRESS);
+  await settle();
+  await daemon.tells(1, "I started here.");
+  await daemon.sends({ session_id: SOL, seq: 1, kind: "voice", text: "I finished here." });
+  const first = within(row()).getByRole("article", { name: "builder" });
+  const next = within(row()).getByRole("article", { name: "second" });
+  expect(within(first).getByText("I started here.")).toBeTruthy();
+  expect(within(next).getByText("I finished here.")).toBeTruthy();
+  expect(first.querySelector('[data-face="fox"]')).toBeTruthy();
+  expect(next.querySelector('[data-face="owl"]')).toBeTruthy();
 });
 
 it("says why with the keyboard, and says it nowhere before", async () => {

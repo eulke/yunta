@@ -33,6 +33,7 @@ use super::record::Narrowed;
 use super::roll::{Frame, Goes, Line, Row};
 use super::text::{Spot, Words};
 use crate::run_window::{CardPart, Evidence, Pointed, RecordSection, RunScreen};
+use crate::views::components::RunnerMark;
 use crate::views::signs::Things;
 
 /// Between two parts of a page of evidence: enough to tell where one ends.
@@ -142,6 +143,7 @@ impl From<LineTone> for Voice {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WorkLine {
     pub(super) label: SharedString,
+    pub(super) runner: Option<RunnerMark>,
     pub(super) mark: Mark,
     /// How it stands, for whoever does not see the sign. Empty where `says` has it.
     pub(super) word: SharedString,
@@ -182,6 +184,7 @@ impl StepUsed {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SessionLine {
     pub(super) about: SharedString,
+    pub(super) runner: Option<RunnerMark>,
     pub(super) figure: Figure,
     pub(super) visit: SharedString,
     pub(super) cost: SharedString,
@@ -196,6 +199,7 @@ pub(super) struct SessionLine {
 /// same drawing down the list.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EarlierLine {
+    pub(super) runner: Option<RunnerMark>,
     /// Which visit it was. Empty for what ran in between.
     pub(super) nth: SharedString,
     pub(super) says: SharedString,
@@ -244,12 +248,18 @@ pub(super) struct Title {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Who {
     pub(super) before: SharedString,
-    /// What stands before is the title of what follows.
-    pub(super) titles: bool,
+    pub(super) runner: Option<RunnerMark>,
     pub(super) figure: Figure,
     pub(super) after: SharedString,
     /// The whole of it, as somebody hears it.
     pub(super) heard: SharedString,
+}
+
+/// The model that signed an answer, and the runner whose session it used.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Byline {
+    pub(super) model: SharedString,
+    pub(super) runner: Option<RunnerMark>,
 }
 
 /// A name with its value, and what a press on the value does.
@@ -311,7 +321,7 @@ pub(super) enum Piece {
         words: Words,
         voice: Voice,
         /// The model that wrote them, after their end, when it is not the one a person picked.
-        by: Option<SharedString>,
+        by: Option<Byline>,
     },
     /// A stretch of what a command printed.
     Printed {

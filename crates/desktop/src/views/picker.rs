@@ -22,9 +22,9 @@ use gpui::{
     Point, Role, ScrollHandle, SharedString, Stateful, Text, Window,
 };
 use surco_tokens::Space;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerIcon};
 
-use super::components::{marked, Icon};
+use super::components::{marked, runner_face, Icon};
 use super::text_input::TextInput;
 use crate::theme::{eased, DesktopTheme};
 
@@ -531,6 +531,7 @@ pub(crate) fn separator(t: &DesktopTheme) -> Div {
 pub(crate) fn runner_line(
     id: SharedString,
     name: &str,
+    icon: Option<RunnerIcon>,
     model: Option<(Option<KnownCli>, &str, &str)>,
     t: &DesktopTheme,
 ) -> Stateful<Div> {
@@ -551,10 +552,12 @@ pub(crate) fn runner_line(
         .cursor_pointer()
         .hover(|line| line.bg(t.control_active()))
         .focus_visible(|line| line.shadow(focus_ring(t)))
+        .children(icon.map(|icon| runner_face(Some(icon), t, 20.)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.ink_primary())
                 .child(name.to_owned()),
@@ -800,6 +803,7 @@ impl Select {
 pub(crate) fn select_option(
     id: SharedString,
     label: SharedString,
+    leading: Option<AnyElement>,
     picked: bool,
     active: bool,
     t: &DesktopTheme,
@@ -823,6 +827,7 @@ pub(crate) fn select_option(
         .when(active, |row| row.bg(t.control_active()))
         .cursor_pointer()
         .hover(|row| row.bg(t.control_active()))
+        .children(leading)
         .child(div().flex_1().min_w_0().child(label))
         .child(if picked {
             Icon::Check

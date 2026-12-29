@@ -1,10 +1,11 @@
-//! The runners in Settings: their lines in the list of fields, and the rule or the fallbacks of
-//! one of them over it.
+//! The runners in Settings, with the identity, model or fallbacks of one of them open over it.
 //!
 //! What each line says is [`yunta_render::runner_settings`]'s. A wide list has the fallbacks in a
 //! column of their own; a narrow one puts them under the model, with the words that head that
 //! column. The sign of the cursor goes before the part of a runner the keys are on, so it says
 //! what Enter opens without a color.
+
+mod identity;
 
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
@@ -21,9 +22,10 @@ use super::popup::{ends, on_border, paint_with_keys, rule, Popup, Region};
 use super::text_box::wrapped;
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
 use crate::state::settings::fallbacks::Stop;
-use crate::state::settings::runners::{as_open, Part, Runners};
+use crate::state::settings::runners::{as_open, runner_line, Part, RunnerLine, Runners};
+use crate::state::settings::Edit;
 use crate::state::TuiApp;
-use crate::theme::TuiTheme;
+use crate::theme::{with_runner_icon, TuiTheme};
 
 /// The narrowest list with the fallbacks in a column: under it, the widest rule of today and what
 /// it runs do not fit beside two names.
@@ -40,6 +42,7 @@ const FALLBACK_CELLS: usize = 26;
 
 /// The columns of the table.
 pub(super) struct Columns {
+    icon: usize,
     name: usize,
     model: usize,
     /// `None` where the fallbacks go under the model.
@@ -48,11 +51,18 @@ pub(super) struct Columns {
 
 impl Columns {
     pub(super) fn of(rows: &[RunnerRow], width: usize) -> Self {
+        let icon = rows
+            .iter()
+            .filter_map(|row| row.icon)
+            .map(|icon| display_width(&with_runner_icon("", Some(icon))))
+            .max()
+            .unwrap_or(0);
         let names = rows.iter().map(|row| display_width(&row.name));
-        let name = names.max().unwrap_or(0).min(NAME_CELLS) + 2;
+        let name = (icon + names.max().unwrap_or(0)).min(NAME_CELLS) + 2;
         let fallbacks = (width >= WIDE_CELLS).then_some(FALLBACK_CELLS);
         let used = SIGN_CELLS + name + SIGN_CELLS + fallbacks.map_or(0, |cells| cells + SIGN_CELLS);
         Self {
+            icon,
             name,
             model: width.saturating_sub(used).max(1),
             fallbacks,
@@ -107,10 +117,19 @@ pub(super) fn lines(
     } else {
         theme.body()
     };
+    let icon = with_runner_icon("", row.icon);
     let mut first = vec![
         Span::styled(sign(Part::Name), theme.body()),
         Span::styled(
-            pad_to_width(name, columns.name, theme.ellipsis()),
+            format!("{icon:>width$}", width = columns.icon),
+            theme.muted(),
+        ),
+        Span::styled(
+            pad_to_width(
+                name,
+                columns.name.saturating_sub(columns.icon),
+                theme.ellipsis(),
+            ),
             style(Part::Name, name_style),
         ),
         Span::styled(sign(Part::Model), theme.body()),
@@ -207,8 +226,7 @@ pub(super) fn about(row: &RunnerRow, on: Part) -> String {
     format!("{of}{provider} · {opens}")
 }
 
-/// Paints the open rule or the open fallbacks beside `anchor`, and their keys in the last row of
-/// `area`. Does nothing while neither is open.
+/// Paints the open control beside `anchor`, and its keys in the last row of `area`.
 pub(super) fn paint_open(
     frame: &mut Frame<'_>,
     app: &TuiApp,
@@ -216,10 +234,24 @@ pub(super) fn paint_open(
     area: Rect,
     theme: &TuiTheme,
 ) {
-    let Some(view) = app.open_runner_view(app.now) else {
+    if let Some(Edit::Identity(edit)) = &app.editing_field {
+        identity::paint(frame, app, edit, anchor, area, theme);
+        return;
+    }
+    let Some(mut view) = app.open_runner_view(app.now) else {
         return;
     };
-    let runners = &app.config_state(app.settings_scope).fields.runners;
+    let fields = &app.config_state(app.settings_scope).fields;
+    let runners = &fields.runners;
+    if let Some(RunnerLine::Runner(runner)) = fields.selected().and_then(runner_line) {
+        if let Some(icon) = runners.row(&runner).and_then(|row| row.icon) {
+            let title = match &mut view {
+                OpenView::Rule(rule) => &mut rule.title,
+                OpenView::Fallbacks(list) => &mut list.title,
+            };
+            *title = with_runner_icon(title, Some(icon));
+        }
+    }
     let width = model_picker::model_cells(usize::from(area.width));
     let (popup, mode, hints) = match &view {
         OpenView::Rule(rule) => (
@@ -467,6 +499,7 @@ fn fallback(sign: &str, row: &FallbackRow, on: bool, width: usize, theme: &TuiTh
         (Some(model), FallbackKind::Runner) => (row.name.clone(), theme.words(&model.label)),
         (Some(model), FallbackKind::Model) => (theme.words(&model.label), model.provider.clone()),
     };
+    let name = with_runner_icon(&name, row.icon);
     let sign = format!("{cursor} {sign} ");
     let indent = display_width(&sign);
     let width = width.saturating_sub(indent);

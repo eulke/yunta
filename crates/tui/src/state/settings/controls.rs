@@ -56,19 +56,33 @@ impl Edit {
 fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut rows = Vec::new();
+    let runners = fields.runners.settings.runners();
     for (at, field) in form.fields.iter().enumerate() {
         let path = field.path.join(".");
-        // Search only what the table of runners and the options of a control say, never command
-        // bodies or credentials.
+        let mut label = full_label(field);
+        // Search only visible values. Keep runner instructions, command bodies and credentials out.
         let value = match (runner_line(field), &field.leeway) {
-            (Some(RunnerLine::Runner(runner)), _) => fields.runners.said(&runner),
+            (Some(RunnerLine::Runner(runner)), _) => {
+                let Some(row) = runners.iter().find(|row| row.runner == runner) else {
+                    continue;
+                };
+                label = crate::theme::with_runner_icon(&label, row.icon);
+                let model = row
+                    .model
+                    .as_ref()
+                    .map(|model| format!("{} {}", model.provider, model.label));
+                [model, row.fallbacks.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
             (_, Some(leeway)) => {
                 let names = leeway.options.iter().map(|way| way.name.as_str());
                 names.collect::<Vec<_>>().join(" ")
             }
             _ => String::new(),
         };
-        let label = full_label(field);
         let text = format!("{} {label} {path} {value}", field.section).to_lowercase();
         if terms.iter().all(|word| text.contains(word)) {
             rows.push(Row {

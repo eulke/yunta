@@ -17,14 +17,14 @@ use surco_tokens::CubicBezier;
 use yunta_domain::relay::{Figure, Joint};
 use yunta_render::relay::{Relay, CHOOSE_WHO_TAKES_OVER};
 
-use super::super::piece::{Does, Piece, Who};
+use super::super::piece::{Byline, Does, Piece, Who};
 use super::super::roll::{Goes, Line, Row};
 use super::super::thread::talk::INSIDE;
 use super::super::RunWindowView;
 use super::{chevron, LONGEST_LINE};
 use crate::theme::{eased, DesktopTheme};
 use crate::views::arrival::time_gone;
-use crate::views::components::{figure_parts, tip, Icon};
+use crate::views::components::{figure_parts, tip, Icon, RunnerMark};
 
 /// The middle of the gutter, which is the middle of the mark of a step.
 const AXIS: f32 = 8.;
@@ -151,6 +151,10 @@ impl RunWindowView {
     ) -> AnyElement {
         let key = &row.key;
         let entry = self.coming_in(key, cx);
+        let runner = relay
+            .runner
+            .as_deref()
+            .and_then(|name| RunnerMark::new(name, relay.icon));
         let turn = Does::Turn {
             row: key.clone(),
             open: !open,
@@ -171,6 +175,7 @@ impl RunWindowView {
             .flex_wrap()
             .items_center()
             .gap_x(t.scaled(10.))
+            .children(runner.map(|runner| runner.draw(key, t, 18.)))
             .child(
                 div()
                     .min_w_0()
@@ -314,30 +319,41 @@ fn node(key: &SharedString, entry: &Entry, t: &DesktopTheme) -> Div {
 
 /// The model that wrote the words of the row `key`, after the last of them. They keep its room, see
 /// [`room_for`].
-pub(super) fn who_wrote(key: &SharedString, by: &SharedString, t: &DesktopTheme) -> Stateful<Div> {
+pub(super) fn who_wrote(key: &SharedString, by: &Byline, t: &DesktopTheme) -> Stateful<Div> {
     let id = SharedString::from(format!("{key}/by"));
     let selector = id.to_string();
+    let runner = by.runner.as_ref().map(|runner| runner.draw(&id, t, 18.));
     div()
         .id(id)
         .role(Role::Label)
-        .aria_label(by.clone())
+        .aria_label(by.model.clone())
         .debug_selector(move || selector)
         .absolute()
         .right_0()
         .bottom_0()
         .max_w_full()
+        .flex()
+        .items_center()
+        .gap(t.scaled(4.))
         .text_right()
         .text_size(t.scaled(12.))
         .text_color(t.ink_muted())
-        .child(by.clone())
+        .children(runner)
+        .child(div().min_w_0().child(by.model.clone()))
 }
 
 /// What stands for the name `by` at the end of the words it is painted over. It is in the letters
 /// of the words, which are larger, and breaks where they do: the name fits wherever it does.
-pub(in crate::views::run_window) fn room_for(by: &str) -> String {
+pub(in crate::views::run_window) fn room_for(by: &Byline) -> String {
     /// A space no line breaks at, so a name of several words stays in one piece.
     const JOINS: &str = "\u{a0}";
-    format!("{BEFORE_A_NAME}{}", by.replace(' ', JOINS))
+    // Six spaces in the larger body face keep the runner mark and its gap with the name.
+    let face = if by.runner.is_some() {
+        JOINS.repeat(6)
+    } else {
+        String::new()
+    };
+    format!("{BEFORE_A_NAME}{face}{}", by.model.replace(' ', JOINS))
 }
 
 /// In a row at rest that says what came of it, the sign that its model changed.
@@ -356,16 +372,7 @@ pub(super) fn changed(key: &SharedString, who: SharedString, t: &DesktopTheme) -
 /// The models of a figure in a line of the record.
 pub(super) fn who(key: &SharedString, who: &Who, t: &DesktopTheme) -> Stateful<Div> {
     let some = |words: &SharedString| (!words.is_empty()).then(|| words.clone());
-    let before = some(&who.before).map(|before| {
-        div()
-            .min_w_0()
-            .when(who.titles, |title| {
-                title
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.ink_primary())
-            })
-            .child(before)
-    });
+    let before = some(&who.before).map(|before| div().min_w_0().child(before));
     let selector = key.to_string();
     div()
         .id(key.clone())
@@ -378,6 +385,7 @@ pub(super) fn who(key: &SharedString, who: &Who, t: &DesktopTheme) -> Stateful<D
         .text_size(t.scaled(13.))
         .line_height(t.scaled(20.))
         .text_color(t.ink_muted())
+        .children(who.runner.as_ref().map(|runner| runner.draw(key, t, 18.)))
         .children(before)
         .child(
             div()

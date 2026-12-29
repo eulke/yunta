@@ -15,6 +15,7 @@
 //! round, so a place counts only with its plan: one of a round that another replaced is no place
 //! of the gate that waits, and goes in the text with its round.
 
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::plan::card::PlanStanding;
 use yunta_protocol::methods::{DecisionResolveParams, PartNote, RunRequest, RunStartResult};
@@ -26,6 +27,7 @@ use yunta_protocol::views::{DecisionMenuEntry, DecisionSummaryView, GrantProposa
 use super::deciding::Keeping;
 use super::*;
 use crate::next_model::{same_model_button, ModelPill};
+use crate::relay::runner_of;
 
 /// Why words for a decision went nowhere, when somebody else's answer closed it.
 pub(super) const ANSWERED_BEFORE: &str = "It was answered before you sent this.";
@@ -445,6 +447,27 @@ pub struct Recipient {
     pub to: AddresseeKind,
     pub label: String,
     pub chosen: bool,
+    pub runner: Option<String>,
+    pub icon: Option<RunnerIcon>,
+}
+
+fn recipient_runner(run: &RunView, to: &AddresseeKind) -> (Option<String>, Option<RunnerIcon>) {
+    match to {
+        AddresseeKind::Session { session } => run
+            .sessions
+            .iter()
+            .find(|it| it.id == *session)
+            .map(runner_of)
+            .unwrap_or_default(),
+        AddresseeKind::NextAgent { node } => {
+            let step = run.route.nodes.iter().find(|it| it.path == *node);
+            match step.map(|it| it.seats.as_slice()) {
+                Some([seat]) => (Some(seat.runner.to_string()), seat.icon),
+                _ => (None, None),
+            }
+        }
+        AddresseeKind::Decision { .. } | AddresseeKind::NextRun { .. } => (None, None),
+    }
 }
 
 /// The amount that raises a limit, filled with what the engine proposes.
@@ -767,7 +790,7 @@ impl RunWindow {
             }),
             text: draft.map(|draft| draft.text.clone()).unwrap_or_default(),
             placeholder: to.prompt.clone(),
-            recipients: self.recipients(to),
+            recipients: self.recipients(run, to),
             may_ask: is_an_agent(&to.to) && self.may_ask(),
             // Of an agent that has not started, it is why nothing can be sent, and the button has it.
             note: (to.note.clone()).filter(|_| !matches!(to.to, AddresseeKind::NextAgent { .. })),
@@ -879,17 +902,22 @@ impl RunWindow {
         }
     }
 
-    fn recipients(&self, chosen: &Addressee) -> Vec<Recipient> {
+    fn recipients(&self, run: &RunView, chosen: &Addressee) -> Vec<Recipient> {
         let listed = self.addressees();
         if listed.len() < 2 && !is_an_agent(&chosen.to) {
             return Vec::new();
         }
         listed
             .iter()
-            .map(|to| Recipient {
-                to: to.to.clone(),
-                label: to.label.clone(),
-                chosen: to.to == chosen.to,
+            .map(|to| {
+                let (runner, icon) = recipient_runner(run, &to.to);
+                Recipient {
+                    to: to.to.clone(),
+                    label: to.label.clone(),
+                    chosen: to.to == chosen.to,
+                    runner,
+                    icon,
+                }
             })
             .collect()
     }

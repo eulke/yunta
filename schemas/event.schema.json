@@ -6825,12 +6825,34 @@
           },
           "type": "array"
         },
+        "icon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerIcon"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The face of this runner, independent of the provider and model."
+        },
         "model": {
           "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "personality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerPersonality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The working style applied to visits this runner starts."
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
@@ -6841,8 +6863,26 @@
       ],
       "type": "object"
     },
+    "RunnerIcon": {
+      "description": "A built-in drawing. The same key names the asset on every graphical client.",
+      "enum": [
+        "helmet",
+        "robot",
+        "cat",
+        "owl",
+        "fox",
+        "wizard",
+        "sprout",
+        "astronaut"
+      ],
+      "type": "string"
+    },
     "RunnerName": {
       "description": "Identifier of a configured runner.",
+      "type": "string"
+    },
+    "RunnerPersonality": {
+      "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
       "type": "string"
     },
     "RunnerVersions": {

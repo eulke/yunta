@@ -16,6 +16,9 @@
 //! host keys and re-recording them at each resume is rejected: it writes credentials and paths
 //! into the log and still leaves every launch between two resumes with stale values.
 
+mod runner;
+
+pub use runner::{RunnerIcon, RunnerPersonality};
 pub use yunta_provider_catalog::KnownCli;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -484,6 +487,29 @@ pub fn validate_fallback_effort(
 }
 
 impl RunnerConfig {
+    /// The fields a layer may set or an editor may copy from a parent layer.
+    pub const KEYS: &'static [&'static str] = &[
+        "provider",
+        "model",
+        "effort",
+        "fallback",
+        "icon",
+        "personality",
+    ];
+
+    /// A bare provider uses its own model and carries no runner instructions.
+    #[must_use]
+    pub fn new(provider: ProviderId) -> Self {
+        Self {
+            provider,
+            model: None,
+            effort: None,
+            fallback: Vec::new(),
+            icon: None,
+            personality: None,
+        }
+    }
+
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
         config.host.cli_of(&self.provider)
@@ -522,6 +548,12 @@ pub struct RunnerConfig {
     /// What takes over, in order, when the account of this one is refused.
     #[serde(default)]
     pub fallback: Vec<Fallback>,
+    /// The face of this runner, independent of the provider and model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
+    /// The working style applied to visits this runner starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<RunnerPersonality>,
 }
 
 /// MCP server definition in `mcp:`.
@@ -883,7 +915,7 @@ impl Config {
     #[must_use]
     pub fn redacted_for_remote_wire(&self) -> Self {
         Self {
-            run: self.run.redacted_for_wire(),
+            run: self.run.redacted_for_remote_wire(),
             host: self.host.redacted_for_remote_wire(),
         }
     }
@@ -972,16 +1004,19 @@ impl RunConfig {
     /// have.
     #[must_use]
     pub fn definition_of(&self, name: &RunnerName) -> Option<RunnerConfig> {
-        let of_a_provider = || {
-            let provider = ProviderId::parse(name.as_str()).ok()?;
-            Some(RunnerConfig {
-                provider,
-                model: None,
-                effort: None,
-                fallback: Vec::new(),
-            })
-        };
-        self.runners.get(name).cloned().or_else(of_a_provider)
+        self.runners
+            .get(name)
+            .cloned()
+            .or_else(|| ProviderId::parse(name.as_str()).ok().map(RunnerConfig::new))
+    }
+
+    /// Remote readers can identify the runner without receiving its prompt instructions.
+    pub(crate) fn redacted_for_remote_wire(&self) -> Self {
+        let mut out = self.redacted_for_wire();
+        for runner in out.runners.values_mut() {
+            runner.personality = None;
+        }
+        out
     }
 
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
@@ -2393,7 +2428,7 @@ fn parse_runner_config(
     providers: &BTreeMap<ProviderId, ProviderConfig>,
 ) -> Result<RunnerConfig, YamlError> {
     let map = node.as_mapping("runner")?;
-    reject_unknown_keys(map, &["provider", "model", "effort", "fallback"], "runner")?;
+    reject_unknown_keys(map, RunnerConfig::KEYS, "runner")?;
     let provider_node = map.get("provider").ok_or_else(|| {
         YamlError::at("missing-key", node.span, "runner requires `provider`", None)
     })?;
@@ -2446,11 +2481,37 @@ fn parse_runner_config(
             fallback.push(each);
         }
     }
+    let icon = map
+        .get("icon")
+        .map(|(_, value)| {
+            value
+                .as_str("runner.icon")?
+                .parse()
+                .map_err(|error: String| {
+                    YamlError::at("invalid-runner-icon", value.span, error, None)
+                })
+        })
+        .transpose()?;
+    let personality = match map.get("personality") {
+        Some((_, value)) => {
+            let text = value.as_str("runner.personality")?;
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text.parse().map_err(|error: String| {
+                    YamlError::at("invalid-runner-personality", value.span, error, None)
+                })?)
+            }
+        }
+        None => None,
+    };
     Ok(RunnerConfig {
         provider,
         model,
         effort,
         fallback,
+        icon,
+        personality,
     })
 }
 
@@ -5846,6 +5907,53 @@ permissions:
             }
             assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
         }
+    }
+
+    #[test]
+    fn runner_identity_round_trips_and_only_the_local_record_keeps_instructions() {
+        let source = "runners:\n  check:\n    provider: codex\n    icon: owl\n    personality: |\n      Ask for evidence.\n      State any gaps.\n";
+        let config = parse_config(source, ConfigScope::Project).unwrap().config;
+        let saved = serde_json::to_value(config.run.redacted_for_wire()).unwrap();
+        let runner = &saved["runners"]["check"];
+        assert_eq!(runner["icon"], "owl");
+        assert_eq!(runner["personality"], "Ask for evidence.\nState any gaps.");
+        assert_eq!(
+            serde_json::from_value::<RunConfig>(saved).unwrap(),
+            config.run
+        );
+        let remote = serde_json::to_value(config.redacted_for_remote_wire()).unwrap();
+        let public = &remote["runners"]["check"];
+        assert_eq!(public["icon"], "owl");
+        assert!(public.get("personality").is_none());
+    }
+
+    #[test]
+    fn absent_runner_identity_keeps_receipt_bytes() {
+        let original = r#"{"provider":"codex","effort":null,"fallback":[]}"#;
+        let old: RunnerConfig = serde_json::from_str(original).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), original);
+        let source = "runners:\n  check:\n    provider: codex\n    personality: '   '\n";
+        let config = parse_config(source, ConfigScope::Project).unwrap().config;
+        assert_eq!(config.run.runners.values().next(), Some(&old));
+    }
+
+    #[test]
+    fn runner_identity_rejects_invalid_icons_and_non_text_or_unbounded_instructions() {
+        let read = |field: &str| {
+            let source = format!("runners:\n  check:\n    provider: codex\n    {field}\n");
+            parse_config(&source, ConfigScope::Project)
+        };
+        for field in [
+            "icon: file",
+            "icon: 3",
+            "personality: false",
+            r#"personality: "question\u0007""#,
+        ] {
+            assert!(read(field).is_err(), "{field}");
+        }
+        let longest = format!("personality: {}", "é".repeat(2000));
+        read(&longest).unwrap();
+        assert!(read(&(longest + "é")).is_err());
     }
 
     #[test]

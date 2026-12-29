@@ -1,10 +1,11 @@
-//! The runners of one configuration layer: a table with the model of each and what a run does
-//! without it, and the panels that change them.
+//! The runners of one configuration layer, with their identities, models and fallbacks.
 //!
 //! [`yunta_render::runner_settings::RunnerSettings`] holds the rules and the words, one for each
 //! layer a person looks at. This view paints it and hands every edit to Settings as an event, for
 //! the draft of the layer: that draft, its check and its save are the ones of any other setting.
 //! The draft comes back as a form, which is what the table reads again.
+
+mod identity;
 
 use std::collections::BTreeMap;
 
@@ -12,6 +13,7 @@ use gpui::{
     AnyElement, EventEmitter, FontWeight, MouseDownEvent, Role, ScrollHandle, Stateful,
     Subscription, Text,
 };
+use yunta_domain::config::RunnerConfig;
 use yunta_domain::settings::{ConfigEdit, ConfigForm};
 use yunta_protocol::methods::Refresh;
 use yunta_protocol::views::ProviderModelsView;
@@ -22,11 +24,12 @@ use yunta_render::runner_settings::{
     FALLBACKS_IN_ORDER, FROM_OTHER_LAYERS, IF_IT_CANNOT_RUN, SEARCH_OR_TYPE,
 };
 
+use self::identity::Identity;
 use super::{layer, Layer};
 use crate::actions::DismissOverlay;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
-use crate::views::components::{heading, marked, Chevron, Icon};
+use crate::views::components::{heading, marked, runner_face, Chevron, Icon};
 use crate::views::factory_views::*;
 use crate::views::model_picker::{
     least_height, list, model_panel, search_row, walk_models, Does, Foot, Head, HoldsModelPicker,
@@ -40,8 +43,8 @@ use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::views::writing_box::side_button;
 use crate::workspace::DesktopStore;
 
-/// Holds the name of a runner on one line.
-const NAME_WIDTH: f32 = 98.;
+/// Holds a face beside the name or the new runner's name field.
+const NAME_WIDTH: f32 = 138.;
 
 /// Holds two names of runners, or what happens without any.
 const FALLBACK_WIDTH: f32 = 148.;
@@ -50,7 +53,7 @@ const FALLBACK_WIDTH: f32 = 148.;
 const REMOVE_WIDTH: f32 = 26.;
 
 /// A pane narrower than this has no room for the three columns, which go one under the other.
-const NARROW: f32 = 520.;
+const NARROW: f32 = 680.;
 
 /// Past this a line is long to follow from a name to its fallback.
 const TABLE_WIDTH: f32 = 720.;
@@ -68,7 +71,10 @@ const LEAST_MODELS: f32 = 166.;
 const UNDER_CONTROL: f32 = 16.;
 
 /// Edits for the draft of the layer on screen.
-pub(in crate::views::factory_views) struct RunnerEdits(pub(super) Vec<ConfigEdit>);
+pub(in crate::views::factory_views) struct RunnerEdits {
+    pub(super) edits: Vec<ConfigEdit>,
+    retry_identity: Option<Identity>,
+}
 
 pub(in crate::views::factory_views) struct RunnersView {
     store: Entity<DesktopStore>,
@@ -101,6 +107,7 @@ pub(in crate::views::factory_views) struct RunnersView {
 struct Held {
     settings: RunnerSettings,
     read: Option<ConfigForm>,
+    identity: Option<Identity>,
 }
 
 /// Where the table is, as Settings says each time it paints.
@@ -205,10 +212,13 @@ impl RunnersView {
     }
 
     /// Reads the form again, after a draft that did not take an edit.
-    pub(super) fn read_again(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_again(&mut self, refused: &RunnerEdits, cx: &mut Context<Self>) {
         let on = layer(self.store.read(cx));
         if let Some(held) = self.layers.get_mut(&on) {
             held.read = None;
+            if let Some(identity) = &refused.retry_identity {
+                held.identity = Some(identity.clone());
+            }
         }
         cx.notify();
     }
@@ -263,27 +273,44 @@ impl RunnersView {
     /// Whether the draft can be saved. A runner being added counts as a change once it is whole.
     pub(in crate::views::factory_views) fn can_save(&self, dirty: bool, cx: &App) -> bool {
         self.held(cx).map_or(dirty, |held| {
-            (dirty || held.is_adding()) && held.settings.can_save()
+            (dirty || held.is_adding() || held.identity_changed(cx)) && held.can_save()
         })
     }
 
-    /// Whether a runner lacks a name or a model, which keeps the draft from being saved.
+    /// Whether a runner needs a correction before the layer can be saved.
     pub(super) fn is_unfinished(&self, cx: &App) -> bool {
-        self.held(cx).is_some_and(|held| !held.settings.can_save())
+        self.held(cx).is_some_and(|held| !held.can_save())
     }
 
-    /// The edits that write the runner being added, before the draft is saved.
-    pub(super) fn finish(&mut self, cx: &mut Context<Self>) -> Vec<ConfigEdit> {
+    /// Stage both edits on a copy. Creating a runner consumes its unfinished row.
+    pub(super) fn finish(&mut self, cx: &mut Context<Self>) -> Option<Vec<ConfigEdit>> {
         self.close(cx);
+        let Some(held) = self.held(cx) else {
+            return Some(Vec::new());
+        };
+        if !held.can_save() {
+            return None;
+        }
+        let mut settings = held.settings.clone();
+        let mut edits = Vec::new();
+        if let Some(identity) = &held.identity {
+            edits = settings.act(identity.action(cx)).edits;
+        }
+        edits.extend(settings.act(RunnersAction::CreateRunner).edits);
+        Some(edits)
+    }
+
+    pub(super) fn accepted(&mut self, cx: &mut Context<Self>) {
         let on = layer(self.store.read(cx));
         let Some(held) = self.layers.get_mut(&on) else {
-            return Vec::new();
+            return;
         };
-        let edits = held.settings.act(RunnersAction::CreateRunner).edits;
-        if !edits.is_empty() {
+        held.identity = None;
+        if held.is_adding() {
+            held.settings.act(RunnersAction::CancelRunner);
             self.name.update(cx, |name, cx| name.clear(cx));
         }
-        edits
+        cx.notify();
     }
 
     /// Whether a search for the text of the place finds something here.
@@ -293,8 +320,10 @@ impl RunnersView {
     }
 
     fn finds_all(&self) -> bool {
-        let of_all = ["runners", "provider", "model", "effort", "fallback"];
-        of_all.iter().any(|word| word.contains(&self.place.query))
+        ["runners", "identity"]
+            .into_iter()
+            .chain(RunnerConfig::KEYS.iter().copied())
+            .any(|word| word.contains(&self.place.query))
     }
 
     fn rows<'a>(&'a self, held: &'a Held) -> impl Iterator<Item = RunnerRow> + 'a {
@@ -315,7 +344,7 @@ impl RunnersView {
     }
 
     /// Reads what the store has of the layer on screen.
-    fn sync(&mut self, cx: &Context<Self>) {
+    fn sync(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let on = layer(store);
         let editor = store.config_editors.get(&on.0);
@@ -325,12 +354,16 @@ impl RunnersView {
         let held = self.layers.entry(on.clone()).or_insert_with(|| Held {
             settings: RunnerSettings::new(store.settings_project()),
             read: None,
+            identity: None,
         });
+        held.settings.providers_read(&store.providers);
         if held.read.as_ref() != Some(form) {
             held.settings.form_read(form);
             held.read = Some(form.clone());
+            if let Some(edit) = &mut held.identity {
+                edit.sync(&held.settings, cx);
+            }
         }
-        held.settings.providers_read(&store.providers);
     }
 
     fn ask(&self, on: Layer, refresh: Refresh, cx: &mut Context<Self>) {
@@ -370,7 +403,10 @@ impl RunnersView {
         };
         let reaction = held.settings.act(action);
         if !reaction.edits.is_empty() {
-            cx.emit(RunnerEdits(reaction.edits));
+            cx.emit(RunnerEdits {
+                edits: reaction.edits,
+                retry_identity: None,
+            });
         }
         if let Some(refresh) = reaction.ask {
             self.ask(on, refresh, cx);
@@ -499,6 +535,7 @@ impl RunnersView {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close(cx);
+        self.discard_identity(&RunnerRef::New, cx);
         self.act(RunnersAction::CancelRunner, cx);
         self.name.update(cx, |name, cx| name.clear(cx));
         self.handle(&ADD.into(), cx).focus(window, cx);
@@ -511,6 +548,7 @@ impl RunnersView {
             self.removing = Some(row.name.clone());
             cx.notify();
         } else {
+            self.discard_identity(&row.runner, cx);
             self.act(RunnersAction::RemoveRunner(row.name.clone()), cx);
         }
     }
@@ -711,6 +749,7 @@ impl RunnersView {
             self.name_field(t, cx).into_any_element()
         } else {
             div()
+                .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.ink_primary())
                 .child(Text::new(
@@ -719,12 +758,19 @@ impl RunnersView {
                 ))
                 .into_any_element()
         };
+        let name = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(t.scaled(8.))
+            .child(self.identity_button(row, editable, t, cx))
+            .child(div().min_w_0().flex_1().child(name));
         let model = self.model_control(row, editable, t, cx);
         let last = match &row.fallbacks {
             Some(fallbacks) => {
                 self.fallback_control(&row.name, fallbacks.clone(), narrow, editable, t, cx)
             }
-            None => side_button("new-runner-cancel", "Cancel", false, t)
+            None => side_button("new-runner-cancel", "Cancel runner", false, t)
                 .border_color(gpui::transparent_black())
                 .bg(gpui::transparent_black())
                 .tab_index(0)
@@ -753,7 +799,7 @@ impl RunnersView {
                             .items_center()
                             .justify_between()
                             .min_h(t.scaled(34.))
-                            .child(name)
+                            .child(name.flex_1())
                             .children(removes),
                     )
                     .child(model)
@@ -778,7 +824,10 @@ impl RunnersView {
                     )
                 })
         });
-        div().child(line).children(self.under(row, narrow, t, cx))
+        div()
+            .child(line)
+            .children(self.under(row, narrow, t, cx))
+            .children(self.identity_editor(row, narrow, editable, t, cx))
     }
 
     /// What there is to say of a runner, under its line.
@@ -807,6 +856,7 @@ impl RunnersView {
                 .child(says("named", named_by))
                 .child(remove.on_click(cx.listener(move |view, _, _, cx| {
                     view.removing = None;
+                    view.discard_identity(&RunnerRef::Named(name.clone()), cx);
                     view.act(RunnersAction::RemoveRunner(name.clone()), cx);
                 })))
                 .child(keep.on_click(cx.listener(|view, _, _, cx| {
@@ -1064,12 +1114,19 @@ impl RunnersView {
                     .id(SharedString::from(format!("fallback-{at}")))
                     .role(Role::ListItem)
                     .aria_label(said)
+                    .when_some(entry.icon.filter(|_| runner.is_some()), |item, icon| {
+                        item.aria_description(format!("{} icon", icon.label()))
+                    })
                     .flex_1()
                     .min_w_0()
                     .children(runner.map(|name| {
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(t.scaled(6.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_primary())
+                            .child(runner_face(entry.icon, t, 18.))
                             .child(name)
                     }))
                     .children(entry.model.as_ref().map(|model| {
@@ -1110,8 +1167,11 @@ impl RunnersView {
         let then = remove_id(at);
         let model = other.model.as_ref();
         let model = model.map(|model| (model.cli, model.label.as_str(), model.provider.as_str()));
-        runner_line(id, &other.name, model, t)
+        runner_line(id, &other.name, other.icon, model, t)
             .role(Role::Button)
+            .when_some(other.icon, |line, icon| {
+                line.aria_description(format!("{} icon", icon.label()))
+            })
             .track_focus(&handle)
             .child(Icon::Plus.draw(t, 14., t.tone_accent_fg()))
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -1219,7 +1279,7 @@ impl Render for RunnersView {
         let lead = held.settings.lead();
         let rows: Vec<_> = self.rows(held).collect();
         let is_adding = held.is_adding();
-        let narrow = self.place.width < NARROW;
+        let narrow = self.place.width / t.zoom < NARROW;
         let add = editable.then(|| {
             let handle = self.handle(&ADD.into(), cx);
             side_button(ADD, "", false, &t)

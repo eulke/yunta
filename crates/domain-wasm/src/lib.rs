@@ -123,6 +123,11 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         model,
                         effort,
                         fallback,
+                        icon: json_str(robj, "icon").map(str::parse).transpose()?,
+                        personality: json_str(robj, "personality")
+                            .filter(|t| !t.trim().is_empty())
+                            .map(str::parse)
+                            .transpose()?,
                     },
                 );
             }

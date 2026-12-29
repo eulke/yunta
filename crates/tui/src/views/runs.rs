@@ -998,11 +998,12 @@ fn render_inspector(
             None => "Receipt",
         };
         facts.add(verdict, digest.to_string(), Tone::Default);
-    } else {
-        let active = run.sessions.iter().find(|s| s.active);
-        if let Some(talk) = active.and_then(|it| conversation_of(&run.sessions, &it.id)) {
-            let session = format!("{} / {}", talk.first().node, role_of(&talk));
-            facts.add("Session", session, Tone::Default);
+    } else if let Some(active) = run.sessions.iter().find(|s| s.active) {
+        if let Some(talk) = conversation_of(&run.sessions, &active.id) {
+            let role = role_of(&talk);
+            let who = crate::theme::with_runner(role, Some(role), &active.runner, active.icon);
+            let session = format!("{} / {who}", talk.first().node);
+            facts.add("Session", theme.words(&session), Tone::Default);
             facts.add_models("Model", &talk.figure());
         }
     }

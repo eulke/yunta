@@ -3569,6 +3569,16 @@
                 },
                 "type": "array"
               },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "model": {
                 "anyOf": [
                   {
@@ -4508,6 +4518,20 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
           },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
@@ -6642,6 +6666,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -6679,6 +6717,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -6891,6 +6939,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -7257,6 +7316,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -9262,6 +9331,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -9299,6 +9382,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -9511,6 +9604,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -9877,6 +9981,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -12122,6 +12236,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -12159,6 +12287,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -12371,6 +12509,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -12737,6 +12886,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -14530,6 +14689,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -14567,6 +14740,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -14779,6 +14962,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -15145,6 +15339,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -17498,6 +17702,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -17535,6 +17753,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -17747,6 +17975,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -18113,6 +18352,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -19915,6 +20164,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -19952,6 +20215,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -20164,6 +20437,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -20530,6 +20814,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -23007,6 +23301,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -23044,6 +23352,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -23256,6 +23574,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -23622,6 +23951,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -25944,6 +26283,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -25981,6 +26334,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -26193,6 +26556,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -26559,6 +26933,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -34009,12 +34393,34 @@
                 },
                 "type": "array"
               },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The face of this runner, independent of the provider and model."
+              },
               "model": {
                 "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "personality": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerPersonality"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The working style applied to visits this runner starts."
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
@@ -34025,8 +34431,26 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
+          "RunnerPersonality": {
+            "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
             "type": "string"
           },
           "RunnerVersions": {
@@ -54652,6 +55076,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -55394,6 +55832,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -61885,6 +62333,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -62627,6 +63089,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -65745,6 +66217,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -65782,6 +66268,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -65994,6 +66490,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -66360,6 +66867,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -70241,12 +70758,36 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerModelView": {
             "description": "The model of one runner: what its configuration says and what that is today.",
             "properties": {
               "from_starter": {
                 "description": "Whether the model is one an earlier starter configuration wrote, which nobody chose.",
                 "type": "boolean"
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "label": {
                 "description": "The rule in words: `Latest Opus`.",
@@ -70849,12 +71390,36 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerModelView": {
             "description": "The model of one runner: what its configuration says and what that is today.",
             "properties": {
               "from_starter": {
                 "description": "Whether the model is one an earlier starter configuration wrote, which nobody chose.",
                 "type": "boolean"
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "label": {
                 "description": "The rule in words: `Latest Opus`.",
@@ -73293,12 +73858,34 @@
                 },
                 "type": "array"
               },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The face of this runner, independent of the provider and model."
+              },
               "model": {
                 "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "personality": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerPersonality"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The working style applied to visits this runner starts."
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
@@ -73309,8 +73896,26 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
+          "RunnerPersonality": {
+            "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
             "type": "string"
           },
           "SecretName": {
@@ -73789,6 +74394,16 @@
                 },
                 "type": "array"
               },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "model": {
                 "type": [
                   "string",
@@ -73797,6 +74412,16 @@
               },
               "name": {
                 "type": "string"
+              },
+              "personality": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerPersonality"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "provider": {
                 "type": "string"
@@ -74120,6 +74745,24 @@
           },
           "PathPattern": {
             "description": "A place of the tree, as a person wrote it.\n\nNot a path: `migrations/**` is many files, and `migrations` is that directory whole.",
+            "type": "string"
+          },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
+          "RunnerPersonality": {
+            "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
             "type": "string"
           }
         },
@@ -89479,6 +90122,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -89516,6 +90173,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -89728,6 +90395,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -90094,6 +90772,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [
@@ -97925,12 +98613,34 @@
                 },
                 "type": "array"
               },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The face of this runner, independent of the provider and model."
+              },
               "model": {
                 "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "personality": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerPersonality"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The working style applied to visits this runner starts."
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
@@ -97941,8 +98651,26 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
+          "RunnerPersonality": {
+            "description": "Literal guidance for one runner. The workflow and its permissions still govern the visit.",
             "type": "string"
           },
           "RunnerVersions": {
@@ -101616,6 +102344,20 @@
             ],
             "type": "object"
           },
+          "RunnerIcon": {
+            "description": "A built-in drawing. The same key names the asset on every graphical client.",
+            "enum": [
+              "helmet",
+              "robot",
+              "cat",
+              "owl",
+              "fox",
+              "wizard",
+              "sprout",
+              "astronaut"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -101653,6 +102395,16 @@
                   }
                 ],
                 "description": "The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "description": "What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`\nwhen nothing says the version.",
@@ -101865,6 +102617,17 @@
                   }
                 ],
                 "description": "The session whose work this one goes on with, without a person starting it again. People\nread both as one conversation."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The runner's icon when this session opens. A rebind leaves earlier sessions alone."
               },
               "id": {
                 "$ref": "#/$defs/SessionId"
@@ -102231,6 +102994,16 @@
                   }
                 ],
                 "description": "What the step's reviewers must not share, and the models of the others."
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerIcon"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "model": {
                 "anyOf": [

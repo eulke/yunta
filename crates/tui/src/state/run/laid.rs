@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
 use yunta_domain::outside_plan::Choice;
 use yunta_domain::plan::card::PlanTarget;
@@ -549,7 +550,7 @@ impl Position {
 enum PaintedFrom {
     Entry(Box<ThreadEntry>),
     Talk {
-        line: TalkLine,
+        line: Box<TalkLine>,
         /// The cells its rows start at, which change when its step goes inside another row.
         inset: usize,
     },
@@ -577,8 +578,9 @@ pub(crate) struct StepColumns {
 pub(crate) enum How {
     /// Nothing in it folds.
     Still,
-    /// The line of a step that ended.
-    Step(StepColumns),
+    /// The line of a step that ended. Its session can arrive after its thread.
+    Step(StepColumns, Option<RunnerIcon>),
+    Message(bool, Option<RunnerIcon>),
     Whole(bool),
     Relay {
         counts: bool,
@@ -652,9 +654,9 @@ impl Memo {
         how: How,
         paint: impl FnOnce() -> Vec<Piece>,
     ) -> &[Arc<Piece>] {
-        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk { line: held, inset: at } if held == line && *at == inset);
+        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk { line: held, inset: at } if held.as_ref() == line && *at == inset);
         let from = || PaintedFrom::Talk {
-            line: line.clone(),
+            line: Box::new(line.clone()),
             inset,
         };
         self.piece(id, same, from, how, paint)

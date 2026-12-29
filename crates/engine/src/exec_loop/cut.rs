@@ -79,17 +79,17 @@ impl CutSession {
     pub(crate) fn find(events: &[Event], work: Work<'_>, line: &[ResolvedRunner]) -> Option<Self> {
         let open = last_open(events_of_this_call(events, work.step), work)?;
         let chosen_since = open.seat_given
-            || line.first().is_some_and(|first| {
-                let mut picked = open.picked.iter();
-                picked.any(|runner| runner.as_str() == first.name)
-            });
-        let ran = |one: &&ResolvedRunner| {
-            one.provider_id == *open.provider
+            || line
+                .first()
+                .is_some_and(|first| open.picked.contains(&first.name));
+        let ran = |one: &ResolvedRunner| {
+            open.runner.is_none_or(|name| name == &one.name)
+                && one.provider_id == *open.provider
                 && one.model.as_deref().unwrap_or(UNSAID) == open.model
         };
         // An adaptive runner gives each task its own level, so one with the exact level is first.
-        let exact = |one: &ResolvedRunner| ran(&one) && one.effort.as_deref() == open.effort;
-        let adaptive = |one: &ResolvedRunner| ran(&one) && one.adapts_to_the_task().is_some();
+        let exact = |one: &ResolvedRunner| ran(one) && one.effort.as_deref() == open.effort;
+        let adaptive = |one: &ResolvedRunner| ran(one) && one.adapts_to_the_task().is_some();
         let place = line.iter().position(exact);
         let place = place.or_else(|| line.iter().position(adaptive));
         let place = place.filter(|_| !chosen_since);
@@ -310,7 +310,7 @@ mod tests {
         };
         let declaration = ProviderDeclaration::resolve_checked(provider, None).unwrap();
         ResolvedRunner {
-            name: name.to_owned(),
+            name: runner(name),
             provider_id: ProviderId::parse(provider).unwrap(),
             kind: declaration.kind,
             declaration,
@@ -335,7 +335,7 @@ mod tests {
             cli: None,
             effort: one.effort,
             review_role: None,
-            runner_name: Some(runner(&one.name)),
+            runner_name: Some(one.name),
             goes_on_from: None,
             launch: SessionLaunch::example(),
         }
@@ -525,6 +525,10 @@ mod tests {
         use DecisionKind::{OutsidePlan, Questions, Reopen};
         let opus = |number| opens(number, "builder claude opus high");
         let astra = |number| opens(number, "spare codex astra low");
+        let mut unnamed = astra(1);
+        if let EventBody::SessionOpened { runner_name, .. } = &mut unnamed {
+            *runner_name = None;
+        }
         let fails = || EventBody::NodeFailed {
             node: step(),
             visit: 1,
@@ -544,6 +548,12 @@ mod tests {
                 daemon,
                 vec![opus(1), turn(1), resumes(None)],
                 "0 handle-1",
+            ),
+            (
+                "a restart with no runner name in the log",
+                daemon,
+                vec![unnamed, turn(1), resumes(None)],
+                "1 handle-1",
             ),
             (
                 "a restart before the session was told a thing",

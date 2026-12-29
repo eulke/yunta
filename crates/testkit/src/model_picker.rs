@@ -478,6 +478,8 @@ impl ModelPickerScript {
             ConfigRunnerChoice {
                 provider: text("provider").unwrap_or_default(),
                 model: text("model"),
+                icon: text("icon").and_then(|key| key.parse().ok()),
+                personality: text("personality").and_then(|value| value.parse().ok()),
                 effort: text("effort"),
                 fallback: fallback.map(str::to_owned).collect(),
                 name,

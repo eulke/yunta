@@ -11,6 +11,7 @@ use yunta_render::run_window::StepAmount;
 use super::earlier::earlier;
 use super::talk::{printed, Talks, INSIDE};
 use super::ENTRY;
+use crate::views::components::RunnerMark;
 use crate::views::run_window::paint::relay::spoken;
 use crate::views::run_window::piece::{Piece, StepUsed, Telling, Voice, WorkLine};
 
@@ -22,6 +23,7 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
         node,
         label,
         by,
+        sessions,
         task,
         state,
         summary,
@@ -47,6 +49,9 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
     });
     let line = WorkLine {
         label: label.clone().into(),
+        runner: sessions
+            .last()
+            .and_then(|id| RunnerMark::of_session(run, id)),
         mark: state.mark(),
         word: word.into(),
         visits: sign.clone(),

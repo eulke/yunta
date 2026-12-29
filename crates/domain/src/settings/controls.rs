@@ -91,6 +91,8 @@ impl ConfigCatalog {
                 model: runner.model.clone(),
                 effort: runner.effort.clone(),
                 fallback: runner.fallback.iter().map(ToString::to_string).collect(),
+                icon: runner.icon,
+                personality: runner.personality.clone(),
             })
             .collect();
         Self {

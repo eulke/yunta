@@ -1,11 +1,14 @@
 import { ChevronDown, SquareTerminal } from "lucide-react";
 import { Fragment, memo, type ReactNode, useContext, useState } from "react";
 import { Part } from "../../../components/count/Total";
+import { RunnerFace } from "../../../components/RunnerFace";
 import { exceptionsOf, totalOf } from "../../../lib/breakdown";
 import { marked } from "../../../lib/marks";
 import { counted } from "../../../lib/words";
-import type { RunView } from "../../../protocol/generated";
+import type { RunView, SessionView } from "../../../protocol/generated";
+import { RunnerName } from "../../models/RunnerName";
 import type { Along, Relay } from "../../models/relay";
+import type { Step } from "../evidenceWords";
 import { ModelRelay } from "../ModelRelay";
 import { PlainText } from "../PlainText";
 import { OpenRows, useRunScreen } from "../runScreen";
@@ -19,8 +22,29 @@ import {
   TOOLS,
   type ToolRow,
 } from "../runWindow";
-import { useClock, useListening, useTalk } from "../useLiveRun";
+import { useClock, useListening, useOfWindow, useTalk } from "../useLiveRun";
 import { Mark } from "./Mark";
+
+/** The heading names the original role. A handoff or a separate review role needs its own byline. */
+function namedInHeading(run: RunView | null, sessions: readonly string[]): SessionView | undefined {
+  if (sessions.length !== 1) return;
+  const author = run?.sessions.find(({ id }) => id === sessions[0]);
+  const role = author?.accounting?.review_role;
+  if (!author?.runner || author.took_over || author.goes_on_from) return;
+  if (role && role !== author.runner) return;
+  return author;
+}
+
+export function StepBy({ step }: { step: Step }) {
+  const { live } = useRunScreen();
+  const icon = useOfWindow(live, ({ run }) => namedInHeading(run, step.sessions)?.icon ?? null);
+  return (
+    <span className="run-step-by">
+      {icon && <RunnerFace icon={icon} size={18} className="mr-1.5" />}
+      {step.by}
+    </span>
+  );
+}
 
 /**
  * What the sessions of a row said and did, one after the other. Where another model answers, a
@@ -30,24 +54,29 @@ export function Talk({
   of,
   sessions,
   working,
+  hasBy = false,
 }: {
   /** What shows it: an entry of the thread, or the evidence. */
   of: string;
   sessions: readonly string[];
   /** Whether the last of them is at work. */
   working: boolean;
+  /** A step in the thread names its worker in the heading. Evidence has no such heading. */
+  hasBy?: boolean;
 }) {
   const { live } = useRunScreen();
   useTalk(live, sessions);
   const { model } = live;
   // What a person finds as they come is no news to them.
   const [found] = useState(() => whoAnswers(model.run));
+  const named = hasBy && namedInHeading(model.run, sessions);
   const talks = sessions.map((session) => ({ session, lines: model.talk(sessions, session) }));
   return talks.map(({ session, lines }, at) => (
     <SessionTalk
       key={session}
       of={of}
       session={session}
+      author={named ? undefined : model.run?.sessions.find(({ id }) => id === session)}
       lines={lines}
       goesInto={talks[at - 1]?.lines.at(-1)?.along === "through"}
       isNews={(relay) => !found.has(comesIn(relay))}
@@ -79,6 +108,7 @@ function answersIn(session: string, model: string): string {
 function SessionTalk({
   of,
   session,
+  author,
   lines,
   goesInto,
   isNews,
@@ -86,6 +116,7 @@ function SessionTalk({
 }: {
   of: string;
   session: string;
+  author: SessionView | undefined;
   lines: readonly TalkLine[];
   /** Whether the line of the session before it comes down to this one. */
   goesInto: boolean;
@@ -102,8 +133,18 @@ function SessionTalk({
   const goesFurtherBack = model.goesFurtherBack(session);
   const problem = model.voiceProblem(session);
   const last = lines.at(-1);
+  const first = lines[0];
+  const namedByRelay =
+    first?.kind === "relay" &&
+    first.runner === author?.runner &&
+    first.icon === (author?.icon ?? null);
   return (
-    <div className="run-talk" data-live={working || undefined}>
+    <article className="run-talk" data-live={working || undefined} aria-label={author?.runner}>
+      {author?.runner && (first || working) && !namedByRelay ? (
+        <small className="run-author">
+          <RunnerName name={author.runner} icon={author.icon} />
+        </small>
+      ) : null}
       {goesFurtherBack || problem ? (
         <Beside along={goesInto ? "through" : null}>
           {goesFurtherBack ? (
@@ -143,7 +184,7 @@ function SessionTalk({
         ),
       )}
       {working ? <LiveLine session={session} along={last?.along ?? null} /> : null}
-    </div>
+    </article>
   );
 }
 

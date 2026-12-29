@@ -242,6 +242,30 @@ describe("the thread under the person who reads", () => {
     expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
   });
 
+  it("shows the selected session's runner even when the next agent uses the same model", async () => {
+    const daemon = new RunDaemon("building");
+    for (const session of daemon.at.run.sessions) {
+      session.icon = session.id === CAP_AGENT ? "owl" : "cat";
+    }
+    const { user } = await open("building", { daemon });
+    const recipient = button(/^Recipient:/);
+    expect(recipient.querySelector('[data-face="owl"]')).toBeTruthy();
+    expect(recipient.title).toContain("Runner builder");
+    expect(recipient.getAttribute("aria-description")).toBe("Runner builder · owl");
+    await user.click(recipient);
+    const next = screen.getByRole("menuitemradio", { name: "To overflow · builder" });
+    expect(next.querySelector('[data-face="cat"]')).toBeTruthy();
+    expect(next.title).toContain("Runner builder");
+    await user.click(next);
+    expect(recipient.querySelector('[data-face="cat"]')).toBeTruthy();
+    await user.click(recipient);
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    expect(recipient.querySelector("[data-face]")).toBeNull();
+    expect(recipient.getAttribute("aria-label")).toBe("Recipient: Side chat");
+    expect(recipient.getAttribute("aria-description")).toBe("Only you");
+    expect(recipient.title).not.toContain("builder");
+  });
+
   it("keeps Side chat selected while the writer replaces the entire message", async () => {
     const { user, daemon } = await open("building");
     await user.type(message(), "Explain the change.");

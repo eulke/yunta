@@ -14,6 +14,7 @@ fn runner(label: &str, today: Option<&str>) -> RunnerModelView {
         effort: Some("high".to_string()),
     });
     RunnerModelView {
+        icon: None,
         rule: ModelRule::ProviderDefault,
         label: label.to_string(),
         today,

@@ -147,6 +147,7 @@ fn session(at: Step) -> StoppedSessionView {
         provider: (asks_for.as_ref()).map_or_else(ProviderId::example, |it| it.provider.clone()),
         model: asks_for.as_ref().and_then(models::today),
         runner,
+        icon: asks_for.and_then(|runner| runner.icon),
         role: None,
         refused: Vec::new(),
         distinct: None,

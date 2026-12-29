@@ -24,6 +24,7 @@ pub(crate) fn session(
         node: NodePath::parse(step).unwrap_or_else(|_| NodePath::example()),
         visit: 1,
         runner: runner.to_owned(),
+        icon: super::models::icon(runner),
         provider: cli.profile().id.to_owned(),
         cli: Some(cli),
         model: name.to_lowercase().replace(' ', "-"),
@@ -152,7 +153,7 @@ fn hands_over(run: &mut RecordedRun) {
     let next = self::session(
         "01KZDTMM80TAKES0VERTHED0CS",
         session.node.as_str(),
-        &session.runner,
+        "reviewer",
         KnownCli::Codex,
         "GPT 6.3 Astra",
     );

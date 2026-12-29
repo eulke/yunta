@@ -11,6 +11,7 @@ use yunta_render::usage::{
     by_model, by_step, notes, Bar, ModelRow, StepRow, TokenKind, BY_PROVIDER, BY_SESSION, BY_STEP,
 };
 
+use crate::views::components::RunnerMark;
 use crate::views::run_window::paint::usage::length;
 use crate::views::run_window::piece::{Does, Piece, SessionLine, Telling, Voice, SECTION};
 
@@ -180,6 +181,7 @@ fn one_session(tell: &mut Telling, spent: &Spent, widest: &SharedString, above: 
     let heard: Vec<String> = heard.into_iter().flatten().collect();
     let line = SessionLine {
         about: about.join(", ").into(),
+        runner: RunnerMark::new(&spent.session.runner, spent.session.icon),
         figure: spent.figure(),
         visit: format!("visit {}", spent.session.visit).into(),
         cost: cost.unwrap_or_default().into(),

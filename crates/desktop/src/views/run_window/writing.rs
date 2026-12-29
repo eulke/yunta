@@ -27,7 +27,7 @@ use super::piece::{tone_of_telling, Does};
 use super::text::with_code;
 use super::{RunWindowView, NARROW_TALK};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::{tip, Icon};
+use crate::views::components::{runner_face, tip, Icon, RunnerMark};
 use crate::views::picker::focus_ring;
 use crate::views::signs::sign;
 use crate::views::text_input::TextInput;
@@ -690,8 +690,16 @@ impl RunWindowView {
         let alone = writing.recipients.len() == 1 && !writing.may_ask && interrupt.is_none();
         let id = if alone { "run-to" } else { "run-recipient" };
         let theme = *t;
+        let runner = chosen.runner.as_ref().filter(|_| !private);
         let words = if private {
             "Side chat. Only you can see this question.".into()
+        } else if let Some(runner) = runner {
+            let hint = if interrupt.is_some() {
+                ". Change recipient or interrupt turn"
+            } else {
+                ""
+            };
+            format!("Runner: {runner}{hint}").into()
         } else if interrupt.is_some() {
             "Change recipient or interrupt turn".into()
         } else {
@@ -712,9 +720,12 @@ impl RunWindowView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.ink_primary())
             .tooltip(move |_, cx| tip(words.clone(), theme, cx))
+            .when_some(runner, |to, runner| {
+                to.aria_description(format!("Runner: {runner}"))
+            })
             .children(audience.map(|audience| match audience {
                 Audience::SideChat => Icon::Lock.draw(t, 19., t.tone_accent_fg()),
-                Audience::Agent => Icon::Agent.draw(t, 22., t.tone_accent_fg()),
+                Audience::Agent => runner_face(chosen.icon, t, 22.),
             }))
             .child(div().min_w_0().truncate().child(label.clone()));
         if alone {
@@ -748,6 +759,10 @@ impl RunWindowView {
                 };
                 Value {
                     label: recipient.label.clone().into(),
+                    runner: recipient
+                        .runner
+                        .as_deref()
+                        .and_then(|name| RunnerMark::new(name, recipient.icon)),
                     picked: recipient.chosen && !private,
                     does: Does::Act(select),
                 }
@@ -756,6 +771,7 @@ impl RunWindowView {
         if writing.may_ask {
             values.push(Value {
                 label: "Side chat".into(),
+                runner: None,
                 picked: private,
                 does: Does::Act(Action::AddressMessage(Audience::SideChat)),
             });
@@ -763,6 +779,7 @@ impl RunWindowView {
         if let Some(interrupt) = interrupt {
             values.push(Value {
                 label: interrupt.label.clone().into(),
+                runner: None,
                 picked: false,
                 does: Does::Act(Action::Press(Press::Interrupt)),
             });

@@ -7,6 +7,7 @@
 
 mod controls;
 pub(crate) mod fallbacks;
+pub(crate) mod identity;
 pub(crate) mod leeway;
 pub(crate) mod runners;
 #[cfg(test)]
@@ -50,6 +51,7 @@ pub(crate) struct Fields {
 #[derive(Clone, Debug)]
 pub(crate) enum Edit {
     Field(Box<ConfigField>),
+    Identity(identity::Identity),
     /// What a step does outside its plan.
     Leeway(leeway::LeewayKeys),
     Search(usize),
@@ -84,7 +86,7 @@ impl Edit {
             Self::Name(_) => "Dotted field path".into(),
             Self::Search(_) => "Find a setting".into(),
             // Its control says its own title.
-            Self::Leeway(_) => String::new(),
+            Self::Leeway(_) | Self::Identity(_) => String::new(),
             Self::Pick { field, .. } => field.label.clone(),
             Self::Order { field, adding, .. } => {
                 if adding.is_some() {
@@ -338,11 +340,13 @@ impl TuiApp {
                 keys.paste(raw);
                 return;
             }
-            if edit.command() {
-                if !self.settings_edit_line.insert_command(raw) {
-                    self.config_state_mut(self.settings_scope).fields.error =
-                        Some("Paste contains unsafe terminal controls. Nothing inserted.".into());
-                }
+            if let Edit::Identity(identity) = edit {
+                identity.on = identity::Field::Personality;
+            }
+            if edit.command() || matches!(edit, Edit::Identity(_)) {
+                let inserted = self.settings_edit_line.insert_literal(raw);
+                self.config_state_mut(self.settings_scope).fields.error = (!inserted)
+                    .then(|| "Paste contains unsafe terminal controls. Nothing inserted.".into());
                 return;
             }
             if matches!(edit, Edit::Order { adding: None, .. } | Edit::Remove { .. }) {
@@ -363,7 +367,7 @@ impl TuiApp {
         self.config_state_mut(self.settings_scope).fields.error = None;
     }
 
-    fn close_setting(&mut self) {
+    pub(super) fn close_setting(&mut self) {
         self.editing_settings = false;
         self.editing_field = None;
         self.settings_edit_line.clear();
@@ -446,7 +450,7 @@ impl TuiApp {
         let text = self.settings_edit_line.as_str().to_owned();
         let action = match edit {
             Edit::Search(_) | Edit::Pick { .. } | Edit::Order { .. } => return self.choose(edit),
-            Edit::Leeway(_) => return Ok(Vec::new()),
+            Edit::Leeway(_) | Edit::Identity(_) => return Ok(Vec::new()),
             Edit::Field(f) => {
                 let current = self
                     .config_state(self.settings_scope)
@@ -572,6 +576,9 @@ impl TuiApp {
             if let Edit::Leeway(keys) = edit {
                 return self.leeway_key(key, keys);
             }
+            if let Edit::Identity(identity) = edit {
+                return self.identity_key(key, identity);
+            }
             let menu = edit.menu_cursor();
             match key.code {
                 KeyCode::Esc => {
@@ -612,7 +619,7 @@ impl TuiApp {
                 KeyCode::Char('n')
                     if key.modifiers.contains(KeyModifiers::CONTROL) && edit.command() =>
                 {
-                    self.settings_edit_line.insert_command("\n");
+                    self.settings_edit_line.insert_break();
                 }
                 KeyCode::Left => self.settings_edit_line.move_left(),
                 KeyCode::Right => self.settings_edit_line.move_right(),
@@ -644,9 +651,12 @@ impl TuiApp {
             .ok_or("Open Advanced YAML to repair this layer.")?;
         let selected = fields.selected().ok_or("No field selected.")?.clone();
         if let Some(line) = runner_line(&selected) {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char(' ') => return self.open_runner_line(line),
-                KeyCode::Char('x') => return self.remove_runner_line(line),
+            match (key.code, line) {
+                (KeyCode::Enter | KeyCode::Char(' '), line) => return self.open_runner_line(line),
+                (KeyCode::Char('f'), runners::RunnerLine::Runner(runner)) => {
+                    return self.edit_identity(runner)
+                }
+                (KeyCode::Char('x'), line) => return self.remove_runner_line(line),
                 _ => {}
             }
         }
@@ -758,6 +768,7 @@ impl TuiApp {
                 }
                 KeyCode::Home | KeyCode::Char('g') => Some(0),
                 KeyCode::End | KeyCode::Char('G') => Some(total.saturating_sub(1)),
+                KeyCode::Char('f') if fields.selected().and_then(runner_line).is_some() => None,
                 KeyCode::Enter | KeyCode::Char(' ' | 'x' | '+' | 'c' | 'a' | 'p') => None,
                 _ => return None,
             };

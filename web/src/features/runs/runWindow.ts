@@ -114,6 +114,8 @@ import {
   isSameModel,
   plainFigure,
   type Relay,
+  type RunnerIdentity,
+  runnerOf,
   type Writer,
 } from "../models/relay";
 import { capital } from "../models/words";
@@ -535,11 +537,25 @@ export interface Button {
   readonly model: ModelPill | null;
 }
 
-export interface Recipient {
+export interface Recipient extends RunnerIdentity {
   readonly id: string;
   readonly to: AddresseeKind;
   readonly label: string;
   readonly chosen: boolean;
+}
+
+function recipientRunner(run: RunView, to: AddresseeKind): RunnerIdentity {
+  switch (to.kind) {
+    case "session":
+      return runnerOf(run.sessions.find(({ id }) => id === to.session));
+    case "next_agent": {
+      const seats = run.route.nodes.find(({ path }) => path === to.node)?.seats;
+      return runnerOf(seats?.length === 1 ? seats[0] : undefined);
+    }
+    case "decision":
+    case "next_run":
+      return { runner: null, icon: null };
+  }
 }
 
 /** The amount that raises a limit, filled with what the engine proposes. */
@@ -3347,6 +3363,7 @@ export class RunWindow {
       to: listed.to,
       label: listed.label,
       chosen: keyOf(listed.to) === keyOf(to.to),
+      ...recipientRunner(run, listed.to),
     }));
     return {
       kind: "writing",

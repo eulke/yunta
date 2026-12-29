@@ -423,6 +423,7 @@ impl RunWindowView {
     fn limit(&mut self, form: &LimitForm, t: &DesktopTheme, cx: &Context<Self>) -> AnyElement {
         let caps = form.caps.iter().map(|(cap, label)| Value {
             label: (*label).into(),
+            runner: None,
             picked: *cap == form.cap,
             does: Does::Act(Action::SetLimit {
                 cap: *cap,
@@ -434,6 +435,7 @@ impl RunWindowView {
             let whole = [None].into_iter();
             let nodes = whole.chain(form.nodes.iter().cloned().map(Some));
             let nodes = nodes.map(|node| Value {
+                runner: None,
                 label: match &node {
                     None => "The whole run".into(),
                     Some(node) => node.to_string().into(),

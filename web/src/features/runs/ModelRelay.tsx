@@ -4,6 +4,7 @@ import { useContext, useId, useState } from "react";
 import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
 import { ModelFigure } from "../models/ModelFigure";
+import { RunnerName } from "../models/RunnerName";
 import { type Along, type Relay, spokenFigure } from "../models/relay";
 import { OpenRows, useRunScreen } from "./runScreen";
 
@@ -13,7 +14,7 @@ import { OpenRows, useRunScreen } from "./runScreen";
  */
 export function ModelRelay({
   id,
-  relay: { figure, sentence, listOf },
+  relay: { figure, sentence, listOf, runner, icon },
   along,
   isNews,
 }: {
@@ -41,12 +42,14 @@ export function ModelRelay({
           aria-expanded={open}
           aria-controls={why}
           aria-label={`${spokenFigure(figure)}, ${figure.label}`}
+          aria-description={runner ?? undefined}
           onClick={(event) => fold(id, event.currentTarget, !open)}
         >
           <span className="run-relay-node">
             <ArrowRightLeft aria-hidden />
           </span>
           <span className="run-relay-words">
+            {runner && <RunnerName name={runner} icon={icon} />}
             <ModelFigure of={figure} />
             <span className="run-relay-label">
               {figure.label}

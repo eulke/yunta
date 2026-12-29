@@ -37,17 +37,21 @@ use serde_json::Value;
 use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, FindingId, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::relay::Conversation;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, DecisionMarkOpenedParams, Role, SideChatGetParams};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::{AddresseeKind, RunThread, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
+use yunta_protocol::views::{
+    Page, ProviderModelsView, ProviderStatusView, RunView, SessionView, VoiceMessage,
+};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
+use yunta_render::relay::{conversation_of, role_of};
 use yunta_render::run_window::{
     held_open, opens_by_itself, rows_kept, unread_says, visits_say, Action, AmountChoice, Call,
     ChatAct, ChatRow, Confirmation, Focus, Header, KeptNote, LeewayAct, LeewayRow, Link, MenuAct,
-    ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, UsageCard,
-    WaitingDecision, Writing, WritingBox,
+    ModelAct, NoteGoing, Opens, Press, Quoted, Reaction, Recipient, RunWindow, TonedLine,
+    UsageCard, WaitingDecision, Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -1817,6 +1821,35 @@ impl RunScreen {
 
     // The lists.
 
+    /// The role the conversation starts with, even after a fallback takes over.
+    pub(crate) fn session_role<'a>(&'a self, session: &'a SessionView) -> &'a str {
+        if session.goes_on_from.is_some() {
+            let talk = self
+                .window
+                .run()
+                .and_then(|run| conversation_of(&run.sessions, &session.id));
+            if let Some(talk) = talk {
+                return role_of(&talk);
+            }
+        }
+        role_of(&Conversation::of(session))
+    }
+
+    pub(crate) fn recipient_label(&self, to: &Recipient) -> String {
+        let (Some(runner), Some(_)) = (&to.runner, to.icon) else {
+            return to.label.clone();
+        };
+        let role = match (&to.to, self.window.run()) {
+            (AddresseeKind::Session { session }, Some(run)) => run
+                .sessions
+                .iter()
+                .find(|s| &s.id == session)
+                .map(|s| self.session_role(s)),
+            _ => Some(runner.as_str()),
+        };
+        crate::theme::with_runner(&to.label, role, runner, to.icon)
+    }
+
     fn pick_recipient(&mut self) {
         let Some(writing) = self.writing() else {
             return;
@@ -1824,7 +1857,10 @@ impl RunScreen {
         let recipients = &writing.recipients;
         self.picking = Some(Picking {
             title: "Write to",
-            rows: recipients.iter().map(|to| to.label.clone()).collect(),
+            rows: recipients
+                .iter()
+                .map(|to| self.recipient_label(to))
+                .collect(),
             at: recipients.iter().position(|to| to.chosen).unwrap_or(0),
             takes: Takes::Recipient(recipients.iter().map(|to| to.to.clone()).collect()),
         });

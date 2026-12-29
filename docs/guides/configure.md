@@ -37,7 +37,7 @@ Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunt
 
 ## Connect a provider and a real test
 
-Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Personal** for your own machine when you connect locally.
+Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Person** for your own machine when you connect locally.
 
 1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Follow the CLI's default, the newest version of a family such as Opus, or one version you choose.
 2. In **Commands**, add `test` and enter the command that tests your repository.
@@ -55,7 +55,9 @@ commands:
   test: { cmd: "sh tests/retry.sh" }
 ```
 
-A **runner** names a role that the workflow uses. A workflow never names a model, so each project decides which model each role runs. See [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for what `model`, `effort` and `fallback` take, and [pick the models of one run](../reference/cli-and-config.md#pick-the-models-of-one-run) to change them once.
+A workflow names a **runner** and each project chooses its model. You can also give the runner an [icon and personality](../reference/language.md#runner-identity) or [pick another model for one run](../reference/cli-and-config.md#pick-the-models-of-one-run).
+
+To share a runner with your team, save it in **Project** and commit the project configuration. Editing an inherited runner copies its entire definition into this layer. Review the personality before sharing it.
 
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 

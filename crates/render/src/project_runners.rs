@@ -5,7 +5,7 @@
 //! that rule stands for in one project. The rules come from the configuration that project
 //! resolves to and the versions from the lists the daemon has, which the screen already keeps.
 
-use yunta_domain::config::{provider_name, Config, KnownCli, RunnerConfig};
+use yunta_domain::config::{provider_name, Config, KnownCli, RunnerConfig, RunnerIcon};
 use yunta_domain::id::RunnerName;
 use yunta_domain::model::{at_effort, ExactModel, ModelRule};
 
@@ -24,6 +24,7 @@ pub struct ProjectRunners {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRunner {
     pub name: RunnerName,
+    pub icon: Option<RunnerIcon>,
     /// The CLI that runs it, for its mark. Absent for an agent Yunta knows nothing about.
     pub cli: Option<KnownCli>,
     /// `Claude Code`, for who does not see the mark.
@@ -115,6 +116,7 @@ impl ProjectRunners {
         let rule = at_effort(&rule, effort);
         ProjectRunner {
             name: name.clone(),
+            icon: runner.icon,
             cli: offered.cli,
             provider,
             rule,
@@ -140,8 +142,8 @@ mod tests {
 
     fn project(name: Option<&str>) -> ProjectRunners {
         let source = "version: 1\nrunners:\n  \
-             builder: { provider: claude, model: opus, effort: high }\n  \
-             twin: { provider: claude, model: claude-opus-5-6 }\n  \
+             builder: { provider: claude, model: opus, effort: high, icon: helmet }\n  \
+             twin: { provider: claude, model: claude-opus-5-6, icon: owl }\n  \
              triage: { provider: claude, model: claude-haiku-5-5 }\n  \
              own: { provider: codex }\n";
         let layer = parse_config(source, ConfigScope::Project).unwrap();
@@ -187,6 +189,7 @@ mod tests {
         lists
     }
 
+    /// Reached by: `crates/domain/src/config.rs`, `crates/domain/src/model.rs`
     #[test]
     fn a_runner_says_its_rule_and_what_it_runs_today() {
         let (project, lists) = (project(None), lists());
@@ -211,6 +214,10 @@ mod tests {
         );
         assert_eq!(project.find(&named(&["reviewer"])[0], &lists), None);
         assert_eq!(project.all(&lists).len(), 4);
+        let icon = |name: &str| project.find(&name.parse().unwrap(), &lists).unwrap().icon;
+        assert_eq!(icon("builder"), Some(RunnerIcon::Helmet));
+        assert_eq!(icon("twin"), Some(RunnerIcon::Owl));
+        assert_eq!(icon("own"), None);
     }
 
     #[test]
