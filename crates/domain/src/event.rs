@@ -2609,6 +2609,51 @@ mod tests {
         }
     }
 
+    /// Both events can carry the same failure. A remote page must also scrub the separate
+    /// message that records why the session ended.
+    /// Reached by: `crates/engine/src/exec_loop/integration.rs`, `crates/server/src/dispatch.rs`
+    #[test]
+    fn remote_session_failures_hide_local_details_in_events_and_headlines() {
+        for cause in [
+            SessionFailureCause::PolicyRefused {
+                rule: "private-rule".into(),
+                detail: "Provider blocked by /private/policy.yaml".into(),
+            },
+            SessionFailureCause::RefusedFinal {
+                detail: "Cannot open /private/provider.json".into(),
+            },
+            SessionFailureCause::UntrustedCertificate {
+                host: "private-gateway".into(),
+                gateway: Some(crate::launch::GatewaySource::Dynamic),
+            },
+        ] {
+            let local = cause.message(false);
+            assert!(local.contains("private"));
+            assert!(!cause.message(true).contains("private"));
+            for mut body in [
+                EventBody::NodeFailed {
+                    node: NodePath::parse("work").unwrap(),
+                    visit: 1,
+                    failure: Failure::Session {
+                        cause: cause.clone(),
+                    },
+                },
+                EventBody::SessionLost {
+                    session: SessionId::parse("00000000000000000000000001").unwrap(),
+                    cause: local.clone(),
+                    refusal: Some(cause.clone()),
+                },
+            ] {
+                assert!(serde_json::to_string(&body).unwrap().contains("private"));
+                body.redact_launch_for_remote();
+                let remote = serde_json::to_string(&body).unwrap();
+                assert!(!remote.contains("private"), "{remote}");
+                body.redact_launch_for_remote();
+                assert_eq!(serde_json::to_string(&body).unwrap(), remote);
+            }
+        }
+    }
+
     /// A session's certificate cause names the host to this machine's readers; a remote reader
     /// sees the host only when the configuration shows it (a literal or built-in gateway, or a
     /// CLI's public host), never one a host command printed.
