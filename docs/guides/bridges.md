@@ -1,6 +1,6 @@
 # Start a workflow from GitHub, Jira or Slack
 
-A **bridge** connects Yunta with a tool your team uses. It starts a workflow from a bug report or a message, and tells what becomes of it in the same place. Yunta comes without any: each bridge is a program of its own that you [install](#install-a-bridge) if you want it. There is one for GitHub, one for Jira and one for Slack, and [you can write your own](writing-bridges.md). You can also [start directly in Yunta](../index.md#clients-and-integrations).
+A connector lets your team request work from a bug report or a message and follow progress in the same place. [Install it in Settings](#install-a-connector-in-settings) or [run its program, called a bridge, yourself](#install-a-bridge). You can also [write your own bridge](writing-bridges.md) or [start directly in Yunta](../index.md#clients-and-integrations).
 
 ![GitHub, Jira, and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source.](../assets/bridge.svg)
 
@@ -13,6 +13,25 @@ Assume the team connects the project, installs the starter pack, and links your 
 3. If the server manages workspaces, open **Inbox** in [Yunta](web.md) to review decisions or stopped runs. The bridge keeps run details and receipts out of public comments.
 4. On a server without workspaces, open the review link in the issue. If [the policy takes approvals from a bridge](#link-the-accounts-of-people), you can reply with `/yunta decide revise Cap delay at 30 seconds and test attempt 64`.
 5. Open the run to verify its receipt. Check that the verdict covers the commit you intend to ship.
+
+## Install a connector in Settings
+
+Open **Settings → Connectors** under **Integrations**. With local Yunta the program runs on this computer. When you connect to a server, the program runs there, even when you close the browser. The host needs to stay online.
+
+1. Choose **Install**. Yunta downloads and checks the program for this host and release. Use a local session or HTTPS as a server administrator with access to all projects.
+2. Enter the account details and choose **Connect**. Yunta checks the account and lists the sources it can read. Use the setup guide beside the fields to find the credentials.
+3. Choose where people can request work. For GitHub, choose **Add link**, a repository and one or more projects. Switch to **By project** to edit the same links from the other side. Jira links a project on your Jira Cloud site to Yunta projects in the same way.
+4. For Slack, choose **Add channel**. Select individual projects, teams whose projects the channel follows, or **All projects** to include new projects automatically. A channel can offer the team's ten apps while another offers the whole company catalog. Use **Preview** to try a selection without starting work or sending a message.
+5. Choose **Save changes**. Open the gear beside the connector and select **Set up delivery**. On a public HTTPS server, copy each address into the tool. On a local machine, forward a public HTTPS address to each local address and enter the public address in the tool. GitHub has one listener per linked repository. Slack uses the same listener for all channels. A signed request changes **Delivery pending** to **Delivery verified**.
+6. In [Linked accounts](#link-the-accounts-of-people), connect each person's account to their identity in Yunta. A link to a project never grants access or starts a run. A command or a matching automation requests work. Yunta checks the person and destination at launch.
+
+In the [Slack app settings](https://docs.slack.dev/interactivity/handling-user-interaction/), use the **Interactivity** address for both **Request URL** and **Select Menus → Options Load URL**. The first opens the picker and handles confirmation. The second supplies search results.
+
+For an issue command such as `/yunta run yunta/fix`, a single eligible project is enough. If several fit, name the project with `--project shop`. Use `--workspace store` too if the project belongs to several workspaces. On Slack you can [choose several projects at once](#choose-a-project-from-slack).
+
+Use the gear to change the account, edit links or **Uninstall**. Removing all links pauses delivery. Uninstalling removes the program and its saved credentials. Run history and linked accounts stay in Yunta. Remove the provider's webhook and revoke its token there if you stop using the connector.
+
+An externally managed bridge stays under its operator's control. For a cluster with shared storage or a custom bridge, use the installation below. Its command-line options apply when you run the bridge yourself.
 
 ## Install a bridge
 
@@ -63,7 +82,7 @@ An administrator of the server says once whose each account is:
 yunta identity link github octocat alice
 ```
 
-What comes from a linked account is that person's. They can do what they can do in Yunta, and the log names them and the bridge. `yunta bridge list` shows how each bridge writes an account, and `yunta identity list` whose each one is. You can also link them under **Linked accounts**, in **Settings → Organization** of the web or in **Workspaces** on Desktop.
+What comes from a linked account is that person's. They can do what they can do in Yunta, and the log names them and the bridge. `yunta bridge list` shows how each bridge writes an account, and `yunta identity list` whose each one is. You can also link them under **Settings → Linked accounts** on the web or in **Workspaces** on Desktop.
 
 | Bridge | An account | Where to find it |
 | --- | --- | --- |
@@ -172,7 +191,7 @@ One ticket can need work in several projects. Each project gets a run of its own
 
 A request that repeats the ticket, the project, the workspace, the workflow and the words of a run that is not over joins that run. On a server without workspaces, an answer then says which run does the work and how to close it if you want to start again. It also gives the reason of each project that could not start, with the command that asks for the same work in that project alone. When the reason is Yunta itself, send that command if nothing starts in a few minutes. On GitHub and Jira the answer is a comment, and in Slack only you see it.
 
-On a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and the ticket says nothing about it.
+Connectors installed in Settings require a linked account. When you run a bridge yourself on a server without workspaces, only people the bridge or the server knows can name a project. Nothing starts when somebody else does, and the ticket says nothing about it.
 
 - On GitHub they are the owner of the repository and the members of its organization. GitHub may not say so about a member who keeps that private.
 - On Jira they are the people in an allowed group, or every Atlassian account when you set no group.
@@ -238,7 +257,13 @@ Leave the project out too when the channel is for the whole workspace, and peopl
 
 ## Choose a project from Slack
 
-On a server with workspaces, replies are visible only to you. Your access, the rules and the installed workflows say which projects you can choose.
+For a connector installed in Settings, send `/yunta run yunta/fix Cap webhook retry backoff at 30s`. In the private reply, open **Choose projects**. Search for one or more projects and select **Review**. Check the destinations, workflow and request, then confirm. Each selected project gets its own request. If your access changes during review, Yunta checks it again before starting work.
+
+For `/yunta request reconcile Check totals`, choose the workspace making the request. Its operation owner decides whether to run it. If you name a follow-up workflow with `/yunta run review --operation reconcile Check totals`, choose its projects too. You still decide when to start the follow-up.
+
+If two workflows match a project, name one before you confirm. If a linked account changes hands, the new person starts a fresh request. **Retry unfinished** keeps completed destinations out of the retry.
+
+When you run the bridge yourself on a server with workspaces, replies are visible only to you. Your access, the rules and the installed workflows say which projects you can choose.
 
 1. Send `/yunta run yunta/fix Cap webhook retry backoff at 30s`. To name a destination, use `/yunta run yunta/fix --workspace store --project checkout Cap webhook retry backoff at 30s`. If several workspaces can take it, the reply has your command once for each.
 2. You can also mention `@yunta` in a channel—for example, `@yunta Cap webhook retry backoff at 30s`, `@yunta workflows`, `@yunta diagnose webhook retries stall`, or `@yunta status` inside an existing thread. The bridge replies privately, so decisions and project names stay out of public channel messages.

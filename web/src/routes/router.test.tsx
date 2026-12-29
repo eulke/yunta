@@ -22,6 +22,14 @@ afterEach(() => {
 
 const RUN = "/runs/run-1";
 
+it("keeps the named runner when opening project settings", () => {
+  const match = router
+    .matchRoutes("/settings/project", router.options.parseSearch("?takes_over_from=code.review"))
+    .at(-1);
+  expect(match?.params).toEqual({ scope: "project" });
+  expect(match?.search).toEqual({ takes_over_from: "code.review" });
+});
+
 it.each([
   ["the receipt of a run", RUN, "?record=receipt", { record: "receipt" }],
   ["the form that raises its limit", RUN, "?raise=limit", { raise: "limit" }],

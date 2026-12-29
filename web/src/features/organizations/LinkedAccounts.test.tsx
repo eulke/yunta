@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { AccountLink, KnownBridge } from "../../protocol/generated";
-import { OrganizationsAndTeamsSection } from "./OrganizationsAndTeamsSection";
+import { LinkedAccounts } from "./LinkedAccounts";
 
 const TRACKER: KnownBridge = {
   name: "tracker",
@@ -25,8 +25,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** The organization settings of a server that knows `bridges` and holds `links`. */
-function open(bridges: readonly KnownBridge[], links: AccountLink[] = [], canCreate = true) {
+function open(bridges: readonly KnownBridge[], links: AccountLink[] = []) {
   vi.spyOn(yuntaClient, "call").mockImplementation((async (method: string, params: unknown) => {
     sent.push([method, params]);
     const { bridge, account } = (params ?? {}) as Partial<AccountLink>;
@@ -53,12 +52,6 @@ function open(bridges: readonly KnownBridge[], links: AccountLink[] = [], canCre
       case "identity.unlink":
         links.splice(at, 1);
         return { ok: true };
-      case "organization.list":
-        return { can_manage: true, can_create: canCreate, managed_ids: ["acme"], items: [] };
-      case "team.list":
-      case "project.list":
-      case "workspace.list":
-        return { can_manage: true, items: [] };
       default:
         throw new Error(`Unexpected method ${method}`);
     }
@@ -67,7 +60,7 @@ function open(bridges: readonly KnownBridge[], links: AccountLink[] = [], canCre
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
-      <OrganizationsAndTeamsSection workspaceReady />
+      <LinkedAccounts />
     </QueryClientProvider>,
   );
 }
@@ -82,7 +75,7 @@ describe("linked accounts", () => {
     const dialog = within(screen.getByRole("dialog", { name: "Link account" }));
     expect(dialog.getAllByRole("option").map((option) => option.textContent)).toEqual([
       "Acme Tracker",
-      "Another bridge…",
+      "Another connector…",
     ]);
     const account = dialog.getByLabelText<HTMLInputElement>("Tracker login");
     expect(account.placeholder).toBe("octo-cat");
@@ -132,17 +125,15 @@ describe("linked accounts", () => {
     expect(sentTo("identity.unlink")).toEqual([{ bridge: "chat", account: "T1/U5" }]);
   });
 
-  it("says how to connect a bridge on a server that knows none, and links accounts of one to come", async () => {
+  it("can link an account before its connector is installed", async () => {
     open([]);
     const accounts = await section();
-    expect(accounts.getByText(/connect its bridge/).textContent).toBe(
-      "To take requests from another tool, connect its bridge with yunta bridge install <name> and yunta bridge <name>.",
-    );
+    expect(accounts.getByText("No accounts are linked yet.")).toBeTruthy();
     fireEvent.click(accounts.getByRole("button", { name: "Link account" }));
     const dialog = within(screen.getByRole("dialog", { name: "Link account" }));
     const write = (label: string, value: string) =>
       fireEvent.change(dialog.getByLabelText(label), { target: { value } });
-    write("Name of the bridge", "tracker");
+    write("Name of the connector", "tracker");
     write("Account", "octo-cat");
     write("Person", "alice");
     fireEvent.click(dialog.getByRole("button", { name: "Link account" }));
@@ -150,12 +141,5 @@ describe("linked accounts", () => {
     expect(sentTo("identity.link")).toEqual([
       { bridge: "tracker", account: "octo-cat", subject: "alice" },
     ]);
-  });
-
-  it("is only for whoever administers the whole server", async () => {
-    open([TRACKER], [], false);
-    expect(await screen.findByText("No organizations are visible to your account.")).toBeTruthy();
-    expect(screen.queryByRole("region", { name: "Linked accounts" })).toBeNull();
-    expect(sentTo("identity.list")).toEqual([]);
   });
 });

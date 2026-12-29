@@ -1,7 +1,7 @@
-import { Link2, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { ErrorBanner } from "../../components/StateNotice";
+import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { bridgeChoice, isBridgeName, NAMED_BY_HAND, sourceTitle } from "../../lib/bridges";
 import { isOneLine } from "../../lib/names";
@@ -17,7 +17,8 @@ export function LinkedAccounts() {
   const [linking, setLinking] = useState(false);
   const [unlinking, setUnlinking] = useState<AccountLink | null>(null);
 
-  if (bridges.isLoading || links.isLoading) return null;
+  if (bridges.isLoading || links.isLoading)
+    return <LoadingSkeleton rows={3} label="Loading linked accounts" />;
   const known = bridges.data?.items ?? [];
   const linked = links.data?.items ?? [];
   const unread = bridges.isError || links.isError;
@@ -25,24 +26,13 @@ export function LinkedAccounts() {
   return (
     <section aria-label="Linked accounts" className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <Link2 className="h-4 w-4 text-ink-muted" aria-hidden="true" />
-            <h2 className="text-title2 text-ink-primary">Linked accounts</h2>
-          </div>
-          <p className="mt-1 text-body text-ink-muted">
-            {unread || known.length > 0 || linked.length > 0 ? (
-              "A request from a linked account is that person's, with their access."
-            ) : (
-              <>
-                To take requests from another tool, connect its bridge with{" "}
-                <code className="font-mono text-code">yunta bridge install &lt;name&gt;</code> and{" "}
-                <code className="font-mono text-code">yunta bridge &lt;name&gt;</code>.
-              </>
-            )}
+        <div className="min-w-0 flex-[1_1_20rem]">
+          <h1>Linked accounts</h1>
+          <p className="mt-1.5 text-body text-ink-muted">
+            Each request uses the permissions of the person linked to the account.
           </p>
         </div>
-        <Button variant="secondary" size="sm" onClick={() => setLinking(true)}>
+        <Button variant="primary" onClick={() => setLinking(true)}>
           <Plus className="h-3.5 w-3.5" />
           Link account
         </Button>
@@ -80,7 +70,11 @@ export function LinkedAccounts() {
             </li>
           ))}
         </ul>
-      ) : null}
+      ) : unread ? null : (
+        <p className="border-y border-border-subtle py-5 text-body text-ink-muted">
+          No accounts are linked yet.
+        </p>
+      )}
 
       {linking ? <LinkAccountModal bridges={known} onClose={() => setLinking(false)} /> : null}
       {unlinking ? (
@@ -93,7 +87,7 @@ export function LinkedAccounts() {
 const ANY_ACCOUNT: BridgeField = {
   title: "Account",
   example: "",
-  hint: "Written as the bridge writes it.",
+  hint: "Use the account identifier the connector reports.",
 };
 
 function LinkAccountModal({
@@ -156,7 +150,7 @@ function LinkAccountModal({
         }}
       >
         <label className={FORM_LABEL_CLASS}>
-          <span>Bridge</span>
+          <span>Connector</span>
           <select
             className={FORM_FIELD_CLASS}
             disabled={busy}
@@ -168,12 +162,12 @@ function LinkAccountModal({
                 {bridgeChoice(choice, bridges)}
               </option>
             ))}
-            <option value={NAMED_BY_HAND}>Another bridge…</option>
+            <option value={NAMED_BY_HAND}>Another connector…</option>
           </select>
         </label>
         {named ? (
           <label className={FORM_LABEL_CLASS}>
-            <span>Name of the bridge</span>
+            <span>Name of the connector</span>
             <input
               className={FORM_FIELD_CLASS}
               required
