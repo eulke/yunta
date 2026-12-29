@@ -524,7 +524,6 @@ impl TuiApp {
 
     /// What the last act came to, in the line every screen shares: another one goes on from here.
     fn forget_what_was_said(&mut self) {
-        self.last_error = None;
         self.notice = None;
         self.connection.stale_notice = None;
     }

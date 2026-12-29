@@ -1534,7 +1534,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     Some(&task_proof_files),
                     &diff_files,
                 )
-                .map_err(|e| refusal(RuleId::Shape, Some(&e.fix)))?;
+                .map_err(|e| refusal(RuleId::Shape, Some(&e.problem)))?;
             } else if let Some(plan) = self.rt.accepted_plan.as_ref() {
                 // Validate that named document parts exist in the accepted plan/spec.
                 let exists = match part {

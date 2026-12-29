@@ -1,4 +1,5 @@
 import { focusStep, runStands, stepStands } from "../runs/runView";
+import { useStudioEngine } from "./studioEngine";
 import { encodeSavePlace, workflowId, workflowScope } from "./workflowCatalog";
 import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
@@ -22,13 +23,7 @@ import { Stands } from "../../components/count/Sign";
 import { Visits } from "../../components/count/Visits";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
-import {
-  type DomainWasmEngine,
-  loadDomainWasm,
-  type WasmDiagnostic,
-  type WasmWorkflowCheckResult,
-  type WorkflowEditOp,
-} from "../../lib/domainWasm";
+import type { WasmDiagnostic, WasmWorkflowCheckResult, WorkflowEditOp } from "../../lib/domainWasm";
 import { shortRunId } from "../../lib/format";
 import { parseProjectEntry, useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { counted } from "../../lib/words";
@@ -182,9 +177,7 @@ export function WorkflowStudioPage({
 
   const access = useWorkspaceAccess(workspaceReady);
 
-  const [wasmEngine, setWasmEngine] = useState<DomainWasmEngine | null>(null);
-  const [wasmError, setWasmError] = useState<string | null>(null);
-  const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
+  const { data: wasmEngine, error: wasmError, refetch: retryEngine } = useStudioEngine();
   const [history, setHistory] = useState<{ yaml: string; undo: Snapshot[]; redo: Snapshot[] }>({
     yaml: "",
     undo: [],
@@ -236,7 +229,7 @@ export function WorkflowStudioPage({
     key: string;
     result: WorkflowCheckView;
   } | null>(null);
-  const [daemonCheckError, setDaemonCheckError] = useState<string | null>(null);
+  const [daemonCheckError, setDaemonCheckError] = useState<unknown>(null);
   const [daemonCheckRetryNonce, setDaemonCheckRetryNonce] = useState(0);
   const daemonCheckSeqRef = useRef(0);
   const checkWorkflowMutate = mutations.checkWorkflow.mutate;
@@ -334,29 +327,9 @@ export function WorkflowStudioPage({
   latestSourceErrorCountRef.current = sourceErrorCount;
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
-  // Lazy-load domain-wasm strictly on the Studio route, supporting clean retry after transient errors.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: wasmRetryNonce intentionally re-triggers loadDomainWasm
   useEffect(() => {
-    let cancelled = false;
-    setWasmError(null);
-    void loadDomainWasm()
-      .then((engine) => {
-        if (!cancelled) {
-          setWasmEngine(engine);
-          setWasmError(null);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setWasmEngine(null);
-          setInspectorTab("yaml");
-          setWasmError(err instanceof Error ? err.message : String(err));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [wasmRetryNonce]);
+    if (wasmError) setInspectorTab("yaml");
+  }, [wasmError]);
 
   // Hydrate YAML when workflow loads from daemon; never overwrite pending saves, reloads,
   // unsaved local edits, or a newly saved workflow, and reconcile authoritative post-conflict refreshes.
@@ -582,7 +555,7 @@ export function WorkflowStudioPage({
           onError: (err) => {
             if (daemonCheckSeqRef.current === seq) {
               setDaemonCheck(null);
-              setDaemonCheckError(err instanceof Error ? err.message : String(err));
+              setDaemonCheckError(err);
             }
           },
         },
@@ -642,16 +615,11 @@ export function WorkflowStudioPage({
     daemonCheckMatched,
   ]);
 
-  const validationUnavailableReason = effectiveConfigQuery.isError
-    ? "Effective configuration could not be loaded."
-    : daemonCheckError
-      ? `Daemon workflow check failed: ${daemonCheckError}`
-      : wasmError
-        ? `Workflow engine unavailable: ${wasmError}`
-        : null;
+  const validationUnavailable =
+    effectiveConfigQuery.isError || Boolean(daemonCheckError || wasmError);
   const validationConfirmedValid =
     diagnostics.length === 0 &&
-    validationUnavailableReason === null &&
+    !validationUnavailable &&
     effectiveConfig !== null &&
     checkResult?.ok === true &&
     daemonCheckMatched &&
@@ -671,7 +639,7 @@ export function WorkflowStudioPage({
   const validationPending =
     Boolean(yamlText.trim()) &&
     diagnostics.length === 0 &&
-    validationUnavailableReason === null &&
+    !validationUnavailable &&
     !validationConfirmedValid;
 
   const selectedNode = useMemo(
@@ -1273,9 +1241,10 @@ export function WorkflowStudioPage({
                           className="w-full text-left hover:text-tone-accent-fg cursor-pointer"
                         >
                           <span className="font-mono text-tone-danger-fg">
-                            L{d.start_line} [{d.rule}]
+                            Line {d.start_line}:
                           </span>{" "}
-                          {d.message} {d.fix}
+                          {d.message}
+                          {d.fix ? <span className="text-ink-muted"> {d.fix}</span> : null}
                         </button>
                       </li>
                     ))}
@@ -1283,7 +1252,7 @@ export function WorkflowStudioPage({
                 </Popover.Content>
               </Popover.Portal>
             </Popover.Root>
-          ) : validationUnavailableReason ? (
+          ) : validationUnavailable ? (
             <span className="inline-flex items-center gap-1 text-caption text-tone-warning-fg">
               <AlertTriangle className="h-3.5 w-3.5" />
               <span>Check unavailable</span>
@@ -1477,46 +1446,23 @@ export function WorkflowStudioPage({
         </div>
       ) : null}
       {effectiveConfigQuery.isError || daemonCheckError ? (
-        <div
-          role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-2 text-caption text-tone-warning-fg"
-        >
-          <span>
-            {effectiveConfigQuery.isError
-              ? "Effective configuration could not be loaded."
-              : `Daemon workflow check failed: ${daemonCheckError}`}
-          </span>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => {
+        <div className="shrink-0 px-4 py-2">
+          <ErrorBanner
+            error={effectiveConfigQuery.isError ? effectiveConfigQuery.error : daemonCheckError}
+            onRetry={() => {
               if (effectiveConfigQuery.isError) {
                 void effectiveConfigQuery.refetch();
               }
               setDaemonCheckRetryNonce((prev) => prev + 1);
             }}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Retry check</span>
-          </Button>
+          />
         </div>
       ) : null}
 
       {/* Notices & Conflict Banner */}
       {wasmError ? (
-        <div
-          role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-danger-border bg-tone-danger-bg/50 px-4 py-2 text-caption text-tone-danger-fg"
-        >
-          <span>Workflow engine unavailable: {wasmError}. Daemon validation remains active.</span>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setWasmRetryNonce((prev) => prev + 1)}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Retry</span>
-          </Button>
+        <div className="shrink-0 px-4 py-2">
+          <ErrorBanner error={wasmError} onRetry={() => void retryEngine()} />
         </div>
       ) : null}
 

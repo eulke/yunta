@@ -52,7 +52,10 @@ use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, RunId, RunRef};
 use yunta_domain::spend::{Prices, Used, WrittenLimit};
-use yunta_engine::engine::Admission;
+use yunta_engine::engine::{
+    forge_error_to_protocol, io_error_to_protocol, store_error_to_protocol,
+    workspace_error_to_protocol, yaml_error_to_protocol, Admission,
+};
 use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -105,7 +108,8 @@ use crate::cluster_runtime::{
 use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
 use crate::maintenance::{
-    sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService, SharedDaemonState,
+    sanitize_error_for_caller, sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService,
+    SharedDaemonState,
 };
 use crate::oidc::OidcVerifier;
 use crate::outbox::{redact_json_value, OutboxHub, WebhookWorkerConfig};
@@ -1714,7 +1718,7 @@ impl Dispatcher {
             method: method.to_owned(),
             allowed: refused.is_none(),
             error_code: refused.map(|error| error.code),
-            rule: issue.or_else(|| refused?.rule.clone()),
+            rule: issue.or_else(|| refused?.rule.as_deref().map(str::to_owned)),
             workspace: None,
             project: None,
             workflow: None,
@@ -1856,12 +1860,12 @@ impl Dispatcher {
     ///
     /// An error that another answer holds goes through here before it is written there: once it is,
     /// it has lost the sentence for who may not see prices.
-    fn told_to(&self, auth: &AuthContext, error: ProtocolError) -> ProtocolError {
-        let error = error.for_prices(self.policy.prices());
-        if auth.role != Role::BridgeRelay {
-            return error;
-        }
-        let mut error = routing::in_public(error);
+    pub(crate) fn told_to(&self, auth: &AuthContext, error: ProtocolError) -> ProtocolError {
+        let error = if auth.role == Role::BridgeRelay {
+            routing::in_public(error)
+        } else {
+            error
+        };
         let engine = &self.engine;
         let projects = engine.store_arc().list_projects().unwrap_or_default();
         let own = [
@@ -1871,14 +1875,7 @@ impl Dispatcher {
             engine.project_root(),
         ];
         let folders = projects.iter().map(|(_, root)| Path::new(root)).chain(own);
-        let folders = folders.flat_map(|folder| {
-            let real = std::fs::canonicalize(folder).ok();
-            [Some(folder.to_path_buf()), real].into_iter().flatten()
-        });
-        let hidden = SecretRedactor::of_folders(folders);
-        error.fix = hidden.redact(&error.fix);
-        redact_json_value(&mut error.data, &hidden);
-        error
+        sanitize_error_for_caller(auth, self.policy.prices(), &self.redactor(), folders, error)
     }
 
     fn method_accepts_run_ref(method: &str) -> bool {
@@ -2016,16 +2013,7 @@ impl Dispatcher {
         match method {
             "initialize" => {
                 let p: InitializeParams = parse_params(params)?;
-                if p.protocol_version != PROTOCOL_VERSION {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Incompatible,
-                        Some("protocol_version"),
-                        format!(
-                            "client protocol {} does not match server protocol {PROTOCOL_VERSION}",
-                            p.protocol_version
-                        ),
-                    ));
-                }
+                p.check_protocol_version()?;
                 let validated_local_root = if let Some(ref raw_root) = p.project_root {
                     if auth.remote || !allow_local_project_root {
                         return Err(ProtocolError::new(
@@ -2209,11 +2197,13 @@ impl Dispatcher {
                 }
                 let prev_path = {
                     let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        tracing::error!("project registration lock poisoned");
                         ProtocolError::new(
                             ErrorCode::Internal,
-                            Some("lock_poisoned"),
-                            "project registration lock poisoned",
+                            Some("lock"),
+                            "Project registration is temporarily unavailable.",
                         )
+                        .with_fix("Retry the operation.")
                     })?;
                     let prev = self
                         .engine
@@ -2250,15 +2240,18 @@ impl Dispatcher {
             "project.remove" => {
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.ok_or_else(|| {
-                    ProtocolError::invalid("missing_name", "pass `name` to remove a project")
+                    ProtocolError::invalid("missing_name", "No project name was provided.")
+                        .with_fix("Pass `name` to remove a project.")
                 })?;
                 let (prev_path, removed) = {
                     let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        tracing::error!("project registration lock poisoned");
                         ProtocolError::new(
                             ErrorCode::Internal,
-                            Some("lock_poisoned"),
-                            "project registration lock poisoned",
+                            Some("lock"),
+                            "Project registration is temporarily unavailable.",
                         )
+                        .with_fix("Retry the operation.")
                     })?;
                     let prev = self
                         .engine
@@ -2316,13 +2309,7 @@ impl Dispatcher {
                 let project =
                     tokio::task::spawn_blocking(move || target_engine.project_view(name, path))
                         .await
-                        .map_err(|e| {
-                            ProtocolError::new(
-                                ErrorCode::Internal,
-                                Some("project_read"),
-                                format!("reading the project failed: {e}"),
-                            )
-                        })?;
+                        .map_err(|e| join_err("project.get", e))?;
                 to_val(project)
             }
             "workflow.list" => {
@@ -3062,7 +3049,7 @@ impl Dispatcher {
                     eng.run_changes(&p.run_id, p.path.as_deref())
                 })
                 .await
-                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                .map_err(|e| join_err("run.changes", e))??;
                 let redactor = self.redactor();
                 for line in changes.files.iter_mut().flat_map(|file| &mut file.lines) {
                     line.text = redactor.redact(&line.text);
@@ -3077,7 +3064,7 @@ impl Dispatcher {
                 let thread =
                     tokio::task::spawn_blocking(move || eng.run_thread(&p.run_id, &reader))
                         .await
-                        .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                        .map_err(|e| join_err("run.thread", e))??;
                 to_val(thread)
             }
             "side_chat.get" => {
@@ -3622,7 +3609,7 @@ impl Dispatcher {
                                             Err(err) => {
                                                 scope_findings.push(format!(
                                                     "{pack_name}: failed verifying pack content digest ({})",
-                                                    err.fix
+                                                    err.problem
                                                 ));
                                             }
                                         }
@@ -4059,9 +4046,7 @@ impl Dispatcher {
                     };
                     let (source, revision) = if tokio::fs::try_exists(&path).await.unwrap_or(false)
                     {
-                        let bytes = tokio::fs::read(&path).await.map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                        })?;
+                        let bytes = tokio::fs::read(&path).await.map_err(io_error_to_protocol)?;
                         let rev = yunta_engine::workflows::sha256_hex(&bytes);
                         let src = String::from_utf8(bytes).map_err(|e| {
                             ProtocolError::invalid(
@@ -4107,8 +4092,9 @@ impl Dispatcher {
                     _ => {
                         return Err(ProtocolError::invalid(
                             "config_scope",
-                            "choose project or person",
-                        ))
+                            "Configuration scope is invalid.",
+                        )
+                        .with_fix("Choose `project` or `person`."))
                     }
                 };
                 let of_the_project = |project: Option<&str>| {
@@ -4132,14 +4118,12 @@ impl Dispatcher {
                     engine.preview_config(scope, &p.source, &p.edits, allow_person)
                 })
                 .await
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("config_edit"),
-                        "cannot preview configuration",
+                .map_err(|e| join_err("config.preview", e))?
+                .map_err(|e| {
+                    ProtocolError::invalid("config_edit", e).with_fix(
+                        "Check the configuration YAML syntax and field values, then retry.",
                     )
-                })?
-                .map_err(|e| ProtocolError::invalid("config_edit", e))?;
+                })?;
                 to_val(draft)
             }
             "config.check" => {
@@ -4234,9 +4218,7 @@ impl Dispatcher {
                     if !target.is_absolute() {
                         let canon_root = tokio::fs::canonicalize(target_engine.project_root())
                             .await
-                            .map_err(|e| {
-                                ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                            })?;
+                            .map_err(io_error_to_protocol)?;
                         if !canon_resolved.starts_with(&canon_root) {
                             return Err(ProtocolError::invalid(
                                 "config_path_escape",
@@ -4439,14 +4421,16 @@ impl Dispatcher {
                         ));
                     }
                 };
-                let _parsed = yunta_domain::config::parse_config(&p.source, scope)
-                    .map_err(|e| ProtocolError::invalid("config_parse", e.to_string()))?;
+                let _parsed =
+                    yunta_domain::config::parse_config(&p.source, scope).map_err(|e| {
+                        let mut out = yaml_error_to_protocol(e);
+                        out.rule = Some("config_parse".into());
+                        out
+                    })?;
                 let write_lock = self.config_write_lock_for(&path);
                 let _write_guard = write_lock.lock().await;
                 let current = if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                    let existing = tokio::fs::read(&path).await.map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
+                    let existing = tokio::fs::read(&path).await.map_err(io_error_to_protocol)?;
                     Some(yunta_engine::workflows::sha256_hex(&existing))
                 } else {
                     None
@@ -4479,8 +4463,8 @@ impl Dispatcher {
                     write_file_atomic(&target, &source_bytes, is_person_secret)
                 })
                 .await
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+                .map_err(|e| join_err("config.save", e))?
+                .map_err(io_error_to_protocol)?;
                 // Evict cached peer engines so updated `forge.repo` / `forge.token` take effect immediately.
                 if scope == yunta_domain::config::ConfigScope::Person {
                     self.evict_all_cached_peer_engines();
@@ -4723,9 +4707,9 @@ impl Dispatcher {
                             ));
                         }
                     };
-                    let current_bytes = tokio::fs::read(&cfg_path).await.map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
+                    let current_bytes = tokio::fs::read(&cfg_path)
+                        .await
+                        .map_err(io_error_to_protocol)?;
                     let current_rev = yunta_engine::workflows::sha256_hex(&current_bytes);
                     if let Some(expected) = p.expected_revisions.get(&item.id) {
                         if expected != &current_rev {
@@ -4754,10 +4738,17 @@ impl Dispatcher {
                     let updated =
                         yunta_domain::edit::migrate_config_remove_pinned_models(&src, &runner_refs)
                             .map_err(|e| {
-                                ProtocolError::invalid("config_migration_edit", e.to_string())
+                                tracing::warn!(error = %e, "config migration edit failed");
+                                ProtocolError::invalid(
+                                    "config_migration_edit",
+                                    "failed updating configuration during migration",
+                                )
+                                .with_fix("Inspect configuration YAML syntax and retry migration.")
                             })?;
                     yunta_domain::config::parse_config(&updated, cfg_scope).map_err(|e| {
-                        ProtocolError::invalid("config_migration_invalid", e.to_string())
+                        let mut out = yaml_error_to_protocol(e);
+                        out.rule = Some("config_migration_invalid".into());
+                        out
                     })?;
                     let target = cfg_path.clone();
                     let bytes = updated.into_bytes();
@@ -4766,12 +4757,8 @@ impl Dispatcher {
                         write_file_atomic(&target, &bytes, is_person_secret)
                     })
                     .await
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
+                    .map_err(|e| join_err("migration.apply", e))?
+                    .map_err(io_error_to_protocol)?;
                     let runner_noun = if runner_names.len() == 1 {
                         "runner"
                     } else {
@@ -5661,9 +5648,7 @@ impl Dispatcher {
                 let item =
                     tokio::task::spawn_blocking(move || target_engine.merge_queue_enqueue(&p))
                         .await
-                        .map_err(|err| {
-                            ProtocolError::new(ErrorCode::Internal, Some("forge"), err.to_string())
-                        })??;
+                        .map_err(|err| join_err("merge_queue.enqueue", err))??;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
@@ -5716,9 +5701,7 @@ impl Dispatcher {
                 let item = match self.engine_for_project(&existing.project_id) {
                     Ok(eng) => tokio::task::spawn_blocking(move || eng.merge_queue_evict(&p))
                         .await
-                        .map_err(|err| {
-                            ProtocolError::new(ErrorCode::Internal, Some("forge"), err.to_string())
-                        })??,
+                        .map_err(|err| join_err("merge_queue.evict", err))??,
                     Err(_) => self.engine.merge_queue_evict_store_only(&p)?,
                 };
                 self.publish_merge_queue_change(Some(&item.project_id));
@@ -5905,9 +5888,7 @@ impl Dispatcher {
                         .engine
                         .store_arc()
                         .get_run_project(rid.as_str())
-                        .map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                        })?;
+                        .map_err(store_error_to_protocol)?;
                     let owner =
                         yunta_domain::cluster::worker_project(raw_proj.as_deref()).to_string();
                     let eng = self.engine_for_project(&owner)?;
@@ -5925,13 +5906,7 @@ impl Dispatcher {
                             .engine
                             .store_arc()
                             .list_worker_nodes()
-                            .map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("store"),
-                                    e.to_string(),
-                                )
-                            })?
+                            .map_err(store_error_to_protocol)?
                             .into_iter()
                             .find(|n| n.worker_id == p.worker_id)
                             .map(|n| n.capabilities.pool)
@@ -5957,9 +5932,7 @@ impl Dispatcher {
                         .engine
                         .store_arc()
                         .list_worker_queue(Some(effective_pool.as_str()))
-                        .map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                        })?;
+                        .map_err(store_error_to_protocol)?;
                     for row in queued {
                         let norm = row.project_id;
                         if auth.project.as_deref().is_none_or(|scoped| scoped == norm) {
@@ -6370,7 +6343,7 @@ impl Dispatcher {
             )
         })
         .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+        .map_err(|e| join_err("workflow_draft.load", e))?
     }
 
     async fn open_or_update_workflow_draft_pr(
@@ -6507,9 +6480,7 @@ impl Dispatcher {
             let live_res =
                 tokio::task::spawn_blocking(move || forge_check.get_pull_request(pr_num))
                     .await
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
-                    })?;
+                    .map_err(|e| join_err("workflow_draft.check_pr", e))?;
             check_draft_lock()?;
             match live_res {
                 Ok(live_pr)
@@ -6564,11 +6535,7 @@ impl Dispatcher {
                     existing_draft = None;
                 }
                 Err(err) => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("forge"),
-                        err.to_string(),
-                    ));
+                    return Err(forge_error_to_protocol(err));
                 }
             }
         }
@@ -6642,7 +6609,7 @@ impl Dispatcher {
             publish_workflow_draft_branch_commit_sync(&commit_spec)
         })
         .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))??;
+        .map_err(|e| join_err("workflow_draft.publish", e))??;
 
         check_draft_lock()?;
         let title = format!("Update workflow `{workflow_name}`");
@@ -6669,8 +6636,8 @@ impl Dispatcher {
                 )
             })
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+            .map_err(|e| join_err("workflow_draft.update_pr", e))?
+            .map_err(forge_error_to_protocol)?
         } else {
             let branch_for_pr = branch.clone();
             let head_sha_owned = head_sha.clone();
@@ -6688,8 +6655,8 @@ impl Dispatcher {
                 )
             })
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+            .map_err(|e| join_err("workflow_draft.open_pr", e))?
+            .map_err(forge_error_to_protocol)?
         };
         check_draft_lock()?;
         let rev = format!("draft-pr#{}:{short_sha}", pr.number);
@@ -6925,7 +6892,7 @@ impl Dispatcher {
             auth.remote,
             now_epoch_ms(),
         ) {
-            let rule = err.rule.unwrap_or_else(|| "policy".to_string());
+            let rule = err.rule.as_deref().unwrap_or("policy").to_string();
             // A provider the policy refuses is reported already as the policy's refusal of
             // that provider's launch, under the same rule.
             let already_reported = report.issues.iter().any(|issue| {
@@ -6939,7 +6906,7 @@ impl Dispatcher {
                 };
                 report.issues.push(PreflightIssue {
                     kind: PreflightIssueKind::PolicyDenied { rule },
-                    message: err.fix,
+                    message: err.into_inner().problem,
                     fix: fix.to_string(),
                     remediation: None,
                 });
@@ -7042,7 +7009,12 @@ impl Dispatcher {
                 queue_slot_id,
             } => {
                 let reserved_run_id = RunId::parse(&run_id).map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("run_id"), e.to_string())
+                    tracing::error!(run_id = %run_id, error = %e, "invalid reserved schedule run id");
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("run_id"),
+                        "reserved schedule run identifier is invalid",
+                    )
                 })?;
                 self.start_scheduled_run(
                     &entry,
@@ -8157,11 +8129,13 @@ impl Dispatcher {
     ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
         let project_id = {
             let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                tracing::error!("project registration lock poisoned");
                 ProtocolError::new(
                     ErrorCode::Internal,
-                    Some("lock_poisoned"),
-                    "project registration lock poisoned",
+                    Some("lock"),
+                    "Project registration is temporarily unavailable.",
                 )
+                .with_fix("Retry the operation.")
             })?;
             let (candidate, already_registered) =
                 self.resolve_or_predict_local_project_id(canonical_root)?;
@@ -8722,7 +8696,7 @@ self.engine.person_root(),
                         yunta_domain::initiative::InitiativeStageStatus::Failed,
                     );
                     completion.expected_visit = Some(visit);
-                    completion.failure_reason = Some(refusal.fix.clone());
+                    completion.failure_reason = Some(refusal.problem.clone());
                     view = self
                         .engine
                         .initiative_complete_stage(&spec.id, &stage_id, completion)?;
@@ -9275,10 +9249,22 @@ fn now_epoch_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+fn join_err(task: &str, err: tokio::task::JoinError) -> ProtocolError {
+    tracing::error!(task, error = %err, "background dispatch task panicked or cancelled");
+    ProtocolError::new(
+        ErrorCode::Internal,
+        Some("task_failed"),
+        "a server background task failed",
+    )
+}
+
 fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
     let normalized = if val.is_null() { json!({}) } else { val };
-    serde_json::from_value(normalized)
-        .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
+    serde_json::from_value(normalized).map_err(|e| {
+        tracing::warn!(error = %e, "invalid RPC parameters");
+        ProtocolError::invalid("invalid_params", "invalid request parameters")
+            .with_fix("Check the parameter names and types and try again.")
+    })
 }
 
 /// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run
@@ -9679,7 +9665,7 @@ fn publish_workflow_draft_branch_commit_sync(
                         .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.base_branch))
                 })
                 .or_else(|_| spec.git.rev_parse(&spec.repo_root, "HEAD"))
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?
+                .map_err(workspace_error_to_protocol)?
         };
         (remote_sha, start)
     } else {
@@ -9715,7 +9701,7 @@ fn publish_workflow_draft_branch_commit_sync(
     let tmp_dir = tempfile::Builder::new()
         .prefix("yunta-wf-draft-")
         .tempdir()
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        .map_err(io_error_to_protocol)?;
     let wt_path = tmp_dir.path().join("wt");
     let wt_str = wt_path.to_string_lossy().into_owned();
     spec.git
@@ -9723,7 +9709,7 @@ fn publish_workflow_draft_branch_commit_sync(
             &spec.repo_root,
             &["worktree", "add", "--detach", &wt_str, &start_sha],
         )
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+        .map_err(workspace_error_to_protocol)?;
 
     struct DraftWorktreeGuard<'a> {
         git: &'a yunta_workspace::git::HermeticGit,
@@ -9763,8 +9749,7 @@ fn publish_workflow_draft_branch_commit_sync(
             ));
         }
     }
-    std::fs::create_dir_all(&workflows_dir)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    std::fs::create_dir_all(&workflows_dir).map_err(io_error_to_protocol)?;
     let target_file = workflows_dir.join(format!("{}.yaml", spec.workflow_name));
     if let Ok(meta) = std::fs::symlink_metadata(&target_file) {
         if meta.file_type().is_symlink() {
@@ -9774,13 +9759,12 @@ fn publish_workflow_draft_branch_commit_sync(
             ));
         }
     }
-    std::fs::write(&target_file, spec.source.as_bytes())
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    std::fs::write(&target_file, spec.source.as_bytes()).map_err(io_error_to_protocol)?;
 
     let rel_path = format!(".yunta/workflows/{}.yaml", spec.workflow_name);
     spec.git
         .run(&wt_path, &["add", "--", &rel_path])
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+        .map_err(workspace_error_to_protocol)?;
     let has_staged_changes = spec
         .git
         .run(&wt_path, &["diff", "--cached", "--quiet"])
@@ -9800,12 +9784,12 @@ fn publish_workflow_draft_branch_commit_sync(
                     &msg,
                 ],
             )
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+            .map_err(workspace_error_to_protocol)?;
     }
     let commit_sha = spec
         .git
         .rev_parse(&wt_path, "HEAD")
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+        .map_err(workspace_error_to_protocol)?;
     // Re-check durable lease ownership RIGHT BEFORE persisting pending_head_sha and executing
     // `git push`, and record `pending_head_sha` via CAS so an interrupted forge update after a
     // successful push recovers cleanly on the next save without stranding the draft branch.
@@ -9861,7 +9845,7 @@ fn publish_workflow_draft_branch_commit_sync(
                 &commit_sha,
             ],
         )
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+        .map_err(workspace_error_to_protocol)?;
     Ok(Some(commit_sha))
 }
 
@@ -9892,11 +9876,7 @@ fn load_remote_workflow_draft_view_sync(
         }
         Ok(_) | Err(yunta_forge::port::ForgeError::NotFound { .. }) => return Ok(None),
         Err(err) => {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("forge"),
-                err.to_string(),
-            ));
+            return Err(forge_error_to_protocol(err));
         }
     };
     let rel_path = format!(".yunta/workflows/{workflow_name}.yaml");
@@ -9943,8 +9923,7 @@ fn load_remote_workflow_draft_view_sync(
     let Some(source) = source else {
         return Ok(None);
     };
-    let wf = yunta_domain::workflow::parse_workflow(&source)
-        .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
+    let wf = yunta_domain::workflow::parse_workflow(&source).map_err(yaml_error_to_protocol)?;
     let inputs = yunta_protocol::views::WorkflowInputView::declared(&wf);
     let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (nid, node) in &wf.nodes {
@@ -10366,5 +10345,90 @@ mod voice_preview_tests {
         assert_eq!(view.command.as_deref(), Some("run [REDACTED]"));
         assert!(view.result.is_some_and(|s| s.ends_with('…')));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod outbound_error_sanitization_tests {
+    use super::*;
+    use yunta_domain::id::Timestamp;
+    use yunta_forge::port::InMemoryForge;
+
+    #[test]
+    fn told_to_redacts_paths_and_secrets_for_remote_callers_and_scrubs_internal_faults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        for dir in [&repo, &person, &data, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let engine = yunta_engine::engine::Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1_780_000_000_000)),
+            true,
+            yunta_testkit::host::host_paths(home.clone()),
+        )
+        .unwrap();
+        let disp =
+            Dispatcher::new(Arc::new(engine), tmp.path().join("d.sock"), "ana".into()).unwrap();
+        disp.register_secret("super-secret-token-value".to_string());
+
+        let remote_admin = AuthContext::remote_principal("remote-admin".into(), Role::Admin, None);
+        let err = ProtocolError::invalid(
+            "config_invalid",
+            format!(
+                "cannot read {} with super-secret-token-value",
+                data.join("secret.yaml").display()
+            ),
+        )
+        .with_fix(format!("Edit {}", person.join("config.yaml").display()))
+        .with_data(json!({
+            "path": repo.join(".yunta/config.yaml").display().to_string(),
+            "token": "super-secret-token-value",
+        }));
+
+        let sanitized = disp.told_to(&remote_admin, err);
+        assert!(!sanitized.problem.contains(&data.display().to_string()));
+        assert!(!sanitized.problem.contains("super-secret-token-value"));
+        let fix = sanitized.fix.as_deref().unwrap_or_default();
+        assert!(!fix.contains(&person.display().to_string()));
+        let data_str = sanitized.data.to_string();
+        assert!(!data_str.contains(&repo.display().to_string()));
+        assert!(!data_str.contains("super-secret-token-value"));
+
+        // Unexpected Internal fault is scrubbed for both local and remote callers with fault_id.
+        let local_admin = AuthContext::local_admin("ana".into());
+        let unexpected = disp.told_to(
+            &local_admin,
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "mutex poisoned with secret details",
+            ),
+        );
+        assert_eq!(unexpected.problem, "An internal daemon error occurred.");
+        assert!(unexpected
+            .fault_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("flt_")));
+
+        // Actionable store Internal guidance is preserved, while paths are redacted remotely.
+        let store_err = disp.told_to(
+            &remote_admin,
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("store_migration"),
+                format!("migration failed under {}", data.display()),
+            )
+            .with_fix("Inspect daemon logs and run `yunta migrate --check`."),
+        );
+        assert!(store_err.problem.contains("migration failed"));
+        assert!(!store_err.problem.contains(&data.display().to_string()));
+        assert!(store_err.fault_id.is_none());
     }
 }

@@ -404,9 +404,8 @@ impl NextModel {
 
 #[cfg(test)]
 mod tests {
-    use yunta_domain::event::FailureKind;
     use yunta_domain::model::ExactModel;
-    use yunta_protocol::views::{LaunchIssueView, NodeFailureView};
+    use yunta_protocol::views::LaunchIssueView;
 
     use super::*;
 
@@ -450,6 +449,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_step_is_tried_again_and_one_that_was_cut_goes_on() {
+        use yunta_domain::event::FailureKind;
+        use yunta_protocol::views::NodeFailureView;
+
         let script = yunta_testkit::new_run::NewRunScript::load().expect("the script parses");
         let mut run = script.recent_runs.into_iter().next().expect("a run");
         let node = serde_json::json!({

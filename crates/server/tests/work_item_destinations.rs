@@ -1,6 +1,6 @@
 //! One item can need work in several apps: each gets its own run, and none refuses, holds or hides
-//! another. Every test sends what a bridge sends through `ingestion.submit`, on a server without
-//! workspaces and on one with them.
+//! another. Tests send events through `ingestion.submit` and requests through `work.submit` on
+//! servers with and without workspaces.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -739,11 +739,19 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     let neither = server.sends(&both).await.unwrap_err();
     assert_eq!(neither.code, ErrorCode::Refused);
     assert_eq!(neither.rule.as_deref(), Some("config_invalid"));
-    assert!(neither.fix.contains("`fix` in `shop`"), "{}", neither.fix);
-    assert!(neither.fix.contains("`fix` in `mobile`"), "{}", neither.fix);
+    assert!(neither.problem.starts_with("No run started."), "{neither}");
+    assert!(neither.problem.contains("`fix` in `shop`"), "{neither}");
+    assert!(neither.problem.contains("`fix` in `mobile`"), "{neither}");
     let alone = server.sends(&item(&["mobile"])).await.unwrap_err();
     assert_eq!(alone.rule.as_deref(), Some("config_invalid"));
-    assert!(!alone.fix.contains("No run started"), "{}", alone.fix);
+    assert!(
+        !alone.problem.contains("No run started")
+            && alone
+                .fix
+                .as_deref()
+                .is_none_or(|f| !f.contains("No run started")),
+        "{alone}"
+    );
     for (refused, apps) in [(&neither, &["shop", "mobile"][..]), (&alone, &["mobile"])] {
         let places = refused.data["refused"].as_array().unwrap().iter();
         let named: Vec<&Value> = places.map(|place| &place["project"]).collect();
@@ -789,23 +797,31 @@ async fn a_bridge_is_told_no_folder_of_the_server() {
     );
     for told in [json!(alone), beside["refused"][0]["error"].clone()] {
         assert_eq!(
-            told["fix"],
-            "verify `project_root` identifier `mobile ([REDACTED])` exists"
+            told["problem"],
+            "project_root `mobile ([REDACTED])` was not found"
         );
         let folder = server.tmp.path().to_str().unwrap();
         assert!(!told.to_string().contains(folder), "{told}");
     }
 
-    let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
-    let told = server.sends_as(&admin, &item(&["mobile"])).await;
-    let told = told.unwrap_err().fix;
-    assert!(told.contains(root.to_str().unwrap()), "{told}");
+    let remote_admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+    let remote_told = server.sends_as(&remote_admin, &item(&["mobile"])).await;
+    let remote_told = remote_told.unwrap_err().into_inner().problem;
+    assert!(
+        !remote_told.contains(root.to_str().unwrap()),
+        "{remote_told}"
+    );
+
+    let local_admin = AuthContext::local_admin("admin".into());
+    let local_told = server.sends_as(&local_admin, &item(&["mobile"])).await;
+    let local_told = local_told.unwrap_err().into_inner().problem;
+    assert!(local_told.contains(root.to_str().unwrap()), "{local_told}");
 }
 
 /// Whoever sent an event reads in the first reason whether to send it again, and whoever asked for
 /// the work what is wrong with it. A lack of room passes by itself and a wrong configuration does
 /// not. That somebody may not start work in one app says nothing of the others.
-/// Reached by: `crates/server/src/dispatch/ingestion.rs`
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn a_reason_that_passes_goes_first_when_no_app_starts() {
     let server = Server::plain(BOTH_APPS).await;
@@ -822,14 +838,11 @@ nodes:
     write("mobile/.yunta/workflows/fix.yaml", works).unwrap();
     let neither = server.sends(&item(&["shop", "mobile"])).await;
     let neither = neither.unwrap_err();
-    assert_eq!(
-        neither.rule.as_deref(),
-        Some("parallel_runs"),
-        "{}",
-        neither.fix
-    );
-    let place = |app: &str| neither.fix.find(&format!("`fix` in `{app}`")).unwrap();
-    assert!(place("shop") < place("mobile"), "{}", neither.fix);
+    assert_eq!(neither.rule.as_deref(), Some("parallel_runs"), "{neither}");
+    let place = |app: &str| neither.problem.find(&format!("`fix` in `{app}`")).unwrap();
+    assert!(place("shop") < place("mobile"), "{neither}");
+    let fix = neither.data["refused"][1]["error"]["fix"].as_str().unwrap();
+    assert_eq!(neither.fix.as_deref(), Some(fix));
 
     write("mobile/.yunta/config.yaml", BOTH_APPS).unwrap();
     std::fs::remove_file(server.tmp.path().join("mobile/.yunta/workflows/fix.yaml")).unwrap();
@@ -857,7 +870,7 @@ async fn a_bridge_is_told_no_place_of_a_team() {
     }
     let sent = for_the_teams(item(&["bug"]));
     let told = server.sends(&sent).await.unwrap_err();
-    assert_eq!(told.fix, "verify `workflow` identifier `fix` exists");
+    assert_eq!(told.problem, "workflow `fix` was not found");
     let refused = [0, 1].map(|place| &told.data["refused"][place]["workflow"]);
     assert_eq!(refused, ["fix", "review"]);
 
@@ -865,11 +878,12 @@ async fn a_bridge_is_told_no_place_of_a_team() {
     let told = server.sends_as(&admin, &another(&sent)).await.unwrap_err();
     for workflow in ["fix", "review"] {
         let place = format!("`{workflow}` in `shop` for `checkout`");
-        assert!(told.fix.contains(&place), "{}", told.fix);
+        assert!(told.problem.contains(&place), "{told}");
     }
 }
 
-/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/work.rs`,
+/// `crates/server/src/dispatch/routing.rs`
 #[tokio::test]
 async fn two_teams_that_share_an_app_each_get_their_run_of_an_item() {
     let server = Server::with_two_teams_in_shop().await;
@@ -910,8 +924,8 @@ async fn two_teams_that_share_an_app_each_get_their_run_of_an_item() {
     let which = which.unwrap_err();
     assert_eq!(which.rule.as_deref(), Some("workspace_required"));
     assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
-    let told = "Several workspaces fit this request. Say which one it is for.";
-    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
+    assert_eq!(which.problem, "Several workspaces fit this request.");
+    assert_eq!(which.fix.as_deref(), Some("Say which one it is for."));
     let said = json!({ "project": "shop", "workflow": "review", "workspace": "growth" });
     let said = server.sends(&to_shop(said)).await.unwrap();
     assert_eq!(said["runs"][0]["workspace"], "growth");
@@ -976,7 +990,8 @@ async fn a_label_reaches_every_team_of_the_app_its_bridge_is_for() {
 /// answers for an event, so it goes to every place that is clear. An edit asks for nothing by
 /// itself, and to know where work would go is no reason to start any.
 ///
-/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/domain/src/routing.rs`
+/// Reached by: `crates/server/src/dispatch/ingestion.rs`, `crates/server/src/dispatch/routing.rs`,
+/// `crates/domain/src/routing.rs`
 #[tokio::test]
 async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
     let rules = json!([default_for("shop"), default_for("mobile")]);
@@ -995,8 +1010,8 @@ async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
     let which = server.sends(&asks(both, review())).await.unwrap_err();
     assert_eq!(which.rule.as_deref(), Some("project_required"));
     assert_eq!(which.data["projects"], json!(["mobile", "shop"]));
-    let told = "Several projects fit this request. Say which one it is for.";
-    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
+    assert_eq!(which.problem, "Several projects fit this request.");
+    assert_eq!(which.fix.as_deref(), Some("Say which one it is for."));
     let said = json!({ "project": "mobile", "workflow": "review" });
     assert_eq!(
         server.goes(&asks(both, said)).await,
@@ -1014,6 +1029,11 @@ async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
     for nothing_to_run in [asks(&["shop"], json!({})), event(&["shop"], "")] {
         let what = server.sends(&nothing_to_run).await.unwrap_err();
         assert_eq!(what.rule.as_deref(), Some("workflow_required"));
+        assert_eq!(what.problem, "Nothing says which workflow to run.");
+        assert_eq!(
+            what.fix.as_deref(),
+            Some("Name one in the request, or in a rule of the workspace.")
+        );
     }
 
     let of_shop = || json!([default_for("shop")]);
@@ -1027,6 +1047,33 @@ async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
     assert_eq!(whose.data["workspaces"], json!(["checkout", "growth"]));
     let everywhere = server.goes(&event(&["shop"], "fix")).await;
     assert_eq!(everywhere, ["shop fix started", "shop fix started"]);
+}
+
+/// Reached by: `crates/server/src/dispatch/routing.rs`, `crates/domain/src/routing.rs`
+#[tokio::test]
+async fn conflicting_workflows_ask_for_an_explicit_destination() {
+    let rules = json!([
+        automation("mends", "bug", "shop", "fix"),
+        automation("reads", "bug", "shop", "review"),
+    ]);
+    let server = Server::managed(&[("checkout", &["shop"], rules)]).await;
+    let asked = json!({
+        "workflow": "", "request": "Look at the cart", "labels": ["bug"],
+        "idempotency_key": "one", "on_behalf_of": { "account": "ana-t" },
+    });
+    let error = server
+        .call(&bridge(None), "work.submit", asked)
+        .await
+        .unwrap_err();
+    assert_eq!(error.rule.as_deref(), Some("ambiguous_routing_rule"));
+    assert_eq!(
+        error.problem,
+        "Multiple workspace routing rules match this request."
+    );
+    assert_eq!(
+        error.fix.as_deref(),
+        Some("Specify an explicit destination or narrow the rule conditions.")
+    );
 }
 
 /// A person reads the places they can choose from in the question itself. A bridge can write it
@@ -1045,10 +1092,10 @@ async fn whoever_asks_by_themselves_reads_the_places_in_the_question() {
         let which = server.call(&auth, "work.submit", asked).await.unwrap_err();
         assert_eq!(which.rule.as_deref(), Some("workspace_required"));
         assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
-        told.push(which.fix);
+        assert_eq!(which.fix.as_deref(), Some("Say which one it is for."));
+        told.push(which.into_inner().problem);
     }
-    let names = |fix: &str| fix.contains("`checkout`, `growth`");
-    assert!(names(&told[0]), "{told:?}");
+    assert!(told[0].contains("`checkout`, `growth`"), "{told:?}");
     assert!(!told[1].contains("checkout"), "{told:?}");
 }
 

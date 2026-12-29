@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use yunta_desktop::run_window::{Evidence, Pointed};
 use yunta_desktop::workspace::{ConnectionState, FactorySection, TabKind};
 use yunta_desktop::workspaces_model::format_operation_inputs_for_display;
+use yunta_desktop::DaemonProblem;
 use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
@@ -882,7 +883,7 @@ impl<'a> Driver<'a> {
         }
         let reaches = match state {
             ScriptLink::Offline => {
-                ConnectionState::Disconnected("The connection dropped.".to_string())
+                ConnectionState::Disconnected(DaemonProblem::offline("The connection dropped."))
             }
             ScriptLink::Online | ScriptLink::Maintenance | ScriptLink::Resyncing => {
                 ConnectionState::Connected

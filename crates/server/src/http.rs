@@ -62,7 +62,7 @@ use crate::maintenance::DaemonService;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
 use crate::requests::carry_out;
 use crate::web_assets::{
-    build_web_csp_header, build_web_csp_meta, is_spa_route, load_index_html_from,
+    build_web_csp_header, build_web_csp_meta, has_web_bundle, is_spa_route, load_index_html_from,
     load_static_asset_from, sanitize_next_path,
 };
 use crate::ws::MAX_WS_PAYLOAD_BYTES;
@@ -655,9 +655,12 @@ async fn handle_ws(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if has_invalid_host_or_origin(&headers) {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+            ProtocolError::invalid(
+                "invalid_host_or_origin",
+                "Request contains an invalid or duplicate Host or Origin header.",
+            ),
         );
     }
     let host = extract_request_host(&headers, &uri);
@@ -675,9 +678,13 @@ async fn handle_ws(
         origin,
         require_origin,
     ) {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"foreign host or origin refused\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("origin_refused"),
+                "Request Host or Origin is not permitted.",
+            ),
         );
     }
 
@@ -692,10 +699,7 @@ async fn handle_ws(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
-        }
+        Err(err) => return protocol_error_response(StatusCode::UNAUTHORIZED, err),
     };
     if let Some(disp) = state.service.ready_dispatcher() {
         if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, now_ms) {
@@ -705,7 +709,17 @@ async fn handle_ws(
 
     let ws_upgrade = match ws {
         Ok(u) => u,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => {
+            tracing::warn!(error = %rejection, "WebSocket upgrade rejected");
+            return protocol_error_response(
+                rejection.status(),
+                ProtocolError::invalid(
+                    "invalid_ws_upgrade",
+                    "WebSocket upgrade request is invalid.",
+                )
+                .with_fix("Connect using a valid WebSocket upgrade handshake."),
+            );
+        }
     };
 
     let service = Arc::clone(&state.service);
@@ -734,11 +748,9 @@ fn maintenance_service_unavailable_response(reason: Option<String>) -> Response 
         ErrorCode::Unavailable,
         Some("migration_required"),
         reason.unwrap_or_else(|| "pending storage migration required".to_string()),
-    );
-    json_vec_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        serde_json::to_vec(&err).unwrap_or_default(),
     )
+    .with_fix("Run `yunta migrate --apply` or apply it from the Migration view.");
+    protocol_error_response(StatusCode::SERVICE_UNAVAILABLE, err)
 }
 
 async fn handle_healthz(
@@ -799,15 +811,19 @@ async fn handle_blob_put(
         return resp;
     }
     let Ok(digest) = Digest::parse(&digest_raw) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid blob digest\"}",
+            ProtocolError::invalid("invalid_blob_digest", "The blob digest is invalid."),
         );
     };
     let Ok(Query(q)) = query else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"missing signed blob query parameters\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("missing_blob_signature"),
+                "Signed blob transfer query parameters are missing.",
+            ),
         );
     };
     // Verify HMAC signature strictly BEFORE reading a single byte of the request body.
@@ -823,8 +839,7 @@ async fn handle_blob_put(
         },
         current_epoch_ms(),
     ) {
-        let payload = serde_json::to_vec(&err).unwrap_or_default();
-        return json_vec_response(StatusCode::FORBIDDEN, payload);
+        return protocol_error_response(StatusCode::FORBIDDEN, err);
     }
     let effective_max = q.max.min(MAX_LOCAL_BLOB_UPLOAD_BYTES);
     if let Some(cl_val) = headers
@@ -833,9 +848,12 @@ async fn handle_blob_put(
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
         if cl_val > effective_max {
-            return json_bytes_response(
+            return protocol_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
+                ProtocolError::invalid(
+                    "blob_too_large",
+                    "The blob upload exceeds the signed size limit.",
+                ),
             );
         }
     }
@@ -844,25 +862,34 @@ async fn handle_blob_put(
     let mut stream = body.into_data_stream();
     while let Some(chunk_res) = stream.next().await {
         let Ok(chunk) = chunk_res else {
-            return json_bytes_response(
+            return protocol_error_response(
                 StatusCode::BAD_REQUEST,
-                b"{\"error\":\"failed reading blob upload stream\"}",
+                ProtocolError::invalid(
+                    "blob_stream_failed",
+                    "Failed reading the blob upload stream.",
+                ),
             );
         };
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_len {
-            return json_bytes_response(
+            return protocol_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
+                ProtocolError::invalid(
+                    "blob_too_large",
+                    "The blob upload exceeds the signed size limit.",
+                ),
             );
         }
         buf.extend_from_slice(&chunk);
     }
     let actual = Digest::of_bytes(&buf);
     if actual != digest {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"blob SHA-256 digest mismatch\"}",
+            ProtocolError::invalid(
+                "blob_digest_mismatch",
+                "Uploaded blob bytes do not match the declared SHA-256 digest.",
+            ),
         );
     }
     let blobs = Arc::clone(disp.engine().blobs());
@@ -870,14 +897,15 @@ async fn handle_blob_put(
     match put_res {
         Ok(Ok(_)) => StatusCode::OK.into_response(),
         Ok(Err(err)) => {
-            let payload =
-                serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
-            json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload)
+            let proto = yunta_engine::engine::store_error_to_protocol(err);
+            protocol_error_response(http_status_for_error_code(proto.code), proto)
         }
         Err(err) => {
-            let payload =
-                serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
-            json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload)
+            tracing::error!(error = %err, "blob upload task panicked or cancelled");
+            protocol_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ProtocolError::internal("Blob storage task failed."),
+            )
         }
     }
 }
@@ -905,15 +933,19 @@ async fn handle_blob_get(
         return resp;
     }
     let Ok(digest) = Digest::parse(&digest_raw) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid blob digest\"}",
+            ProtocolError::invalid("invalid_blob_digest", "The blob digest is invalid."),
         );
     };
     let Ok(Query(q)) = query else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"missing signed blob query parameters\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("missing_blob_signature"),
+                "Signed blob transfer query parameters are missing.",
+            ),
         );
     };
     if let Err(err) = verify_local_blob_signature(
@@ -928,8 +960,7 @@ async fn handle_blob_get(
         },
         current_epoch_ms(),
     ) {
-        let payload = serde_json::to_vec(&err).unwrap_or_default();
-        return json_vec_response(StatusCode::FORBIDDEN, payload);
+        return protocol_error_response(StatusCode::FORBIDDEN, err);
     }
     let blobs = Arc::clone(disp.engine().blobs());
     let get_res = tokio::task::spawn_blocking(move || blobs.get(&digest)).await;
@@ -940,7 +971,21 @@ async fn handle_blob_get(
             .header(CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Ok(Err(_)) | Err(_) => not_found_response(),
+        Ok(Err(yunta_store::traits::StoreError::ObjectNotFound { .. })) => protocol_error_response(
+            StatusCode::NOT_FOUND,
+            ProtocolError::not_found("blob", &digest_raw),
+        ),
+        Ok(Err(err)) => {
+            let proto = yunta_engine::engine::store_error_to_protocol(err);
+            protocol_error_response(http_status_for_error_code(proto.code), proto)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blob retrieval task panicked or cancelled");
+            protocol_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ProtocolError::internal("Blob retrieval task failed."),
+            )
+        }
     }
 }
 
@@ -960,26 +1005,32 @@ async fn handle_metrics(
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
     let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"missing Authorization Bearer token for /metrics\"}",
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("missing_token"),
+                "Missing Authorization Bearer token for `/metrics`.",
+            )
+            .with_fix("Provide a valid `Authorization: Bearer <token>` header."),
         );
     };
     let now_ms = current_epoch_ms();
     let auth = match authenticate_remote_bearer(&state.service, raw_token, now_ms).await {
         Ok(auth) => auth,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
-        }
+        Err(err) => return protocol_error_response(StatusCode::UNAUTHORIZED, err),
     };
     if !auth
         .role
         .can_invoke(yunta_protocol::methods::Method::MetricsExport)
     {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"caller role is not authorized to read /metrics\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("forbidden"),
+                "Caller role is not authorized to read `/metrics`.",
+            ),
         );
     }
     if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, now_ms) {
@@ -992,12 +1043,12 @@ async fn handle_metrics(
             .body(Body::from(text))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(err) => {
+            let err = disp.told_to(&auth, err);
             let status = match err.code {
-                yunta_protocol::error::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+                ErrorCode::NotFound => StatusCode::NOT_FOUND,
                 _ => StatusCode::FORBIDDEN,
             };
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            json_vec_response(status, payload)
+            protocol_error_response(status, err)
         }
     }
 }
@@ -1051,10 +1102,7 @@ async fn handle_oidc_discovery(
 fn check_http_rate_limit(disp: &Dispatcher, actor_id: &str, now_ms: i64) -> Option<Response> {
     match disp.policy().check_rate_limit(actor_id, now_ms) {
         Ok(()) => None,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            Some(json_vec_response(StatusCode::TOO_MANY_REQUESTS, payload))
-        }
+        Err(err) => Some(protocol_error_response(StatusCode::TOO_MANY_REQUESTS, err)),
     }
 }
 
@@ -1091,9 +1139,13 @@ async fn handle_auth_login(
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
     let Some(verifier) = disp.oidc_verifier() else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::NOT_FOUND,
-            b"{\"error\":\"OIDC browser login is not configured on this server\"}",
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                Some("oidc_not_configured"),
+                "OIDC browser login is not configured on this server.",
+            ),
         );
     };
     let now_ms = current_epoch_ms();
@@ -1103,22 +1155,23 @@ async fn handle_auth_login(
     }
     let endpoints = match verifier.discover_browser_endpoints(now_ms).await {
         Ok(ep) => ep,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
-        }
+        Err(err) => return protocol_error_response(StatusCode::SERVICE_UNAVAILABLE, err),
     };
     let (code_verifier, code_challenge) = match OidcVerifier::generate_pkce_pair() {
         Ok(pair) => pair,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
-        }
+        Err(err) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
     let mut state_rnd = [0u8; OIDC_STATE_ENTROPY_BYTES];
     if let Err(err) = getrandom::fill(&mut state_rnd) {
-        let payload = serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
-        return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
+        tracing::error!(error = %err, "OS cryptographic randomness unavailable for OIDC login state");
+        return protocol_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("entropy_unavailable"),
+                "OS cryptographic randomness unavailable.",
+            ),
+        );
     }
     let login_state = const_hex::encode(state_rnd);
     let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
@@ -1146,10 +1199,7 @@ async fn handle_auth_login(
         &code_challenge,
     ) {
         Ok(url) => url,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
-        }
+        Err(err) => return protocol_error_response(StatusCode::SERVICE_UNAVAILABLE, err),
     };
     let state_hash = sha256_hex(login_state.as_bytes());
     let pending_row = yunta_store::server_state::PersistedOidcPendingLogin {
@@ -1166,9 +1216,15 @@ async fn handle_auth_login(
         .insert_oidc_pending_login(&pending_row, now_ms)
     {
         tracing::warn!(error = %err, "failed persisting OIDC pending login state");
-        let payload = serde_json::to_vec(&json!({ "error": "failed persisting OIDC login state" }))
-            .unwrap_or_default();
-        return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
+        return protocol_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_state_unavailable"),
+                "Could not persist OIDC login state.",
+            )
+            .with_fix("Retry sign-in shortly."),
+        );
     }
     let state_cookie = Cookie::build((OIDC_STATE_COOKIE_NAME, login_state))
         .http_only(true)
@@ -1207,9 +1263,13 @@ async fn handle_auth_callback(
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
     let Some(verifier) = disp.oidc_verifier() else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::NOT_FOUND,
-            b"{\"error\":\"OIDC browser login is not configured on this server\"}",
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                Some("oidc_not_configured"),
+                "OIDC browser login is not configured on this server.",
+            ),
         );
     };
     let now_ms = current_epoch_ms();
@@ -1218,39 +1278,63 @@ async fn handle_auth_callback(
         return resp;
     }
     let Ok(Query(q)) = query else {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"missing or invalid OIDC callback query\"}",
+            ProtocolError::invalid(
+                "oidc_callback_invalid",
+                "The OIDC callback query is missing or invalid.",
+            ),
         ));
     };
     if let Some(oidc_err) = q.error.filter(|s| !s.trim().is_empty()) {
-        let payload = serde_json::to_vec(&json!({ "error": oidc_err })).unwrap_or_default();
-        return with_no_store(json_vec_response(StatusCode::UNAUTHORIZED, payload));
+        tracing::warn!(oidc_error = %oidc_err, "identity provider returned OIDC error");
+        return with_no_store(protocol_error_response(
+            StatusCode::UNAUTHORIZED,
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("oidc_provider_error"),
+                "The identity provider rejected the sign-in request.",
+            )
+            .with_fix("Retry signing in or contact your identity provider administrator."),
+        ));
     }
     let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"missing OIDC authorization code\"}",
+            ProtocolError::invalid(
+                "oidc_missing_code",
+                "The OIDC authorization code is missing.",
+            ),
         ));
     };
     let Some(raw_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"missing OIDC login state\"}",
+            ProtocolError::invalid("oidc_missing_state", "The OIDC login state is missing."),
         ));
     };
     let Some(cookie_state) = jar.get(OIDC_STATE_COOKIE_NAME).map(Cookie::value) else {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"missing OIDC state cookie\"}",
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("oidc_missing_cookie"),
+                "The OIDC login state cookie is missing.",
+            )
+            .with_fix("Restart sign-in from `/auth/login`."),
         ));
     };
     let query_hash = sha256_hex(raw_state.as_bytes());
     let cookie_hash = sha256_hex(cookie_state.as_bytes());
     if query_hash != cookie_hash {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"OIDC login state mismatch\"}",
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("oidc_state_mismatch"),
+                "The OIDC login state did not match.",
+            )
+            .with_fix("Restart sign-in from `/auth/login`."),
         ));
     }
     let pending = match disp
@@ -1260,25 +1344,40 @@ async fn handle_auth_callback(
     {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return with_no_store(json_bytes_response(
+            return with_no_store(protocol_error_response(
                 StatusCode::UNAUTHORIZED,
-                b"{\"error\":\"unknown or already used OIDC login state\"}",
+                ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("oidc_state_unknown"),
+                    "The OIDC login state is unknown or has already been used.",
+                )
+                .with_fix("Restart sign-in from `/auth/login`."),
             ));
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed consuming OIDC pending login state");
-            return with_no_store(json_bytes_response(
+            return with_no_store(protocol_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                b"{\"error\":\"failed reading OIDC login state\"}",
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("oidc_state_unavailable"),
+                    "Could not verify OIDC login state.",
+                )
+                .with_fix("Retry sign-in shortly."),
             ));
         }
     };
     if now_ms >= pending.expires_at_ms
         || now_ms.saturating_sub(pending.created_at_ms) >= OIDC_LOGIN_STATE_TTL_MS
     {
-        return with_no_store(json_bytes_response(
+        return with_no_store(protocol_error_response(
             StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"OIDC login state expired\"}",
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("oidc_state_expired"),
+                "The OIDC login session expired.",
+            )
+            .with_fix("Restart sign-in from `/auth/login`."),
         ));
     }
     let auth = match verifier
@@ -1286,18 +1385,14 @@ async fn handle_auth_callback(
         .await
     {
         Ok(ctx) => ctx,
-        Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return with_no_store(json_vec_response(StatusCode::UNAUTHORIZED, payload));
-        }
+        Err(err) => return with_no_store(auth_callback_error_response(err)),
     };
     let sid = match state.service.web_sessions().create_session(auth, now_ms) {
         Ok(s) => s,
         Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return with_no_store(json_vec_response(
+            return with_no_store(protocol_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                payload,
+                err,
             ));
         }
     };
@@ -1344,18 +1439,10 @@ async fn handle_auth_logout(
             }
             Ok(None) => {}
             Err(err) => {
-                return Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(CACHE_CONTROL, "no-store")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "ok": false,
-                            "error": err.fix,
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
+                return with_no_store(protocol_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    err,
+                ));
             }
         }
     }
@@ -1404,9 +1491,13 @@ async fn handle_gateway_messages(
             .filter(|s| !s.is_empty())
     });
     let Some(run_token) = run_token else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"missing gateway run token\"}",
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("missing_gateway_token"),
+                "Missing gateway run token.",
+            ),
         );
     };
     let now_ms = current_epoch_ms();
@@ -1417,19 +1508,22 @@ async fn handle_gateway_messages(
     ) {
         Ok(claims) => claims,
         Err(err) => {
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+            let status = match err.code {
+                ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            return protocol_error_response(status, err);
         }
     };
     let unavailable = || {
-        let error = ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("gateway_budget_store_unavailable"),
-            "Cannot verify the current gateway token budget",
-        );
-        json_vec_response(
+        protocol_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::to_vec(&error).unwrap_or_default(),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("gateway_budget_store_unavailable"),
+                "Cannot verify the current gateway token budget.",
+            ),
         )
     };
     let Ok(usage) = disp.engine().live_gateway_usage(&claims.run_id) else {
@@ -1444,8 +1538,7 @@ async fn handle_gateway_messages(
                 claims.run_id
             ),
         );
-        let payload = serde_json::to_vec(&err).unwrap_or_default();
-        return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+        return protocol_error_response(StatusCode::UNAUTHORIZED, err);
     };
     let gateway_rate_actor = if claims.actor_id.trim().is_empty() {
         claims.run_id.as_str()
@@ -1494,22 +1587,17 @@ async fn handle_gateway_messages(
                         .body(Body::from(bytes))
                         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
                     Err(err) => {
-                        let payload = serde_json::to_vec(&err).unwrap_or_default();
-                        json_vec_response(StatusCode::BAD_GATEWAY, payload)
+                        let status = if err.code == ErrorCode::Internal {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        protocol_error_response(status, err)
                     }
                 }
             }
         }
-        Err(err) => {
-            let status = match err.code {
-                ErrorCode::Invalid => StatusCode::BAD_REQUEST,
-                ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
-                ErrorCode::Forbidden | ErrorCode::Refused => StatusCode::FORBIDDEN,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            let payload = serde_json::to_vec(&err).unwrap_or_default();
-            json_vec_response(status, payload)
-        }
+        Err(err) => gateway_error_response(err),
     }
 }
 
@@ -1522,9 +1610,12 @@ async fn handle_rpc(
     body: Bytes,
 ) -> Response {
     if has_invalid_host_or_origin(&headers) {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+            ProtocolError::invalid(
+                "invalid_host_or_origin",
+                "Request contains an invalid or duplicate Host or Origin header.",
+            ),
         );
     }
     let bearer = extract_bearer(header_str(&headers, AUTHORIZATION));
@@ -1543,9 +1634,13 @@ async fn handle_rpc(
         origin,
         require_origin,
     ) {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"foreign host or origin refused\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("origin_refused"),
+                "Request Host or Origin is not permitted.",
+            ),
         );
     }
 
@@ -1561,13 +1656,7 @@ async fn handle_rpc(
             .authenticate_session_id_for_listener(sid, now_ms, state.mode == ServerMode::Remote)
         {
             Ok((_, ctx)) => (ctx, Surface::Web),
-            Err(err) => {
-                let err_resp = RpcResponse::err(RpcId::Null, err);
-                return json_vec_response(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::to_vec(&err_resp).unwrap_or_default(),
-                );
-            }
+            Err(err) => return rpc_pre_dispatch_auth_error_response(err),
         }
     } else {
         let surface = parse_surface(header_str(&headers, "x-yunta-surface"));
@@ -1577,8 +1666,9 @@ async fn handle_rpc(
                 ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("missing_token"),
-                    "provide `Authorization: Bearer <token>`",
-                ),
+                    "Authorization Bearer token is missing.",
+                )
+                .with_fix("Provide `Authorization: Bearer <token>`."),
             );
             return json_vec_response(
                 StatusCode::UNAUTHORIZED,
@@ -1587,13 +1677,7 @@ async fn handle_rpc(
         };
         match authenticate_remote_bearer(&state.service, raw_token, now_ms).await {
             Ok(ctx) => (ctx, surface),
-            Err(err) => {
-                let err_resp = RpcResponse::err(RpcId::Null, err);
-                return json_vec_response(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::to_vec(&err_resp).unwrap_or_default(),
-                );
-            }
+            Err(err) => return rpc_pre_dispatch_auth_error_response(err),
         }
     };
 
@@ -1639,9 +1723,14 @@ async fn handle_static_asset(
                 .is_ok()
         });
         if !authed {
-            return json_bytes_response(
+            return protocol_error_response(
                 StatusCode::UNAUTHORIZED,
-                b"{\"error\":\"web session expired; run yunta open\"}",
+                ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("session_expired"),
+                    "Your local web session has expired.",
+                )
+                .with_fix("Run `yunta open` to start a new local web session."),
             );
         }
     }
@@ -1662,9 +1751,14 @@ async fn handle_static_asset(
             .body(Body::from(asset.bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     } else {
-        json_bytes_response(
+        protocol_error_response(
             StatusCode::NOT_FOUND,
-            b"{\"error\":\"web bundle asset not built; run cargo xtask web\"}",
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                Some("asset_not_found"),
+                "The requested web asset was not found.",
+            )
+            .with_fix("Reload the page or verify that the web UI bundle is installed."),
         )
     }
 }
@@ -1688,9 +1782,12 @@ async fn handle_fallback(
     let q = match parse_fallback_query(uri.query()) {
         Ok(parsed) => parsed,
         Err(()) => {
-            return json_bytes_response(
+            return protocol_error_response(
                 StatusCode::BAD_REQUEST,
-                b"{\"error\":\"duplicate authentication query parameter\"}",
+                ProtocolError::invalid(
+                    "invalid_auth_query",
+                    "Duplicate authentication query parameters are not allowed.",
+                ),
             );
         }
     };
@@ -1706,13 +1803,13 @@ async fn handle_fallback(
         let auth = match auth_res {
             Ok(a) => a,
             Err(err) => {
-                let status = if err.code == ErrorCode::Forbidden {
-                    StatusCode::FORBIDDEN
-                } else {
-                    StatusCode::UNAUTHORIZED
+                let status = match err.code {
+                    ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+                    ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::UNAUTHORIZED,
                 };
-                let payload = serde_json::to_vec(&err).unwrap_or_default();
-                return json_vec_response(status, payload);
+                return protocol_error_response(status, err);
             }
         };
         let fallback_next = build_fallback_next_path(clean_path, uri.query());
@@ -1728,8 +1825,7 @@ async fn handle_fallback(
         let sid = match state.service.web_sessions().create_session(auth, now_ms) {
             Ok(s) => s,
             Err(err) => {
-                let payload = serde_json::to_vec(&err).unwrap_or_default();
-                return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
+                return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
             }
         };
         let session_same_site = if state.mode == ServerMode::Remote {
@@ -1809,6 +1905,20 @@ async fn handle_fallback(
         }
     }
 
+    if !has_web_bundle(state.web_dist_dir.as_deref()) && accept_prefers_json(&headers) {
+        return protocol_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("web_bundle_unavailable"),
+                "The web UI bundle is unavailable on this daemon.",
+            )
+            .with_fix(
+                "Use the CLI (`yunta`) or TUI (`yunta tui`), or install a build that includes the web UI bundle.",
+            ),
+        );
+    }
+
     let meta_csp = build_web_csp_meta(host.as_deref(), is_tls);
     let header_csp = build_web_csp_header(host.as_deref(), is_tls);
     let html = load_index_html_from(state.web_dist_dir.as_deref(), &meta_csp);
@@ -1886,10 +1996,12 @@ async fn authenticate_opened_places_actor(
             return authenticate_remote_bearer(&state.service, raw_token, now_ms)
                 .await
                 .map_err(|err| {
-                    json_vec_response(
-                        StatusCode::UNAUTHORIZED,
-                        serde_json::to_vec(&err).unwrap_or_default(),
-                    )
+                    let status = match err.code {
+                        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                        _ => StatusCode::UNAUTHORIZED,
+                    };
+                    protocol_error_response(status, err)
                 });
         }
     }
@@ -1906,9 +2018,13 @@ async fn authenticate_opened_places_actor(
             return Ok(ctx);
         }
     }
-    Err(json_bytes_response(
+    Err(protocol_error_response(
         StatusCode::UNAUTHORIZED,
-        b"{\"error\":\"authentication required\"}",
+        ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("unauthenticated"),
+            "Authentication is required.",
+        ),
     ))
 }
 
@@ -1945,15 +2061,21 @@ async fn handle_opened_places_get_inner(
         Err(resp) => return resp,
     };
     let Ok(Query(q)) = query else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"missing or invalid opened places query\"}",
+            ProtocolError::invalid(
+                "invalid_params",
+                "Missing or invalid opened-places query parameters.",
+            ),
         );
     };
     let Ok(dec_id) = DecisionId::parse(q.decision_id.trim()) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid decision_id\"}",
+            ProtocolError::invalid(
+                "invalid_decision_id",
+                "The `decision_id` parameter is invalid.",
+            ),
         );
     };
     let Some(disp) = state.service.ready_dispatcher() else {
@@ -1963,23 +2085,21 @@ async fn handle_opened_places_get_inner(
         return resp;
     }
     if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
-        return json_vec_response(
-            StatusCode::FORBIDDEN,
-            serde_json::to_vec(&err).unwrap_or_default(),
-        );
+        return protocol_error_response(StatusCode::FORBIDDEN, disp.told_to(&auth, err));
     }
     let reader = disp.canonical_actor_key(&auth);
     let places = match disp.opened_places_for_actor(&reader, &dec_id, None) {
         Ok(places) => places,
         Err(err) => {
-            return json_vec_response(
-                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+            let err = disp.told_to(&auth, err);
+            return protocol_error_response(
+                if err.code == ErrorCode::NotFound {
                     StatusCode::NOT_FOUND
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    http_status_for_error_code(err.code)
                 },
-                serde_json::to_vec(&err).unwrap_or_default(),
-            )
+                err,
+            );
         }
     };
     let payload = serde_json::to_vec(&json!({
@@ -2022,15 +2142,18 @@ async fn handle_opened_places_post_inner(
         Err(resp) => return resp,
     };
     let Ok(req) = serde_json::from_slice::<OpenedPlacesPostBody>(&body) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid opened places payload\"}",
+            ProtocolError::invalid(
+                "invalid_params",
+                "The opened-places request payload is invalid.",
+            ),
         );
     };
     let Ok(dec_id) = DecisionId::parse(req.decision_id.trim()) else {
-        return json_bytes_response(
+        return protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid decision_id\"}",
+            ProtocolError::invalid("invalid_decision_id", "The `decision_id` field is invalid."),
         );
     };
     let Some(disp) = state.service.ready_dispatcher() else {
@@ -2040,27 +2163,28 @@ async fn handle_opened_places_post_inner(
         return resp;
     }
     if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
-        return json_vec_response(
-            StatusCode::FORBIDDEN,
-            serde_json::to_vec(&err).unwrap_or_default(),
-        );
+        return protocol_error_response(StatusCode::FORBIDDEN, disp.told_to(&auth, err));
     }
     let place = req.place.trim();
     if place.is_empty() {
-        return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
+        return protocol_error_response(
+            StatusCode::BAD_REQUEST,
+            ProtocolError::invalid("empty_place", "The `place` field cannot be empty."),
+        );
     }
     let reader = disp.canonical_actor_key(&auth);
     let places = match disp.opened_places_for_actor(&reader, &dec_id, Some(place)) {
         Ok(places) => places,
         Err(err) => {
-            return json_vec_response(
-                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+            let err = disp.told_to(&auth, err);
+            return protocol_error_response(
+                if err.code == ErrorCode::NotFound {
                     StatusCode::NOT_FOUND
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    http_status_for_error_code(err.code)
                 },
-                serde_json::to_vec(&err).unwrap_or_default(),
-            )
+                err,
+            );
         }
     };
     let payload = serde_json::to_vec(&json!({
@@ -2113,9 +2237,12 @@ fn check_common_host_origin(
     require_origin: bool,
 ) -> Option<Response> {
     if has_invalid_host_or_origin(headers) {
-        return Some(json_bytes_response(
+        return Some(protocol_error_response(
             StatusCode::BAD_REQUEST,
-            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+            ProtocolError::invalid(
+                "invalid_host_or_origin",
+                "Request contains an invalid or duplicate Host or Origin header.",
+            ),
         ));
     }
     let host = extract_request_host(headers, uri);
@@ -2128,9 +2255,13 @@ fn check_common_host_origin(
         origin,
         require_origin,
     ) {
-        return Some(json_bytes_response(
+        return Some(protocol_error_response(
             StatusCode::FORBIDDEN,
-            b"{\"error\":\"foreign host or origin refused\"}",
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("origin_refused"),
+                "Request Host or Origin is not permitted.",
+            ),
         ));
     }
     None
@@ -2361,7 +2492,7 @@ fn validate_host_and_origin(
     }
 }
 
-fn json_bytes_response(status: StatusCode, body: &'static [u8]) -> Response {
+fn json_vec_response(status: StatusCode, body: Vec<u8>) -> Response {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
@@ -2369,12 +2500,61 @@ fn json_bytes_response(status: StatusCode, body: &'static [u8]) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn json_vec_response(status: StatusCode, body: Vec<u8>) -> Response {
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .body(Body::from(body))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+fn http_status_for_error_code(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::Invalid | ErrorCode::Incompatible => StatusCode::BAD_REQUEST,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::Conflict => StatusCode::CONFLICT,
+        ErrorCode::Refused | ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn protocol_error_response(status: StatusCode, error: ProtocolError) -> Response {
+    let scrubbed = crate::maintenance::scrub_unexpected_internal(error);
+    let payload = serde_json::to_vec(&scrubbed).unwrap_or_default();
+    json_vec_response(status, payload)
+}
+
+fn auth_callback_error_response(error: ProtocolError) -> Response {
+    let status = match error.code {
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::UNAUTHORIZED,
+    };
+    protocol_error_response(status, error)
+}
+
+fn gateway_error_response(error: ProtocolError) -> Response {
+    let status = match error.code {
+        ErrorCode::Invalid => StatusCode::BAD_REQUEST,
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::Forbidden | ErrorCode::Refused => StatusCode::FORBIDDEN,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    protocol_error_response(status, error)
+}
+
+fn rpc_pre_dispatch_auth_error_response(error: ProtocolError) -> Response {
+    let scrubbed = crate::maintenance::scrub_unexpected_internal(error);
+    let status = match scrubbed.code {
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::UNAUTHORIZED,
+    };
+    let err_resp = RpcResponse::err(RpcId::Null, scrubbed);
+    json_vec_response(status, serde_json::to_vec(&err_resp).unwrap_or_default())
+}
+
+fn accept_prefers_json(headers: &HeaderMap) -> bool {
+    let Some(accept) = header_str(headers, axum::http::header::ACCEPT) else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    lower.contains("application/json") && !lower.contains("text/html")
 }
 
 fn html_csp_response(status: StatusCode, csp: &str, body: &[u8]) -> Response {
@@ -2388,7 +2568,14 @@ fn html_csp_response(status: StatusCode, csp: &str, body: &[u8]) -> Response {
 }
 
 fn not_found_response() -> Response {
-    json_bytes_response(StatusCode::NOT_FOUND, b"{\"error\":\"not found\"}")
+    protocol_error_response(
+        StatusCode::NOT_FOUND,
+        ProtocolError::new(
+            ErrorCode::NotFound,
+            Some("not_found"),
+            "The requested endpoint or resource was not found.",
+        ),
+    )
 }
 
 fn origin_matches_host(origin: &str, host: &str, tls_enabled: bool) -> bool {
@@ -2560,5 +2747,61 @@ mod tests {
             "example.com",
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn internal_errors_on_auth_callback_gateway_and_rpc_pre_dispatch_scrub_with_fault_id() {
+        let raw_internal = || {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "secret internal mutex poisoned at /var/lib/yunta/secret",
+            )
+        };
+
+        let cb_resp = auth_callback_error_response(raw_internal());
+        assert_eq!(cb_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let cb_bytes = axum::body::to_bytes(cb_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let cb_err: ProtocolError = serde_json::from_slice(&cb_bytes).unwrap();
+        assert_eq!(cb_err.problem, "An internal daemon error occurred.");
+        assert!(cb_err
+            .fault_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("flt_")));
+
+        let gw_resp = gateway_error_response(raw_internal());
+        assert_eq!(gw_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let gw_bytes = axum::body::to_bytes(gw_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let gw_err: ProtocolError = serde_json::from_slice(&gw_bytes).unwrap();
+        assert_eq!(gw_err.problem, "An internal daemon error occurred.");
+        assert!(gw_err
+            .fault_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("flt_")));
+
+        let rpc_resp = rpc_pre_dispatch_auth_error_response(raw_internal());
+        assert_eq!(rpc_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let rpc_bytes = axum::body::to_bytes(rpc_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let rpc_err: RpcResponse = serde_json::from_slice(&rpc_bytes).unwrap();
+        let err_obj = rpc_err.error.expect("expected RPC error");
+        assert_eq!(err_obj.message, "An internal daemon error occurred.");
+        assert!(err_obj
+            .data
+            .fault_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("flt_")));
+
+        let unavail_rpc = rpc_pre_dispatch_auth_error_response(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("migration_required"),
+            "pending storage migration required",
+        ));
+        assert_eq!(unavail_rpc.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

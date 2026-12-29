@@ -37,9 +37,12 @@
 //! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every
 //! screen runs, this model included: a rule all of them share is a case there.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::config::{KnownCli, RunnerIcon};
@@ -49,7 +52,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::model::{Model, ModelPick, ModelRule};
 use yunta_domain::spend::Measure;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{rule as error_rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     PreflightMode, ProviderModelsParams, Refresh, RunPreflightParams, RunRequest, RunStartParams,
     WorkflowUsageParams,
@@ -66,6 +69,7 @@ use crate::model_picker::{
     OtherReviewer, PickerAction, Provider, Starts, Taken, CHOOSE_A_MODEL, FALLBACK_CANNOT_LAUNCH,
     NOT_ALLOWED, NOT_IN_EVERY_STEP,
 };
+use crate::views::{present_error, PresentedError};
 use crate::words::{capital, listed, sentence, time_ago};
 
 pub use limit::{
@@ -353,14 +357,65 @@ pub struct NewRun {
     start: Start,
 }
 
+/// Distinguishes starts in this process even when the draft contents match.
+static NEXT_DRAFT_START: AtomicU64 = AtomicU64::new(1);
+
+/// A start can create a run even when its reply is lost.
+pub(crate) fn present_start_error(error: &ProtocolError) -> PresentedError {
+    let mut presented = present_error(error);
+    if error.code == ErrorCode::Unavailable
+        && matches!(
+            error.rule.as_deref(),
+            Some(
+                error_rule::DAEMON_DISCONNECTED
+                    | error_rule::REQUEST_TIMEOUT
+                    | error_rule::HTTP_BODY
+            )
+        )
+    {
+        presented.problem =
+            "Yunta lost the connection before confirming whether the run started.".into();
+        presented.fix = Some("Check runs.".into());
+    }
+    presented
+}
+
 /// What the screen starts.
 #[derive(Debug, Clone)]
 enum Subject {
     /// A run of the workflow picked, or of the first offered.
     Draft {
         picked: Option<String>,
+        /// A draft keeps the last start until an edit or a successful reply.
+        sent: Option<DraftStart>,
     },
     Next(Followed),
+}
+
+#[derive(Debug, Clone)]
+struct DraftStart {
+    request: RunRequest,
+    key: String,
+}
+
+impl Subject {
+    fn key_for(&mut self, request: &RunRequest) -> String {
+        match self {
+            Self::Next(earlier) => earlier.key_for(request),
+            Self::Draft { sent, .. } => {
+                sent.take_if(|start| start.request != *request);
+                let start = sent.get_or_insert_with(|| {
+                    let seq = NEXT_DRAFT_START.fetch_add(1, Ordering::Relaxed);
+                    let entropy = RandomState::new().hash_one(seq);
+                    DraftStart {
+                        request: request.clone(),
+                        key: format!("draft-{entropy:016x}-{seq}"),
+                    }
+                });
+                start.key.clone()
+            }
+        }
+    }
 }
 
 /// The earlier run this one follows. Its workflow is the one the screen starts.
@@ -471,6 +526,8 @@ enum Start {
     Failed {
         run: RunRequest,
         error: ProtocolError,
+        /// True when the error answered `run.start`, false when it answered preflight.
+        from_start: bool,
     },
 }
 
@@ -478,7 +535,14 @@ impl NewRun {
     /// The screen of `target` with nothing picked.
     #[must_use]
     pub fn new(target: Target) -> Self {
-        Self::of(target, Subject::Draft { picked: None }, String::new())
+        Self::of(
+            target,
+            Subject::Draft {
+                picked: None,
+                sent: None,
+            },
+            String::new(),
+        )
     }
 
     /// The screen that follows `earlier`: a correction of a run that stopped, which starts from
@@ -568,16 +632,19 @@ impl NewRun {
                 return Reaction::default();
             }
             Action::Start => return self.send_start(),
-            Action::Take(remedy) => return self.take(remedy),
+            Action::Take(remedy) => {
+                let reaction = self.take(remedy);
+                self.invalidate_stale_draft_key();
+                return reaction;
+            }
             Action::Models(ModelsAction::Close) => {
                 self.picking = None;
                 None
             }
             Action::Models(action) => {
-                return Reaction {
-                    send: self.pick(action).map(list_models).into_iter().collect(),
-                    focus: None,
-                }
+                let send = self.pick(action).map(list_models).into_iter().collect();
+                self.invalidate_stale_draft_key();
+                return Reaction { send, focus: None };
             }
             Action::Open => self.first_to_write(),
             // Nobody waits for the last answer, and coming back asks again: what stopped the
@@ -620,9 +687,25 @@ impl NewRun {
                 None
             }
         };
+        self.invalidate_stale_draft_key();
         Reaction {
             send: self.ask().chain(reads).collect(),
             focus,
+        }
+    }
+
+    /// Editing the request and then undoing the edit still asks for a new run.
+    fn invalidate_stale_draft_key(&mut self) {
+        let Subject::Draft {
+            sent: Some(start), ..
+        } = &self.subject
+        else {
+            return;
+        };
+        if self.request().as_ref() != Some(&start.request) {
+            if let Subject::Draft { sent, .. } = &mut self.subject {
+                *sent = None;
+            }
         }
     }
 
@@ -675,7 +758,7 @@ impl NewRun {
     fn pick_workflow(&mut self, name: String) -> Option<Focus> {
         let offered = self.offers(&name);
         match &mut self.subject {
-            Subject::Draft { picked } if offered => *picked = Some(name),
+            Subject::Draft { picked, .. } if offered => *picked = Some(name),
             Subject::Draft { .. } | Subject::Next(_) => return None,
         }
         self.start = Start::Ready;
@@ -1145,10 +1228,7 @@ impl NewRun {
                 focus: stop,
             };
         }
-        let idempotency_key = match &mut self.subject {
-            Subject::Next(earlier) => Some(earlier.key_for(&run)),
-            Subject::Draft { .. } => None,
-        };
+        let idempotency_key = Some(self.subject.key_for(&run));
         // The branch can move before the daemon has the start, so a correction names the commit it
         // checked.
         let base = match (self.stopped_commit(), self.last_answer()) {
@@ -1188,9 +1268,10 @@ impl NewRun {
             self.hold_typed();
         }
         self.workflows = Some(workflows);
-        if let (true, Subject::Draft { picked }) = (stays, &mut self.subject) {
+        if let (true, Subject::Draft { picked, .. }) = (stays, &mut self.subject) {
             picked.clone_from(&on_screen);
         }
+        self.invalidate_stale_draft_key();
         if self.is_starting() {
             return Reaction::default();
         }
@@ -1301,6 +1382,7 @@ impl NewRun {
         self.start = Start::Failed {
             run: run.clone(),
             error,
+            from_start: false,
         };
         Reaction {
             send: Vec::new(),
@@ -1324,6 +1406,9 @@ impl NewRun {
             return;
         };
         self.setups.remove(&run.workflow);
+        if let Subject::Draft { sent, .. } = &mut self.subject {
+            *sent = None;
+        }
         self.start = Start::Ready;
         self.text.clear();
         self.text_open = false;
@@ -1343,7 +1428,11 @@ impl NewRun {
             return Reaction::default();
         };
         let Some(report) = PreflightReport::of_refusal(&error) else {
-            self.start = Start::Failed { run, error };
+            self.start = Start::Failed {
+                run,
+                error,
+                from_start: true,
+            };
             return Reaction {
                 send: Vec::new(),
                 focus: self.first_way_out(),
@@ -1389,7 +1478,7 @@ impl NewRun {
     pub fn workflow(&self) -> Option<&str> {
         match &self.subject {
             Subject::Next(earlier) => Some(&earlier.workflow),
-            Subject::Draft { picked } => {
+            Subject::Draft { picked, .. } => {
                 let offered = self.workflows.as_ref()?;
                 let picked = picked.as_deref().filter(|name| self.offers(name));
                 picked.or_else(|| offered.first().map(|workflow| workflow.name.as_str()))
@@ -2391,12 +2480,12 @@ impl NewRun {
                 }));
             }
         }
-        match &self.start {
-            Start::Failed { run, error } if self.request().as_ref() == Some(run) => {
-                notice.say(sentence(&error.fix), "");
-                notice.offer(WayOut::Here(Remedy::TryAgain));
-            }
-            _ => {}
+        if let Some(failure) = self.failed_error() {
+            notice.say(
+                sentence(&failure.problem),
+                failure.fix.as_deref().map(sentence).unwrap_or_default(),
+            );
+            notice.offer(WayOut::Here(Remedy::TryAgain));
         }
         let mut issues = self.issues();
         issues.retain(|issue| self.field_named(issue).is_none());
@@ -2456,6 +2545,24 @@ impl NewRun {
             notice.offer(WayOut::Here(Remedy::ClearModelsAndDecisions));
         }
         (!notice.says.is_empty()).then_some(notice)
+    }
+
+    /// Structured error presentation for the last failed start when the current request matches
+    /// what failed.
+    #[must_use]
+    pub fn failed_error(&self) -> Option<PresentedError> {
+        match &self.start {
+            Start::Failed {
+                run,
+                error,
+                from_start,
+            } if self.request().as_ref() == Some(run) => Some(if *from_start {
+                present_start_error(error)
+            } else {
+                present_error(error)
+            }),
+            _ => None,
+        }
     }
 
     /// The name people know `provider` by, when this run can use it.

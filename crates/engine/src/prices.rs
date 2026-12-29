@@ -190,7 +190,7 @@ impl HttpsListClient {
     pub fn new(ca_bundle: &DaemonCaBundle) -> Self {
         let client = ca_bundle
             .bundle()
-            .map_err(|refusal| NoList::NoClient(refusal.fix))
+            .map_err(|refusal| NoList::NoClient(refusal.into_inner().problem))
             .and_then(|bundle| {
                 http_client_builder(bundle)
                     .and_then(|builder| builder.https_only(true).build())

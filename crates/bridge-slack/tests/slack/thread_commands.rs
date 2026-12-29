@@ -199,8 +199,8 @@ fn told_to(there: At<'_>, text: &str) -> Value {
 /// What somebody reads of their `command` while their account is linked to nobody.
 fn has_no_link(user: &str, command: &str) -> String {
     format!(
-        "forbidden [account_not_linked]: {command}\n\
-         fix: nobody is linked to the account `T1/{user}` of `slack`; an administrator links it to \
+        "forbidden: {command}\n\
+         nobody is linked to the account `T1/{user}` of `slack`; an administrator links it to \
          a person with `yunta identity link`"
     )
 }
@@ -316,10 +316,7 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     }));
     let before = log();
 
-    let no_node = format!(
-        "run `{}` has no node `nowhere`; name a node of its workflow",
-        slack.run
-    );
+    let no_node = format!("run `{}` has no node `nowhere`", slack.run);
     let decision = slack.engine.get_run(&slack.run).unwrap().decisions[0]
         .id
         .clone();
@@ -328,30 +325,33 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         (
             "Ev-typo",
             "/yunta stopp <!here>",
-            "invalid [invalid_bridge_command]: /yunta stopp &lt;!here&gt;\n\
-             fix: error: unrecognized subcommand 'stopp'\n\
-             tip: a similar subcommand exists: 'stop'\n\
-             Usage: /yunta [OPTIONS] &lt;COMMAND&gt;",
+            "invalid: /yunta stopp &lt;!here&gt;\n\
+             Unknown `/yunta` subcommand `stopp`.\n\
+             fix: Did you mean `/yunta stop`?\n\
+             Usage: /yunta stop [--run &lt;id&gt;]\n\
+             Example: /yunta stop",
         ),
         (
             "Ev-step",
             "/yunta grant 10m --cap wall_time --node nowhere",
             &format!(
-                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere\nfix: {no_node}"
+                "invalid: /yunta grant 10m --cap wall_time --node nowhere\n\
+                 {no_node}\n\
+                 fix: Name a node of its workflow."
             ),
         ),
         (
             "Ev-decide",
             "/yunta decide retry",
-            "refused [confirmation_modal_required]: /yunta decide retry\n\
-             fix: Slack decisions require the 2-step confirmation modal; click the decision card \
-             button or run `/yunta decide`",
+            "refused: /yunta decide retry\n\
+             Slack decisions require a confirmation modal.\n\
+             fix: Click the decision card button or run `/yunta decide`.",
         ),
         (
             "Ev-early",
             early,
-            "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5\n\
-             fix: plan failed and waits for an answer. Answer it with retry and the model.",
+            "invalid: /yunta resume --model claude/claude-haiku-5-5\n\
+             plan failed and waits for an answer. Answer it with retry and the model.",
         ),
     ];
     for (event, command, text) in refused {
@@ -370,38 +370,40 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
         within("Slack getting that no run is there", told.recv()).await,
         Some(told_to(
             ALICE.thread(elsewhere),
-            "not found [run_not_found]: /yunta stop\n\
-             fix: no active Yunta run associated with this Slack message thread"
+            "not found: /yunta stop\n\
+             No active Yunta run belongs to this Slack thread.\n\
+             fix: Reply inside an active run thread or pass `--run &lt;id&gt;` in a channel."
         ))
     );
     let chat = slack.writes_as(ALICE.thread(elsewhere), "Ev-chat", "is it done?");
     assert_eq!(chat.await, 200);
 
-    for (trigger, command, title, fix) in [
+    for (trigger, command, title, body) in [
         (
             "trig-typo",
             "stopp",
-            "invalid [invalid_bridge_command]",
-            "error: unrecognized subcommand 'stopp'\n\
-             tip: a similar subcommand exists: 'stop'\n\
-             Usage: /yunta [OPTIONS] &lt;COMMAND&gt;",
+            "invalid",
+            "Unknown `/yunta` subcommand `stopp`.\n\
+             fix: Did you mean `/yunta stop`?\n\
+             Usage: /yunta stop [--run &lt;id&gt;]\n\
+             Example: /yunta stop",
         ),
         (
             "trig-step",
             "grant 10m --cap wall_time --node nowhere",
-            "invalid [unknown_node]",
-            &no_node,
+            "invalid",
+            &format!("{no_node}\nfix: Name a node of its workflow."),
         ),
         (
             "trig-option",
             "decide ship",
-            "invalid [option_not_offered]",
+            "invalid",
             &format!("option `ship` is not offered for decision `{decision}`"),
         ),
     ] {
         let (status, reply) = slack.slash_as(ALICE, trigger, command).await;
         let run = &slack.run;
-        let text = format!("{title}: /yunta --run {run} {command}\nfix: {fix}");
+        let text = format!("{title}: /yunta --run {run} {command}\n{body}");
         assert_eq!(
             (status, reply),
             (200, json!({ "response_type": "ephemeral", "text": text }))
@@ -452,8 +454,9 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     assert_eq!(
         within("Slack getting which providers there are", told.recv()).await,
         Some(told_in_thread(
-            "invalid [unknown_provider]: /yunta resume --model acme/haiku\n\
-             fix: There is no provider `acme`. Use one of: claude, codex, antigravity."
+            "invalid: /yunta resume --model acme/haiku\n\
+             There is no provider `acme`.\n\
+             fix: Use one of: claude, codex, antigravity."
         )),
         "nothing was said of an event sent again, to an intruder, or of words without a command"
     );
@@ -462,8 +465,8 @@ async fn a_command_refused_in_slack_is_answered_there_once() {
     assert_eq!(
         within("Slack getting which models are allowed", told.recv()).await,
         Some(told_in_thread(
-            "refused [policy_model_denied]: /yunta resume --model claude/claude-opus-5-6\n\
-             fix: model `claude-opus-5-6` is not allowed by organization policy (allowed: haiku)"
+            "refused: /yunta resume --model claude/claude-opus-5-6\n\
+             model `claude-opus-5-6` is not allowed by organization policy (allowed: haiku)"
         ))
     );
     assert_eq!(log(), stopped, "a refused command does not run later");
@@ -609,8 +612,8 @@ async fn a_message_slack_refuses_changes_nothing_of_its_command() {
     let log = slack.engine.events_for_run(&slack.run).unwrap().len();
     assert_eq!(slack.writes("Ev-refused", refused).await, 200);
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
-    let text = "invalid [invalid_cap]: /yunta grant 5 --cap bananas\n\
-                fix: unknown cap `bananas`; expected one of cost, tokens, session_cost, \
+    let text = "invalid: /yunta grant 5 --cap bananas\n\
+                unknown cap `bananas`; expected one of cost, tokens, session_cost, \
                 session_tokens, wall_time, visits, memory, processes, disk";
     assert_eq!(said, Some(text.into()));
     slack.writes_again("Ev-refused", refused).await;

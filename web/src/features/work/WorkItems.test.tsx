@@ -177,7 +177,8 @@ describe("Work items", () => {
         new YuntaRpcError({
           code: "invalid",
           rule: `${place}_required`,
-          fix: `Several ${kind} fit this request. Say which one it is for.`,
+          problem: `Several ${kind} fit this request.`,
+          fix: "Say which one it is for.",
           data: { [kind]: ["docs", "web"] },
         }),
       );

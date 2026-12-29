@@ -165,7 +165,7 @@ impl Kind {
             Self::List => Ok(Value::Array(
                 raw.lines().map(|v| Value::String(v.to_string())).collect(),
             )),
-            Self::Json => serde_json::from_str(raw).map_err(|err| err.to_string()),
+            Self::Json => serde_json::from_str(raw).map_err(|_| "Enter valid JSON.".to_owned()),
             _ => Ok(Value::String(raw.into())),
         }
     }

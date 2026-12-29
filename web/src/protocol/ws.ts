@@ -1,4 +1,5 @@
 import { version as clientVersion } from "../../package.json";
+import { isRecord, readRpcReply, type YuntaRpcError } from "./client";
 import { PROTOCOL_VERSION, SUBSCRIPTION_EVENT_METHOD, type SubscriptionEvent } from "./generated";
 
 export type WsConnectionState =
@@ -9,19 +10,7 @@ export interface WsStreamHandlers {
   onStateChange?: (state: WsConnectionState) => void;
   onReconnected?: () => void;
   onAuthProbeNeeded?: () => void;
-}
-
-interface WsEnvelope {
-  jsonrpc?: string;
-  id?: number | string | null;
-  method?: string;
-  params?: unknown;
-  result?: unknown;
-  error?: {
-    code?: number;
-    message?: string;
-    data?: { code?: string; rule?: string };
-  };
+  onInitializeError?: (error: YuntaRpcError) => void;
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -175,21 +164,33 @@ export class YuntaWsStream {
       if (typeof msg.data !== "string") {
         return;
       }
-      let frame: WsEnvelope;
+      let frame: unknown;
       try {
-        frame = JSON.parse(msg.data) as WsEnvelope;
+        frame = JSON.parse(msg.data);
       } catch {
         return;
       }
 
-      if (frame.id !== undefined && frame.id === this.initRequestId) {
+      if (!isRecord(frame)) return;
+      if (this.initRequestId !== null && frame.id === this.initRequestId) {
+        const reply = readRpcReply(frame, this.initRequestId);
         this.initRequestId = null;
-        if (frame.error) {
-          if (frame.error.data?.code === "unauthenticated" || frame.error.code === -32005) {
+        if ("error" in reply) {
+          const rpcError = reply.error;
+          if (rpcError.code === "unauthenticated") {
             this.stopped = true;
             this.setState("unauthenticated");
             socket.close(1008, "unauthenticated");
             return;
+          }
+          this.handlers.onInitializeError?.(rpcError);
+          if (
+            rpcError.code === "incompatible" ||
+            rpcError.code === "forbidden" ||
+            rpcError.code === "invalid"
+          ) {
+            this.stopped = true;
+            this.setState("disconnected");
           }
           socket.close(1011, "initialize failed");
           return;

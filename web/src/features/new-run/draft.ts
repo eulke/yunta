@@ -215,5 +215,8 @@ function workspacesOf(error: unknown): string[] {
 
 function daemonError(error: unknown): DaemonError {
   if (error instanceof YuntaRpcError) return error;
-  return { fix: error instanceof Error ? error.message : "An unexpected error occurred." };
+  return {
+    code: "internal",
+    problem: error instanceof Error ? error.message : "An unexpected error occurred.",
+  };
 }

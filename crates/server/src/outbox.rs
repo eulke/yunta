@@ -224,10 +224,11 @@ impl OutboxHub {
     ) -> Result<u64, ProtocolError> {
         mirror_decision_id_field(&mut payload);
         let payload_json = serde_json::to_string(&payload).map_err(|e| {
+            tracing::error!(error = %e, "failed to serialize outbox payload");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("outbox_serialize"),
-                format!("failed to serialize outbox payload: {e}"),
+                "failed to serialize outbox payload",
             )
         })?;
         let pos = self
@@ -405,10 +406,12 @@ impl OutboxHub {
         }
         let trimmed_url = params.url.trim();
         let parsed_url = Url::parse(trimmed_url).map_err(|err| {
+            tracing::warn!(url = trimmed_url, error = %err, "invalid webhook URL");
             ProtocolError::invalid(
                 "invalid_webhook_url",
-                format!("invalid webhook URL `{trimmed_url}`: {err}"),
+                format!("invalid webhook URL `{trimmed_url}`"),
             )
+            .with_fix("Provide a valid `http://` or `https://` URL.")
         })?;
         if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
             return Err(ProtocolError::invalid(
@@ -503,7 +506,7 @@ impl OutboxHub {
                     &row,
                     cfg,
                     now_ms,
-                    &format!("ssrf_blocked: {}", err.fix),
+                    &format!("ssrf_blocked: {}", err.problem),
                 )?;
                 processed += 1;
                 continue;
@@ -597,7 +600,7 @@ impl OutboxHub {
     ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
         let client = match ca_bundle.bundle() {
             Ok(bundle) => Ok(build_webhook_http_client(&cfg, bundle)?),
-            Err(refusal) => Err(refusal.fix),
+            Err(refusal) => Err(refusal.into_inner().problem),
         };
         let hub = Arc::clone(self);
         let notify = Arc::clone(&self.notify);
@@ -733,10 +736,11 @@ pub fn build_webhook_http_client(
                 .build()
         })
         .map_err(|err| {
+            tracing::error!(error = %err, "failed to initialize webhook HTTP client");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("webhook_http_init"),
-                format!("failed to initialize webhook HTTP client: {err}"),
+                "failed to initialize webhook HTTP client",
             )
         })
 }
@@ -914,7 +918,11 @@ mod tests {
             false,
         )
         .await;
-        let refusal = no_trust_store.bundle().expect_err("no trust store").fix;
+        let refusal = no_trust_store
+            .bundle()
+            .expect_err("no trust store")
+            .into_inner()
+            .problem;
 
         let hub_with_delivery = |db: &str| {
             let store = Arc::new(ControlStore::open_sqlite(td.path().join(db)).expect("sqlite"));

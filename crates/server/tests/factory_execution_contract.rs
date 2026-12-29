@@ -432,9 +432,9 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
         .unwrap_err();
     assert_eq!(no_trust_store.rule.as_deref(), Some("config_invalid"));
     assert!(
-        no_trust_store.fix.contains("org-config.yaml"),
+        no_trust_store.problem.contains("org-config.yaml"),
         "{}",
-        no_trust_store.fix
+        no_trust_store.problem
     );
     engine
         .rag()
@@ -2079,9 +2079,9 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         "initiative.start must enforce providers_allow org policy on secondary-project stages"
     );
     assert!(
-        init_pol_err.fix.contains("codex"),
+        init_pol_err.problem.contains("codex"),
         "expected provider policy denial for codex on initiative.start, got: {}",
-        init_pol_err.fix
+        init_pol_err.problem
     );
 }
 

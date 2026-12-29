@@ -43,7 +43,8 @@ function open(bridges: readonly KnownBridge[], links: AccountLink[] = [], canCre
           throw new YuntaRpcError({
             code: "conflict",
             rule: "account_linked",
-            fix: `${account} of ${bridge} is linked to ${held.subject}. Unlink it first.`,
+            problem: `${account} of ${bridge} is linked to ${held.subject}.`,
+            fix: "Unlink it first.",
           });
         }
         links.push(link);
@@ -111,9 +112,9 @@ describe("linked accounts", () => {
     fireEvent.change(dialog.getByLabelText("Tracker login"), { target: { value: "octo-cat" } });
     fireEvent.change(dialog.getByLabelText("Person"), { target: { value: "sam" } });
     fireEvent.click(dialog.getByRole("button", { name: "Link account" }));
-    expect((await dialog.findByRole("alert")).textContent).toContain(
-      "linked to alice. Unlink it first.",
-    );
+    const alert = await dialog.findByRole("alert");
+    expect(alert.textContent).toContain("linked to alice.");
+    expect(alert.textContent).toContain("Unlink it first.");
     expect(dialog.getByLabelText<HTMLInputElement>("Person").value).toBe("sam");
   });
 

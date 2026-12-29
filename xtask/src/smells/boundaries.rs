@@ -9,8 +9,8 @@ use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Arm, Expr, ExprCall, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct, ItemTrait, ItemUse, Lit,
-    Pat, Path as SynPath, Stmt, UseTree,
+    Arm, Expr, ExprCall, ExprMacro, ExprStruct, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct,
+    ItemTrait, ItemUse, Lit, LitStr, Pat, Path as SynPath, Stmt, UseTree,
 };
 
 use super::corpus::{crate_src_dirs, entries, is_test_source, rs_files, walk_files};
@@ -926,6 +926,302 @@ impl<'ast> Visit<'ast> for WildcardArmVisitor {
     }
 }
 
+/// Crates whose production string literals reach end users or daemon HTTP callers
+/// rather than source-checkout developers.
+const USER_FACING_CRATES: &[&str] = &[
+    "bridge",
+    "bridge-github",
+    "bridge-jira",
+    "bridge-slack",
+    "cli",
+    "client",
+    "desktop",
+    "mcp",
+    "render",
+    "server",
+    "tui",
+];
+
+/// Refuses `"cargo xtask"` inside production string literals of user-facing Rust crates
+/// and non-test TypeScript/TSX sources under `web/src/` so packaged binaries never
+/// tell users to run source-checkout build commands.
+pub(super) fn dev_command_in_user_surface(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for krate in USER_FACING_CRATES {
+        let src = root.join("crates").join(krate).join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for path in rs_files(&src) {
+            if is_test_source(&path) {
+                continue;
+            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = DevCommandLiteralVisitor { violations: 0 };
+            visitor.visit_file(&file);
+            total += visitor.violations;
+        }
+    }
+
+    let web_src = root.join("web/src");
+    for path in walk_files(&web_src, |p| {
+        let shown = p.to_string_lossy().replace('\\', "/");
+        let is_ts = shown.ends_with(".ts") || shown.ends_with(".tsx");
+        let is_other = [".test.", ".spec.", "/testing/", "/generated.ts"];
+        is_ts && !is_other.iter().any(|part| shown.contains(part))
+    }) {
+        let text = read_corpus(&path)?;
+        total += count_web_string_literal_hits(&text, "cargo xtask");
+    }
+
+    Ok(total)
+}
+
+struct DevCommandLiteralVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for DevCommandLiteralVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_lit_str(&mut self, node: &'ast LitStr) {
+        if node.value().to_ascii_lowercase().contains("cargo xtask") {
+            self.violations += 1;
+        }
+    }
+}
+
+fn count_web_string_literal_hits(source: &str, needle: &str) -> usize {
+    let bytes = source.as_bytes();
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while let Some(&c) = bytes.get(i) {
+                i += 1;
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            i += 1;
+            let start = i;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+                i += 1;
+            }
+            let body = source.get(start..i).unwrap_or_default();
+            if body.to_ascii_lowercase().contains(needle) {
+                hits += 1;
+            }
+            if bytes.get(i) == Some(&quote) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    hits
+}
+
+/// Refuses ad-hoc `json!({ "error": ... })` or `json!({ "ok": false, ... })` REST error
+/// payloads inside `crates/server/src/http.rs`, enforcing `ProtocolError` JSON responses.
+pub(super) fn ad_hoc_error_json_in_http(root: &Path) -> Result<usize, String> {
+    let http_path = root.join("crates/server/src/http.rs");
+    if !http_path.is_file() {
+        return Ok(0);
+    }
+    let text = read_corpus(&http_path)?;
+    let file = syn::parse_file(&text)
+        .map_err(|err| format!("cannot parse `{}` as Rust: {err}", http_path.display()))?;
+    let mut visitor = AdHocHttpErrorJsonVisitor { violations: 0 };
+    visitor.visit_file(&file);
+    Ok(visitor.violations)
+}
+
+struct AdHocHttpErrorJsonVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for AdHocHttpErrorJsonVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
+        if node
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "json")
+            && tokens_hold_ad_hoc_error_json(node.mac.tokens.clone())
+        {
+            self.violations += 1;
+        }
+        visit::visit_expr_macro(self, node);
+    }
+}
+
+fn tokens_hold_ad_hoc_error_json(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (idx, tree) in trees.iter().enumerate() {
+        if let TokenTree::Group(group) = tree {
+            if tokens_hold_ad_hoc_error_json(group.stream()) {
+                return true;
+            }
+            continue;
+        }
+        let TokenTree::Literal(lit) = tree else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_str::<LitStr>(&lit.to_string()) else {
+            continue;
+        };
+        let is_colon =
+            matches!(trees.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+        if !is_colon {
+            continue;
+        }
+        if parsed.value() == "error" {
+            return true;
+        }
+        if parsed.value() == "ok"
+            && matches!(trees.get(idx + 2), Some(TokenTree::Ident(id)) if id == "false")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuses constructing `RpcErrorObject { ... }` directly outside `crates/protocol/src/rpc.rs`
+/// so every JSON-RPC error frame goes through `RpcResponse::err` and mirrors `err.problem`.
+pub(super) fn direct_rpc_error_object(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for dir in crate_src_dirs(root) {
+        for path in rs_files(&dir) {
+            if is_test_source(&path) {
+                continue;
+            }
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel_path == "crates/protocol/src/rpc.rs" {
+                continue;
+            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = DirectRpcErrorObjectVisitor { violations: 0 };
+            visitor.visit_file(&file);
+            total += visitor.violations;
+        }
+    }
+    Ok(total)
+}
+
+struct DirectRpcErrorObjectVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for DirectRpcErrorObjectVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast ExprStruct) {
+        if node
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "RpcErrorObject")
+        {
+            self.violations += 1;
+        }
+        visit::visit_expr_struct(self, node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,5 +1448,66 @@ mod tests {
             ],
         );
         assert_eq!(real_home_in_tests(root.path()).unwrap(), 1);
+    }
+
+    #[test]
+    fn planted_dev_command_in_user_surface_fires_outside_comments_and_tests() {
+        let root = scratch_tree(
+            "dev-cmd",
+            &[
+                (
+                    "crates/server/src/http.rs",
+                    "fn page() -> &'static str { \"Run cargo xtask web\" }\n",
+                ),
+                (
+                    "crates/cli/src/commands/runs.rs",
+                    "fn warn() { let _ = \"run cargo xtask web\"; }\n\
+                     #[cfg(test)]\nmod tests { fn t() { let _ = \"cargo xtask web\"; } }\n",
+                ),
+                (
+                    "crates/engine/src/prices.rs",
+                    "//! Internal comment mentioning cargo xtask prices.\n",
+                ),
+                (
+                    "web/src/lib/codeReaderFromDisk.ts",
+                    "// Comment: cargo xtask web --domain-wasm\nexport const x = \"ok\";\n",
+                ),
+                (
+                    "web/src/components/Notice.tsx",
+                    "export const msg = \"Please run cargo xtask web\";\n",
+                ),
+                (
+                    "web/src/components/Notice.test.tsx",
+                    "export const msg = \"cargo xtask web\";\n",
+                ),
+            ],
+        );
+        assert_eq!(dev_command_in_user_surface(root.path()).unwrap(), 3);
+    }
+
+    #[test]
+    fn planted_ad_hoc_error_json_in_http_and_direct_rpc_error_object_fire() {
+        let root = scratch_tree(
+            "http-rpc-err",
+            &[
+                (
+                    "crates/server/src/http.rs",
+                    "fn bad() { let _ = serde_json::json!({ \"error\": \"oops\" }); }\n\
+                     fn bad_ok() { let _ = json!({ \"ok\": false, \"reason\": \"bad\" }); }\n\
+                     fn good() { let _ = json!({ \"ok\": true, \"status\": \"healthy\" }); }\n\
+                     #[cfg(test)]\nmod tests { fn t() { let _ = json!({ \"error\": \"test\" }); } }\n",
+                ),
+                (
+                    "crates/protocol/src/rpc.rs",
+                    "fn err() -> RpcErrorObject { RpcErrorObject { code: -1, message: String::new(), data: d } }\n",
+                ),
+                (
+                    "crates/server/src/dispatch.rs",
+                    "fn bypass() -> RpcErrorObject { RpcErrorObject { code: -1, message: String::new(), data: d } }\n",
+                ),
+            ],
+        );
+        assert_eq!(ad_hoc_error_json_in_http(root.path()).unwrap(), 2);
+        assert_eq!(direct_rpc_error_object(root.path()).unwrap(), 1);
     }
 }

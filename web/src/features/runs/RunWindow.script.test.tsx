@@ -403,8 +403,8 @@ function found<T>(held: T | undefined | null, name: string): T {
   return held;
 }
 
-function refusal(code: ErrorCode, fix: string): ProtocolError {
-  return { code, fix };
+function refusal(code: ErrorCode, problem: string): ProtocolError {
+  return { code, problem };
 }
 
 /** Every field a step states. One it leaves out may read anything. */

@@ -214,8 +214,12 @@ fn to_send_again(answer: &IngestionSubmitResult, told: bool) -> Option<ProtocolE
         refused.filter(|error| matches!(error.code, ErrorCode::Unavailable | ErrorCode::Internal));
     again.next().map(|error| {
         let rule = error.rule.as_deref();
-        let why = "Some of the work did not start. Send this delivery again.";
-        ProtocolError::new(ErrorCode::Unavailable, rule, why)
+        ProtocolError::new(
+            ErrorCode::Unavailable,
+            rule,
+            "Some of the work did not start.",
+        )
+        .with_fix("Send this delivery again.")
     })
 }
 
@@ -295,11 +299,10 @@ mod tests {
             format!(
                 "{command}: {} {}",
                 error.rule.as_deref().unwrap(),
-                error.fix
+                yunta_render::views::present_error(error).inline_text()
             )
         };
-        let places = "/yunta run yunta/fix --project mobile 'It'\\''s #42': not_found verify `workflow` \
-             identifier `yunta/fix` exists\n\
+        let places = "/yunta run yunta/fix --project mobile 'It'\\''s #42': not_found workflow `yunta/fix` was not found\n\
              /yunta run yunta/fix --project 'My site' 'It'\\''s #42': draining Yunta cannot take it \
              now. If nothing starts in a few minutes, send this command.";
         assert_eq!(
@@ -320,10 +323,7 @@ mod tests {
         assert_eq!(told, "a command: refused");
         let nowhere = ProtocolError::not_found("run", "QA0001");
         let told = refusal_in_words("/yunta stop", &nowhere, refused);
-        assert_eq!(
-            told,
-            "/yunta stop: not_found verify `run` identifier `QA0001` exists"
-        );
+        assert_eq!(told, "/yunta stop: not_found run `QA0001` was not found");
     }
 
     /// A place that could not take its work now has the event sent again, whoever is told. One that

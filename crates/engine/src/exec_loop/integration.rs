@@ -211,11 +211,15 @@ impl Integration<'_> {
                 if let Err(err) = engine.workspace().reset_tree_hard(run_tree, head) {
                     // best-effort: close task session on rollback error.
                     close_live(engine, live, login_changed).await;
-                    return Err(Unplaced::Fault(ProtocolError::new(
-                        ErrorCode::Internal,
-                        None,
-                        format!("failed to roll back regressed integration commit: {err}"),
-                    )));
+                    tracing::warn!(%err, "failed to roll back regressed integration commit");
+                    return Err(Unplaced::Fault(
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("workspace"),
+                            "Could not roll back the regressed integration commit.",
+                        )
+                        .with_fix("Inspect the repository state or daemon logs and retry."),
+                    ));
                 }
             }
 
@@ -413,7 +417,7 @@ fn put_back(
     {
         ws.git()
             .run(tree, &["reset", "--keep", base])
-            .map_err(|err| workspace_error(&err))?;
+            .map_err(workspace_error)?;
     }
     Ok(())
 }
@@ -446,7 +450,7 @@ fn restart_for_repair(
         engine
             .workspace()
             .switch_task_base(&session.tree, commit, base)
-            .map_err(|err| workspace_error(&err))?;
+            .map_err(workspace_error)?;
     }
     Ok(())
 }
@@ -610,7 +614,7 @@ async fn lose_live(
     cause: &SessionFailureCause,
 ) {
     if let Some(open) = live.take() {
-        let lost = open.close_lost(engine, cause.message(), Some(cause.clone()));
+        let lost = open.close_lost(engine, cause.message(false), Some(cause.clone()));
         // best-effort: a session that fails to close has no login change to report.
         let end = lost.await.ok();
         note_login_change(login_changed, end.and_then(ProcessEnd::into_login_change));

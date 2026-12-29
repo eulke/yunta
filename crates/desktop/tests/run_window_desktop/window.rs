@@ -673,6 +673,29 @@ fn a_run_nobody_can_tell_says_why() -> Outcome {
     Ok(())
 }
 
+/// When reading a run's thread fails, the window shows a Retry button that reloads the thread
+/// cleanly once the daemon responds.
+/// Reached by: `crates/desktop/src/views/run_window/header.rs`
+#[test]
+fn a_failed_thread_read_offers_a_retry_button_that_recovers() -> Outcome {
+    let mut seen = Seen::after("building", TALL, |daemon| daemon.served().holds = true)?;
+    seen.desk.daemon.fail_reads("Its workflow is gone.");
+    seen.desk.settle()?;
+    assert!(
+        seen.desk.shows("run-thread-retry"),
+        "thread load failure must render a Retry button"
+    );
+    seen.desk.daemon.served().holds = false;
+    seen.desk.click("run-thread-retry")?;
+    seen.desk.settle()?;
+    assert!(
+        !seen.desk.shows("run-thread-retry"),
+        "Retry button clears once the thread recovers"
+    );
+    assert!(seen.desk.shows("run-box"), "composer returns on recovery");
+    Ok(())
+}
+
 /// Each section of the record shows when its tab is pressed. The person stays at the tab, so the
 /// keyboard goes on to the next one, and closing the record goes back to what opened it.
 #[test]

@@ -12,9 +12,9 @@
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions,
 };
 
 use surco_tokens::{RadiusStep, Space, TypeRole};
@@ -36,8 +36,8 @@ use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::run_window::{hands_to_the_run, Key, RunPane, RunWindowView};
 use crate::workspace::{
-    DesktopStore, EditorTab, FactorySection, OperationalState, TabKind, TearOffToggleOutcome,
-    WindowOrigin,
+    DaemonProblem, DesktopStore, EditorTab, FactorySection, OperationalState, StatusNotice,
+    TabKind, TearOffToggleOutcome, WindowOrigin,
 };
 
 /// Tear-off window header strip height in logical pixels (`32px`).
@@ -669,9 +669,14 @@ pub fn render_tab_body(
     window: &Window,
     cx: &mut App,
 ) -> gpui::AnyElement {
-    let (theme, op_state) = {
+    let (theme, op_state, is_remote, has_multi_daemons) = {
         let s = store.read(cx);
-        (s.theme, s.operational_state.clone())
+        (
+            s.theme,
+            s.operational_state.clone(),
+            s.active_daemon.is_remote,
+            s.available_daemons.len() > 1,
+        )
     };
 
     // The screen says itself why a run cannot start, beside what the person wrote.
@@ -736,12 +741,18 @@ pub fn render_tab_body(
         _ => {}
     }
 
-    let state_banner = match op_state {
-        OperationalState::Error(ref msg) => Some((
-            theme.tone_danger_bg(),
-            theme.tone_danger_fg(),
-            format!("Daemon offline (local buffer kept usable): {msg}"),
-        )),
+    let mut root = div().flex_1().flex().flex_col().overflow_hidden();
+    match op_state {
+        OperationalState::Error(ref problem) => {
+            root = root.child(render_operational_error_banner(
+                &theme,
+                problem,
+                is_remote,
+                has_multi_daemons,
+                store,
+                connection,
+            ));
+        }
         OperationalState::PolicyOff(ref msg)
             if !matches!(
                 tab.kind,
@@ -750,35 +761,306 @@ pub fn render_tab_body(
                 }
             ) =>
         {
-            Some((
+            root = root.child(render_notice_strip(
+                &theme,
                 theme.surface_subtle(),
                 theme.ink_muted(),
                 format!("Organization policy notice: {msg}"),
-            ))
+            ));
         }
-        OperationalState::ReadOnly(ref msg) => Some((
-            theme.tone_warning_bg(),
-            theme.tone_warning_fg(),
-            msg.clone(),
-        )),
-        _ => None,
-    };
-
-    let mut root = div().flex_1().flex().flex_col().overflow_hidden();
-    if let Some((bg, fg, msg)) = state_banner {
-        root = root.child(
-            div()
-                .px(theme.space(surco_tokens::Space::Md))
-                .py(theme.space(surco_tokens::Space::Sm))
-                .bg(bg)
-                .border_b_1()
-                .border_color(theme.border_subtle())
-                .text_size(theme.scaled(12.0))
-                .text_color(fg)
-                .child(SharedString::from(msg)),
-        );
+        OperationalState::ReadOnly(ref msg) => {
+            root = root.child(render_notice_strip(
+                &theme,
+                theme.tone_warning_bg(),
+                theme.tone_warning_fg(),
+                msg.clone(),
+            ));
+        }
+        _ => {}
     }
     root.child(content).into_any_element()
+}
+
+fn render_notice_strip(
+    theme: &DesktopTheme,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    msg: String,
+) -> gpui::Div {
+    div()
+        .px(theme.space(surco_tokens::Space::Md))
+        .py(theme.space(surco_tokens::Space::Sm))
+        .bg(bg)
+        .border_b_1()
+        .border_color(theme.border_subtle())
+        .text_size(theme.scaled(12.0))
+        .text_color(fg)
+        .child(SharedString::from(msg))
+}
+
+fn banner_action_button(
+    id: &'static str,
+    label: &'static str,
+    fg: gpui::Hsla,
+    theme: &DesktopTheme,
+    on_click: impl Fn(&mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .role(gpui::Role::Button)
+        .cursor_pointer()
+        .px(theme.space(surco_tokens::Space::Sm))
+        .py(theme.space(surco_tokens::Space::Xxs))
+        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+        .bg(theme.surface_base())
+        .border_1()
+        .border_color(theme.border_default())
+        .hover(|s| s.bg(theme.control_highlight()))
+        .text_size(theme.scaled(11.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label)
+        .on_click(move |_, _, cx| on_click(cx))
+}
+
+fn render_operational_error_banner(
+    theme: &DesktopTheme,
+    problem: &DaemonProblem,
+    is_remote: bool,
+    has_multi_daemons: bool,
+    store: &Entity<DesktopStore>,
+    connection: &Entity<DaemonConnection>,
+) -> gpui::Stateful<gpui::Div> {
+    let (bg, fg, lead) = match problem {
+        DaemonProblem::Offline(_) => (
+            theme.tone_danger_bg(),
+            theme.tone_danger_fg(),
+            Some("Daemon offline (local buffer kept usable)."),
+        ),
+        DaemonProblem::Unauthenticated(_) => {
+            (theme.tone_warning_bg(), theme.tone_warning_fg(), None)
+        }
+        DaemonProblem::Forbidden(_) => (theme.tone_danger_bg(), theme.tone_danger_fg(), None),
+        DaemonProblem::Incompatible(_) => (theme.tone_danger_bg(), theme.tone_danger_fg(), None),
+        DaemonProblem::Maintenance(_) => (theme.tone_warning_bg(), theme.tone_warning_fg(), None),
+        DaemonProblem::RequestFailed(_) => (theme.tone_danger_bg(), theme.tone_danger_fg(), None),
+    };
+    let headline = match lead {
+        Some(prefix) => format!("{prefix} {}", problem.headline()),
+        None => problem.headline().to_string(),
+    };
+    let fix = problem.fix().map(str::to_string);
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(theme.space(surco_tokens::Space::Xs));
+
+    match problem {
+        DaemonProblem::Offline(_) => {
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+            if is_remote {
+                let conn_switch = connection.clone();
+                actions = actions.child(banner_action_button(
+                    "op-error-switch",
+                    "Switch server",
+                    fg,
+                    theme,
+                    move |cx| {
+                        conn_switch.update(cx, |c, cx| c.switch_to_unconfigured(cx));
+                    },
+                ));
+            }
+        }
+        DaemonProblem::Unauthenticated(_) => {
+            let conn_auth = connection.clone();
+            let label = if is_remote { "Sign in" } else { "Reconnect" };
+            actions = actions.child(banner_action_button(
+                "op-error-signin",
+                label,
+                fg,
+                theme,
+                move |cx| {
+                    conn_auth.update(cx, |c, cx| {
+                        if is_remote {
+                            c.switch_to_unconfigured(cx);
+                        } else {
+                            c.refresh_all(cx);
+                        }
+                    });
+                },
+            ));
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+        }
+        DaemonProblem::Forbidden(_) => {
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+            if is_remote || has_multi_daemons {
+                let store_switch = store.clone();
+                actions = actions.child(banner_action_button(
+                    "op-error-switch",
+                    "Switch server",
+                    fg,
+                    theme,
+                    move |cx| {
+                        store_switch.update(cx, |s, cx| {
+                            s.daemon_popover_open = true;
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+        }
+        DaemonProblem::Incompatible(_) => {
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+            let store_switch = store.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-switch",
+                "Switch daemon",
+                fg,
+                theme,
+                move |cx| {
+                    store_switch.update(cx, |s, cx| {
+                        s.daemon_popover_open = true;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+        DaemonProblem::Maintenance(_) => {
+            let conn_mig = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-migrations",
+                "Open Migrations",
+                fg,
+                theme,
+                move |cx| {
+                    conn_mig.update(cx, |c, cx| c.open_section(FactorySection::Migrations, cx));
+                },
+            ));
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+        }
+        DaemonProblem::RequestFailed(_) => {
+            let conn_retry = connection.clone();
+            actions = actions.child(banner_action_button(
+                "op-error-retry",
+                "Retry",
+                fg,
+                theme,
+                move |cx| {
+                    conn_retry.update(cx, |c, cx| c.refresh_all(cx));
+                },
+            ));
+        }
+    }
+
+    if let Some(copy_text) = problem.info().technical_copy_text() {
+        let store_copy = store.clone();
+        actions = actions.child(banner_action_button(
+            "op-error-copy-details",
+            "Copy details",
+            theme.ink_primary(),
+            theme,
+            move |cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                store_copy.update(cx, |s, cx| {
+                    s.status_notice = Some(StatusNotice {
+                        message: "Copied technical details.".to_string(),
+                        is_error: false,
+                    });
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    div()
+        .id("op-error-banner")
+        .debug_selector(|| "op-error-banner".to_string())
+        .role(gpui::Role::Alert)
+        .px(theme.space(surco_tokens::Space::Md))
+        .py(theme.space(surco_tokens::Space::Sm))
+        .bg(bg)
+        .border_b_1()
+        .border_color(theme.border_subtle())
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(theme.space(surco_tokens::Space::Sm))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme.scaled(2.))
+                .child(
+                    div()
+                        .id("op-error-headline")
+                        .debug_selector(|| "op-error-headline".to_string())
+                        .text_size(theme.scaled(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(SharedString::from(headline)),
+                )
+                .children(fix.map(|fix_text| {
+                    div()
+                        .id("op-error-fix")
+                        .debug_selector(|| "op-error-fix".to_string())
+                        .text_size(theme.scaled(11.5))
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(fix_text))
+                })),
+        )
+        .child(actions)
 }
 
 type StateActionCallback = std::rc::Rc<dyn Fn(&mut App)>;

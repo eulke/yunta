@@ -141,8 +141,9 @@ impl SessionPolicy {
             let detail = format!("[{rule}] {message}");
             return Some(TurnedDown {
                 model: runs.id.clone(),
-                cause: SessionFailureCause::RefusedFinal {
-                    detail: detail.clone(),
+                cause: SessionFailureCause::PolicyRefused {
+                    rule: rule.to_string(),
+                    detail: message.clone(),
                 },
                 detail,
                 words: capital(&message),

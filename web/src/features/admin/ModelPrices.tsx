@@ -232,31 +232,39 @@ function PriceList({
   const from = updated_at
     ? `Published prices, updated ${formatDay(updated_at, now)} at ${formatTimeOfDay(updated_at)}`
     : "Published prices, as they come with Yunta";
-  const failed = update.error?.message ?? problem;
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border-subtle px-4 py-3">
-      <div className="min-w-0 space-y-1 text-caption text-ink-muted" role="status">
-        {hidden ? <p>{PRICES_HIDDEN}</p> : null}
-        <p>{updates ? from : `${from}. The configuration turned updates off.`}</p>
-        {failed ? (
-          <p className="text-tone-warning-fg [overflow-wrap:anywhere]">
-            The last update failed: {failed}
-          </p>
+    <div className="space-y-3 border-t border-border-subtle px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0 space-y-1 text-caption text-ink-muted" role="status">
+          {hidden ? <p>{PRICES_HIDDEN}</p> : null}
+          <p>{updates ? from : `${from}. The configuration turned updates off.`}</p>
+          {problem && !update.error ? (
+            <p className="text-tone-warning-fg [overflow-wrap:anywhere]">
+              The last update failed: {problem}
+            </p>
+          ) : null}
+        </div>
+        {updates ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={update.isPending}
+            onClick={() => update.mutate()}
+          >
+            <RefreshCw
+              aria-hidden
+              className={`size-3.5 ${update.isPending ? "motion-safe:animate-spin" : ""}`}
+            />
+            {update.isPending ? "Updating" : "Update now"}
+          </Button>
         ) : null}
       </div>
-      {updates ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={update.isPending}
-          onClick={() => update.mutate()}
-        >
-          <RefreshCw
-            aria-hidden
-            className={`size-3.5 ${update.isPending ? "motion-safe:animate-spin" : ""}`}
-          />
-          {update.isPending ? "Updating" : "Update now"}
-        </Button>
+      {update.error ? (
+        <ErrorBanner
+          error={update.error}
+          onRetry={() => update.mutate()}
+          onDismiss={() => update.reset()}
+        />
       ) : null}
     </div>
   );

@@ -506,14 +506,12 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     let (status, answer) = sent.await;
     let refused = (status, &answer["refused"]["rule"]);
     assert_eq!(refused, (200, &json!("not_found")), "{answer}");
-    let answers = || server.comments_that_say("PAY-1", "fix: ");
+    let answers = || server.comments_that_say("PAY-1", "not found: ");
     until("the answer on the issue", || !answers().is_empty()).await;
     assert_eq!(
         answers(),
-        [
-            "not found [not_found]: /yunta run nothing --project mobile\n\
-          fix: verify 'workflow' identifier 'nothing' exists"
-        ]
+        ["not found: /yunta run nothing --project mobile\n\
+          workflow 'nothing' was not found"]
     );
     server.stop(bridge).await;
 }
@@ -545,7 +543,7 @@ async fn a_delivery_the_server_cannot_take_now_counts_when_jira_sends_it_again()
     let once_more = server.comment(&bridge, "PAY-1", 1, run).await;
     assert_eq!(once_more, seen());
     assert_eq!(server.runs("PAY-1").len(), 1);
-    assert_eq!(server.comments_that_say("PAY-1", "fix: "), [""; 0]);
+    assert_eq!(server.comments_that_say("PAY-1", "not found: "), [""; 0]);
     server.stop(bridge).await;
 }
 
@@ -582,7 +580,7 @@ async fn an_answer_goes_on_an_issue_whose_comments_jira_does_not_tell() {
     server.jira.issue("PAY-1", too_many);
     server.run_for("PAY-1", "shop").await;
     for (id, workflow, says) in [
-        (1, "nothing", "'workflow' identifier 'nothing'"),
+        (1, "nothing", "workflow 'nothing' was not found"),
         (2, "fix", "already has this work"),
     ] {
         let run = format!("/yunta run {workflow} --project shop");
@@ -1140,14 +1138,15 @@ async fn a_restricted_comment_is_not_repeated_on_its_issue() {
 
         let (status, answer) = send(10 + id, "/yunta run leak --project acquired").await;
         assert_eq!(status, 200, "{mark}: {answer}");
-        let answers = || server.comments_that_say("PAY-1", "fix: ");
+        let answers = || server.comments_that_say("PAY-1", "not found: ");
         until("the answer on the issue", || answers().len() == count).await;
         let refused = if is_open {
-            "not found [not_found]: /yunta run leak --project acquired\n\
-             fix: verify 'project' identifier 'acquired' exists"
+            "not found: /yunta run leak --project acquired\n\
+             project 'acquired' was not found"
         } else {
-            "not found [not_found]: a command that not everybody here can read\n\
-             fix: give it in Yunta to read why, because the reason can repeat it"
+            "not found: a command that not everybody here can read\n\
+             This command could not be run.\n\
+             fix: Open it in Yunta to read why, because the reason can repeat it."
         };
         assert_eq!(answers().pop().unwrap(), refused, "{mark}");
 

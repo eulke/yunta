@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde_json::json;
 use yunta_domain::workflow::workflow_skeleton;
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WorkflowSourceView};
 
@@ -117,9 +118,13 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                             json!({ "source": source, "scope": scope_val })
                         }
                         Err(err) => {
-                            return ctx.render_usage_error(
-                                "unreadable_config_file",
-                                &format!("yunta check: cannot read `{}`: {err}\n", path.display()),
+                            tracing::warn!(path = %path.display(), error = %err, "cannot read config file");
+                            return ctx.render_error_with_code(
+                                &ProtocolError::invalid(
+                                    "unreadable_config_file",
+                                    format!("Cannot read `{}`.", path.display()),
+                                )
+                                .with_fix("Verify the file path exists and is readable."),
                                 2,
                             );
                         }
@@ -191,9 +196,13 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 json!({ "source": source, "profile": profile })
             }
             Err(err) => {
-                return ctx.render_usage_error(
-                    "unreadable_workflow_file",
-                    &format!("yunta check: cannot read `{target}`: {err}\n"),
+                tracing::warn!(target = %target, error = %err, "cannot read workflow file");
+                return ctx.render_error_with_code(
+                    &ProtocolError::invalid(
+                        "unreadable_workflow_file",
+                        format!("Cannot read `{target}`."),
+                    )
+                    .with_fix("Verify the file path exists and is readable."),
                     2,
                 );
             }
@@ -210,9 +219,12 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             && !target.ends_with(".yaml")
             && !target.ends_with(".yml");
         if !is_pack_ref {
-            return ctx.render_usage_error(
-                "workflow_file_not_found",
-                &format!("error[not-found]: workflow file `{target}` does not exist\nhelp: verify the file path and retry `yunta check <file>`\n"),
+            return ctx.render_error_with_code(
+                &ProtocolError::invalid(
+                    "workflow_file_not_found",
+                    format!("Workflow file `{target}` does not exist."),
+                )
+                .with_fix("Verify the file path and retry `yunta check <file>`."),
                 2,
             );
         }

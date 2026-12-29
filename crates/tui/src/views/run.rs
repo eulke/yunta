@@ -48,7 +48,7 @@ use self::writing_box::{line_tone, Desk};
 use super::model_picker::{self, Extras};
 use super::popup::paint_with_keys;
 use super::rail::rail_around_now;
-use super::{cell_at, error_line, render_key_bar, usage};
+use super::{cell_at, error_summary_rows, render_key_bar, usage};
 use crate::geometry::display_width;
 use crate::state::model_picker::as_open;
 use crate::state::run::evidence::Sheet;
@@ -107,6 +107,8 @@ const PICKER_ROWS: usize = 12;
 const SIDE: u16 = 1;
 
 pub(crate) fn render_run(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
+    // The notice needs the focused field to tell which keys still work.
+    let messages = Window::messages(area.width, app, theme);
     let Some(mut screen) = app.run_screens.take_shown() else {
         return;
     };
@@ -117,7 +119,7 @@ pub(crate) fn render_run(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, th
         pill: None,
         meter: None,
     }
-    .paint(area, app);
+    .paint(area, app, &messages);
     app.run_screens.put_back(screen);
 }
 
@@ -217,9 +219,8 @@ fn rows_from(area: Rect, from: u16, rows: u16) -> Rect {
 }
 
 impl Window<'_, '_> {
-    fn paint(&mut self, area: Rect, app: &TuiApp) {
+    fn paint(&mut self, area: Rect, app: &TuiApp, messages: &[Row]) {
         self.strip(rows_from(area, 0, 1), app);
-        let messages = self.messages(area.width, app);
         let below = u16::try_from(messages.len()).unwrap_or(0) + 1;
         let body = rows_from(area, 1, area.height.saturating_sub(1 + below));
         let evidence = self.screen.evidence.is_some();
@@ -346,16 +347,25 @@ impl Window<'_, '_> {
 
     /// What stands in the way of the person, over the row of keys: the link, a run that could not
     /// be read, a worker that is gone, and what came of what they last did.
-    fn messages(&self, width: u16, app: &TuiApp) -> Vec<Row> {
-        let theme = self.theme;
+    fn messages(width: u16, app: &TuiApp, theme: &TuiTheme) -> Vec<Row> {
+        let Some(screen) = app.run_screens.shown() else {
+            return Vec::new();
+        };
         let pen = Pen {
             theme,
             cells: usize::from(width.saturating_sub(2 * SIDE)),
         };
         let mut rows: Vec<Row> = Vec::new();
-        let header = self.screen.header();
-        let confirming = self.screen.confirmation().is_some();
-        let in_the_thread = thread::why_there_is_none(self.screen);
+        if let Some(error) = error_summary_rows(app, pen.cells) {
+            rows.extend(
+                error
+                    .into_iter()
+                    .map(|text| Row::plain(Line::styled(text, theme.tone(Tone::Danger)))),
+            );
+        }
+        let header = screen.header();
+        let confirming = screen.confirmation().is_some();
+        let in_the_thread = thread::why_there_is_none(screen);
         if let Some(header) = &header {
             for line in header
                 .lines
@@ -376,13 +386,10 @@ impl Window<'_, '_> {
         }
         let quiet = header.as_ref().is_none_or(|header| header.lines.is_empty());
         let says = [
-            self.screen
+            screen
                 .says
                 .as_ref()
                 .map(|says| (says.clone(), Tone::Default)),
-            app.last_error
-                .as_ref()
-                .map(|error| (error_line(error), Tone::Danger)),
             app.notice
                 .as_ref()
                 .map(|notice| (notice.clone(), Tone::Default)),

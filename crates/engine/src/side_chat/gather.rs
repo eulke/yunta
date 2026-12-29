@@ -114,6 +114,7 @@ impl Engine {
             now: self.now(),
             time,
             prices: reader.prices,
+            remote: reader.remote,
             decisions,
             said,
             change,

@@ -1,5 +1,5 @@
 {
-  "protocol_version": 9,
+  "protocol_version": 10,
   "error_codes": [
     "invalid",
     "not_found",
@@ -31307,7 +31307,7 @@
               {
                 "properties": {
                   "action": {
-                    "type": "string"
+                    "$ref": "#/$defs/ForgeAction"
                   },
                   "kind": {
                     "const": "forge",
@@ -31318,6 +31318,12 @@
                   },
                   "response": {
                     "type": "string"
+                  },
+                  "target": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -31447,8 +31453,8 @@
               },
               {
                 "properties": {
-                  "detail": {
-                    "type": "string"
+                  "cause": {
+                    "$ref": "#/$defs/InfraCause"
                   },
                   "kind": {
                     "const": "infra",
@@ -31462,7 +31468,7 @@
                 },
                 "required": [
                   "kind",
-                  "detail",
+                  "cause",
                   "retries"
                 ],
                 "type": "object"
@@ -31576,6 +31582,16 @@
               "infra_flake",
               "preexisting_base_flake",
               "new_criterion_flake"
+            ],
+            "type": "string"
+          },
+          "ForgeAction": {
+            "description": "Closed set of forge or branch push operations recorded in [`Failure::Forge`].",
+            "enum": [
+              "open_pull_request",
+              "update_pull_request",
+              "render_pull_request_title",
+              "push_branch"
             ],
             "type": "string"
           },
@@ -31930,6 +31946,120 @@
                 },
                 "required": [
                   "kind",
+                  "detail"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "InfraCause": {
+            "description": "Typed infrastructure failure cause recorded on [`Failure::Infra`].",
+            "oneOf": [
+              {
+                "properties": {
+                  "cause": {
+                    "const": "check_unavailable",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "checkout_mismatch",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "usage_unconfirmed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "workspace_prep_failed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "budget_unavailable",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "runner_missing",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Fallback for historical event-log records lacking a typed `cause`.",
+                "properties": {
+                  "cause": {
+                    "const": "other",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
                   "detail"
                 ],
                 "type": "object"
@@ -34731,6 +34861,120 @@
                   "cause",
                   "stand_in",
                   "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Opening or handshaking with the provider CLI timed out before the session became ready.",
+                "properties": {
+                  "cause": {
+                    "const": "startup_timeout",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Spawning the provider CLI child process failed (missing or non-executable binary).",
+                "properties": {
+                  "cause": {
+                    "const": "process_spawn_failed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The execution sandbox refused to start the session.",
+                "properties": {
+                  "cause": {
+                    "const": "sandbox_refused",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Organization policy refused the configured provider or model for this session.",
+                "properties": {
+                  "cause": {
+                    "const": "policy_refused",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "rule",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The provider turn stopped at `max_tokens` before finishing the step.",
+                "properties": {
+                  "cause": {
+                    "const": "turn_truncated",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Rendering the step prompt failed before starting or continuing the session.",
+                "properties": {
+                  "cause": {
+                    "const": "prompt_render_failed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The provider process exited unexpectedly with an optional numeric status code.",
+                "properties": {
+                  "cause": {
+                    "const": "process_exited",
+                    "type": "string"
+                  },
+                  "exit_code": {
+                    "format": "int32",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cause"
                 ],
                 "type": "object"
               },
@@ -83806,10 +84050,35 @@
                 "$ref": "#/$defs/ErrorCode"
               },
               "data": {
-                "default": null
+                "default": null,
+                "description": "Typed diagnostic payload (e.g., `PreflightReport`, `offeredPlaces`, `{ found }`, `{ entity, id }`)."
+              },
+              "fault_id": {
+                "description": "Unique correlation identifier logged via `tracing::error!(fault_id, ...)` for unexpected `Internal` faults.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "fix": {
+                "description": "Optional plain-English recovery guidance. Omitted on wire when `None` or empty.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "problem": {
+                "description": "Plain-English statement of what failed. Never internal codes, OS errors, or raw exceptions.",
                 "type": "string"
+              },
+              "retry_after_ms": {
+                "description": "Explicit retry delay in milliseconds when the producer knows a real delay (`rate_limited`, `store_locked`, `429 Retry-After`).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "rule": {
                 "type": [
@@ -83820,7 +84089,7 @@
             },
             "required": [
               "code",
-              "fix"
+              "problem"
             ],
             "type": "object"
           },
@@ -95527,7 +95796,7 @@
               {
                 "properties": {
                   "action": {
-                    "type": "string"
+                    "$ref": "#/$defs/ForgeAction"
                   },
                   "kind": {
                     "const": "forge",
@@ -95538,6 +95807,12 @@
                   },
                   "response": {
                     "type": "string"
+                  },
+                  "target": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -95667,8 +95942,8 @@
               },
               {
                 "properties": {
-                  "detail": {
-                    "type": "string"
+                  "cause": {
+                    "$ref": "#/$defs/InfraCause"
                   },
                   "kind": {
                     "const": "infra",
@@ -95682,7 +95957,7 @@
                 },
                 "required": [
                   "kind",
-                  "detail",
+                  "cause",
                   "retries"
                 ],
                 "type": "object"
@@ -95796,6 +96071,16 @@
               "infra_flake",
               "preexisting_base_flake",
               "new_criterion_flake"
+            ],
+            "type": "string"
+          },
+          "ForgeAction": {
+            "description": "Closed set of forge or branch push operations recorded in [`Failure::Forge`].",
+            "enum": [
+              "open_pull_request",
+              "update_pull_request",
+              "render_pull_request_title",
+              "push_branch"
             ],
             "type": "string"
           },
@@ -96150,6 +96435,120 @@
                 },
                 "required": [
                   "kind",
+                  "detail"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "InfraCause": {
+            "description": "Typed infrastructure failure cause recorded on [`Failure::Infra`].",
+            "oneOf": [
+              {
+                "properties": {
+                  "cause": {
+                    "const": "check_unavailable",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "checkout_mismatch",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "usage_unconfirmed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "workspace_prep_failed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "budget_unavailable",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "runner_missing",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Fallback for historical event-log records lacking a typed `cause`.",
+                "properties": {
+                  "cause": {
+                    "const": "other",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
                   "detail"
                 ],
                 "type": "object"
@@ -98951,6 +99350,120 @@
                   "cause",
                   "stand_in",
                   "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Opening or handshaking with the provider CLI timed out before the session became ready.",
+                "properties": {
+                  "cause": {
+                    "const": "startup_timeout",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Spawning the provider CLI child process failed (missing or non-executable binary).",
+                "properties": {
+                  "cause": {
+                    "const": "process_spawn_failed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The execution sandbox refused to start the session.",
+                "properties": {
+                  "cause": {
+                    "const": "sandbox_refused",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Organization policy refused the configured provider or model for this session.",
+                "properties": {
+                  "cause": {
+                    "const": "policy_refused",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "rule",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The provider turn stopped at `max_tokens` before finishing the step.",
+                "properties": {
+                  "cause": {
+                    "const": "turn_truncated",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Rendering the step prompt failed before starting or continuing the session.",
+                "properties": {
+                  "cause": {
+                    "const": "prompt_render_failed",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The provider process exited unexpectedly with an optional numeric status code.",
+                "properties": {
+                  "cause": {
+                    "const": "process_exited",
+                    "type": "string"
+                  },
+                  "exit_code": {
+                    "format": "int32",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cause"
                 ],
                 "type": "object"
               },

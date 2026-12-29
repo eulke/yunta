@@ -206,7 +206,7 @@ impl Reach<'_> {
                             "policy_unresolved_call",
                             format!(
                                 "cannot evaluate organization policy for called workflow `{target}`: {}",
-                                missing.fix
+                                missing.problem
                             ),
                         )
                     })?,

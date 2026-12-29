@@ -26,7 +26,9 @@ use yunta_protocol::usage::WorkflowUsageView;
 use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 
+use super::models::ModelsOutcome;
 use super::{daemon_switched_err, DaemonConnection};
+use crate::errors::{decode_protocol_error, task_failed_protocol_error};
 use crate::new_run::{NewRunPlace, StartAccess};
 use crate::preview;
 use crate::run_window::RunPlace;
@@ -193,10 +195,24 @@ impl DaemonConnection {
             return;
         }
         let connection = cx.weak_entity();
-        self.list_models(refresh, cx, move |lists, cx| {
+        self.list_models(refresh, cx, move |outcome, cx| {
             // best-effort: the connection lives as long as the app.
-            let _ = connection.update(cx, |conn, cx| {
-                conn.take_new_run_models(&place, refresh, lists, cx);
+            let _ = connection.update(cx, |conn, cx| match outcome {
+                ModelsOutcome::Listed(lists) => {
+                    conn.take_new_run_models(&place, refresh, Some(lists), cx);
+                }
+                ModelsOutcome::Failed(err) => {
+                    if conn.is_on_daemon(&place, cx) {
+                        conn.store.update(cx, |s, cx| {
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
+                            cx.notify();
+                        });
+                    }
+                    conn.take_new_run_models(&place, refresh, None, cx);
+                }
+                ModelsOutcome::StaleDaemon => {
+                    conn.take_new_run_models(&place, refresh, None, cx);
+                }
             });
         });
     }
@@ -325,10 +341,7 @@ impl DaemonConnection {
 
     fn refuse_new_run(&self, place: &NewRunPlace, error: ProtocolError, cx: &mut Context<Self>) {
         let maintained = error.rule.as_deref() == Some("migration_required");
-        let notice = StatusNotice {
-            message: error.to_string(),
-            is_error: true,
-        };
+        let notice = StatusNotice::of_protocol_error(&error);
         let (reaction, there) = self.store.update(cx, |s, cx| {
             cx.notify();
             let (reaction, there) = s.new_run_refused(place, error);
@@ -409,16 +422,13 @@ impl DaemonConnection {
             let value = transport
                 .invoke_for_generation(generation, method, params)
                 .await?;
-            serde_json::from_value::<T>(value).map_err(|error| {
-                ProtocolError::new(ErrorCode::Internal, Some("decode"), error.to_string())
-            })
+            serde_json::from_value::<T>(value).map_err(|error| decode_protocol_error(&error))
         });
         let mut pressed = self.new_run_pressed.subscribe();
         async move {
-            let answer = call.await.unwrap_or_else(|error| {
-                let words = format!("{} task failed: {error}", method.name());
-                Err(ProtocolError::new(ErrorCode::Internal, None, words))
-            });
+            let answer = call
+                .await
+                .unwrap_or_else(|error| Err(task_failed_protocol_error(method.name(), &error)));
             // best-effort: an error says the connection is gone, and nothing is held down any more.
             let _ = pressed.wait_for(|pressed| !pressed).await;
             answer

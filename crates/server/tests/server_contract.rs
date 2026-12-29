@@ -300,7 +300,10 @@ async fn clients_must_distinguish_base_proof_from_full_approval() {
             )
             .await;
         assert_eq!(
-            reply.error.and_then(|e| e.data.rule).as_deref(),
+            reply
+                .error
+                .and_then(|e| e.data.into_inner().rule)
+                .as_deref(),
             Some("criterion_scopes_required")
         );
         assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, rev);
@@ -597,6 +600,11 @@ async fn a_client_of_an_earlier_protocol_is_refused_at_initialize() {
             .unwrap_or_else(|| panic!("a client of protocol {earlier} is refused"));
         assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
         assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+        assert!(refused
+            .data
+            .fix
+            .as_deref()
+            .is_some_and(|fix| fix.contains("daemon")));
     }
     let current = disp
         .handle(initialize(PROTOCOL_VERSION), Surface::Cli)
@@ -649,9 +657,8 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
                     assert_ne!(
                         err.code,
                         ErrorCode::Forbidden,
-                        "role `{role:?}` should be ALLOWED to invoke `{}` but got Forbidden: {}",
+                        "role `{role:?}` should be ALLOWED to invoke `{}` but got Forbidden: {err}",
                         method.name(),
-                        err.fix
                     );
                 }
             } else {

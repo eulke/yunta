@@ -234,10 +234,12 @@ where
 /// directory permissions so stale blobs are purged.
 pub fn restore_backup(source: &Path, data_dir: &Path) -> Result<(), ProtocolError> {
     let source_meta = fs::metadata(source).map_err(|err| {
+        tracing::warn!(source = %source.display(), error = %err, "cannot read backup source");
         ProtocolError::invalid(
             "invalid_backup_source",
-            format!("cannot read backup source `{}`: {err}", source.display()),
+            format!("cannot read backup source `{}`", source.display()),
         )
+        .with_fix("Verify the backup path exists and is readable.")
     })?;
     let is_archive = source_meta.is_file() || is_archive_destination(source);
     if !is_archive && !source_meta.is_dir() {
@@ -276,8 +278,14 @@ pub fn restore_backup(source: &Path, data_dir: &Path) -> Result<(), ProtocolErro
             format!("backup `{}` does not contain `yunta.db`", source.display()),
         ));
     }
-    yunta_store::server_state::verify_sqlite_database_file(&staged_db)
-        .map_err(|err| ProtocolError::invalid("corrupt_backup_db", err.to_string()))?;
+    yunta_store::server_state::verify_sqlite_database_file(&staged_db).map_err(|err| {
+        tracing::warn!(error = %err, "backup SQLite verification failed");
+        ProtocolError::invalid(
+            "corrupt_backup_db",
+            "backup SQLite database failed integrity verification",
+        )
+        .with_fix("Verify the backup source or choose an earlier backup.")
+    })?;
 
     // Ensure a private `0700` staged `objects/` directory always exists so swapping
     // it into `data_dir` atomically purges stale blobs even when the backup had none.
@@ -808,10 +816,11 @@ fn build_manifest(root: &Path) -> Result<BackupManifest, ProtocolError> {
 
 fn write_manifest_atomic(dir: &Path, manifest: &BackupManifest) -> Result<(), ProtocolError> {
     let encoded = serde_json::to_vec_pretty(manifest).map_err(|err| {
+        tracing::error!(error = %err, "failed encoding backup manifest");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("manifest_encode"),
-            format!("failed encoding backup manifest: {err}"),
+            "failed encoding backup manifest",
         )
     })?;
     let mut tmp = new_private_tempfile_in(dir, ".manifest.json.tmp.").map_err(io_err)?;
@@ -976,7 +985,7 @@ fn set_dir_mode_0700(path: &Path) {
 }
 
 fn io_err(err: io::Error) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("backup_io"), err.to_string())
+    crate::engine::io_error_to_protocol(err)
 }
 
 #[cfg(test)]

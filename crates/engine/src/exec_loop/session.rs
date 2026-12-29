@@ -21,7 +21,7 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{
-    Actor, CapKind, Event, EventBody, Failure, LimitStop,
+    Actor, CapKind, Event, EventBody, Failure, InfraCause, LimitStop,
     SessionFailureCause as DomainSessionFailureCause, StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
@@ -186,6 +186,25 @@ fn told_until(events: &[Event], last: &SessionId) -> Vec<Digest> {
         _ => None,
     });
     told.flatten().cloned().collect()
+}
+
+/// A headline fits in three 80-column lines for a typical provider message.
+const MAX_SESSION_HEADLINE_CHARS: usize = 240;
+
+fn summarize_session_error(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.chars().count() <= MAX_SESSION_HEADLINE_CHARS {
+        return first_line.to_string();
+    }
+    let prefix: String = first_line
+        .chars()
+        .take(MAX_SESSION_HEADLINE_CHARS.saturating_sub(1))
+        .collect();
+    format!("{}…", prefix.trim_end())
 }
 
 /// The text of the instruction `digest` that a person gave a session.
@@ -379,8 +398,9 @@ pub async fn execute_run_agent(
     {
         return Err(ProtocolError::refused(
             "adoption_level_0_test_paths_required",
-            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-        ));
+            "adoption level 0 requires non-empty `workspace.test_paths`",
+        )
+        .with_fix("Configure `workspace.test_paths` in `.yunta/config.yaml` before running."));
     }
     let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     // The proof describes the plan selected at entry, even if this visit
@@ -444,7 +464,7 @@ pub async fn execute_run_agent(
                     node,
                     visit,
                     failure: Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal { detail },
+                        cause: DomainSessionFailureCause::PromptRenderFailed { detail },
                     },
                 },
             )?;
@@ -564,7 +584,10 @@ pub async fn execute_run_agent(
                     EventBody::NodeFailed {
                         node,
                         visit,
-                        failure: Failure::Infra { detail, retries: 0 },
+                        failure: Failure::Infra {
+                            cause: InfraCause::WorkspacePrepFailed { detail },
+                            retries: 0,
+                        },
                     },
                 )?;
                 return Ok(false);
@@ -596,7 +619,9 @@ pub async fn execute_run_agent(
                 node,
                 visit,
                 failure: Failure::Infra {
-                    detail: "Review requires a clean checkout of the recorded candidate".into(),
+                    cause: InfraCause::CheckoutMismatch {
+                        detail: "Review requires a clean checkout of the recorded candidate".into(),
+                    },
                     retries: 0,
                 },
             },
@@ -608,9 +633,20 @@ pub async fn execute_run_agent(
             if matches_review_checkout(engine, &tree, &base_commit) {
                 return Ok(true);
             }
-            engine.append_next_event(run_id,Actor::engine(),EventBody::NodeFailed {
-                node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0},
-            })?;
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node: node.clone(),
+                    visit,
+                    failure: Failure::Infra {
+                        cause: InfraCause::CheckoutMismatch {
+                            detail: "Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),
+                        },
+                        retries: 0,
+                    },
+                },
+            )?;
             Ok(false)
         };
         if !ensure_candidate()? {
@@ -1465,7 +1501,9 @@ impl OpenTaskSession {
                         },
                     )?;
                     return Ok(SessionExit::Unexplained(
-                        DomainSessionFailureCause::RefusedFinal { detail: message },
+                        DomainSessionFailureCause::RefusedFinal {
+                            detail: summarize_session_error(&message),
+                        },
                     ));
                 }
                 // A failed acknowledgement can follow delivery. Reconcile queued counters
@@ -1879,20 +1917,26 @@ impl OpenTaskSession {
                                 exit_code,
                                 stderr_tail,
                             } => {
-                                if stderr_tail.is_empty() {
-                                    DomainSessionFailureCause::Died
+                                if !stderr_tail.trim().is_empty() {
+                                    let redacted_tail = self.redactor.redact(&stderr_tail);
+                                    tracing::warn!(
+                                        run_id = %self.inv.run_id,
+                                        session_id = %self.session_id,
+                                        exit_code = ?exit_code,
+                                        stderr_tail = %redacted_tail,
+                                        "provider session exited with stderr"
+                                    );
+                                }
+                                if exit_code.is_some() || !stderr_tail.trim().is_empty() {
+                                    DomainSessionFailureCause::ProcessExited { exit_code }
                                 } else {
-                                    let code_str = exit_code
-                                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
-                                    DomainSessionFailureCause::RefusedFinal {
-                                        detail: format!(
-                                            "process exited (code {code_str}): {stderr_tail}"
-                                        ),
-                                    }
+                                    DomainSessionFailureCause::Died
                                 }
                             }
                             SessionFailureCause::ProtocolError { message } => {
-                                DomainSessionFailureCause::RefusedFinal { detail: message }
+                                DomainSessionFailureCause::RefusedFinal {
+                                    detail: summarize_session_error(&message),
+                                }
                             }
                             _ => DomainSessionFailureCause::Died,
                         };
@@ -1910,7 +1954,9 @@ impl OpenTaskSession {
                     || self.steer_inbox.lock().is_ok_and(|q| !q.is_empty()))
             {
                 return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Infra {
-                    detail: "Provider usage remains unconfirmed. The reservation and undelivered instructions are saved for retry.".into(),
+                    cause: InfraCause::UsageUnconfirmed {
+                        detail: "Provider usage remains unconfirmed".into(),
+                    },
                     retries: 0,
                 })));
             }
@@ -1946,11 +1992,7 @@ impl OpenTaskSession {
                     continue;
                 }
                 return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
-                    cause: DomainSessionFailureCause::RefusedFinal {
-                        detail:
-                            "provider turn truncated at `max_tokens` limit before completing work"
-                                .to_string(),
-                    },
+                    cause: DomainSessionFailureCause::TurnTruncated,
                 })));
             }
 
@@ -2493,10 +2535,11 @@ fn enrich_session_failure_cause(
         DomainSessionFailureCause::Died
         | DomainSessionFailureCause::Silent
         | DomainSessionFailureCause::Unreachable
+        | DomainSessionFailureCause::ProcessExited { .. }
             if has_provider_or_gateway_proxy_failure(proxy_stats, provider_or_gateway_hosts) =>
         {
             let detail = attribute_session_failure(
-                &cause.message(),
+                &cause.message(is_remote),
                 proxy_stats,
                 provider_or_gateway_hosts,
                 has_upstream_proxy,
@@ -2711,8 +2754,9 @@ impl SessionKnowledge {
                         runner.model.as_deref(),
                     )
                     .map_err(|(rule, msg)| Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail: format!("[{rule}] {msg}"),
+                        cause: DomainSessionFailureCause::PolicyRefused {
+                            rule: rule.to_string(),
+                            detail: msg,
                         },
                     })?;
             }
@@ -2730,7 +2774,9 @@ impl SessionKnowledge {
             .map(|id| engine.store_arc().workspace_knowledge(id, &project_id))
             .transpose()
             .map_err(|_| Failure::Infra {
-                detail: "Cannot resolve workspace sources".into(),
+                cause: InfraCause::WorkspacePrepFailed {
+                    detail: "Cannot resolve workspace sources".into(),
+                },
                 retries: 0,
             })?;
         let registry = if let Some(ids) = &sources {
@@ -2739,7 +2785,9 @@ impl SessionKnowledge {
                     .knowledge()
                     .scoped(|id| ids.iter().any(|s| s == id))
                     .map_err(|_| Failure::Infra {
-                        detail: "Cannot prepare workspace sources".into(),
+                        cause: InfraCause::WorkspacePrepFailed {
+                            detail: "Cannot prepare workspace sources".into(),
+                        },
                         retries: 0,
                     })?,
             )
@@ -2764,7 +2812,9 @@ impl SessionKnowledge {
                 || engine.remote_git_auth(),
             )
             .map_err(|_| Failure::Infra {
-                detail: "Cannot prepare the authorized knowledge for this session".into(),
+                cause: InfraCause::WorkspacePrepFailed {
+                    detail: "Cannot prepare the authorized knowledge for this session".into(),
+                },
                 retries: 0,
             })?;
         Ok(Arc::new(Self {
@@ -2949,7 +2999,9 @@ async fn run_assigned_session(
             && inv.limit.is_none())
     {
         return Ok(VisitOutcome::Failed(Failure::Infra {
-            detail: super::budget::NO_EXACT_LIMIT.into(),
+            cause: InfraCause::BudgetUnavailable {
+                detail: super::budget::NO_EXACT_LIMIT.into(),
+            },
             retries: 0,
         }));
     }
@@ -3018,8 +3070,9 @@ async fn run_assigned_session(
                 runner.model.as_deref(),
             ) {
                 return Ok(VisitOutcome::Failed(Failure::Session {
-                    cause: DomainSessionFailureCause::RefusedFinal {
-                        detail: format!("[{rule}] {msg}"),
+                    cause: DomainSessionFailureCause::PolicyRefused {
+                        rule: rule.to_string(),
+                        detail: msg,
                     },
                 }));
             }
@@ -3623,7 +3676,7 @@ async fn run_assigned_session(
                         .map_err(|e| {
                             yunta_contract::rules::ToolRefusal {
                                 rule: yunta_contract::rules::RuleId::Shape,
-                                why: e.fix,
+                                why: e.into_inner().problem,
                                 remedy: "verify RAG source permissions, network policy, and query"
                                     .to_string(),
                             }
@@ -4145,11 +4198,29 @@ async fn run_assigned_session(
                         record_login_change(engine, &inv, end.into_login_change());
                         return Ok(VisitOutcome::Parked);
                     }
-                    let failed = VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail: format!("failed to open `{}` session: {err}", runner.name),
+                    let cause = match err {
+                        yunta_providers::port::ProviderError::Sandbox(sandbox_err) => {
+                            DomainSessionFailureCause::SandboxRefused {
+                                detail: summarize_session_error(&sandbox_err.to_string()),
+                            }
+                        }
+                        yunta_providers::port::ProviderError::Io(_) => {
+                            DomainSessionFailureCause::ProcessSpawnFailed
+                        }
+                        yunta_providers::port::ProviderError::Protocol(ref msg)
+                            if msg.contains("timed out") =>
+                        {
+                            DomainSessionFailureCause::StartupTimeout
+                        }
+                        other => DomainSessionFailureCause::RefusedFinal {
+                            detail: format!(
+                                "failed to open `{}` session: {}",
+                                runner.name,
+                                summarize_session_error(&other.to_string())
+                            ),
                         },
-                    });
+                    };
+                    let failed = VisitOutcome::Failed(Failure::Session { cause });
                     return Ok(end.settle(failed, true).await);
                 }
             };
@@ -4399,7 +4470,7 @@ async fn run_assigned_session(
             if attempted_native_resume && unexplained && open.turn_ordinal == 1 && open.attempt == 0
             {
                 let err_detail = match &session_result {
-                    VisitOutcome::Failed(Failure::Session { cause }) => cause.message(),
+                    VisitOutcome::Failed(Failure::Session { cause }) => cause.message(false),
                     _ => "resume turn failed".to_string(),
                 };
                 handover = Some(build_handover_digest(
@@ -4461,7 +4532,9 @@ async fn run_assigned_session(
                 {
                     let end = open.close_with_reason(engine, "candidate_changed").await?;
                     let failed = VisitOutcome::Failed(Failure::Infra {
-                        detail: "Review candidate or evidence changed".into(),
+                        cause: InfraCause::CheckoutMismatch {
+                            detail: "Review candidate or evidence changed".into(),
+                        },
                         retries: 0,
                     });
                     return Ok(end.settle(failed, false).await);
@@ -4508,7 +4581,7 @@ async fn run_assigned_session(
     Ok(VisitOutcome::Failed(match last_refusal {
         Some(cause) => Failure::Session { cause },
         None => Failure::Infra {
-            detail: "the node has no runner to launch".into(),
+            cause: InfraCause::RunnerMissing,
             retries: 0,
         },
     }))
@@ -4911,6 +4984,27 @@ mod tests {
             wildcard_died,
             DomainSessionFailureCause::RefusedFinal { .. }
         ));
+
+        let mut exited = DomainSessionFailureCause::ProcessExited { exit_code: Some(1) };
+        enrich_session_failure_cause(
+            &mut exited,
+            &redactor,
+            Some(&provider_down),
+            &provider_hosts,
+            false,
+            false,
+        );
+        match exited {
+            DomainSessionFailureCause::RefusedFinal { detail } => {
+                assert!(
+                    detail.starts_with("the provider process exited unexpectedly (code 1). "),
+                    "{detail}"
+                );
+                assert!(detail.contains("api.openai.com:443 (upstream_connect_failed)"));
+                assert!(detail.contains("network.upstream_proxy"));
+            }
+            other => panic!("expected RefusedFinal attribution for ProcessExited, got {other:?}"),
+        }
     }
 
     /// No fragment of a CLI's text decides a cause: an error that mentions a certificate, a

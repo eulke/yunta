@@ -6,23 +6,36 @@
 
 use gpui::{App, Context};
 use yunta_domain::id::RunId;
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{ConfigGetParams, Method, ProviderModelsParams, Refresh};
 use yunta_protocol::views::{ConfigGetResult, ProviderModelsView};
 use yunta_render::project_runners::ProjectRunners;
 
 use super::DaemonConnection;
 use crate::preview;
-use crate::workspace::{ConfigScope, SettingsAt};
+use crate::workspace::{ConfigScope, SettingsAt, StatusNotice};
+
+/// Outcome of asking a daemon for its provider models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelsOutcome {
+    /// Models returned for the active daemon.
+    Listed(Vec<ProviderModelsView>),
+    /// Real RPC failure on the active daemon (never a stale-daemon discard).
+    Failed(ProtocolError),
+    /// Discarded because the user switched daemons before or during the request.
+    StaleDaemon,
+}
 
 impl DaemonConnection {
     /// Asks the daemon the app is on for the models of its providers, and gives `take` the
-    /// answer: `None` when there is none, or when it is of a daemon the app left. `take` never
-    /// runs inside this call, so a view can ask while it changes.
+    /// [`ModelsOutcome`]: distinguishing a real RPC failure on the active daemon from a
+    /// stale-daemon discard when the app left. `take` never runs inside this call, so a view can
+    /// ask while it changes.
     pub(crate) fn list_models(
         &self,
         refresh: Refresh,
         cx: &mut Context<Self>,
-        take: impl FnOnce(Option<Vec<ProviderModelsView>>, &mut App) + 'static,
+        take: impl FnOnce(ModelsOutcome, &mut App) + 'static,
     ) {
         let store = self.store.read(cx);
         let daemon = store.active_daemon.id.clone();
@@ -33,15 +46,27 @@ impl DaemonConnection {
             self.ask::<Vec<ProviderModelsView>, _>(Method::ProviderModels, params)
         });
         cx.spawn(async move |conn, cx| {
-            let lists = match answer {
-                Some(answer) => answer.await.ok(),
-                None => sample,
+            let outcome = match (sample, answer) {
+                (Some(lists), _) => Ok(lists),
+                (None, Some(answer)) => answer.await,
+                (None, None) => {
+                    cx.update(|cx| take(ModelsOutcome::StaleDaemon, cx));
+                    return;
+                }
             };
             cx.update(|cx| {
                 // The connection lives as long as the app.
                 let Some(conn) = conn.upgrade() else { return };
                 let stayed = conn.read(cx).store.read(cx).active_daemon.id == daemon;
-                take(lists.filter(|_| stayed), cx);
+                let models_outcome = if !stayed {
+                    ModelsOutcome::StaleDaemon
+                } else {
+                    match outcome {
+                        Ok(lists) => ModelsOutcome::Listed(lists),
+                        Err(err) => ModelsOutcome::Failed(err),
+                    }
+                };
+                take(models_outcome, cx);
             });
         })
         .detach();
@@ -134,17 +159,19 @@ impl DaemonConnection {
 
     fn ask_provider_models(&self, refresh: Refresh, cx: &mut Context<Self>) {
         let connection = cx.weak_entity();
-        self.list_models(refresh, cx, move |lists, cx| {
+        self.list_models(refresh, cx, move |outcome, cx| {
             // best-effort: the connection lives as long as the app.
             let _ = connection.update(cx, |conn, cx| {
                 let next = conn.store.update(cx, |s, cx| {
                     cx.notify();
-                    match lists {
-                        Some(lists) => s.provider_models.listed(refresh, lists),
-                        None => {
+                    match outcome {
+                        ModelsOutcome::Listed(lists) => s.provider_models.listed(refresh, lists),
+                        ModelsOutcome::Failed(err) => {
+                            s.status_notice = Some(StatusNotice::of_protocol_error(&err));
                             s.provider_models.unanswered(refresh);
                             None
                         }
+                        ModelsOutcome::StaleDaemon => None,
                     }
                 });
                 if let Some(refresh) = next {

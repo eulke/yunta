@@ -455,7 +455,7 @@ describe("raising a limit from the work page", () => {
   it("shows a refused grant in the dialog and keeps it open", async () => {
     const words = "zq the run went on by itself; stop it first";
     renderWork(() => {
-      throw new YuntaRpcError({ code: "invalid", rule: "grant_amount", fix: words });
+      throw new YuntaRpcError({ code: "invalid", rule: "grant_amount", problem: words });
     });
     const dialog = await openRaise();
     fireEvent.click(await raise(dialog, "Raise it by $10"));

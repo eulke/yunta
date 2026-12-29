@@ -795,14 +795,15 @@ impl Effect {
                         expected_revision: exp,
                         report,
                     },
-                    Err(err) => News::EditorSaveFailed {
+                    Err(_err) => News::EditorSaveFailed {
                         label: format!("{}.config.yaml", s.as_str()),
                         scope: Some(s),
                         error: ProtocolError::new(
                             ErrorCode::Internal,
                             Some("decode_response"),
-                            format!("failed to decode daemon response: {err}"),
-                        ),
+                            "Could not read the configuration check result from the daemon.",
+                        )
+                        .with_fix("Retry saving or check daemon compatibility."),
                     },
                 }
             }
@@ -901,11 +902,14 @@ fn decode_or_map<T: serde::de::DeserializeOwned>(
 ) -> News {
     match serde_json::from_value::<T>(val) {
         Ok(parsed) => build(parsed),
-        Err(err) => on_err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("decode_response"),
-            format!("failed to decode daemon response: {err}"),
-        )),
+        Err(_err) => on_err(
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode_response"),
+                "Could not read the daemon response.",
+            )
+            .with_fix("Retry the action or run `yunta doctor` if it persists."),
+        ),
     }
 }
 

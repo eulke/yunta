@@ -1004,7 +1004,14 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
         .await
         .unwrap_err();
     assert_eq!(err.rule.as_deref(), Some("run_workflow_gone"));
-    assert!(err.fix.contains("yunta status"), "{}", err.fix);
+    assert!(
+        err.problem.contains("yunta status")
+            || err
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("yunta status")),
+        "{err}"
+    );
 
     // Close and delete the unique run via its 6-char suffix.
     let closed_u: RunView = rpc_ok(

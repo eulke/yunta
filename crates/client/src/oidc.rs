@@ -22,7 +22,10 @@ use url::Url;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use zeroize::Zeroizing;
 
-use crate::http::{build_http_client, normalize_base_url, ClientCaBundle};
+use crate::http::{
+    bounded_plain_text_body, build_http_client, classify_reqwest_error, normalize_base_url,
+    ClientCaBundle,
+};
 
 /// Random byte length for the PKCE `code_verifier` (256 bits -> 43 base64url chars).
 const PKCE_VERIFIER_BYTES: usize = 32;
@@ -234,19 +237,17 @@ async fn resolve_issuer_and_client(
 
     if issuer.is_none() || client_id.is_none() {
         let disc_url = format!("{server_base}/.well-known/yunta-oidc");
-        let resp = http.get(&disc_url).send().await.map_err(|err| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("oidc_discovery_failed"),
-                format!("cannot reach `{disc_url}`: {err}"),
-            )
-        })?;
+        let resp = http
+            .get(&disc_url)
+            .send()
+            .await
+            .map_err(|err| classify_reqwest_error(server_base, &err))?;
         if resp.status().is_success() {
-            let disc: ServerOidcDiscovery = resp.json().await.map_err(|err| {
+            let disc: ServerOidcDiscovery = resp.json().await.map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("oidc_discovery_invalid"),
-                    format!("invalid JSON from `{disc_url}`: {err}"),
+                    "Server returned an invalid OIDC discovery response.",
                 )
             })?;
             if disc.enabled {
@@ -269,8 +270,9 @@ async fn resolve_issuer_and_client(
     let issuer = issuer.ok_or_else(|| {
         ProtocolError::invalid(
             "missing_oidc_issuer",
-            "server does not advertise an OIDC issuer; pass `--issuer <url>` or configure OIDC on the server",
+            "Server does not advertise an OIDC issuer.",
         )
+        .with_fix("Pass `--issuer <url>` or configure OIDC on the server.")
     })?;
     let client_id = client_id.unwrap_or_else(|| "yunta-cli".to_string());
     Ok((issuer, client_id))
@@ -281,28 +283,27 @@ async fn fetch_provider_metadata(
     issuer: &str,
 ) -> Result<ProviderMetadata, ProtocolError> {
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let resp = http.get(&url).send().await.map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("oidc_metadata_failed"),
-            format!("failed to fetch OIDC configuration `{url}`: {err}"),
-        )
-    })?;
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|err| classify_reqwest_error(issuer, &err))?;
     if !resp.status().is_success() {
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("oidc_metadata_failed"),
             format!(
-                "OIDC configuration `{url}` returned HTTP {}",
+                "OIDC configuration `{url}` returned HTTP {}.",
                 resp.status().as_u16()
             ),
-        ));
+        )
+        .with_fix("Verify the OIDC issuer URL is reachable and properly configured."));
     }
-    let mut meta: ProviderMetadata = resp.json().await.map_err(|err| {
+    let mut meta: ProviderMetadata = resp.json().await.map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("oidc_metadata_invalid"),
-            format!("invalid OIDC provider metadata JSON: {err}"),
+            "OIDC provider returned invalid metadata JSON.",
         )
     })?;
     if meta.issuer.trim().trim_end_matches('/') != issuer {
@@ -310,10 +311,11 @@ async fn fetch_provider_metadata(
             ErrorCode::Unauthenticated,
             Some("oidc_issuer_mismatch"),
             format!(
-                "OIDC metadata issuer `{}` does not match `{issuer}`",
+                "OIDC metadata issuer `{}` does not match `{issuer}`.",
                 meta.issuer
             ),
-        ));
+        )
+        .with_fix("Verify `--issuer` matches the identity provider's configured issuer URL."));
     }
     meta.token_endpoint =
         validate_oidc_url(&meta.token_endpoint, issuer, "token_endpoint")?.to_string();
@@ -333,13 +335,13 @@ fn validate_oidc_url(raw: &str, reference_url: &str, field: &str) -> Result<Url,
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(ProtocolError::invalid(
             "oidc_invalid_url",
-            format!("OIDC `{field}` URL is empty or contains invalid characters"),
+            format!("OIDC `{field}` URL is empty or contains invalid characters."),
         ));
     }
-    let parsed = Url::parse(trimmed).map_err(|err| {
+    let parsed = Url::parse(trimmed).map_err(|_| {
         ProtocolError::invalid(
             "oidc_invalid_url",
-            format!("OIDC `{field}` URL `{trimmed}` is invalid: {err}"),
+            format!("OIDC `{field}` URL `{trimmed}` is not a valid URL."),
         )
     })?;
     let allow_http = reference_url.starts_with("http://");
@@ -347,10 +349,9 @@ fn validate_oidc_url(raw: &str, reference_url: &str, field: &str) -> Result<Url,
     if !scheme_ok || parsed.host_str().is_none() {
         return Err(ProtocolError::invalid(
             "oidc_invalid_url",
-            format!(
-                "OIDC `{field}` URL `{trimmed}` must use https:// (matching reference URL scheme)"
-            ),
-        ));
+            format!("OIDC `{field}` URL `{trimmed}` uses an unsupported scheme."),
+        )
+        .with_fix("Use an `https://` URL matching the server scheme."));
     }
     Ok(parsed)
 }
@@ -372,8 +373,9 @@ where
     let Some(ref auth_endpoint) = meta.authorization_endpoint else {
         return Err(ProtocolError::invalid(
             "oidc_no_auth_endpoint",
-            "OIDC provider metadata does not advertise `authorization_endpoint`; retry with `--device`",
-        ));
+            "OIDC provider metadata does not advertise an authorization endpoint.",
+        )
+        .with_fix("Retry with `--device`."));
     };
 
     let code_verifier = Zeroizing::new(random_base64url(PKCE_VERIFIER_BYTES)?);
@@ -385,13 +387,23 @@ where
         ProtocolError::new(
             ErrorCode::Internal,
             Some("callback_bind"),
-            format!("cannot bind loopback OIDC callback listener: {err}"),
+            format!(
+                "Cannot bind local OIDC callback listener ({}).",
+                crate::io_kind_description(err.kind())
+            ),
+        )
+        .with_fix(
+            "Ensure loopback port binding is permitted on this device or retry with `--device`.",
         )
     })?;
     let port = listener
         .local_addr()
-        .map_err(|err| {
-            ProtocolError::new(ErrorCode::Internal, Some("callback_addr"), err.to_string())
+        .map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("callback_addr"),
+                "Cannot determine local OIDC callback port.",
+            )
         })?
         .port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
@@ -447,8 +459,9 @@ where
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 Some("callback_closed"),
-                "loopback OIDC callback listener exited unexpectedly",
-            ));
+                "Loopback OIDC callback listener exited unexpectedly.",
+            )
+            .with_fix("Retry `yunta login`."));
         }
         Err(_) => {
             // best-effort: stop loopback callback listener after login timeout.
@@ -457,8 +470,9 @@ where
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_timeout"),
-                "timed out waiting for OIDC browser callback",
-            ));
+                "Timed out waiting for OIDC browser sign-in.",
+            )
+            .with_fix("Retry `yunta login` and finish sign-in in your browser."));
         }
     };
 
@@ -484,8 +498,9 @@ async fn handle_pkce_callback(
             ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("oidc_auth_error"),
-                format!("OIDC authorization failed ({err_code}): {msg}"),
-            ),
+                format!("OIDC authorization failed ({err_code}): {msg}."),
+            )
+            .with_fix("Retry `yunta login` and authorize access."),
         ))
     } else {
         let state_ok = query.state.as_deref().is_some_and(|got| {
@@ -498,8 +513,9 @@ async fn handle_pkce_callback(
                 ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("oidc_state_mismatch"),
-                    "OIDC callback state parameter did not match request",
-                ),
+                    "OIDC callback state parameter did not match request.",
+                )
+                .with_fix("Retry `yunta login`."),
             ))
         } else if let Some(auth_code) = query.code.filter(|c| !c.is_empty()) {
             Ok(auth_code)
@@ -509,8 +525,9 @@ async fn handle_pkce_callback(
                 ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("oidc_missing_code"),
-                    "OIDC callback did not contain an authorization `code`",
-                ),
+                    "OIDC callback did not contain an authorization code.",
+                )
+                .with_fix("Retry `yunta login`."),
             ))
         }
     };
@@ -560,8 +577,9 @@ where
     let Some(ref dev_endpoint) = meta.device_authorization_endpoint else {
         return Err(ProtocolError::invalid(
             "oidc_no_device_endpoint",
-            "OIDC provider metadata does not advertise `device_authorization_endpoint`",
-        ));
+            "OIDC provider metadata does not advertise a device authorization endpoint.",
+        )
+        .with_fix("Retry without `--device` to use browser sign-in."));
     };
 
     let resp = http
@@ -569,27 +587,26 @@ where
         .form(&[("client_id", client_id), ("scope", scope)])
         .send()
         .await
-        .map_err(|err| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("oidc_device_auth_failed"),
-                format!("device authorization request failed: {err}"),
-            )
-        })?;
+        .map_err(|err| classify_reqwest_error(issuer, &err))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let body = resp.bytes().await.unwrap_or_default();
+        let problem = match bounded_plain_text_body(&body) {
+            Some(snippet) => format!("Device authorization returned HTTP {code}: {snippet}"),
+            None => format!("Device authorization returned HTTP {code}."),
+        };
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("oidc_device_auth_failed"),
-            format!("device authorization returned HTTP {code}: {text}"),
-        ));
+            problem,
+        )
+        .with_fix("Verify your OIDC client configuration and retry."));
     }
-    let dev: DeviceAuthResponse = resp.json().await.map_err(|err| {
+    let dev: DeviceAuthResponse = resp.json().await.map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("oidc_device_auth_invalid"),
-            format!("invalid device authorization response JSON: {err}"),
+            "OIDC provider returned an invalid device authorization response.",
         )
     })?;
     let verification_uri =
@@ -619,27 +636,22 @@ where
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("oidc_device_expired"),
-                "device authorization code expired before approval",
-            ));
+                "Device authorization code expired before approval.",
+            )
+            .with_fix("Run `yunta login --device` again."));
         }
         let resp = http
             .post(&meta.token_endpoint)
             .form(&poll_fields)
             .send()
             .await
-            .map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("oidc_token_failed"),
-                    format!("device token poll failed: {err}"),
-                )
-            })?;
+            .map_err(|err| classify_reqwest_error(issuer, &err))?;
         let status = resp.status();
-        let parsed: TokenEndpointResponse = resp.json().await.map_err(|err| {
+        let parsed: TokenEndpointResponse = resp.json().await.map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("oidc_token_invalid"),
-                format!("invalid OIDC token response JSON: {err}"),
+                "OIDC provider returned an invalid token response.",
             )
         })?;
         if status.is_success() && parsed.error.is_none() {
@@ -654,20 +666,23 @@ where
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("oidc_device_expired"),
-                    "device authorization code expired",
-                ));
+                    "Device authorization code expired.",
+                )
+                .with_fix("Run `yunta login --device` again."));
             }
             Some("access_denied") => {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("oidc_access_denied"),
-                    "user denied device authorization request",
+                    "User denied device authorization request.",
                 ));
             }
             other => {
-                let desc = parsed
+                let raw_desc = parsed
                     .error_description
                     .unwrap_or_else(|| other.unwrap_or("unknown_error").to_string());
+                let desc = bounded_plain_text_body(raw_desc.as_bytes())
+                    .unwrap_or_else(|| "authorization error".to_string());
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("oidc_token_error"),
@@ -685,8 +700,9 @@ where
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("oidc_device_expired"),
-                "device authorization code expired before approval",
-            ));
+                "Device authorization code expired before approval.",
+            )
+            .with_fix("Run `yunta login --device` again."));
         }
         tokio::time::sleep(wait_dur.min(remaining)).await;
     }
@@ -702,32 +718,28 @@ async fn exchange_token(
         .form(form_fields)
         .send()
         .await
-        .map_err(|err| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("oidc_token_failed"),
-                format!("OIDC token exchange failed: {err}"),
-            )
-        })?;
+        .map_err(|err| classify_reqwest_error(token_endpoint, &err))?;
     let status = resp.status();
-    let body_bytes = resp.bytes().await.map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("oidc_token_failed"),
-            format!("failed reading OIDC token response: {err}"),
-        )
-    })?;
-    let parsed: TokenEndpointResponse = serde_json::from_slice(&body_bytes).map_err(|err| {
+    let body_bytes = resp
+        .bytes()
+        .await
+        .map_err(|err| classify_reqwest_error(token_endpoint, &err))?;
+    let parsed: TokenEndpointResponse = serde_json::from_slice(&body_bytes).map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("oidc_token_invalid"),
-            format!("invalid OIDC token JSON (HTTP {}): {err}", status.as_u16()),
+            format!(
+                "OIDC provider returned an invalid token response (HTTP {}).",
+                status.as_u16()
+            ),
         )
     })?;
     if !status.is_success() || parsed.error.is_some() {
-        let detail = parsed
+        let raw_detail = parsed
             .error_description
             .or(parsed.error)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        let detail = bounded_plain_text_body(raw_detail.as_bytes())
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(ProtocolError::new(
             ErrorCode::Unauthenticated,
@@ -755,7 +767,7 @@ fn finish_token_result(
         return Err(ProtocolError::new(
             ErrorCode::Internal,
             Some("oidc_missing_token"),
-            "OIDC token response contained neither `access_token` nor `id_token`",
+            "OIDC token response contained neither `access_token` nor `id_token`.",
         ));
     };
     let expires_at_ms = tok.expires_in.map(|secs| {
@@ -781,11 +793,11 @@ fn looks_like_jwt(token: &str) -> bool {
 
 fn random_base64url(len: usize) -> Result<String, ProtocolError> {
     let mut bytes = Zeroizing::new(vec![0u8; len]);
-    getrandom::fill(&mut bytes).map_err(|err| {
+    getrandom::fill(&mut bytes).map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
-            format!("OS CSPRNG unavailable for OIDC PKCE/state generation: {err}"),
+            "Operating system random number generator is unavailable for OIDC sign-in.",
         )
     })?;
     Ok(URL_SAFE_NO_PAD.encode(&*bytes))

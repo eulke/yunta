@@ -336,7 +336,8 @@ describe("a start that does not say whose it is", () => {
   const whose = new YuntaRpcError({
     code: "invalid",
     rule: "workspace_required",
-    fix: "Several workspaces fit this request: `payments`, `shop`. Say which one it is for.",
+    problem: "Several workspaces fit this request: `payments`, `shop`.",
+    fix: "Say which one it is for.",
     data: { workspaces: ["payments", "shop"] },
   });
 
@@ -469,6 +470,7 @@ describe("the setup of a project", () => {
       throw new YuntaRpcError({
         code: "invalid",
         rule: "config_invalid",
+        problem: "Configuration is invalid.",
         fix: "fix line 3 of .yunta/config.yaml",
         data: null,
       });

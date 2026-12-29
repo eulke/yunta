@@ -528,10 +528,27 @@ fn restore_enforces_db_lock_accepts_healthy_pre_upgrade_rejects_drifted_and_clea
         .unwrap();
     assert_eq!(drifted_out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&drifted_out.stderr).contains("schema drift"),
+        String::from_utf8_lossy(&drifted_out.stderr).contains("failed integrity verification"),
         "drifted backup must fail schema contract verification; stderr: {}",
         String::from_utf8_lossy(&drifted_out.stderr)
     );
+
+    let drifted_json = Command::new(yunta_bin())
+        .args([
+            "--json",
+            "--socket",
+            &tmp.path().join("other.sock").to_string_lossy(),
+            "restore",
+            &drifted_backup.to_string_lossy(),
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(drifted_json.status.code(), Some(1));
+    assert!(drifted_json.stdout.is_empty());
+    let parsed: serde_json::Value = serde_json::from_slice(&drifted_json.stderr)
+        .expect("restore --json error must emit valid ProtocolError JSON on stderr");
+    assert_eq!(parsed["rule"], "corrupt_backup_db");
 
     // 3. Accepts valid healthy pre-upgrade schema-6 backup and removes stale signing.key!
     let ok_out = Command::new(yunta_bin())

@@ -389,8 +389,7 @@ impl WorkspaceEditorDraft {
         teams: &[Team],
         validate_directory_refs: bool,
     ) -> Result<Workspace, String> {
-        let mut parsed: Workspace = serde_json::from_str(&self.json_source)
-            .map_err(|err| format!("Invalid JSON: {err}"))?;
+        let mut parsed: Workspace = decode_editor_json(&self.json_source, "workspace")?;
         if !self.is_new {
             parsed.id = self.record.id.clone();
             if parsed.revision == 0 {
@@ -570,8 +569,8 @@ impl OrganizationEditorDraft {
                 clean
             }
             AdminEditorMode::Json => {
-                let mut parsed: Organization = serde_json::from_str(&self.json_source)
-                    .map_err(|err| format!("Invalid JSON: {err}"))?;
+                let mut parsed: Organization =
+                    decode_editor_json(&self.json_source, "organization")?;
                 if !self.is_new {
                     parsed.id = self.record.id.clone();
                     if parsed.revision == 0 {
@@ -676,8 +675,7 @@ impl TeamEditorDraft {
                 normalize_team_for_save(&self.record)
             }
             AdminEditorMode::Json => {
-                let mut parsed: Team = serde_json::from_str(&self.json_source)
-                    .map_err(|err| format!("Invalid JSON: {err}"))?;
+                let mut parsed: Team = decode_editor_json(&self.json_source, "team")?;
                 if !self.is_new {
                     parsed.id = self.record.id.clone();
                     if parsed.revision == 0 {
@@ -1111,8 +1109,10 @@ impl From<String> for SubmitRefusal {
 
 impl From<&ProtocolError> for SubmitRefusal {
     fn from(error: &ProtocolError) -> Self {
-        PlaceChoice::offered_by(error)
-            .map_or_else(|| Self::Said(error.to_string()), Self::WhichPlace)
+        PlaceChoice::offered_by(error).map_or_else(
+            || Self::Said(crate::errors::present_protocol_inline(error)),
+            Self::WhichPlace,
+        )
     }
 }
 
@@ -1555,8 +1555,7 @@ impl InitiativeEditorDraft {
 
     /// Parses `json_source` into `spec` and runs static domain validation.
     pub fn parse_json_into_spec(&mut self) -> Result<InitiativeSpec, String> {
-        let parsed: InitiativeSpec = serde_json::from_str(&self.json_source)
-            .map_err(|err| format!("Invalid initiative JSON: {err}"))?;
+        let parsed: InitiativeSpec = decode_editor_json(&self.json_source, "initiative")?;
         let normalized = normalize_initiative_spec(&parsed);
         if let Err(errors) = check_initiative_spec(&normalized) {
             return Err(errors.join("; "));
@@ -1814,6 +1813,18 @@ fn normalize_string_list(items: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn decode_editor_json<T: serde::de::DeserializeOwned>(
+    source: &str,
+    subject: &str,
+) -> Result<T, String> {
+    serde_json::from_str(source).map_err(|err| {
+        eprintln!("yunta-desktop: failed to parse {subject} JSON: {err}");
+        format!(
+            "Could not parse the {subject} JSON. Check the syntax and field types, then try again."
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2207,6 +2218,63 @@ mod tests {
                 .active_item()
                 .is_some_and(|i| i.operation_inputs.is_empty()),
             "upsert_item must never preserve prior operation_inputs once redacted"
+        );
+    }
+
+    #[test]
+    fn json_editors_return_plain_english_without_serde_diagnostics() {
+        let bad_json = "{bad json: [1,}";
+
+        let mut ws_draft = WorkspaceEditorDraft::new_draft(None, 1);
+        ws_draft.mode = AdminEditorMode::Json;
+        ws_draft.json_source = bad_json.to_string();
+        let ws_err = ws_draft
+            .parse_json_into_record(&[], &[], &[], false)
+            .expect_err("malformed workspace JSON must fail");
+        assert!(
+            ws_err.contains("Check the syntax")
+                && !ws_err.contains("key must be a string")
+                && !ws_err.contains("line 1"),
+            "unexpected workspace JSON error: {ws_err}"
+        );
+
+        let mut org_draft = OrganizationEditorDraft::new_draft(2);
+        org_draft.mode = AdminEditorMode::Json;
+        org_draft.json_source = bad_json.to_string();
+        let org_err = org_draft
+            .build_save_payload(&[], &[], &[])
+            .expect_err("malformed organization JSON must fail");
+        assert!(
+            org_err.contains("Check the syntax")
+                && !org_err.contains("key must be a string")
+                && !org_err.contains("line 1"),
+            "unexpected organization JSON error: {org_err}"
+        );
+
+        let mut team_draft = TeamEditorDraft::new_draft(None, 3);
+        team_draft.mode = AdminEditorMode::Json;
+        team_draft.json_source = bad_json.to_string();
+        let team_err = team_draft
+            .build_save_payload(&[], &[])
+            .expect_err("malformed team JSON must fail");
+        assert!(
+            team_err.contains("Check the syntax")
+                && !team_err.contains("key must be a string")
+                && !team_err.contains("line 1"),
+            "unexpected team JSON error: {team_err}"
+        );
+
+        let mut init_draft = InitiativeEditorDraft::new_draft(None, None, 4);
+        init_draft.mode = AdminEditorMode::Json;
+        init_draft.json_source = bad_json.to_string();
+        let init_err = init_draft
+            .parse_json_into_spec()
+            .expect_err("malformed initiative JSON must fail");
+        assert!(
+            init_err.contains("Check the syntax")
+                && !init_err.contains("key must be a string")
+                && !init_err.contains("line 1"),
+            "unexpected initiative JSON error: {init_err}"
         );
     }
 }

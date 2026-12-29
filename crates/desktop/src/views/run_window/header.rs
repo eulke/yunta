@@ -399,7 +399,7 @@ impl RunWindowView {
 
     /// Why nobody can tell what the run did, where the thread goes.
     pub(super) fn untold(
-        &self,
+        &mut self,
         header: &Header,
         t: &DesktopTheme,
         cx: &Context<Self>,
@@ -407,6 +407,13 @@ impl RunWindowView {
         let untold = self.screen(cx)?.window.untold()?;
         let at = header.lines.iter().position(|line| *line == untold)?;
         let says = self.toned(at, &untold, t, cx).w_full();
+        let retry = self.small_button(
+            &"run-thread-retry".into(),
+            &"Retry".into(),
+            &Does::RetryThread,
+            t,
+            cx,
+        );
         Some(
             div()
                 .size_full()
@@ -415,7 +422,17 @@ impl RunWindowView {
                 .items_start()
                 .px(t.scaled(self.gutter(Side::Thread)))
                 .py(t.scaled(18.))
-                .child(says.max_w(t.scaled(COLUMN_WIDTH))),
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(t.scaled(COLUMN_WIDTH))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(t.scaled(10.))
+                        .child(says)
+                        .child(retry),
+                ),
         )
     }
 

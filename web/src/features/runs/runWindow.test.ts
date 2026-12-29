@@ -120,6 +120,25 @@ class Screen {
     }
   }
 
+  daemonRefuse(error: ProtocolError) {
+    const call = this.nextWhere(({ kind }) => kind !== "ask" && kind !== "stop_chat");
+    const { model } = this;
+    switch (call.kind) {
+      case "steer":
+        return this.react(model.messageRefused(call.ticket, error));
+      case "keep_note":
+        return this.react(model.noteRefused(call.ticket, error));
+      case "read_decision":
+        return this.react(model.decisionUnread(call.ticket, error));
+      case "resolve":
+        return this.react(model.answerRefused(call.ticket, error));
+      case "preview_grant":
+        return this.react(model.grantUnpreviewed(call.ticket, error));
+      default:
+        return this.react(model.refused(error));
+    }
+  }
+
   /** What the page keeps, as the browser's storage gives it back. */
   get written(): Written | null {
     return JSON.parse(JSON.stringify(this.model.written()));
@@ -410,24 +429,8 @@ class Screen {
         this.at = momentCalled(step.to);
         return this.react(model.noteKept(ticket, decisionAt(this.at, params.decision_id)));
       }
-      case "refuse": {
-        const error = refusal(step.code, step.fix);
-        const call = this.nextWhere(({ kind }) => kind !== "ask" && kind !== "stop_chat");
-        switch (call.kind) {
-          case "steer":
-            return this.react(model.messageRefused(call.ticket, error));
-          case "keep_note":
-            return this.react(model.noteRefused(call.ticket, error));
-          case "read_decision":
-            return this.react(model.decisionUnread(call.ticket, error));
-          case "resolve":
-            return this.react(model.answerRefused(call.ticket, error));
-          case "preview_grant":
-            return this.react(model.grantUnpreviewed(call.ticket, error));
-          default:
-            return this.react(model.refused(error));
-        }
-      }
+      case "refuse":
+        return this.daemonRefuse(refusal(step.code, step.fix));
       case "answered": {
         const { ticket } = this.next("resolve");
         this.at = momentCalled(step.to);
@@ -914,8 +917,8 @@ function readMethod(call: Call): string | null {
   }
 }
 
-function refusal(code: ErrorCode, fix: string): ProtocolError {
-  return { code, fix };
+function refusal(code: ErrorCode, problem: string): ProtocolError {
+  return { code, problem };
 }
 
 /** What a row says of the facts its entry carries, one line for each. */
@@ -1509,5 +1512,84 @@ describe("a page that reloads", () => {
     const screen = new Screen({ at: "plan_gate" });
     screen.runs([{ step: "open" }]);
     expect(screen.written).toBeNull();
+  });
+});
+
+describe("error presentation and follow-up lost-response handling", () => {
+  it("renders problem and optional fix without technical prefixes or data leaks", () => {
+    const model = new RunWindow(SCRIPT.run.id, "approver", "test");
+    model.act({ kind: "open" }, SCRIPT.now);
+    const moment = momentCalled("plan_gate");
+    model.runRead(moment.run, SCRIPT.now);
+    model.runUnread({
+      code: "unavailable",
+      rule: "custom_future_rule",
+      problem: "Daemon store is temporarily locked.",
+      fix: "Retry in a moment.",
+      fault_id: "flt_123",
+      data: { secret_workspace: "hidden-ws" },
+    });
+    const line = model.header(SCRIPT.now)?.lines.at(-1)?.text;
+    expect(line).toBe(
+      "Could not read the run. Daemon store is temporarily locked. Retry in a moment.",
+    );
+    expect(line).not.toContain("custom_future_rule");
+    expect(line).not.toContain("hidden-ws");
+
+    model.chatUnread({
+      code: "forbidden",
+      rule: "policy_denied",
+      problem: "Side chat is disabled by organization policy.",
+      data: { secret: "hidden-policy" },
+    });
+    expect(model.chatBox().off).toBe("Side chat is disabled by organization policy.");
+  });
+
+  it("distinguishes lost response from pre-send failure on follow-up starts", () => {
+    for (const lostRule of ["daemon_disconnected", "request_timeout", "http_body"]) {
+      const screen = new Screen({ at: "delivered" });
+      screen.runs([
+        { step: "open" },
+        { step: "write", text: "Follow up on billing." },
+        { step: "press", button: "Start follow-up" },
+        { step: "start_sent", request: "Follow up on billing." },
+      ]);
+      screen.daemonRefuse({
+        code: "unavailable",
+        rule: lostRule,
+        problem: "Connection dropped.",
+      });
+      screen.runs([
+        {
+          step: "box_shows",
+          done: [
+            "Yunta lost the connection before confirming whether the run started. Check runs.",
+          ],
+        },
+        // Retrying reuses the exact same idempotency_key.
+        { step: "press", button: "Start follow-up" },
+        { step: "start_sent", request: "Follow up on billing.", again: true },
+      ]);
+    }
+
+    const screen = new Screen({ at: "delivered" });
+    screen.runs([
+      { step: "open" },
+      { step: "write", text: "Follow up on billing." },
+      { step: "press", button: "Start follow-up" },
+      { step: "start_sent", request: "Follow up on billing." },
+    ]);
+    screen.daemonRefuse({
+      code: "unavailable",
+      rule: "network_unreachable",
+      problem: "Cannot reach the Yunta daemon.",
+      fix: "Check that the daemon is running and retry.",
+    });
+    screen.runs([
+      {
+        step: "box_shows",
+        done: ["Cannot reach the Yunta daemon. Check that the daemon is running and retry."],
+      },
+    ]);
   });
 });

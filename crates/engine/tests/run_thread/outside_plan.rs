@@ -201,7 +201,7 @@ async fn a_choice_goes_only_with_the_yes_to_a_plan_and_no_looser_than_the_organi
     let refused = at.is_refused(&run, "go", |yes| yes.outside_plan = some("go_on"));
     assert_eq!(refused.rule.as_deref(), Some("outside_plan_too_loose"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "Your organization picked “Ask first in some cases”. Here you can only be stricter."
     );
     let refused = at.is_refused(&run, "adjust", |back| {
@@ -226,7 +226,7 @@ async fn a_choice_goes_only_with_the_yes_to_a_plan_and_no_looser_than_the_organi
     assert_eq!(refused.rule.as_deref(), Some("outside_plan_without_a_plan"));
     let again = |picked: Option<OutsidePlan>| {
         let sent = at.sends(&run, &yes, "go", ana(), |yes| yes.outside_plan = picked);
-        sent.map_err(|refused| refused.rule.unwrap())
+        sent.map_err(|refused| refused.into_inner().rule.unwrap().into_string())
     };
     let recorded = bodies(&at, &run).len();
     assert_eq!(again(some("ask")), Ok(()), "the answer that was recorded");
@@ -312,7 +312,7 @@ async fn a_decision_about_a_plan_says_which_ways_to_go_on_the_answer_takes() {
                 Some(why) => {
                     let refused = picks("go").unwrap_err();
                     assert_eq!(refused.rule.as_deref(), Some("outside_plan_too_loose"));
-                    assert_eq!(refused.fix, *why);
+                    assert_eq!(refused.problem, *why);
                 }
                 None => {
                     let refused = picks("adjust").unwrap_err();

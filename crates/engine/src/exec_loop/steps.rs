@@ -626,7 +626,7 @@ impl<'a> Loop<'a> {
             None if self.has_an_unwritten_commit()? => workspace.reset_tree_hard(run_tree, head),
             Some(true) | None => return Ok(()),
         };
-        back.map_err(|err| workspace_error(&err))
+        back.map_err(workspace_error)
     }
 
     /// Whether the agent that wrote this plan changed files after it handed it in, when nothing in
@@ -637,8 +637,7 @@ impl<'a> Loop<'a> {
             return Ok(false);
         }
         let git = self.visit.engine.workspace().git();
-        git.is_dirty(self.visit.run_tree)
-            .map_err(|err| workspace_error(&err))
+        git.is_dirty(self.visit.run_tree).map_err(workspace_error)
     }
 
     /// Whether the tree of the run stands on a commit that this run made and its log does not know.
@@ -653,7 +652,7 @@ impl<'a> Loop<'a> {
         let git = engine.workspace().git();
         let last = git
             .run(run_tree, &["log", "-1", "--format=%P%n%B"])
-            .map_err(|err| workspace_error(&err))?;
+            .map_err(workspace_error)?;
         let mut lines = last.stdout.lines();
         let is_next = lines.next() == Some(self.log.run.head_commit.as_str());
         let made_here = format!("Yunta-Run: {run_id}");
@@ -749,7 +748,7 @@ impl<'a> Loop<'a> {
                 path.map(|path| (path, base, true, binding))
             }
         };
-        let (path, base, restored, binding) = its_own.map_err(|err| workspace_error(&err))?;
+        let (path, base, restored, binding) = its_own.map_err(workspace_error)?;
         Ok(StepTree {
             path,
             base,
@@ -946,6 +945,12 @@ enum KeptTree {
     },
 }
 
-pub(super) fn workspace_error(err: &yunta_workspace::git::WorkspaceError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+pub(super) fn workspace_error(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
+    tracing::warn!(%err, "workspace operation failed during plan step execution");
+    ProtocolError::new(
+        ErrorCode::Internal,
+        Some("workspace"),
+        "A workspace git operation failed while building plan steps.",
+    )
+    .with_fix("Verify the repository and worktree are intact, then resume the run.")
 }

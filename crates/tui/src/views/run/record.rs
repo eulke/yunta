@@ -232,8 +232,12 @@ impl Tells<'_> {
         if standing == ReceiptStanding::Failed {
             self.space();
         } else if let Some(error) = &check.problem {
-            self.toned(&error.fix, Tone::Danger);
-            diagnostic = Some(error.fix.clone());
+            let presented = yunta_render::views::present_error(error);
+            self.toned(&presented.problem, Tone::Danger);
+            if let Some(fix) = &presented.fix {
+                self.quiet(fix);
+            }
+            diagnostic = Some(presented.inline_text());
         }
         if let Some(explains) = standing.explains() {
             self.toned(&explains.text, line_tone(explains.tone));
