@@ -57,12 +57,19 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open its run. Desktop alerts, where supported, open the run only when you select them.
 2. Read what the run asks. A step of the [plan](web.md#read-a-plan), a file or a finding opens beside the thread, or over it in a narrow window.
 3. Choose a line and then **Quote in note** to comment on it. **Shift+click** takes in the lines between.
-4. Choose an option. The confirmation takes the place of the box. Read it to its last line and choose its button, or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
+4. Choose an option. **↩** points back to a step and **→** shows where the run goes next. Read the confirmation to its last line. Choose its button or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
 5. Press **Cmd+Shift+I** to return to the tab you left.
 
-[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), [read a change of model](web.md#when-another-model-answers), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
+To send a plan back, write a note and choose **Request changes**. Review the note and choose **Request changes** again to send it. If the workflow has several ways back, each keeps its own name.
 
-- The status bar shows what the open run used so far, of its limit when it has one.
+The box shows how much the run uses. If the run has a limit, the ring shows the share used and the amount sits beside the limit. Select the amount to see the breakdown. Press **Esc** to return to the box. When another tab covers the run, the status bar shows its usage.
+
+The name below your message shows who receives it. A question can select **Side chat** automatically. To send it to the agent, select **Side chat** and choose the agent. Your text stays in the box. To end an agent's turn, select its name and choose **Interrupt turn…**.
+
+You can also open [Side chat](web.md#ask-about-a-run) from the question bubble beside **⋯**. Choose **⋯ › Record** or press **[** to open the record.
+
+[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), and [read a change of model](web.md#when-another-model-answers) explain the other actions. Desktop also keeps track of your work across windows.
+
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
 - **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.

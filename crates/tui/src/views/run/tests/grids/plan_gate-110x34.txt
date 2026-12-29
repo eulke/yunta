@@ -29,6 +29,6 @@
      │   Approve the plan and its proofs before anyone writes code?                                     │
      │   3 steps, and 2 choices it made for you.                                                        │
      │ What should change in the plan?                                                                  │
-     │                                         2 [Ask for changes → plan]  1 [Approve plan → implement] │
+     │                                         2 [Ask for changes ↩ plan]  1 [Approve plan → implement] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
   1 2 Answer  o Change it for this plan  m Write  Tab Next  [ ] Parts  a Side chat  r Record  Esc Back  ? Keys

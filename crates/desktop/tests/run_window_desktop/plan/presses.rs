@@ -400,8 +400,10 @@ fn an_agent_gets_the_words_a_person_selected() -> Outcome {
     });
     seen.desk.settle()?;
     seen.desk.click(&format!("{row}#quote"))?;
+    let agent = seen.desk.at("run-recipient")?.value;
     seen.desk.cx.simulate_input("Why this one?");
     seen.desk.settle()?;
+    seen.desk.pick("run-recipient", &agent)?;
     seen.desk.click("run-send")?;
     let sent = seen.sent().into_iter();
     let mut sent = sent.filter(|sent| sent.method == Method::SessionSteer);

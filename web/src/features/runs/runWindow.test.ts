@@ -287,7 +287,7 @@ class Screen {
         expect(this.model.header(this.now)?.offersCheckpoint).toBe(true);
         return this.act({ kind: "resume_from_checkpoint" });
       case "open_usage":
-        expect(this.model.header(this.now)?.meter).toBeTruthy();
+        expect(this.model.run?.usage.meter).toBeTruthy();
         return this.act({ kind: "usage", act: "open" });
       case "close_usage":
         return this.act({ kind: "usage", act: "close" });
@@ -664,10 +664,10 @@ class Screen {
       }
       case "meter_shows": {
         const { step: _, ...shown } = step;
-        return meterShows(found(model.header(this.now)?.meter, "a meter"), shown);
+        return meterShows(found(model.run?.usage.meter, "a meter"), shown);
       }
       case "no_meter":
-        expect(found(model.header(this.now), "the header").meter).toBeNull();
+        expect(found(model.run, "the run").usage.meter ?? null).toBeNull();
         return;
       case "usage_card_shows": {
         const { step: _, meter, ...shown } = step;
@@ -988,7 +988,9 @@ const PLAN_FIT: Required<ShownPlanFit> = { title: "", line: "", amount: "", expe
 const CHAT_COST: Required<ShownChatCost> = { answered_by: "", amount: "", level: "clear" };
 
 function withDefaults(step: StepOf<"box_shows">) {
-  const { buttons, notes, leeway_options: ways, new_limit, may_not_fit } = step;
+  const { buttons: actions, notes, leeway_options: ways, new_limit, may_not_fit } = step;
+  const question = actions?.find(({ label, main }) => main && label === "Ask in side chat");
+  const buttons = question && actions?.some(({ label }) => label === "Send") ? [question] : actions;
   return {
     ...step,
     ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
@@ -1057,6 +1059,7 @@ function shownChatCost(cost: ChatCost | null): Required<ShownChatCost> {
 function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
   const buttons = seen.buttons.map(({ press: _, model, ...button }) => ({
     ...button,
+    to: button.to?.node ?? null,
     model: model?.label ?? null,
   }));
   const notes = seen.notes.map(({ place, words, says, editable }) => ({
@@ -1196,7 +1199,7 @@ const SENT_BACK: readonly Step[] = [
   { step: "open_place", part: { kind: "step", step: "overflow" } },
   { step: "open_place", part: { kind: "choice", id: "where" } },
   { step: "write", text: "Prove attempt 64." },
-  { step: "press", button: "Adjust plan with this note" },
+  { step: "press", button: "Request changes" },
   { step: "words_read", text: "Prove attempt 64." },
   { step: "words_would_go", by_option: { adjust: [] } },
   { step: "wait", ms: 400 },

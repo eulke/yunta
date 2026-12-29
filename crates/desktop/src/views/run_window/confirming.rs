@@ -19,7 +19,7 @@ use yunta_render::run_window::{
 
 use super::choose::Value;
 use super::piece::Does;
-use super::writing::{faced, lines, place, unchecked, Weight};
+use super::writing::{box_actions, faced, lines, place, unchecked, Weight};
 use super::{RunWindowView, NARROW_TALK};
 use crate::run_window::plan::card_part_of;
 use crate::run_window::Evidence;
@@ -182,7 +182,7 @@ impl RunWindowView {
                     .aria_level(2)
                     .aria_label(title.clone())
                     .flex_shrink_0()
-                    .text_size(t.scaled(14.))
+                    .text_size(t.scaled(15.))
                     .line_height(t.scaled(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_primary())
@@ -310,7 +310,7 @@ impl RunWindowView {
         }
     }
 
-    fn signing_bar(&mut self, it: &Confirmation, t: &DesktopTheme, cx: &Context<Self>) -> Div {
+    fn signing_bar(&mut self, it: &Confirmation, t: &DesktopTheme, cx: &mut Context<Self>) -> Div {
         let grows = self.shares.talk < NARROW_TALK;
         let back = self.signing_button("run-back", "Back", t, cx);
         let back = back.on_click(cx.listener(|view, _, _, cx| view.act(Action::Back, cx)));
@@ -336,19 +336,12 @@ impl RunWindowView {
                 .on_click(cx.listener(|view, _, _, cx| view.sign(cx)));
             faced(main, Weight::Main, why.is_some(), grows, t).child(confirm)
         };
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(t.scaled(6.))
-            .min_h(t.scaled(52.))
-            .px(t.scaled(10.))
-            .pt(t.scaled(6.))
-            .pb(t.scaled(10.))
+        let buttons = box_actions(grows, t)
             .child(faced(back, Weight::Quiet, it.sending, grows, t).child("Back"))
-            .when(!grows, |bar| bar.child(div().flex_1()))
-            .child(main)
+            .child(main);
+        self.box_bar(false, t)
+            .children(self.run_meter(None, t, cx))
+            .child(buttons)
     }
 
     fn signing_button(

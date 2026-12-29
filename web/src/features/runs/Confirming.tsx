@@ -14,6 +14,7 @@ import {
   READ_AGAIN,
   UNCHECKED_INPUTS,
 } from "./runWindow";
+import { RunMeter } from "./UsageCard";
 
 /** The id of the confirmation, which takes the focus when it opens. */
 export const CONFIRMATION = "run-confirmation";
@@ -66,41 +67,43 @@ export function Confirming({ confirmation, now }: { confirmation: Confirmation; 
         </p>
       </div>
       <div className="run-bar">
-        <button
-          type="button"
-          className="run-button"
-          data-quiet
-          aria-disabled={sending}
-          onMouseDown={keepFocus}
-          onClick={() => live.act({ kind: "back" })}
-        >
-          Back
-        </button>
-        <span className="run-spring" />
-        {confirmation.readsAgain ? (
+        <RunMeter />
+        <div className="run-sign-buttons">
           <button
             type="button"
             className="run-button"
-            data-main
+            data-quiet
+            aria-disabled={sending}
             onMouseDown={keepFocus}
-            onClick={() => live.act({ kind: "read_again" })}
+            onClick={() => live.act({ kind: "back" })}
           >
-            {READ_AGAIN}
+            Back
           </button>
-        ) : (
-          <button
-            type="button"
-            className="run-button"
-            data-main
-            aria-disabled={off}
-            aria-describedby={why}
-            onMouseDown={keepFocus}
-            onKeyDown={oncePerPress}
-            onClick={confirm}
-          >
-            {confirmation.confirm}
-          </button>
-        )}
+          {confirmation.readsAgain ? (
+            <button
+              type="button"
+              className="run-button"
+              data-main
+              onMouseDown={keepFocus}
+              onClick={() => live.act({ kind: "read_again" })}
+            >
+              {READ_AGAIN}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="run-button"
+              data-main
+              aria-disabled={off}
+              aria-describedby={why}
+              onMouseDown={keepFocus}
+              onKeyDown={oncePerPress}
+              onClick={confirm}
+            >
+              {confirmation.confirm}
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );

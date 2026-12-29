@@ -1,4 +1,15 @@
-import { ChevronDown, GitBranch, MessageCircleQuestion, ThumbsUp, X } from "lucide-react";
+import {
+  ArrowRight,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  CornerUpLeft,
+  GitBranch,
+  Square,
+  ThumbsUp,
+  X,
+} from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
@@ -24,10 +35,12 @@ import {
   NOBODY_WORKS,
   type PlanFit,
   READING_OPTIONS,
+  type Recipient,
   type TonedLine,
   UNCHECKED_INPUTS,
   type Writing,
 } from "./runWindow";
+import { RunMeter } from "./UsageCard";
 import { useClock, useWindow } from "./useLiveRun";
 
 /**
@@ -49,9 +62,14 @@ export function Box() {
   });
   usePaintIn(box.kind === "confirming" ? box.armedAt - now : 0);
   // A thread nobody can tell has nothing to write about: only what goes on without it stays.
-  if (box.kind === "reading" && model.untold) return null;
+  if (box.kind === "reading" && model.untold) return <RunMeter />;
   if (box.kind === "read_only" && box.says !== NOBODY_WORKS) {
-    return <p className="run-read-only">{box.says}</p>;
+    return (
+      <div className="run-read-only">
+        <p>{box.says}</p>
+        <RunMeter />
+      </div>
+    );
   }
   return (
     <WritingBox label="Write to the run">
@@ -89,12 +107,15 @@ function usePaintIn(delay: number): void {
  */
 function WritingParts({ box, hint }: { box: Writing | null; hint: string }) {
   const { live } = useRunScreen();
-  const placeholder = box?.placeholder ?? hint;
+  const agent = box?.to.kind === "session" || box?.to.kind === "next_agent";
+  const primary = agent ? (box.buttons.find(({ main }) => main) ?? null) : null;
+  const privateQuestion = primary?.press.kind === "ask_in_side_chat";
+  const placeholder = privateQuestion ? "Ask in side chat…" : (box?.placeholder ?? hint);
   return (
     <>
       {box ? <Above box={box} /> : null}
       <label htmlFor={MESSAGE_FIELD} className="sr-only">
-        {placeholder || "Message"}
+        {privateQuestion ? "Ask in side chat, only you" : placeholder || "Message"}
       </label>
       <GrowingText
         id={MESSAGE_FIELD}
@@ -104,7 +125,13 @@ function WritingParts({ box, hint }: { box: Writing | null; hint: string }) {
         value={box?.text ?? ""}
         onChange={({ target }) => live.act({ kind: "write", text: target.value })}
       />
-      {box ? <Bar box={box} /> : <div className="run-bar" />}
+      {box ? (
+        <Bar box={box} primary={primary} />
+      ) : (
+        <div className="run-bar run-delivery">
+          <RunMeter />
+        </div>
+      )}
     </>
   );
 }
@@ -242,10 +269,11 @@ function NoteRow({ note }: { note: KeptNote }) {
 }
 
 /** Whom it goes to and what can be done with it. */
-function Bar({ box }: { box: Writing }) {
+function Bar({ box, primary }: { box: Writing; primary: Button | null }) {
   const { buttons, note, off, to, whyOff } = box;
-  const aside = buttons.filter(({ press }) => press.kind === "ask_in_side_chat");
-  const ends = buttons.filter(({ press }) => press.kind !== "ask_in_side_chat");
+  const recipient = box.shownRecipients.find(({ chosen }) => chosen);
+  const privateQuestion = primary?.press.kind === "ask_in_side_chat";
+  const aside = buttons.find(({ press }) => press.kind === "ask_in_side_chat");
   // What passes in a moment stands where there is room for it, so that the box keeps its size.
   const waits = to.kind === "next_agent";
   const passes = waits ? whyOff : box.details.flatMap(readsOptions);
@@ -265,9 +293,11 @@ function Bar({ box }: { box: Writing }) {
           ))}
         </div>
       ) : null}
-      <div className="run-bar">
+      <div className={primary ? "run-bar run-delivery" : "run-bar"} data-private={privateQuestion}>
         <span className="run-whom">
-          <Recipients box={box} />
+          {recipient ? (
+            <Recipients box={box} current={recipient} privateQuestion={privateQuestion} />
+          ) : null}
           {off
             ? null
             : passes.map((words) => (
@@ -282,20 +312,33 @@ function Bar({ box }: { box: Writing }) {
             {note}
           </span>
         ) : null}
-        {aside.map((button) => (
-          <BoxButton key={button.label} button={button} box={box} />
-        ))}
-        <span className="run-spring" />
-        {ends.map((button) =>
-          button.model ? (
-            // One key for all, so its picker stays open when a pick hands it to another button.
-            <span key="model" className="run-goes-on">
-              <NextModelPill pill={button.model} off={box.off?.text ?? null} />
-              <BoxButton key={keyOf(button)} button={button} box={box} />
-            </span>
-          ) : (
-            <BoxButton key={keyOf(button)} button={button} box={box} />
-          ),
+        <RunMeter />
+        {aside && !primary ? <BoxButton button={aside} box={box} /> : null}
+        {primary ? (
+          <BoxButton
+            button={primary}
+            box={box}
+            send={
+              privateQuestion || !recipient
+                ? primary.label
+                : `Send to ${recipient.label.replace(/^To /, "")}`
+            }
+          />
+        ) : (
+          <div className="run-options">
+            {buttons.map((button) => {
+              if (button.press.kind === "ask_in_side_chat") return null;
+              return button.model ? (
+                // One key for all, so its picker stays open when a pick hands it to another button.
+                <span key="model" className="run-goes-on">
+                  <NextModelPill pill={button.model} off={box.off?.text ?? null} />
+                  <BoxButton key={keyOf(button)} button={button} box={box} />
+                </span>
+              ) : (
+                <BoxButton key={keyOf(button)} button={button} box={box} />
+              );
+            })}
+          </div>
         )}
       </div>
     </>
@@ -311,50 +354,197 @@ function readsOptions({ text }: TonedLine): readonly string[] {
   return text === READING_OPTIONS ? [text] : [];
 }
 
-function Recipients({ box: { shownRecipients: recipients } }: { box: Writing }) {
+function Recipients({
+  box,
+  current,
+  privateQuestion,
+}: {
+  box: Writing;
+  current: Recipient;
+  privateQuestion: boolean;
+}) {
   const { live } = useRunScreen();
-  if (recipients.length > 1) {
+  const { shownRecipients: recipients, mayAsk } = box;
+  const interrupt = box.buttons.find(({ press }) => press.kind === "interrupt");
+  const label = privateQuestion ? "Side chat" : current.label;
+  const name = label.replace(/^To /, "").split(" · ")[0];
+  const avatar = privateQuestion ? "private" : recipients.indexOf(current);
+  if (recipients.length === 1 && !mayAsk && !interrupt) {
     return (
       <span className="run-to">
-        <select
-          aria-label="Recipient"
-          value={recipients.findIndex(({ chosen }) => chosen)}
-          onChange={({ target }) => {
-            const recipient = recipients[Number(target.value)];
-            if (recipient) live.act({ kind: "write_to", to: recipient.to });
-          }}
-        >
-          {recipients.map(({ label }, at) => (
-            <option key={label} value={at}>
-              {label}
-            </option>
-          ))}
-        </select>
+        <Avatar of={avatar} />
+        {label}
       </span>
     );
   }
-  return recipients.map(({ label }) => (
-    <span key={label} className="run-to">
-      {label}
-    </span>
-  ));
+  return (
+    <DropdownMenu.Root modal={false}>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          className="run-to"
+          aria-label={`Recipient: ${label}`}
+          title={
+            privateQuestion
+              ? "Side chat · Only you"
+              : interrupt
+                ? "Change recipient or interrupt turn"
+                : "Change recipient"
+          }
+        >
+          <Avatar of={avatar} />
+          <span>{name}</span>
+          <ChevronDown aria-hidden />
+        </button>
+      </DropdownMenu.Trigger>
+      <span role="status" className="sr-only">
+        {privateQuestion ? "Side chat. Only you can see this question." : label}
+      </span>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          className="run-menu run-recipients"
+          aria-label="Recipient"
+          side="top"
+          align="start"
+          sideOffset={5}
+          collisionPadding={8}
+          onCloseAutoFocus={(event) => {
+            if (document.activeElement !== document.body) event.preventDefault();
+          }}
+        >
+          <DropdownMenu.Label>Send to</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup value={privateQuestion ? "side_chat" : current.id}>
+            {recipients.map(({ id, label, to }, index) => (
+              <DropdownMenu.RadioItem
+                key={id}
+                value={id}
+                aria-label={label}
+                onSelect={() =>
+                  live.act(
+                    privateQuestion && id === current.id
+                      ? { kind: "address_message", audience: "agent" }
+                      : { kind: "write_to", to },
+                  )
+                }
+              >
+                <Avatar of={index} />
+                <span>{label.replace(/^To /, "")}</span>
+                <DropdownMenu.ItemIndicator>
+                  <Check aria-hidden />
+                </DropdownMenu.ItemIndicator>
+              </DropdownMenu.RadioItem>
+            ))}
+            {mayAsk ? (
+              <DropdownMenu.RadioItem
+                value="side_chat"
+                aria-label="Side chat"
+                aria-description="Only you"
+                onSelect={() => live.act({ kind: "address_message", audience: "side_chat" })}
+              >
+                <Avatar of="private" />
+                Side chat <small>Only you</small>
+                <DropdownMenu.ItemIndicator>
+                  <Check aria-hidden />
+                </DropdownMenu.ItemIndicator>
+              </DropdownMenu.RadioItem>
+            ) : null}
+          </DropdownMenu.RadioGroup>
+          {interrupt ? (
+            <>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Item
+                disabled={interrupt.off !== null}
+                title={interrupt.off ?? undefined}
+                onKeyDown={oncePerPress}
+                onSelect={() => live.act({ kind: "press", press: interrupt.press })}
+              >
+                <Square aria-hidden />
+                {interrupt.label}
+              </DropdownMenu.Item>
+            </>
+          ) : null}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
 }
 
-function BoxButton({ button, box }: { button: Button; box: Writing }) {
+function Avatar({ of }: { of: number | "private" }) {
+  if (of === "private") {
+    return (
+      <svg aria-hidden className="run-avatar run-private" viewBox="0 0 28 28" fill="currentColor">
+        <path d="M14 2.8c7 0 11.8 4.2 11.8 10.4 0 6.5-5.9 10.7-12.8 10.4-1.2-.1-2.6-.5-3.5-.8-1.7 1.2-4 1.9-6 2.1a.96.96 0 0 1-.9-1.5c1.1-1.9 1.6-3.5 1.7-4.7a10.5 10.5 0 0 1-2.1-6C2.2 7 7.7 2.8 14 2.8Z" />
+        <path
+          d="M11.4 12.5v-1.8a2.7 2.7 0 0 1 5.4 0v1.8"
+          fill="none"
+          stroke="var(--s-surface-base)"
+          strokeWidth="1.9"
+        />
+        <rect fill="var(--s-surface-base)" x="9.9" y="12" width="8.4" height="6.3" rx="1.6" />
+      </svg>
+    );
+  }
+  const alternate = of % 2 === 1;
+  return (
+    <svg
+      aria-hidden
+      className="run-avatar"
+      data-alternate={alternate}
+      viewBox="0 0 28 28"
+      fill="currentColor"
+    >
+      <g className="run-hat">
+        {alternate ? (
+          <>
+            <rect x="9" y="1" width="9" height="3.5" rx="1.7" />
+            <path d="M12 3h3v4h-3zM5.1 12.6V9.4c0-2.2 1.7-3.5 3.9-3.5h9.9A4.2 4.2 0 0 1 23 10v2.6zM1 15h3v6H1zM24 15h3v6h-3z" />
+          </>
+        ) : (
+          <>
+            <path d="M4 11.7v-1a8.6 8.6 0 0 1 8.8-8.4c4.8-.3 8.8 3.2 9.7 7.4l3.3.2c1.3.1 1.5 1.8-.1 2.1L4 13.4z" />
+            <path
+              d="M7.6 9.2a6.6 6.6 0 0 1 3.6-4.1"
+              stroke="var(--s-surface-base)"
+              opacity=".47"
+              strokeWidth="1.3"
+              fill="none"
+              strokeLinecap="round"
+            />
+          </>
+        )}
+      </g>
+      <path d="M4.2 14.8c6.4-.4 13.1-.8 19.1-1.1.4 1.1.6 2 .6 3.6 0 5.2-3.5 8.1-9.7 8.1C8 25.4 4 22.8 4 17.1c0-.8.1-1.6.2-2.3Z" />
+      <g fill="var(--s-surface-base)">
+        <rect x="10.2" y="16.5" width="2.45" height="4.6" rx="1.23" />
+        <rect x="17.2" y="16.1" width="2.45" height="4.6" rx="1.23" />
+      </g>
+    </svg>
+  );
+}
+
+const DIRECTION = {
+  forward: { Arrow: ArrowRight, says: ", goes to" },
+  return: { Arrow: CornerUpLeft, says: ", returns to" },
+};
+
+function BoxButton({ button, box, send }: { button: Button; box: Writing; send?: string }) {
   const { live } = useRunScreen();
   const why = useId();
   const { press, label, to, main, recommended } = button;
   const off = box.off?.text ?? button.off;
-  const quiet = !main && (press.kind === "ask_in_side_chat" || press.kind === "interrupt");
+  const asks = press.kind === "ask_in_side_chat";
+  const route = to && DIRECTION[to.direction];
+  const name = send ?? (asks ? label : undefined);
   return (
     <button
       type="button"
-      className="run-button"
+      className={send ? "run-button run-send" : asks ? "run-button run-private" : "run-button"}
       data-main={main}
-      data-quiet={quiet}
+      aria-label={name}
+      aria-keyshortcuts={main ? "Control+Enter Meta+Enter" : undefined}
       aria-disabled={off !== null}
       aria-describedby={off === null ? undefined : why}
-      title={off ?? undefined}
+      title={off ?? name}
       onKeyDown={oncePerPress}
       onMouseDown={keepFocus}
       onClick={() => {
@@ -363,15 +553,34 @@ function BoxButton({ button, box }: { button: Button; box: Writing }) {
         if (button.off !== null && press.kind !== "option") writeInTheBox();
       }}
     >
-      {press.kind === "ask_in_side_chat" ? <MessageCircleQuestion aria-hidden /> : null}
-      {label}
-      {to === null ? null : <small> → {to}</small>}
-      {recommended ? (
-        <span className="run-recommended">
-          <ThumbsUp aria-hidden />
-          <span className="sr-only">, recommended</span>
+      {send ? (
+        <span>
+          <ArrowUp aria-hidden />
         </span>
-      ) : null}
+      ) : asks ? (
+        <>
+          <Avatar of="private" />
+          {main ? label : null}
+        </>
+      ) : (
+        <>
+          <span>
+            {label}
+            {recommended ? (
+              <span className="run-recommended">
+                <ThumbsUp aria-hidden />
+                <span className="sr-only">, recommended</span>
+              </span>
+            ) : null}
+          </span>
+          {to && route ? (
+            <small>
+              <route.Arrow aria-hidden />
+              <span className="sr-only">{route.says}</span> <span>{to.node}</span>
+            </small>
+          ) : null}
+        </>
+      )}
       {off === null ? null : (
         <span id={why} hidden>
           {off}

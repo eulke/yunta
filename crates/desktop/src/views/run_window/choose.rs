@@ -1,4 +1,4 @@
-//! The lists that open from a control: the values of a select, and the menu of the header.
+//! The lists that open from a control, including the recipient and run menus.
 //!
 //! The focus stays on the control and the arrows walk the list, so closing it takes the person
 //! nowhere. One list is open at a time.
@@ -9,15 +9,19 @@ use gpui::{
     div, prelude::*, AnyElement, Context, Div, FocusHandle, KeyDownEvent, MouseDownEvent, Role,
     ScrollHandle, SharedString, Stateful, Window,
 };
+use yunta_render::run_window::{Action, Audience, Press};
 
 use super::piece::Does;
 use super::RunWindowView;
+use crate::run_window::{Evidence, RecordSection};
 use crate::theme::DesktopTheme;
 use crate::views::picker::{beside, select_list, select_option, Room, Select};
 
 /// The width a select may take. Two reviewers of one step differ in the end of their names, which
 /// has to show.
 const SELECT_MOST: f32 = 270.;
+
+pub(super) const OPEN_RECORD: Does = Does::Show(Evidence::Record(RecordSection::Events), None);
 
 #[derive(Debug, Clone)]
 pub(super) struct Value {
@@ -122,8 +126,29 @@ impl RunWindowView {
                 let id = format!("{}-value-{at}", open.of);
                 let active = at == open.active;
                 let does = value.does.clone();
+                let recipient = matches!(
+                    does,
+                    Does::Act(Action::WriteTo(_) | Action::AddressMessage(_))
+                );
                 select_option(id.into(), value.label.clone(), value.picked, active, &t)
                     .when(is_menu, |row| row.role(Role::MenuItem))
+                    .when(is_menu && recipient, |row| {
+                        row.role(Role::MenuItemRadio)
+                            .aria_toggled(value.picked.into())
+                    })
+                    .when(
+                        does == Does::Act(Action::AddressMessage(Audience::SideChat)),
+                        |row| {
+                            row.aria_description("Only you")
+                                .child(div().text_color(t.ink_muted()).child("Only you"))
+                        },
+                    )
+                    .when(does == Does::Act(Action::Press(Press::Interrupt)), |row| {
+                        row.mt(t.scaled(5.))
+                            .border_t_1()
+                            .border_color(t.border_subtle())
+                    })
+                    .when(does == OPEN_RECORD, |row| row.aria_keyshortcuts("["))
                     .when(active, |row| row.aria_active_descendant())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.pick(&does, window, cx);

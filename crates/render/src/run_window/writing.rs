@@ -192,6 +192,13 @@ pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
     }
 }
 
+/// Who receives a message typed in an agent's box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    Agent,
+    SideChat,
+}
+
 /// What a person wrote to one addressee and did not send.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Draft {
@@ -201,6 +208,7 @@ pub(super) struct Draft {
     label: String,
     pub(super) addressed: String,
     pub(super) text: String,
+    audience: Option<Audience>,
     pub(super) quote: Option<Quoted>,
     /// Notes left with the links of a plan's card, one for each place. They go with an answer.
     pub(super) marked: Vec<(Quoted, String)>,
@@ -215,6 +223,7 @@ impl Draft {
             label: to.label.clone(),
             addressed: addressed(to),
             text: String::new(),
+            audience: None,
             quote: None,
             marked: Vec::new(),
             aside: Vec::new(),
@@ -223,6 +232,11 @@ impl Draft {
 
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.quote.is_none() && self.marked.is_empty()
+    }
+
+    pub(super) fn take_message(&mut self) -> String {
+        self.audience = None;
+        std::mem::take(&mut self.text)
     }
 
     pub(super) fn append(&mut self, words: &str) {
@@ -384,12 +398,33 @@ pub enum Press {
     SetUpFollowUp,
 }
 
+/// The step an option leads to and whether the run sends work back there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Forward(String),
+    Return(String),
+}
+
+impl Destination {
+    #[must_use]
+    pub fn node(&self) -> &str {
+        match self {
+            Self::Forward(node) | Self::Return(node) => node,
+        }
+    }
+
+    #[must_use]
+    pub fn is_return(&self) -> bool {
+        matches!(self, Self::Return(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Button {
     pub press: Press,
     pub label: String,
-    /// The step an option leads to, painted after its label: `→ implement`.
-    pub to: Option<String>,
+    /// Painted after the label when the option names a destination.
+    pub to: Option<Destination>,
     /// The one the box's own key presses. A box has one at most.
     pub main: bool,
     /// Somebody recommends this option. [`WritingBox::Writing`] says who and why.
@@ -556,10 +591,11 @@ pub struct Writing {
     pub keeps_note: bool,
     pub text: String,
     pub placeholder: String,
-    /// The ones to show: all when there are several to choose from. One alone is a label and no
-    /// choice, and only an agent needs it: what the box says over the text already tells whom an
-    /// answer or another run is for.
+    /// A lone agent still has a name beside the message. The heading already names a lone
+    /// decision or follow-up.
     pub recipients: Vec<Recipient>,
+    /// Whether the recipient menu can also offer a private question.
+    pub may_ask: bool,
     /// What to know before writing: `From this run's branch`.
     pub note: Option<String>,
     /// In the order they stand: `Ask in side chat` first and apart, what goes forward last.
@@ -575,6 +611,19 @@ impl Writing {
     #[must_use]
     pub fn main(&self) -> Option<&Button> {
         self.buttons.iter().find(|button| button.main)
+    }
+
+    /// A message has a single destination. Decisions and follow-ups have their own actions.
+    #[must_use]
+    pub fn audience(&self) -> Option<Audience> {
+        if !is_an_agent(&self.to) {
+            return None;
+        }
+        match self.main()?.press {
+            Press::AskInSideChat => Some(Audience::SideChat),
+            Press::Send => Some(Audience::Agent),
+            _ => None,
+        }
     }
 }
 
@@ -714,6 +763,7 @@ impl RunWindow {
             text: draft.map(|draft| draft.text.clone()).unwrap_or_default(),
             placeholder: to.prompt.clone(),
             recipients: self.recipients(to),
+            may_ask: is_an_agent(&to.to) && self.may_ask(),
             // Of an agent that has not started, it is why nothing can be sent, and the button has it.
             note: (to.note.clone()).filter(|_| !matches!(to.to, AddresseeKind::NextAgent { .. })),
             why_off: if off.is_none() {
@@ -905,9 +955,33 @@ impl RunWindow {
         Some(self.drafts.entry(at).or_insert_with(|| Draft::new(&to)))
     }
 
+    pub(super) fn address_message(&mut self, audience: Audience) -> Reaction {
+        if self.confirming.is_some()
+            || self.addressee().is_none_or(|to| !is_an_agent(&to.to))
+            || (audience == Audience::SideChat && !self.may_ask())
+        {
+            return Reaction::default();
+        }
+        if let Some(draft) = self.draft_in_the_box() {
+            draft.audience = Some(audience);
+        }
+        Reaction::focus(Focus::Text)
+    }
+
+    pub(super) fn keep_questions_private(&mut self) {
+        for draft in self.drafts.values_mut() {
+            if draft.audience.is_none() && is_an_agent(&draft.to) && is_a_question(&draft.text) {
+                draft.audience = Some(Audience::SideChat);
+            }
+        }
+    }
+
     pub(super) fn write(&mut self, text: String) -> Reaction {
         if self.confirming.is_none() {
             if let Some(draft) = self.draft_in_the_box() {
+                if text.is_empty() {
+                    draft.audience = None;
+                }
                 draft.text = text;
             }
         }
@@ -1146,16 +1220,23 @@ impl RunWindow {
         let draft = self.draft(&to.to);
         let text = draft.map(|draft| draft.text.trim()).unwrap_or_default();
         let written = draft.is_some_and(|draft| !draft.is_empty());
-        let asks = is_a_question(text) && self.chat.takes_questions(self.may_ask());
+        let audience = draft.and_then(|draft| draft.audience);
+        let asks = match audience {
+            Some(audience) => audience == Audience::SideChat,
+            None => is_a_question(text) && self.chat.takes_questions(self.may_ask()),
+        };
         let off_without_words = |why: &str| (!written).then(|| why.to_string());
         let mut buttons = Vec::new();
         if asks || (!text.is_empty() && !self.chat.is_open() && self.may_ask()) {
             buttons.push(Button {
                 main: asks,
+                off: text
+                    .is_empty()
+                    .then(|| "Write a question first.".to_string()),
                 ..button(Press::AskInSideChat, "Ask in side chat")
             });
         }
-        if self.waits_for_models() {
+        if audience == Some(Audience::SideChat) || self.waits_for_models() {
             return buttons;
         }
         match &to.to {
@@ -1282,7 +1363,7 @@ impl RunWindow {
             return Reaction::default();
         };
         if let Some(draft) = self.draft_in_the_box() {
-            draft.text.clear();
+            draft.take_message();
         }
         self.done.clear();
         let call = message
@@ -1455,6 +1536,9 @@ impl RunWindow {
                 let goes_on = self.drafts.entry(agent_key);
                 let goes_on = goes_on.or_insert_with(|| Draft::new(&agent));
                 if !draft.is_empty() {
+                    if goes_on.is_empty() || draft.audience == Some(Audience::SideChat) {
+                        goes_on.audience = draft.audience.or(goes_on.audience);
+                    }
                     goes_on.append(&draft.text);
                 }
                 continue;

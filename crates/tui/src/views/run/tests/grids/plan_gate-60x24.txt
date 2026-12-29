@@ -19,6 +19,6 @@
 │   code?                                                  │
 │   3 steps, and 2 choices it made for you.                │
 │ What should change in the plan?                          │
-│ 2 [Ask for changes → plan]  1 [Approve plan → implement] │
+│ 2 [Ask for changes ↩ plan]  1 [Approve plan → implement] │
 └──────────────────────────────────────────────────────────┘
   1 2 Answer  o Change it for this plan  Esc Back  ? Keys

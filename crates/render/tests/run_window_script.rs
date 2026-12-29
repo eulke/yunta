@@ -28,9 +28,10 @@ use yunta_render::model_picker::PickerAction;
 use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Granted,
-    KeptNote, LeewayAct, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
-    RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox, TOOLS,
+    Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, Destination, ExchangeView,
+    Focus, Granted, KeptNote, LeewayAct, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted,
+    Reaction, RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing,
+    WritingBox, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
@@ -59,6 +60,30 @@ fn the_model_runs_the_whole_script() {
         script.cases.len(),
         failed.join("\n")
     );
+}
+
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/testkit/data/run_window_script.json`
+#[test]
+fn the_same_step_receives_answers_going_forward_and_a_plan_sent_back() -> Outcome {
+    let script = RunWindowScript::load().expect("the script of a run's window parses");
+    for (at, expected) in [
+        ("questions", vec![Destination::Forward("plan".into())]),
+        (
+            "plan_gate",
+            vec![
+                Destination::Return("plan".into()),
+                Destination::Forward("build".into()),
+            ],
+        ),
+    ] {
+        let case = script.cases.iter().find(|case| case.at == at).ok_or(at)?;
+        let mut screen = Screen::new(&script, case)?;
+        screen.act(Action::Open)?;
+        let buttons = screen.writing()?.buttons;
+        let routes: Vec<_> = buttons.into_iter().filter_map(|button| button.to).collect();
+        assert_eq!(routes, expected, "{at}");
+    }
+    Ok(())
 }
 
 /// The cases show every window with the answers that a question about files outside the plan has
@@ -1103,7 +1128,7 @@ impl<'a> Screen<'a> {
         stated("note", seen.note.unwrap_or_default(), note.as_ref())?;
         let offered = seen.buttons.into_iter().map(|button| ShownButton {
             label: button.label,
-            to: button.to,
+            to: button.to.map(|to| to.node().to_string()),
             main: button.main,
             recommended: button.recommended,
             off: button.off,

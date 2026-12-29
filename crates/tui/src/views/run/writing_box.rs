@@ -476,7 +476,8 @@ impl Paints<'_> {
         let theme = self.pen.theme;
         let mut words = button.label.clone();
         if let Some(to) = &button.to {
-            words = format!("{words} → {to}");
+            let arrow = if to.is_return() { "↩" } else { "→" };
+            words = format!("{words} {arrow} {}", to.node());
         }
         if button.recommended {
             words.push_str(" · recommended");

@@ -117,7 +117,8 @@ test("reads a plan, follows it and writes on it", async ({ page, yunta }, info) 
   await risk.getByRole("button", { name: "Quote in note" }).click();
   await expect(text).toBeFocused();
   await text.fill("Say who looks at the dashboard.");
-  await asks("Ask for changes with this note");
+  const send = await asks("Request changes");
+  await expect(send).toHaveAccessibleName("Request changes");
   await expect(confirmation).toContainText("Say who looks at the dashboard.");
   await accessible(page);
 });
@@ -137,6 +138,8 @@ test("says yes to a plan with another way to go on, without a mouse, and the run
   await expect(opens).toBeFocused();
   await accessible(page);
   await capture(page, "plan-ways");
+  await expect(box.getByRole("heading", { level: 2 })).toBeInViewport({ ratio: 1 });
+  await expect(ways).toBeInViewport({ ratio: 1 });
   if (info.project.name === "chromium-desktop") {
     const yes = box.getByRole("button", { name: /^Approve plan/ });
     for (const width of WIDTHS) {

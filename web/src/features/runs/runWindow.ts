@@ -235,6 +235,8 @@ export interface Quoted {
   readonly words: string;
 }
 
+type Audience = "agent" | "side_chat";
+
 export type Action =
   /**
    * The window shows, or its page comes back to the front. Reads everything it paints: what a
@@ -246,6 +248,7 @@ export type Action =
   /** Brings an open decision to the box: its address, its row, `1 of 2 decisions`. */
   | { readonly kind: "go_to"; readonly decision: string }
   | { readonly kind: "write_to"; readonly to: AddresseeKind }
+  | { readonly kind: "address_message"; readonly audience: Audience }
   | { readonly kind: "write"; readonly text: string }
   /** `Quote in note`, or in what the box takes. */
   | { readonly kind: "quote"; readonly place: Quoted }
@@ -295,7 +298,7 @@ export type Action =
   | { readonly kind: "stop_listening"; readonly session: string }
   | { readonly kind: "read_further_back"; readonly session: string }
   | { readonly kind: "chat"; readonly act: ChatAct }
-  /** The card of the header's meter. */
+  /** The card of the run's meter. */
   | { readonly kind: "usage"; readonly act: UsageAct };
 
 export type UsageAct =
@@ -461,11 +464,6 @@ export interface Header {
   readonly says: string;
   /** Whether the run needs the reader and when. Empty until the thread arrives. */
   readonly calm: string;
-  /**
-   * What the run used, always in sight. Its card opens with `usage`. `null` when it used nothing
-   * and nothing limits it.
-   */
-  readonly meter: Meter | null;
   readonly menu: readonly MenuItem[];
   /** What is wrong between the reader and the run, one line each. */
   readonly lines: readonly TonedLine[];
@@ -473,7 +471,7 @@ export interface Header {
   readonly offersCheckpoint: boolean;
 }
 
-/** What the card of the header's meter shows, from top to bottom. */
+/** What the card of the run's meter shows, from top to bottom. */
 export interface UsageCard {
   /** With what is left of the limit. */
   readonly meter: Meter;
@@ -525,8 +523,8 @@ export type Press =
 export interface Button {
   readonly press: Press;
   readonly label: string;
-  /** The step an option leads to, painted after its label: `→ implement`. */
-  readonly to: string | null;
+  /** Where an option leads and which way it takes the run. */
+  readonly to: { readonly node: string; readonly direction: "forward" | "return" } | null;
   /** The one the box's own key presses. A box has one at most. */
   readonly main: boolean;
   /** Somebody recommends this option. The box says who and why. */
@@ -538,6 +536,7 @@ export interface Button {
 }
 
 export interface Recipient {
+  readonly id: string;
   readonly to: AddresseeKind;
   readonly label: string;
   readonly chosen: boolean;
@@ -662,11 +661,10 @@ export interface Writing {
   readonly placeholder: string;
   /** Everybody it can write to, the chosen one included. */
   readonly recipients: readonly Recipient[];
-  /**
-   * The recipients to show. One alone is a label and no choice, and only an agent needs it: what
-   * the box says over the text already tells whom an answer or another run is for.
-   */
+  /** An answer or another run already says whom it is for unless there is a choice. */
   readonly shownRecipients: readonly Recipient[];
+  /** The person can address an agent's draft to the private side chat, even before writing. */
+  readonly mayAsk: boolean;
   /** What to know before writing: `From this run's branch`. */
   readonly note: string | null;
   /** In the order they stand: `Ask in side chat` first and apart, what goes forward last. */
@@ -934,6 +932,8 @@ export interface Draft {
   readonly label: string;
   readonly addressed: string;
   text: string;
+  /** An explicit choice for this message takes precedence over its punctuation. */
+  audience?: Audience;
   quote: Quoted | null;
   /** Notes left with the links of the plan's card, one for each place. They go with an answer. */
   marked: readonly PlaceNote[];
@@ -2430,9 +2430,20 @@ function repeatsItsStep(view: DecisionView, entry: DecisionMenuEntry): boolean {
 }
 
 /** The step `entry` leads to, for the arrow of its button. */
-function leadsTo(view: DecisionView, entry: DecisionMenuEntry): string | null {
-  if (entry.to_node != null) return entry.to_node;
-  return repeatsItsStep(view, entry) ? null : (entry.next_nodes?.[0] ?? null);
+function leadsTo(view: DecisionView, entry: DecisionMenuEntry): Button["to"] {
+  if (entry.to_node != null) {
+    return { node: entry.to_node, direction: view.kind === "questions" ? "forward" : "return" };
+  }
+  const node = entry.next_nodes?.[0];
+  if (!node || repeatsItsStep(view, entry)) return null;
+  return { node, direction: "forward" };
+}
+
+/** A plan with several ways back needs each option's own name. */
+function returnWithNote(view: DecisionView): string | null {
+  return view.approval && view.menu.filter((entry) => entry.to_node != null).length === 1
+    ? "Request changes"
+    : null;
 }
 
 /** How many more times an option sends work back, when its workflow limits it. */
@@ -2656,7 +2667,6 @@ export class RunWindow {
   private nextModels: readonly { askedAt: string; readonly next: NextModel }[] = [];
   private tickets = 0;
 
-  /** The card of the header's meter is open. */
   private usageOpen = false;
   /** What is left of the plans. `null` until the daemon says it. */
   private quotas: ProviderQuotasView | null = null;
@@ -2712,9 +2722,20 @@ export class RunWindow {
         return this.theBoxShows();
       case "write_to":
         return this.writeTo(action.to);
+      case "address_message": {
+        const current = this.addressee();
+        if (!current || !isAnAgent(current.to) || this.confirming) return NOTHING;
+        if (action.audience === "side_chat" && !this.may("side_chat.ask")) return NOTHING;
+        const draft = this.draftInTheBox();
+        if (draft) draft.audience = action.audience;
+        return focus("text");
+      }
       case "write": {
         const draft = this.confirming ? null : this.draftInTheBox();
-        if (draft) draft.text = action.text;
+        if (draft) {
+          draft.text = action.text;
+          if (!action.text) delete draft.audience;
+        }
         return NOTHING;
       }
       case "quote":
@@ -2923,7 +2944,6 @@ export class RunWindow {
       standing,
       says: this.says(standing, now),
       calm: this.calm(standing, now),
-      meter: run.usage.meter ?? null,
       menu: this.menu(),
       lines,
       offersCheckpoint: this.allows({ kind: "resume_from_checkpoint" }),
@@ -3061,7 +3081,7 @@ export class RunWindow {
     return limited && this.link.kind === "online" && this.allows({ kind: "raise_limit" });
   }
 
-  /** The card of the header's meter. `null` while it is closed. */
+  /** The card of the run's meter. `null` while it is closed. */
   usageCard(now: number): UsageCard | null {
     const run = this.usageOpen ? this.held : null;
     const meter = run?.usage.meter;
@@ -3319,6 +3339,7 @@ export class RunWindow {
     const approval = desk?.view?.approval;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
     const recipients = this.addressees.map((listed) => ({
+      id: keyOf(listed.to),
       to: listed.to,
       label: listed.label,
       chosen: keyOf(listed.to) === keyOf(to.to),
@@ -3351,6 +3372,7 @@ export class RunWindow {
       placeholder: to.prompt,
       recipients,
       shownRecipients: recipients.length > 1 || isAnAgent(to.to) ? recipients : [],
+      mayAsk: isAnAgent(to.to) && this.may("side_chat.ask"),
       // Of an agent that has not started, it is why nothing can be sent, and the button has it.
       note: to.to.kind === "next_agent" ? null : (to.note ?? null),
       buttons: off
@@ -3616,18 +3638,29 @@ export class RunWindow {
     return { text: null, notes };
   }
 
+  private asksInChat(draft: Draft | undefined): boolean {
+    if (!draft) return false;
+    if (draft.audience) return draft.audience === "side_chat";
+    return isAQuestion(draft.text) && this.may("side_chat.ask") && !this.chat?.unavailable;
+  }
+
   private buttons(run: RunView, { to, note }: Addressee): Button[] {
     const draft = this.drafts.get(keyOf(to));
     const text = draft?.text.trim() ?? "";
     const written = !isEmpty(draft);
     const mayAsk = this.may("side_chat.ask");
-    const asks = isAQuestion(text) && mayAsk && !this.chat?.unavailable;
+    const asks = this.asksInChat(draft);
     const offWithoutWords = (why: string) => ({ off: written ? null : why });
     const buttons: Button[] = [];
     if (asks || (text !== "" && !this.chatOpen && mayAsk)) {
-      buttons.push(buttonOf({ kind: "ask_in_side_chat" }, "Ask in side chat", { main: asks }));
+      buttons.push(
+        buttonOf({ kind: "ask_in_side_chat" }, "Ask in side chat", {
+          main: asks,
+          off: !mayAsk ? this.chatOff() : text ? null : "Write a question first.",
+        }),
+      );
     }
-    if (this.waitsForModels()) return buttons;
+    if ((asks && isAnAgent(to)) || this.waitsForModels()) return buttons;
     switch (to.kind) {
       case "session":
         if (this.allows({ kind: "interrupt", session: to.session })) {
@@ -3635,7 +3668,7 @@ export class RunWindow {
         }
         buttons.push(
           buttonOf({ kind: "send" }, "Send", {
-            main: !asks,
+            main: true,
             ...offWithoutWords("Write a message first."),
           }),
         );
@@ -3643,7 +3676,7 @@ export class RunWindow {
       case "next_agent":
         buttons.push(
           buttonOf({ kind: "send" }, "Send", {
-            main: !asks,
+            main: true,
             off: note ?? "It has not started yet",
           }),
         );
@@ -3728,6 +3761,7 @@ export class RunWindow {
     const draft = this.draftInTheBox();
     if (!message || !draft) return NOTHING;
     draft.text = "";
+    delete draft.audience;
     this.done = [];
     this.outgoing_.push(message);
     return all(this.steer(message), focus("text"));
@@ -3848,7 +3882,12 @@ export class RunWindow {
       const key = keyOf(agent.to);
       if (this.chosen === at) this.chosen = key;
       const goesOn = this.drafts.get(key) ?? draftFor(agent);
-      if (!isEmpty(draft)) append(goesOn, draft.text);
+      if (!isEmpty(draft)) {
+        if (draft.audience && (isEmpty(goesOn) || draft.audience === "side_chat")) {
+          goesOn.audience = draft.audience;
+        }
+        append(goesOn, draft.text);
+      }
       this.drafts.set(key, goesOn);
     }
   }
@@ -4126,19 +4165,18 @@ export class RunWindow {
     const view = this.desks.get(decision)?.view;
     if (!view) return [];
     const main = asks ? null : mainOption(view.menu, written);
+    const withNote = returnWithNote(view);
     return view.menu.toReversed().flatMap((entry) => {
-      const words = this.nameOf(decision, entry);
-      const carries = written && entry.to_node != null;
-      const option = buttonOf(
-        { kind: "option", option: entry.option },
-        carries ? `${words} with this note` : words,
-        {
-          to: leadsTo(view, entry),
-          main: main === entry.option,
-          recommended: entry.recommended,
-          off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
-        },
-      );
+      let label = this.nameOf(decision, entry);
+      if (written && entry.to_node != null) {
+        label = withNote ?? `${label} with this note`;
+      }
+      const option = buttonOf({ kind: "option", option: entry.option }, label, {
+        to: leadsTo(view, entry),
+        main: main === entry.option,
+        recommended: entry.recommended,
+        off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
+      });
       return entry.option === RETRY ? this.waysOn(option) : [option];
     });
   }
@@ -5278,7 +5316,10 @@ export class RunWindow {
     const { decision, entry, view } = chosen;
     const { text, notes } = this.whatGoes(decision, entry);
     const amount = this.writtenAmount();
-    const label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
+    let label = amount?.kind === "grants" ? amount.label : this.nameOf(decision, entry);
+    if (entry.to_node != null && (text !== null || notes.length > 0)) {
+      label = returnWithNote(view) ?? label;
+    }
     const granted = this.grantedBy(entry, text);
     // Who may not see prices is not told the amount. The name of the answer says its share.
     const adds = amount?.kind === "refused" || granted ? null : (text ?? entry.grant?.amount);
@@ -5683,6 +5724,7 @@ export class RunWindow {
     if (!draft) return NOTHING;
     const question = draft.text.trim();
     draft.text = "";
+    delete draft.audience;
     this.chatOpen = true;
     const reaction = this.ask(question, false);
     if (reaction.send.length > 0) return reaction;
@@ -5739,6 +5781,13 @@ export class RunWindow {
         else this.giveTheQuestionBack();
       }
       this.chatProblem = null;
+      if (chat.unavailable && !this.chat?.unavailable) {
+        for (const draft of this.drafts.values()) {
+          if (isAnAgent(draft.to) && this.asksInChat(draft)) {
+            draft.audience = "side_chat";
+          }
+        }
+      }
       this.chat = chat;
     }
     return this.chatWakes();

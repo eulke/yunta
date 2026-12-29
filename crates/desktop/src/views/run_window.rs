@@ -104,10 +104,6 @@ const CHAT_LEAST: f32 = 300.;
 /// An answer in a wider column is harder to read and takes room from the thread.
 const CHAT_MOST: f32 = 380.;
 
-/// Under this much width the meter of the run leaves no room beside it for what the run is doing,
-/// so both take a line under the buttons.
-const ONE_LINE_HEADER: f32 = 640.;
-
 /// Under this much width the talk of the window goes closer to its edges.
 const NARROW_TALK: f32 = 520.;
 
@@ -1499,7 +1495,8 @@ impl Render for RunWindowView {
         let head =
             (self.shows_its_title()).then(|| self.header(header.as_ref(), gone, &t, window, cx));
         let untold = (header.as_ref()).and_then(|header| self.untold(header, &t, cx));
-        let writes = untold.is_none() || !matches!(writing, WritingBox::Reading);
+        let has_meter = header.as_ref().is_some_and(|header| header.meter.is_some());
+        let shows_box = untold.is_none() || !matches!(writing, WritingBox::Reading) || has_meter;
         let middle = if covers {
             div().size_full().child(self.evidence_pane(&t, cx))
         } else if let Some(untold) = untold {
@@ -1512,8 +1509,7 @@ impl Render for RunWindowView {
             WritingBox::Writing(writing) if writing.asks == Asks::Questions => THREAD_LEAST,
             _ => 0.,
         };
-        // A thread nobody can tell has nothing to write about.
-        let foot = writes.then(|| self.foot(&writing, gone, &t, window, cx));
+        let foot = shows_box.then(|| self.foot(&writing, gone, &t, window, cx));
         let talk = div()
             .flex_1()
             .min_w_0()

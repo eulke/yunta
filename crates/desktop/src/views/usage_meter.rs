@@ -9,8 +9,8 @@
 //! that moved in every row of a list would paint the window all the time.
 
 use gpui::{
-    div, prelude::*, px, relative, Div, FontWeight, HighlightStyle, Hsla, Role, SharedString,
-    Stateful, StyledText,
+    canvas, div, point, prelude::*, px, relative, Div, FontWeight, HighlightStyle, Hsla,
+    PathBuilder, Role, SharedString, Stateful, StyledText,
 };
 use surco_tokens::Tone;
 use yunta_domain::meter::{Meter, MeterBar};
@@ -156,12 +156,7 @@ impl LimitBar {
         surface: Hsla,
         t: &DesktopTheme,
     ) -> Div {
-        let level = match self.level {
-            MeterLevel::Clear => "clear",
-            MeterLevel::Near => "near",
-            MeterLevel::Reached => "reached",
-        };
-        let name = format!("{whose}/{level}");
+        let name = level_selector(whose, self.level);
         self.draw(size, surface, t).debug_selector(move || name)
     }
 
@@ -263,6 +258,15 @@ pub(crate) fn part_key(part: Part, level: MeterLevel, t: &DesktopTheme) -> Div {
         .rounded(t.scaled(3.))
 }
 
+fn level_selector(whose: &str, level: MeterLevel) -> String {
+    let level = match level {
+        MeterLevel::Clear => "clear",
+        MeterLevel::Near => "near",
+        MeterLevel::Reached => "reached",
+    };
+    format!("{whose}/{level}")
+}
+
 /// The ink of the words of `level`, or `plain` while the limit is far.
 fn level_ink(level: MeterLevel, plain: Hsla, t: &DesktopTheme) -> Hsla {
     match level {
@@ -284,14 +288,21 @@ pub(crate) fn level_mark(level: MeterLevel, size: f32, t: &DesktopTheme) -> Opti
 }
 
 /// `$22.31 of $25`, the figure first and what it is measured against with less weight.
-fn amount_words(amount: &str, t: &DesktopTheme) -> StyledText {
-    let (figure, _) = split_amount(amount);
+fn amount_words(amount: &str, ink: Hsla, compact: bool) -> StyledText {
+    let (figure, against) = split_amount(amount);
+    let limit = against.and_then(|words| words.strip_prefix("of "));
+    let text = match limit {
+        Some(limit) if compact && limit.starts_with(|c: char| c == '$' || c.is_ascii_digit()) => {
+            format!("{figure} / {limit}")
+        }
+        _ => amount.to_string(),
+    };
     let strong = HighlightStyle {
-        color: Some(t.ink_primary()),
+        color: Some(ink),
         font_weight: Some(FontWeight::SEMIBOLD),
         ..HighlightStyle::default()
     };
-    StyledText::new(amount.to_string()).with_highlights([(0..figure.len(), strong)])
+    StyledText::new(text).with_highlights([(0..figure.len(), strong)])
 }
 
 /// The amount of a large meter, whose figure is `letter` tall.
@@ -401,6 +412,83 @@ pub(crate) fn meter_line(whose: &str, meter: &Meter, surface: Hsla, t: &DesktopT
         .child(small_words(meter, t))
 }
 
+/// The run's share in the space of an icon. The card it opens shows the parts of the bar.
+pub(crate) fn compact_meter(whose: &str, meter: &Meter, t: &DesktopTheme) -> Div {
+    let level = meter.level;
+    let name = level_selector(whose, level);
+    let mark = match meter.percent {
+        Some(percent) => ring(percent, level, t),
+        None => level_mark(level, 13., t).unwrap_or_else(|| div().child("Used")),
+    };
+    let ink = level_ink(level, t.ink_body(), t);
+    let words = div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap_x(t.scaled(5.))
+        .child(amount_words(&meter.amount, ink, true))
+        .children(meter.aside.clone().map(SharedString::from));
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(t.scaled(6.))
+        .text_size(t.scaled(13.))
+        .line_height(t.scaled(18.))
+        .text_color(t.ink_muted())
+        .child(mark.flex_shrink_0().debug_selector(move || name))
+        .child(words)
+}
+
+fn ring(percent: u32, level: MeterLevel, t: &DesktopTheme) -> Div {
+    let ink = level_ink(level, t.ink_muted(), t);
+    let radius = t.scaled(6.75);
+    let stroke = t.scaled(2.25);
+    let paints = move |bounds: gpui::Bounds<gpui::Pixels>,
+                       (),
+                       window: &mut gpui::Window,
+                       _: &mut gpui::App| {
+        let center = bounds.center();
+        let top = center - point(px(0.), radius);
+        let radii = point(radius, radius);
+        let mut arc = |share: f32, color: Hsla| {
+            let mut path = PathBuilder::stroke(stroke);
+            path.move_to(top);
+            if share == 1. {
+                // A single arc with equal endpoints has no length.
+                path.arc_to(radii, px(0.), false, true, center + point(px(0.), radius));
+                path.arc_to(radii, px(0.), false, true, top);
+                path.close();
+            } else {
+                let (sin, cos) = (share * std::f32::consts::TAU).sin_cos();
+                let end = center + point(radius * sin, radius * -cos);
+                path.arc_to(radii, px(0.), share > 0.5, true, end);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        };
+        arc(1., ink.opacity(0.23));
+        if percent > 0 {
+            arc((percent as f32 / ALL_OF_IT as f32).min(1.), ink);
+        }
+    };
+    div()
+        .relative()
+        .size(t.scaled(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(canvas(|_, _, _| (), paints).absolute().size_full())
+        .when(level != MeterLevel::Clear, |mark| {
+            mark.text_color(ink)
+                .text_size(t.scaled(11.))
+                .font_weight(FontWeight::BOLD)
+                .child("!")
+        })
+}
+
 /// What a control that shows `meter` is called: it starts with the words on the screen, which are
 /// the ones a person says to press it.
 pub(crate) fn spoken(meter: &Meter) -> String {
@@ -499,7 +587,7 @@ fn amounts(meter: &Meter, t: &DesktopTheme) -> Div {
         .flex()
         .flex_wrap()
         .gap_x(t.scaled(6.))
-        .child(amount_words(&meter.amount, t))
+        .child(amount_words(&meter.amount, t.ink_primary(), false))
         .children(aside)
 }
 

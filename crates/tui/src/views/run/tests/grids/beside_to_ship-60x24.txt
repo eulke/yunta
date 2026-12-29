@@ -18,7 +18,7 @@
 │   Six files were not in the plan. Two are existing       │
 │   tests.                                                 │
 │ What should change before it ships?                      │
-│ 3 [Ask for changes → plan]  2 [Review it again → review] │
+│ 3 [Ask for changes ↩ plan]  2 [Review it again ↩ review] │
 │                               1 [Ship pull request → pr] │
 └──────────────────────────────────────────────────────────┘
   1 2 3 Answer  m Write  Tab Next  Esc Back  ? Keys

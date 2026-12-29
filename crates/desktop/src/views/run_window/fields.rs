@@ -6,7 +6,9 @@
 
 use gpui::{prelude::*, App, Context, Entity, FocusHandle, Focusable, Subscription, Window};
 use yunta_domain::id::DecisionId;
-use yunta_render::run_window::{Action, AmountField, ChatAct, QuestionControl, WritingBox};
+use yunta_render::run_window::{
+    Action, AmountField, Audience, ChatAct, QuestionControl, WritingBox,
+};
 
 use super::amounts::{ANOTHER, AN_AMOUNT};
 use super::piece::Piece;
@@ -222,12 +224,12 @@ impl RunWindowView {
         match writing {
             WritingBox::Reading => show(Field::Text, "Message", "", "", true),
             WritingBox::Writing(writing) => {
-                let label = match writing.placeholder.as_str() {
-                    "" => "Message",
-                    asks => asks,
+                let (label, asks) = match writing.audience() {
+                    Some(Audience::SideChat) => ("Ask in side chat, only you", "Ask in side chat…"),
+                    _ if writing.placeholder.is_empty() => ("Message", ""),
+                    _ => (writing.placeholder.as_str(), writing.placeholder.as_str()),
                 };
-                let (asks, says) = (&writing.placeholder, &writing.text);
-                show(Field::Text, label, asks, says, false);
+                show(Field::Text, label, asks, &writing.text, false);
                 if let Some(amount) = &writing.amount {
                     let example = Some(amount.proposed.as_str()).filter(|it| !it.is_empty());
                     let example = example.unwrap_or(AN_AMOUNT);

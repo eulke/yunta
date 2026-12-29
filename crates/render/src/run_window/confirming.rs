@@ -37,7 +37,8 @@ use yunta_protocol::views::{
 
 use super::approving::approved_by;
 use super::deciding::{
-    drift_lines, open_major_findings, proposes, repeats_its_step, written_by, Place,
+    drift_lines, open_major_findings, proposes, repeats_its_step, return_with_note, written_by,
+    Place,
 };
 use super::going_on::NextPick;
 use super::writing::{key, place_label, ANSWERED_BEFORE};
@@ -1361,10 +1362,13 @@ impl RunWindow {
             it.confirm = "Continue".to_string();
             it.lines.push(TonedLine::plain(with.reaches()));
         } else {
-            let name = match written {
+            let mut name = match written {
                 Some(WrittenAmount::Grants { label, .. }) => label.clone(),
                 _ => self.name_of(decision, entry),
             };
+            if entry.to_node.is_some() && (text.is_some() || !notes.is_empty()) {
+                name = return_with_note(view).map_or(name, str::to_string);
+            }
             it.title = format!("Confirm: {name}");
             it.confirm = name;
         }

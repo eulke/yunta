@@ -30,8 +30,10 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 
 1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a part of the [plan](web.md#read-a-plan) or a file. `G` goes to the end.
 2. To comment on a passage, open it, choose its lines with `Shift+↑` and `Shift+↓`, and press `n`. Write the note and keep it.
-3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
+3. Press the number of an option, or write first and then choose the option with `Tab`. `↩` points back to a step. `→` shows where the run goes next. In ASCII these read `<-` and `->`. `Enter` on an empty text never answers.
 4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
+
+When you write a note on a plan with one way back, **Request changes** appears both in the box and in the confirmation. If the workflow offers several ways back, each keeps its own name.
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 

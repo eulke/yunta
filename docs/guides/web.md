@@ -99,7 +99,7 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 
 - The line under the title says what the run is doing and whether it needs you. When it waits for a day, it says when it goes on, in your time. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
-- The header says what the run cost so far, of its limit when it has one. Press it to see each model, what is still in progress, your plans, and **Raise the limit**. Each step has its cost beside its time.
+- Usage stays beside the actions at the bottom of the message box, even when you confirm a decision. A ring fills as the run approaches its limit. If the run has no limit or ends, **Used** shows the total. Press the amount to see usage by model, work in progress, your plans, and **Raise the limit**. Each step shows its cost beside its time.
 - Press a step of the plan, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
@@ -153,7 +153,7 @@ A plan is one card in the thread, in the order a person asks about it. The card 
 - **Undo** says how far there is a way back. A line across the steps marks where going back starts to cost something or stops being possible. You are asked right before the first step that cannot be undone.
 - **Limits** says what stays the same, what was left out and what nobody checked.
 
-When you send a plan back, the next one opens with **What your note changed**. The old words stay beside the new ones, struck through.
+Write what you want to change and choose **Request changes**. Review your note and choose **Request changes** again to send it. If the workflow offers several ways to send the plan back, each keeps its own name. The next plan opens with **What your note changed**. The old words stay beside the new ones, struck through.
 
 While its steps are built, the card is **Plan in progress**, with how many are done beside its title, and shows where each one is. When they are done it stays as the receipt. It opens with **What differs from the plan you approved**, when something does, and compares the time and the cost with the ones it had planned. If the run ends before, the card is **Plan stopped** and says which steps stopped and which ones did not start.
 
@@ -195,15 +195,15 @@ The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line sa
 
 ### Write to an agent
 
-The box at the bottom names the agent it writes to, such as **To cap · builder**. When several work at once, it names the one whose row comes first. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
+The name under your message shows who receives it. When several agents work at once, the box starts with the first one in the thread. Press the name to choose another agent. Check the recipient, then press the send arrow. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
 
 - When the next agent has not started, your words wait in the box until it does.
-- **Interrupt turn…** ends the agent's turn and keeps the run open. What you wrote goes with it.
+- To end the agent's turn and keep the run open, press its name and choose **Interrupt turn…**. What you wrote goes with it.
 - Each agent, each decision and the side chat keep their own text. It is there when you leave the run, come back or reload the page. A message that was not sent also stays, at the end of the thread. Choose **Edit** to put it back in the box.
 
 ## Answer a decision
 
-When a run needs an answer, the box holds the question, what to know before you answer it, and one button for each option. The arrow in a button names the step that the answer leads to.
+When a run needs an answer, the box shows the question and one button for each option. An arrow and a step name show where the answer leads. A bent arrow sends the work back. You can write a note above the buttons.
 
 1. Read what the question is about. The [plan](#read-a-plan) and the changes are cards in the thread, and each step or file opens beside it.
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
@@ -254,7 +254,7 @@ To go on with the same model instead, choose the button beside it: **Retry** whe
 
 ## Ask about a run
 
-Choose **Side chat** to ask what a run is doing, why it did something or what comes next. A light model reads the run and answers beside the thread. It cannot change the run, and the agents never see it.
+Press the question bubble beside **⋯** or press **a** to open **Side chat**. Ask what a run is doing, why it did something or what comes next. A light model reads the run and answers beside the thread. It cannot change the run, and the agents never see it.
 
 1. Write a question, or choose one of those it suggests.
 2. Press **Enter** to ask. **Shift+Enter** adds a line.
@@ -262,7 +262,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 
 - To ask about a passage, choose its lines and then **Ask about this**.
 - The chat can draft a note, a message to an agent or a follow-up request. A button such as **Add to my note** puts the draft in the box. You send it.
-- If you write a question in the box, **Ask in side chat** takes its place as the main button.
+- When you write a question to an agent, the box can select **Side chat** for you. The lock marks a private question. To send it to the agent instead, press **Side chat** and choose the agent. Changing the recipient leaves the message in the box until you send it.
 - Only you see your questions. The line under an answer says which model wrote it and what it cost. That cost is yours and never counts for the run. When you have a limit for the day, the chat shows how much of it you used.
 
 [Choose who answers and how much a day can cost](configure.md#set-up-the-side-chat) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
@@ -272,7 +272,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 **⋯** in the header of a run holds the acts that no question asks for. Each one says what it does before you confirm.
 
 - **Stop run…** interrupts the work. A decision that is open stays open. You can answer it with **Answer** in the thread, and the run goes on when you resume it.
-- **Raise a limit…** adds to a limit of a step or of the whole run. A stopped run stays stopped after a grant. For the cost or the tokens of the run, **Raise the limit** in the header does the same.
+- **Raise a limit…** adds to a limit of a step or of the whole run. A stopped run stays stopped after a grant. For the cost or tokens of the run, you can also press the amount in the box and choose **Raise the limit**.
 - **Close run…** ends its sessions and removes its worktree and the local branch that is only its own. The record stays.
 - **Delete run…** also removes the record. It needs administrator access.
 
@@ -294,7 +294,7 @@ A finished run ends with its outcome: the pull request or the commit, the checks
 
 ## Read the record
 
-Choose **Record** for everything the run wrote down. Questions in the side chat are not in it.
+Choose **⋯ › Record** or press **[** for everything the run records. Questions in the side chat stay private.
 
 - **Events** lists each recorded event. Filter it by step or type, and open an event to read it whole.
 - **Receipt** checks the evidence when you open it, and lets you download it. A mismatch can also mean that another version of Yunta wrote the run. Keep the original and choose **Copy diagnostic** for the owner of the project.

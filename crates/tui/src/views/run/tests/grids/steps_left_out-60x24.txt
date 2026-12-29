@@ -19,6 +19,6 @@
 ┌ ? Ship the change as a pull request? ────────────────────┐
 │   Steps 4 and 5 were left out.                           │
 │ What should change before it ships?                      │
-│      2 [Ask for changes → change]  1 [Ship pull request] │
+│      2 [Ask for changes ↩ change]  1 [Ship pull request] │
 └──────────────────────────────────────────────────────────┘
   1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     div, percentage, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow, Div,
-    FontWeight, Hsla, MouseButton, Pixels, Role, SharedString, Stateful, Transformation, Window,
+    FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Transformation, Window,
 };
 
 use super::components::Icon;
@@ -63,12 +63,6 @@ pub(crate) fn writing_box(
         })
         .rounded(t.scaled(CORNER))
         .shadow(soft_shadow(t))
-}
-
-/// How round what fills the top of the box from side to side is, inside its border. The framework
-/// clips to a rectangle, so a fill with square corners shows past the box's round ones.
-pub(crate) fn inner_corner(t: &DesktopTheme) -> Pixels {
-    t.scaled(CORNER) - px(1.)
 }
 
 /// Lifts the box off the page without the weight of a panel that floats over it.

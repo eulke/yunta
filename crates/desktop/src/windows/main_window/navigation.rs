@@ -470,7 +470,12 @@ impl MainWindow {
             .child(div().flex_1())
             .children(
                 active
-                    .filter(|_| s.status_notice.is_none())
+                    .filter(|run| {
+                        s.status_notice.is_none()
+                            && self
+                                .run_on_show(cx)
+                                .is_none_or(|view| view.read(cx).run() != &run.id)
+                    })
                     .and_then(|run| run.usage.meter.as_ref())
                     .map(|meter| {
                         usage_meter(

@@ -1,5 +1,5 @@
-//! What runs use and what limits it, on the screens that are not the window of a run and over the
-//! app's own examples, and the way to each limit with the keys alone.
+//! What runs use and what limits it, in a run and in the app's lists. Each limit is reachable
+//! with the keys alone.
 
 use yunta_domain::id::ProviderId;
 use yunta_domain::spend::{CostSource, MeterLevel};
@@ -10,7 +10,7 @@ use yunta_testkit::run_window::RunWindowScript;
 
 use crate::daemon::ScriptDaemon;
 use crate::desk::{primary, Desk, Outcome, TALL};
-use crate::window::Seen;
+use crate::window::{Seen, SMALLEST};
 
 /// Longer than what a confirmation waits before it can be signed.
 const ARMED: i64 = 500;
@@ -37,7 +37,8 @@ fn is_near(run: &RunView) -> bool {
     meter.is_some_and(|meter| meter.level == MeterLevel::Near && !run.status.is_final())
 }
 
-/// The amount, how close it is and the bar are the ones the daemon worded, in every list.
+/// The same warning follows a run from the list into the box. It appears once in the run.
+/// Reached by: `crates/desktop/src/windows/main_window/navigation.rs`
 #[test]
 fn the_lists_say_what_a_run_uses_and_how_close_it_is() -> Outcome {
     let mut desk = examples()?;
@@ -51,8 +52,76 @@ fn the_lists_say_what_a_run_uses_and_how_close_it_is() -> Outcome {
     assert_eq!(desk.level_of(&of_it), MeterLevel::Near);
 
     desk.click(&format!("sidebar-run-{}", run.id))?;
+    assert!(!desk.shows("status-usage"));
+    assert!(desk.at("run-usage-button")?.label.contains(&reads));
+    assert_eq!(desk.level_of("run-usage-button"), MeterLevel::Near);
+    desk.store.update(&mut desk.cx, |store, cx| {
+        store.open_file_tab("README.md".to_string(), None);
+        cx.notify();
+    });
+    desk.settle()?;
+    assert!(!desk.shows("run-usage-button"));
     assert_eq!(desk.at("status-usage")?.value, reads);
-    assert_eq!(desk.level_of("status-usage"), MeterLevel::Near);
+    Ok(())
+}
+
+/// Even in a short window the meter stays beside the actions. Its card opens above them.
+#[test]
+fn the_run_keeps_usage_with_the_actions() -> Outcome {
+    let mut seen = Seen::at("spending", TALL)?;
+    let desk = &mut seen.desk;
+    for small in [false, true] {
+        if small {
+            desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+        }
+        let bar = desk.bounds("run-bar").ok_or("no actions")?;
+        let meter = desk.bounds("run-usage-button").ok_or("no usage")?;
+        assert!(bar.contains(&meter.center()), "{bar:?} misses {meter:?}");
+        assert!(!desk.shows("status-usage"));
+        desk.click("run-usage-button")?;
+        let card = desk.bounds("run-usage-card").ok_or("no usage card")?;
+        assert!(card.bottom() <= meter.top(), "{card:?} covers {meter:?}");
+        desk.press("escape")?;
+        assert_eq!(desk.focused()?.id, "run-usage-button");
+    }
+    Ok(())
+}
+
+/// Signing keeps the amount in sight and names the same way back as the plan.
+/// Reached by: `crates/desktop/src/views/run_window/writing.rs`, `crates/desktop/src/views/run_window/confirming.rs`
+#[test]
+fn the_plan_says_where_each_choice_goes_and_keeps_the_meter() -> Outcome {
+    let mut seen = Seen::after("plan_gate", TALL, |daemon| {
+        let spending = daemon.script().moment("spending").expect("a metered run");
+        daemon.served().at.run.usage = spending.run.usage;
+    })?;
+    let desk = &mut seen.desk;
+    let used = desk.at("run-usage-button")?.label;
+    desk.write("run-text", "Prove attempt 64.")?;
+    assert_eq!(
+        desk.label("run-option-approve"),
+        "Approve plan, goes to build, recommended"
+    );
+    assert_eq!(
+        desk.label("run-option-adjust"),
+        "Request changes, returns to plan"
+    );
+    desk.click("run-option-adjust")?;
+    assert_eq!(desk.label("run-confirm"), "Request changes");
+    assert_eq!(desk.label("run-usage-button"), used);
+    assert!(!desk.shows("status-usage"));
+    Ok(())
+}
+
+/// Reading the run without permission to write still gives access to its usage.
+#[test]
+fn a_viewer_can_open_the_meter() -> Outcome {
+    let mut seen = Seen::away_as(Role::Viewer, "spending", TALL, |_| {})?;
+    seen.goes_to_the_run(&seen.run.clone())?;
+    let desk = &mut seen.desk;
+    assert!(!desk.shows("run-text"));
+    desk.click("run-usage-button")?;
+    assert!(desk.shows("run-usage-card"));
     Ok(())
 }
 
@@ -168,7 +237,7 @@ fn prices_an_organization_hides_are_said_to_be_hidden() -> Outcome {
     Ok(())
 }
 
-/// The card opens from the header, goes on to the form of the limit, and an amount is granted.
+/// The card opens from the box, goes on to the form of the limit, and an amount is granted.
 #[test]
 fn the_keys_alone_raise_the_limit_of_a_run() -> Outcome {
     let mut seen = Seen::at("spending", TALL)?;

@@ -32,8 +32,8 @@ use yunta_protocol::methods::Role;
 use yunta_protocol::thread::{RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{RunView, VoiceMessage};
 use yunta_render::run_window::{
-    held_open, opens_by_itself, rows_kept, Action, ChatAct, Focus, KeptNote, Link, MenuAct,
-    NoteStanding, Press, Reaction, RunWindow, WritingBox,
+    held_open, opens_by_itself, rows_kept, Action, Audience, ChatAct, Focus, KeptNote, Link,
+    MenuAct, NoteStanding, Press, Reaction, RunWindow, WritingBox,
 };
 
 use crate::workspace::{
@@ -636,6 +636,12 @@ impl DesktopStore {
         let Some(screen) = self.run_screen_at(&place) else {
             return Vec::new();
         };
+        if matches!(action, Action::Press(Press::Interrupt | Press::Send))
+            && matches!(screen.window.writing_box(now), WritingBox::Writing(boxed)
+                if boxed.audience() == Some(Audience::SideChat))
+        {
+            return Vec::new();
+        }
         if action != Action::Open {
             // What a list asked for gives way to what the person does since.
             screen.asks = None;

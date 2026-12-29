@@ -505,10 +505,11 @@ impl TuiTheme {
     /// has.
     #[must_use]
     pub fn words(&self, text: &str) -> String {
-        const IN_ASCII: [(char, &str); 16] = [
+        const IN_ASCII: [(char, &str); 17] = [
             ('·', "-"),
             ('…', "..."),
             ('→', "->"),
+            ('↩', "<-"),
             ('←', "<-"),
             ('›', ">"),
             ('−', "-"),
