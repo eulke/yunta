@@ -19,6 +19,6 @@
 + ? Ship the change as a pull request? --------------------+
 |   1 minor finding is still open.                         |
 | What should change before it ships?                      |
-| 2 [Ask for changes -> plan]  1 [Ship pull request -> pr] |
+| 2 [Ask for changes <- plan]  1 [Ship pull request -> pr] |
 +----------------------------------------------------------+
   1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

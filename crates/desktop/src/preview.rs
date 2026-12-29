@@ -320,6 +320,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             node: node_plan.clone(),
             visit: 2,
             runner: "builder".to_string(),
+            icon: models::icon("builder"),
             provider: "claude".to_string(),
             cli: Some(KnownCli::Claude),
             model: "claude-opus-5-6".to_string(),

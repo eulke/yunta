@@ -239,6 +239,7 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         node: NodePath::parse(step).expect("the step has a path"),
         visit,
         runner: "builder".into(),
+        icon: None,
         provider: "codex".into(),
         cli: None,
         model: "gpt-6.2-sol".into(),

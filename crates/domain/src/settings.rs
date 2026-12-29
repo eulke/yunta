@@ -3,7 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::{parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, PriceSource};
+use crate::config::{
+    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, PriceSource, RunnerIcon,
+    RunnerPersonality,
+};
 use crate::limit_keys::LimitKeys;
 use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
 use crate::policy::OrgPolicy;
@@ -66,6 +69,10 @@ pub struct ConfigRunnerChoice {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fallback: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<RunnerPersonality>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

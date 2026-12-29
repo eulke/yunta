@@ -7,8 +7,8 @@ use gpui::{
     div, percentage, prelude::*, svg, AnyView, App, Context, Div, ElementId, FontWeight, Hsla,
     Render, Role, SharedString, Stateful, Svg, Transformation, Window,
 };
-use yunta_domain::config::KnownCli;
-use yunta_domain::id::NodePath;
+use yunta_domain::config::{KnownCli, RunnerIcon};
+use yunta_domain::id::{NodePath, SessionId};
 use yunta_domain::mark::Marked;
 use yunta_domain::model::capital;
 use yunta_domain::outline::StepStanding;
@@ -214,6 +214,88 @@ impl RenderOnce for Chevron {
         Icon::Next
             .draw(&t, size, t.ink_muted())
             .with_transformation(Transformation::rotate(percentage(0.25 * down)))
+    }
+}
+
+/// The face belongs to the runner even if another provider supplies its model.
+pub(crate) fn runner_face(icon: Option<RunnerIcon>, t: &DesktopTheme, size: f32) -> Svg {
+    let (image, color): (&[u8], usize) = match icon.unwrap_or(RunnerIcon::Helmet) {
+        RunnerIcon::Helmet => (
+            include_bytes!("../../../../web/src/brand/runners/helmet.svg"),
+            0,
+        ),
+        RunnerIcon::Robot => (
+            include_bytes!("../../../../web/src/brand/runners/robot.svg"),
+            1,
+        ),
+        RunnerIcon::Cat => (
+            include_bytes!("../../../../web/src/brand/runners/cat.svg"),
+            7,
+        ),
+        RunnerIcon::Owl => (
+            include_bytes!("../../../../web/src/brand/runners/owl.svg"),
+            4,
+        ),
+        RunnerIcon::Fox => (
+            include_bytes!("../../../../web/src/brand/runners/fox.svg"),
+            2,
+        ),
+        RunnerIcon::Wizard => (
+            include_bytes!("../../../../web/src/brand/runners/wizard.svg"),
+            6,
+        ),
+        RunnerIcon::Sprout => (
+            include_bytes!("../../../../web/src/brand/runners/sprout.svg"),
+            5,
+        ),
+        RunnerIcon::Astronaut => (
+            include_bytes!("../../../../web/src/brand/runners/astronaut.svg"),
+            3,
+        ),
+    };
+    svg()
+        .data(image)
+        .size(t.scaled(size))
+        .flex_shrink_0()
+        .text_color(t.series(color))
+}
+
+/// A configured face beside a step or model, where the runner's name needs a label of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunnerMark {
+    name: SharedString,
+    icon: RunnerIcon,
+}
+
+impl RunnerMark {
+    pub(crate) fn new(name: &str, icon: Option<RunnerIcon>) -> Option<Self> {
+        let icon = icon?;
+        (!name.is_empty()).then(|| Self {
+            name: name.to_owned().into(),
+            icon,
+        })
+    }
+
+    pub(crate) fn of_session(run: Option<&RunView>, id: &SessionId) -> Option<Self> {
+        let session = run?.sessions.iter().find(|session| session.id == *id)?;
+        Self::new(&session.runner, session.icon)
+    }
+
+    pub(crate) fn draw(&self, of: &str, t: &DesktopTheme, size: f32) -> Stateful<Div> {
+        let label = SharedString::from(format!("Runner: {}", self.name));
+        let id = SharedString::from(format!("{of}/runner"));
+        let selector = id.to_string();
+        let theme = *t;
+        div()
+            .id(id)
+            .debug_selector(move || selector)
+            .role(Role::Image)
+            .aria_label(label.clone())
+            .tooltip(move |_, cx| tip(label.clone(), theme, cx))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(runner_face(Some(self.icon), t, size))
     }
 }
 

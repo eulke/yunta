@@ -18,7 +18,7 @@ use lines::{empty_means, inherited, lines_of, AmountLine, LimitPart};
 use runners::Place;
 pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
-use yunta_domain::config::KnownCli;
+use yunta_domain::config::{KnownCli, RunnerConfig};
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 use yunta_protocol::methods::ProjectUsageView;
 
@@ -315,7 +315,14 @@ impl FactoryWorkspaceView {
             label,
             true,
             t,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
+                if !this.settings.advanced
+                    && !this
+                        .runners
+                        .update(cx, |runners, cx| runners.apply_identity(window, cx))
+                {
+                    return;
+                }
                 this.disarm_destructive();
                 this.settings.advanced = !this.settings.advanced;
                 if !this.settings.advanced {
@@ -378,10 +385,10 @@ impl FactoryWorkspaceView {
     }
 
     pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {
-        self.patch_settings(edits.0.clone(), cx);
+        self.patch_settings(edits.edits.clone(), cx);
         if self.settings.error.is_some() {
             self.runners
-                .update(cx, |runners, cx| runners.read_again(cx));
+                .update(cx, |runners, cx| runners.read_again(edits, cx));
         }
     }
 
@@ -395,19 +402,20 @@ impl FactoryWorkspaceView {
         }
     }
 
-    /// The draft of `scope` with the runner being added in it. `None` when the draft refuses it.
+    /// The draft of `scope` with any open identity and new runner. Keep both if the patch fails.
     pub(super) fn draft_to_save(
         &mut self,
         scope: ConfigScope,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx));
+        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx))?;
         if !edits.is_empty() {
             self.patch_settings(edits, cx);
         }
         if self.settings.error.is_some() {
             return None;
         }
+        self.runners.update(cx, |runners, cx| runners.accepted(cx));
         let editor = self.store.read(cx).config_editors.get(&scope)?;
         Some(editor.draft_source.clone())
     }
@@ -967,7 +975,7 @@ impl FactoryWorkspaceView {
             ConfigScope::Organization => "Organization policy".into(),
         };
         head = head.child(super::super::components::heading(title, 16., t));
-        if ed.is_dirty() {
+        if ed.is_dirty() || self.runners.read(cx).has_identity_edit(cx) {
             head = head.child(hint("Unsaved changes", t));
         }
         if store.new_run().is_some() && scope == ConfigScope::Project {
@@ -1194,9 +1202,8 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
         if form.fields.iter().any(|f| &f.path == path) {
             return;
         }
-        let is_in_table = |group: &str, key: &str| {
-            group == "runners" && ["provider", "model", "effort", "fallback"].contains(&key)
-        };
+        let is_in_table =
+            |group: &str, key: &str| group == "runners" && RunnerConfig::KEYS.contains(&key);
         if matches!(path.as_slice(), [key] if key == "version")
             || matches!(path.as_slice(), [group, _, key] if is_in_table(group, key))
         {

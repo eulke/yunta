@@ -430,11 +430,15 @@ impl Paints<'_> {
         let mut left: Vec<RowInk> = Vec::new();
         let chosen = writing.recipients.iter().find(|to| to.chosen);
         if writing.recipients.len() > 1 {
-            let label = chosen.map_or("", |to| to.label.as_str());
-            let words = format!("{} {}", self.pen.clean(label), theme.opens_glyph());
+            let label = chosen
+                .map(|to| self.screen.recipient_label(to))
+                .unwrap_or_default();
+            let opens = format!(" {}", theme.opens_glyph());
+            let label = self.pen.narrower(display_width(&opens)).short(&label);
+            let words = format!("{label}{opens}");
             left.push(self.pen.row().stop(Stop::Recipient, words, theme.muted()));
         } else if let Some(alone) = writing.recipients.first() {
-            let label = self.pen.clean(&alone.label);
+            let label = self.pen.short(&self.screen.recipient_label(alone));
             left.push(self.pen.row().say(label, theme.muted()));
         }
         if let Some(note) = &writing.note {
@@ -457,7 +461,16 @@ impl Paints<'_> {
             return vec![act];
         };
         let opens = format!(" {}", theme.opens_glyph());
-        let label = self.pen.narrower(display_width(&opens)).short(&model.label);
+        let label =
+            crate::theme::with_runner(&model.label, None, model.runner.as_str(), model.icon);
+        let space = self.pen.narrower(display_width(&opens));
+        let mut label = space.short(&label);
+        if let (Some(_), Some(provider)) = (model.icon, &model.provider) {
+            let full = space.clean(&format!("{label} · {provider}"));
+            if display_width(&full) <= space.cells {
+                label = full;
+            }
+        }
         let style = if writing.off.is_some() {
             theme.muted()
         } else {
@@ -476,7 +489,8 @@ impl Paints<'_> {
         let theme = self.pen.theme;
         let mut words = button.label.clone();
         if let Some(to) = &button.to {
-            words = format!("{words} → {to}");
+            let arrow = if to.is_return() { "↩" } else { "→" };
+            words = format!("{words} {arrow} {}", to.node());
         }
         if button.recommended {
             words.push_str(" · recommended");

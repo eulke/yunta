@@ -14,6 +14,7 @@ import type {
 } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
 import { ExplainedFigure } from "../../models/ModelFigure";
+import { RunnerName } from "../../models/RunnerName";
 import { stepAgents } from "../../models/relay";
 import {
   decidedAt,
@@ -113,10 +114,10 @@ function OneStep({
         <Visits sign={step.sign} />
       </p>
       <small>{stepSays(run, step)}</small>
-      {stepAgents(run.sessions, step).map(({ role, figure }) => (
+      {stepAgents(run.sessions, step).map(({ role, runner, icon, figure }) => (
         <small key={role} className="run-step-agent">
-          {role === null ? null : <span>{role} </span>}
-          <ExplainedFigure of={figure} />
+          {role && role !== runner && <span>{role} </span>}
+          {runner && <RunnerName name={runner} icon={icon} />} <ExplainedFigure of={figure} />
         </small>
       ))}
       {visits.length > 0 ? (

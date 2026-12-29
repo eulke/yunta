@@ -125,7 +125,7 @@ function one<T extends HTMLElement = HTMLElement>(
 /** What a button is called: its words without whom it goes to or why it is off. */
 function labelOf(button: HTMLElement): string {
   const named_ = button.getAttribute("aria-label");
-  if (named_) return named_;
+  if (named_) return named_.replace(/^Send to .+$/, "Send");
   const copy = button.cloneNode(true) as HTMLElement;
   for (const aside of all("small, [hidden], .run-recommended", copy)) aside.remove();
   return words(copy);
@@ -142,7 +142,7 @@ function shownButton(button: HTMLElement) {
   expect(button.getAttribute("aria-disabled")).toBe(String(why !== null));
   return {
     label: labelOf(button),
-    to: words(button.querySelector("small")).replace(/^→ /, "") || null,
+    to: words(button.querySelector("small > span:last-child")) || null,
     main: button.dataset.main === "true",
     recommended: button.querySelector(".run-recommended") !== null,
     model: button.previousElementSibling?.matches(PILL)
@@ -641,9 +641,8 @@ class Driver {
         return this.click(this.button(ANSWER, found(waiting, question)));
       }
       case "write_to": {
-        const recipient = within(this.box()).getByRole("combobox", { name: "Recipient" });
-        await this.user.selectOptions(recipient, step.to);
-        return settle();
+        await this.click(within(this.box()).getByRole("button", { name: /^Recipient:/ }));
+        return this.click(screen.getByRole("menuitemradio", { name: step.to }));
       }
       case "write":
         return this.write(this.text, step.text);
@@ -718,6 +717,10 @@ class Driver {
         // A sheet covers the box, and its own button closes it.
         const done = this.byHand && screen.queryByRole("button", { name: "Done" });
         if (done) await this.click(done);
+        if (step.button === "Interrupt turn…") {
+          await this.click(within(this.box()).getByRole("button", { name: /^Recipient:/ }));
+          return this.click(screen.getByRole("menuitem", { name: step.button }));
+        }
         return this.click(this.button(step.button, one(".run-bar", this.box())));
       }
       case "open_models":
@@ -1167,7 +1170,8 @@ class Driver {
         };
         if (!step.menu) return states(step, seen);
         const menu = (await this.menu()).map(words);
-        states(step, { ...seen, menu });
+        const expected = { ...step, menu: ["Record", ...step.menu] };
+        states(expected, { ...seen, menu });
         await this.user.keyboard("{Escape}");
         return settle();
       }
@@ -1175,11 +1179,13 @@ class Driver {
         expect(openPicker() !== null).toBe(step.open);
         return;
       case "meter_shows": {
-        const { step: _, left, ...stated } = step;
-        const meter = one(".run-meter");
+        const { step: _, left, amount, ...stated } = step;
+        const meter = one(".run-foot .run-meter");
         const reader = meter.getAttribute("aria-label")?.replace(/^Used /, "") ?? "";
-        expect(shownMeter(meter, reader)).toMatchObject(stated);
-        // The header has no room for what is left, and who hears it hears it.
+        expect(shownMeter(meter, reader)).toMatchObject({
+          ...stated,
+          amount: amount.replace(" of $", " / $"),
+        });
         if (left) expect(reader).toContain(left);
         return;
       }
@@ -1287,18 +1293,41 @@ class Driver {
     }
   }
 
-  private boxShows({ step: _, ...stated }: StepOf<"box_shows">) {
+  private async boxShows({ step: _, ...stated }: StepOf<"box_shows">) {
     expect(document.getElementById("run-confirmation"), "the box confirms").toBeNull();
     const box = this.box();
-    const select = box.querySelector("select[aria-label=Recipient]") as HTMLSelectElement | null;
-    const recipients = select
-      ? [...select.options].map(words)
-      : all(".run-to:not(.run-passing)", box).map(words);
+    const picker = box.querySelector<HTMLElement>('button[aria-label^="Recipient:"]');
+    const to =
+      picker?.getAttribute("aria-label")?.slice("Recipient: ".length) ??
+      (words(box.querySelector(".run-to:not(.run-passing)")) || undefined);
+    let recipients = to ? [to] : [];
+    const sending = stated.buttons?.some(({ label }) => label === "Send");
+    if (picker && (stated.recipients || sending)) {
+      await this.click(picker);
+      const menu = within(screen.getByRole("menu"));
+      const choices = menu.getAllByRole("menuitemradio");
+      recipients = choices.map(labelOf).filter((label) => label !== "Side chat");
+      const selected = found(
+        choices.find((item) => item.getAttribute("aria-checked") === "true"),
+        "recipient",
+      );
+      expect(labelOf(selected)).toBe(to);
+      if (sending) {
+        const asks = stated.buttons?.find(({ label }) => label === "Ask in side chat");
+        expect(to === "Side chat").toBe(Boolean(asks?.main));
+        if (asks) expect(menu.getByRole("menuitemradio", { name: "Side chat" })).toBeTruthy();
+        const interrupts = stated.buttons?.some(({ label }) => label === "Interrupt turn…");
+        const interrupt = menu.queryByRole("menuitem", { name: "Interrupt turn…" });
+        expect(Boolean(interrupt)).toBe(interrupts && !asks?.main);
+        if (interrupt) expect(interrupt.getAttribute("aria-disabled")).not.toBe("true");
+      }
+      await this.user.keyboard("{Escape}");
+      await settle();
+    }
     // What passes in a moment stands beside whom the box writes to, and not under what it asks.
     const passing = all(".run-passing", box).map(words);
     const reads = (it: string) => it === READING_OPTIONS;
     const why = all(".run-why .run-line:not([data-tone])", box).map(words);
-    const to = select ? words(select.selectedOptions[0]) : recipients[0];
     const off = all(".run-why .run-line[data-tone]", box).map(words).join(" ");
     const amount = shownAmount(box);
     const seen: Record<keyof ShownBox, unknown> = {
@@ -1326,7 +1355,16 @@ class Driver {
       why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
-    const { asks, buttons, notes, leeway_options: ways, new_limit, may_not_fit, ...rest } = stated;
+    const {
+      asks,
+      buttons: actions,
+      notes,
+      leeway_options: ways,
+      new_limit,
+      may_not_fit,
+      ...rest
+    } = stated;
+    const buttons = sending ? actions?.filter((button) => button.main) : actions;
     // What the box asks says whom the answer is for, so nothing repeats it.
     const isSaid = to === undefined && /^(Answer|Start) /.test(stated.to ?? "");
     if (isSaid) expect(seen.heading).not.toBe("");

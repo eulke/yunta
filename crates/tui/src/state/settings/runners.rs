@@ -96,21 +96,6 @@ impl Runners {
         rows.find(|row| row.runner == *runner)
     }
 
-    /// What the line of `runner` says, for the search.
-    pub(super) fn said(&self, runner: &RunnerRef) -> String {
-        let Some(row) = self.row(runner) else {
-            return String::new();
-        };
-        let model = row
-            .model
-            .map(|model| format!("{} {}", model.provider, model.label));
-        [model, row.fallbacks]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     /// What the keys are on in the line of `runner`.
     pub(crate) const fn part_of(&self, runner: &RunnerRef) -> Part {
         match (runner, self.part) {

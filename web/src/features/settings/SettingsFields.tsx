@@ -30,7 +30,16 @@ function titleOf(group: Group) {
 }
 
 const nestedLabels: Record<Group, string[]> = {
-  runners: ["Provider", "Model", "Reasoning effort", "Fallback runners", IF_IT_CANNOT_RUN],
+  runners: [
+    "Icon",
+    "Personality",
+    "Identity",
+    "Provider",
+    "Model",
+    "Reasoning effort",
+    "Fallback runners",
+    IF_IT_CANNOT_RUN,
+  ],
   providers: [
     "Launch with",
     "CLI",

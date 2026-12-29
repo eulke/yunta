@@ -76,7 +76,7 @@ test("covers a phone whole: no key signs what is under it, and one thing opens a
   await yunta.start({ codexAlone: true });
   await newRunOf(page, "look");
   await page.getByRole("button", { name: "Start run", exact: true }).click();
-  const { box, confirmation, evidence, chat, asks, uncover } = runWindow(page);
+  const { box, confirmation, evidence, chat, asks, picks, uncover } = runWindow(page);
   await expect(box.getByRole("heading", { name: "Approve what it found?" })).toBeVisible({
     timeout: 30_000,
   });
@@ -84,7 +84,7 @@ test("covers a phone whole: no key signs what is under it, and one thing opens a
   await asks("Approve");
   const before = yunta.events(id);
 
-  await page.getByRole("button", { name: "Record", exact: true }).click();
+  await picks("Record");
   await expect(evidence).toBeVisible();
   await page.keyboard.press("Control+Enter");
   await page.keyboard.press("a");

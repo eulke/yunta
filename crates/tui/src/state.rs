@@ -1834,6 +1834,11 @@ impl TuiApp {
                 }
                 if !self.is_admin() {
                     self.migrations.disarm_confirm();
+                    if matches!(self.editing_field, Some(settings::Edit::Identity(_))) {
+                        self.close_setting();
+                        self.notice =
+                            Some("Runner edit canceled. Admin access is required.".into());
+                    }
                     if self
                         .lifecycle_confirm
                         .as_ref()

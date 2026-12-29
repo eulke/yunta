@@ -110,8 +110,8 @@ pub use saying::{
 };
 pub use spending::{StepAmount, UsageAct, UsageCard, OPEN_USAGE, RAISE_THE_LIMIT};
 pub use writing::{
-    AmountChoice, AmountField, Asks, Button, Granted, MessageState, NoteOn, OutgoingMessage,
-    PlanFit, Press, Quoted, Quoting, Recipient, Writing, WritingBox,
+    AmountChoice, AmountField, Asks, Audience, Button, Destination, Granted, MessageState, NoteOn,
+    OutgoingMessage, PlanFit, Press, Quoted, Quoting, Recipient, Writing, WritingBox,
 };
 
 /// The button of the row of an open decision that is not in the box.
@@ -162,6 +162,8 @@ pub enum Action {
     /// Brings an open decision to the box: its address, its row, `1 of 2 decisions`.
     GoTo(DecisionId),
     WriteTo(AddresseeKind),
+    /// Change who receives the current message without changing its draft.
+    AddressMessage(Audience),
     Write(String),
     /// `Quote in note`, or in what the box takes.
     Quote(Quoted),
@@ -626,6 +628,7 @@ impl RunWindow {
             }
             Action::GoTo(decision) => self.go_to(&decision),
             Action::WriteTo(to) => self.write_to(&to),
+            Action::AddressMessage(audience) => self.address_message(audience),
             Action::Write(text) => self.write(text),
             Action::Quote(quoted) => self.quote(quoted),
             Action::DropQuote => self.drop_quote(),

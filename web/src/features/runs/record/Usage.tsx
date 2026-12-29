@@ -5,6 +5,7 @@ import { formatCount, formatDollars, formatTokens } from "../../../lib/format";
 import type { RunView } from "../../../protocol/generated";
 import { ModelFigure } from "../../models/ModelFigure";
 import { ProviderMark } from "../../models/ProviderMark";
+import { RunnerName } from "../../models/RunnerName";
 import { alone, figureOf } from "../../models/relay";
 import { bySession, SENTENCES, SESSIONS_SHOWN, type SessionUse, showAll } from "../recordWords";
 import {
@@ -216,8 +217,12 @@ function OneSession({ use }: { use: SessionUse }) {
     <li>
       <details>
         <summary title={title}>
-          <b>{[about, ...marks].join(", ")}</b>
+          <b>
+            {about === session.runner ? <RunnerName name={about} icon={session.icon} /> : about}
+            {marks.map((mark) => `, ${mark}`)}
+          </b>
           <span>
+            {about !== session.runner && <RunnerName name={session.runner} icon={session.icon} />}{" "}
             <ModelFigure of={figureOf(alone(session))} /> <span>visit {session.visit}</span>
           </span>
           <strong>{cost}</strong>

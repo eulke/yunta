@@ -1268,7 +1268,7 @@ pub type ProviderFactory = Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> 
 /// Callback receiving each voice and tool-activity frame of a running session as it happens.
 pub type VoiceSink = Arc<dyn Fn(VoiceMessage) + Send + Sync>;
 
-/// Callback notified whenever a durable run event is appended to the event log.
+/// Callback notified when the log advances or an open turn reports usage.
 pub type RunEventSink = Arc<dyn Fn(&RunId) + Send + Sync>;
 
 /// Production [`ProviderFactory`] returning the real protocol drivers (`ClaudeControlDriver`,

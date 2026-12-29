@@ -65,6 +65,7 @@ use super::arrival::{is_arriving, way_gone, KeptParts};
 use super::components::{pane_width, Icon};
 use super::model_picker::ModelPanel;
 use super::picker::{focus_ring, PanelLeft};
+use super::writing_box::NARROW_TALK;
 use crate::connection::DaemonConnection;
 use crate::run_window::{Evidence, Goal, Pointed, Reading, RecordSection, RunScreen};
 use crate::theme::{eased, DesktopTheme};
@@ -103,13 +104,6 @@ const CHAT_LEAST: f32 = 300.;
 
 /// An answer in a wider column is harder to read and takes room from the thread.
 const CHAT_MOST: f32 = 380.;
-
-/// Under this much width the meter of the run leaves no room beside it for what the run is doing,
-/// so both take a line under the buttons.
-const ONE_LINE_HEADER: f32 = 640.;
-
-/// Under this much width the talk of the window goes closer to its edges.
-const NARROW_TALK: f32 = 520.;
 
 /// Under this height the header, the evidence or the thread, and the box do not all fit: the header
 /// gives way. A box that asks something and has its buttons takes about 200 of it.
@@ -1315,6 +1309,7 @@ impl RunWindowView {
         };
         let steps = every("All steps", steps).map(|(label, step)| Value {
             label,
+            runner: None,
             picked: step == narrow.step,
             does: Does::Narrow(Narrowed {
                 step,
@@ -1323,6 +1318,7 @@ impl RunWindowView {
         });
         let kinds = every("All events", kinds).map(|(label, kind)| Value {
             label,
+            runner: None,
             picked: kind == narrow.kind,
             does: Does::Narrow(Narrowed {
                 kind,
@@ -1514,7 +1510,8 @@ impl Render for RunWindowView {
         let head =
             (self.shows_its_title()).then(|| self.header(header.as_ref(), gone, &t, window, cx));
         let untold = (header.as_ref()).and_then(|header| self.untold(header, &t, cx));
-        let writes = untold.is_none() || !matches!(writing, WritingBox::Reading);
+        let has_meter = header.as_ref().is_some_and(|header| header.meter.is_some());
+        let shows_box = untold.is_none() || !matches!(writing, WritingBox::Reading) || has_meter;
         let middle = if covers {
             div().size_full().child(self.evidence_pane(&t, cx))
         } else if let Some(untold) = untold {
@@ -1527,8 +1524,7 @@ impl Render for RunWindowView {
             WritingBox::Writing(writing) if writing.asks == Asks::Questions => THREAD_LEAST,
             _ => 0.,
         };
-        // A thread nobody can tell has nothing to write about.
-        let foot = writes.then(|| self.foot(&writing, gone, &t, window, cx));
+        let foot = shows_box.then(|| self.foot(&writing, gone, &t, window, cx));
         let talk = div()
             .flex_1()
             .min_w_0()

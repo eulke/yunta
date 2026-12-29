@@ -5,9 +5,10 @@
 //! stopped the sample run.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use yunta_domain::config::{
-    parse_config, provider_name, Config, ConfigScope, KnownCli, RunnerConfig,
+    parse_config, provider_name, Config, ConfigScope, KnownCli, RunnerConfig, RunnerIcon,
 };
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
@@ -38,6 +39,7 @@ providers:
 runners:
   builder:
     provider: claude
+    icon: helmet
     model: opus
     effort: high
     fallback: [reviewer]
@@ -48,6 +50,7 @@ runners:
     fallback: [builder, claude/claude-opus-5-5, claude/claude-haiku-4-5]
   reviewer:
     provider: codex
+    icon: owl
     effort: medium
     fallback: [reviewer-alt]
   reviewer-alt:
@@ -146,19 +149,23 @@ fn not_installed() -> LaunchIssueView {
     }
 }
 
-fn config() -> Config {
+static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     let layer = parse_config(PROJECT_CONFIG, ConfigScope::Project);
     layer.map(|layer| layer.config).unwrap_or_default()
+});
+
+pub(super) fn icon(name: &str) -> Option<RunnerIcon> {
+    CONFIG.run.runners.get(&RunnerName::parse(name).ok()?)?.icon
 }
 
 /// The runners of the sample project, as its configuration writes them.
 pub(crate) fn runners() -> BTreeMap<RunnerName, RunnerConfig> {
-    config().run.runners
+    CONFIG.run.runners.clone()
 }
 
 /// The runners of the sample project, for who writes a workflow.
 pub(crate) fn project_runners() -> ProjectRunners {
-    ProjectRunners::new(Some(super::new_run::PROJECT.to_owned()), config())
+    ProjectRunners::new(Some(super::new_run::PROJECT.to_owned()), CONFIG.clone())
 }
 
 /// What the rule of `runner` reads.
@@ -176,10 +183,12 @@ pub(crate) fn today(runner: &RunnerConfig) -> Option<ExactModel> {
 /// What a step that asks for the runner `name` of the sample project starts with.
 pub(crate) fn seat(name: &str) -> SeatView {
     let runner = RunnerName::parse(name).unwrap_or_else(|_| RunnerName::example());
-    let model = runners().get(&runner).and_then(today);
+    let configured = CONFIG.run.runners.get(&runner);
+    let model = configured.and_then(today);
     SeatView {
         role: runner.clone(),
         runner,
+        icon: configured.and_then(|runner| runner.icon),
         cli: model.as_ref().and_then(|model| model.cli),
         model: model.map_or_else(String::new, |model| model.to_string()),
         picked: false,
@@ -194,10 +203,9 @@ pub(crate) fn picked(pick: &ModelPick, runner: &RunnerConfig) -> Option<ExactMod
         None => runner.effort.clone(),
     };
     today(&RunnerConfig {
-        provider: pick.provider.clone()?,
         model: Some(pick.model.clone()),
         effort,
-        fallback: Vec::new(),
+        ..RunnerConfig::new(pick.provider.clone()?)
     })
 }
 
@@ -208,6 +216,7 @@ fn runners_of(provider: &str) -> BTreeMap<String, RunnerModelView> {
         .map(|(name, runner)| {
             let rule = ModelRule::read(runner.model.as_deref(), &offered);
             let view = RunnerModelView {
+                icon: runner.icon,
                 label: rule_of(&runner),
                 today: today(&runner),
                 newer: offered.newer_than(&rule).map(|model| model.name.clone()),

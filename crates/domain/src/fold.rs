@@ -2193,17 +2193,13 @@ mod tests {
         state.config.runners.insert(
             builder.clone(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("opus".into()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         let rebound = crate::config::RunnerConfig {
-            provider: crate::id::ProviderId::parse("antigravity").unwrap(),
             model: Some("gemini-4-neon".into()),
-            effort: None,
-            fallback: Vec::new(),
+            ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("antigravity").unwrap())
         };
         let state = fold(
             state,

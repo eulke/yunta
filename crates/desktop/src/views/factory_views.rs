@@ -2296,9 +2296,18 @@ impl FactoryWorkspaceView {
                                 } else {
                                     "Review changes"
                                 },
-                                !editing && (ed.is_dirty() || show_diff),
+                                show_diff
+                                    || ed.is_dirty()
+                                    || self.runners.read(cx).has_identity_edit(cx),
                                 theme,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, _, window, cx| {
+                                    if !show_diff
+                                        && !this.runners.update(cx, |runners, cx| {
+                                            runners.apply_identity(window, cx)
+                                        })
+                                    {
+                                        return;
+                                    }
                                     this.store.update(cx, |s, cx| {
                                         if let Some(e) = s.config_editors.get_mut(&scope) {
                                             e.show_diff_preview = !e.show_diff_preview;

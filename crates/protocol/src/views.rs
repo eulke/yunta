@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy};
+use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy, RunnerIcon};
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
@@ -125,28 +125,30 @@ pub struct RunView {
 /// How far a run had come when a view of it was read. Of two views of one run, the one that saw it
 /// further was read later.
 ///
-/// The forge goes on answering about the pull request of a run whose log is closed, so at one
-/// revision that is what tells them apart: a pull request goes on no further once it merged.
+/// Between log entries an open turn accumulates tokens. Its settlement advances the revision
+/// and can reset the count to zero. After the run ends its pull request can still merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RunProgress {
-    revision: u64,
+    pub revision: u64,
     merged: bool,
-}
-
-impl RunProgress {
-    #[must_use]
-    pub fn of(revision: u64, pull_request: Option<&PullRequestView>) -> Self {
-        Self {
-            revision,
-            merged: pull_request.is_some_and(PullRequestView::is_merged),
-        }
-    }
+    in_progress_tokens: u64,
 }
 
 impl RunView {
     #[must_use]
     pub fn progress(&self) -> RunProgress {
-        RunProgress::of(self.revision, self.pull_request.as_ref())
+        RunProgress {
+            revision: self.revision,
+            merged: self
+                .pull_request
+                .as_ref()
+                .is_some_and(PullRequestView::is_merged),
+            in_progress_tokens: self
+                .usage
+                .meter
+                .as_ref()
+                .map_or(0, |meter| meter.in_progress.tokens),
+        }
     }
 
     /// The last delivery judgment only applies to the commit it checks.
@@ -282,6 +284,8 @@ pub struct SeatView {
     /// Which reviewer it is, or its runner when the step has one session.
     pub role: RunnerName,
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
@@ -422,6 +426,8 @@ pub struct StoppedSessionView {
     pub step: NodePath,
     /// The runner the workflow asks for, whose sessions the pick is for.
     pub runner: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     /// The one reviewer the pick is for, when it cannot be for every session of `runner`: the step
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -984,6 +990,9 @@ pub struct SessionView {
     pub node: NodePath,
     pub visit: u32,
     pub runner: String,
+    /// The runner's icon when this session opens. A rebind leaves earlier sessions alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: String,
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1796,6 +1805,8 @@ pub struct ProviderStatusView {
 /// The model of one runner: what its configuration says and what that is today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerModelView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub rule: ModelRule,
     /// The rule in words: `Latest Opus`.
     pub label: String,
@@ -2244,6 +2255,8 @@ pub struct ExecutionSeat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionRunner {
     pub name: RunnerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RunnerIcon>,
     pub provider: ProviderId,
     /// What its configuration says, in words: `Latest Opus`.
     pub rule: String,
@@ -3031,6 +3044,7 @@ mod tests {
             node: NodePath::parse("sort").unwrap(),
             visit: 1,
             runner: "builder".to_string(),
+            icon: None,
             provider: "claude".to_string(),
             cli: None,
             model: "claude-opus-5-6".to_string(),

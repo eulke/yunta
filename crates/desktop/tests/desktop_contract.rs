@@ -7933,6 +7933,7 @@ mod new_run_script {
             node: NodePath::parse(node).unwrap(),
             visit,
             runner: runner.to_string(),
+            icon: None,
             provider: "codex".to_string(),
             cli: Some(KnownCli::Codex),
             model: "gpt-6.2-sol".to_string(),
@@ -10274,6 +10275,50 @@ mod new_run_script {
         );
         desk.press(&primary("n"));
         assert!(desk.on_screen());
+    }
+
+    /// The limit stays beside Start run even when the choices wrap. A picker leaves the start
+    /// in sight, and the box keeps its width and its place across the page as the run opens.
+    ///
+    /// Reached by: `crates/desktop/src/views/new_run/page.rs`, `crates/desktop/src/views/picker.rs`, `crates/desktop/src/views/run_window/writing.rs`, `crates/desktop/src/views/writing_box.rs`
+    #[gpui::test]
+    fn the_limit_stays_by_start_and_the_box_keeps_its_width(cx: &mut TestAppContext) {
+        for (width, height) in [(1200., 860.), (728., 520.), (380., 680.)] {
+            let mut desk = Desk::open(cx, &script());
+            let size = gpui::size(px(width), px(height));
+            let window = Bounds::new(gpui::point(px(0.), px(0.)), size);
+            desk.cx.simulate_resize(size);
+            desk.take(json!([
+                step("open"),
+                asked("acme/build"),
+                typed("request", "Fix the crash"),
+                step("report")
+            ]));
+            let frame = desk.bounds("new-run-box").unwrap();
+            let limit = desk.bounds(LIMIT).unwrap();
+            let start = desk.bounds("new-run-start").unwrap();
+            assert_eq!(limit.center().y, start.center().y);
+            let gap = start.left() - limit.right();
+            assert!(
+                gap >= px(0.) && gap < start.size.height,
+                "{limit:?} {start:?}"
+            );
+            assert_eq!(start.intersect(&frame), start);
+            assert_eq!(limit.intersect(&frame), limit);
+
+            desk.click("new-run-pill-decisions");
+            let panel = desk.bounds("new-run-picker").unwrap();
+            assert_eq!(panel.intersect(&window), panel);
+            assert!(!panel.intersects(&start), "{panel:?} {start:?}");
+            desk.start_becomes(&started("acme/build", Some("Fix the crash")));
+            desk.next_frame(Duration::from_secs(1));
+            let thread = desk.bounds("run-box").unwrap();
+            assert_eq!(
+                (thread.left(), thread.right()),
+                (frame.left(), frame.right())
+            );
+            assert!(desk.run_box().focused);
+        }
     }
 
     /// The box and the route go to their places on the page of the run from where the screen had

@@ -1,10 +1,16 @@
+.new-run,
+.run-col {
+  width: min(696px, 100%);
+  margin-inline: auto;
+  padding-inline: 20px;
+}
 .writing-box {
-  border: 1px solid var(--s-border-default);
-  border-radius: var(--s-radius-lg);
+  border: 1px solid light-dark(#cbd2df, #444d60);
+  border-radius: 21px;
   background: var(--s-surface-raised);
   box-shadow:
-    var(--s-shadow-sm),
-    0 8px 24px -12px rgb(15 17 23 / 0.18);
+    0 1px 3px rgb(12 22 43 / 0.07),
+    0 6px 17px -6px rgb(12 22 43 / 0.12);
   view-transition-name: yunta-box;
 }
 .writing-box:has(.growing-text:focus) {
@@ -29,6 +35,28 @@
   color: var(--s-ink-muted);
   opacity: 1;
 }
+.writing-box .run-text {
+  min-height: 60px;
+  max-height: 150px;
+  padding: 16px 19px 12px;
+  font-size: 16.5px;
+  line-height: 25px;
+  letter-spacing: -0.009em;
+  caret-color: var(--s-tone-accent-fg);
+}
+.writing-box .run-delivery {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 51px;
+  padding: 0 8px 7px 9px;
+}
+@container (width < 520px) {
+  .writing-box .run-delivery {
+    gap: 3px;
+    padding-inline: 6px;
+  }
+}
 
 ::view-transition-group(yunta-box) {
   animation-duration: 320ms;
@@ -41,11 +69,10 @@
   object-position: 0 0;
   overflow: clip;
 }
-/* The box a run opens with is wider than the one it grows from, and takes the focus under a
-   pointer: until it is whole, its image lacks the border it is cut before. */
+/* The browser captures the box before focus moves into the run. */
 @media (pointer: fine) {
   ::view-transition-new(yunta-box) {
-    border-radius: var(--s-radius-lg);
+    border-radius: 21px;
     outline: 1px solid var(--s-border-focus);
     outline-offset: -1px;
   }

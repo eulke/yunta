@@ -2468,6 +2468,46 @@
       "entries": ["request", "planning"],
       "addressees": ["planner"]
     },
+    "planning_with_usage": {
+      "run": {
+        "revision": 3,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J00000000000000000S0P1AN",
+            "node": "plan",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "standing": "running",
+            "backend": "seatbelt"
+          }
+        ],
+        "usage": {
+          "meter": {
+            "spent": { "cost": "0", "tokens": 0 },
+            "in_progress": { "cost": "4.76", "tokens": 1190000 },
+            "reserved": { "cost": "0", "tokens": 0 },
+            "limit": {},
+            "measure": "cost",
+            "level": "clear",
+            "amount": "$4.76",
+            "reader": "$4.76"
+          },
+          "models": [],
+          "steps": []
+        }
+      },
+      "outlook": { "text": "Nothing for you until the plan is ready" },
+      "says": "Planning",
+      "entries": ["request", "planning"],
+      "addressees": ["planner"]
+    },
     "plan_gate": {
       "run": {
         "revision": 10,
@@ -7410,7 +7450,7 @@
           "step": "box_shows",
           "buttons": [
             { "label": "Ask in side chat" },
-            { "label": "Adjust plan with this note", "to": "plan", "main": true },
+            { "label": "Request changes", "to": "plan", "main": true },
             { "label": "Approve plan", "to": "build", "main": false, "recommended": true }
           ]
         },
@@ -7447,7 +7487,7 @@
           "quote": "step overflow",
           "text": "",
           "buttons": [
-            { "label": "Adjust plan with this note", "to": "plan", "main": true },
+            { "label": "Request changes", "to": "plan", "main": true },
             { "label": "Approve plan", "to": "build", "main": false, "recommended": true }
           ]
         }
@@ -7463,13 +7503,13 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "focus_on", "at": "confirmation" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "confirmation_shows",
-          "title": "Confirm: Adjust plan",
-          "confirm": "Adjust plan",
+          "title": "Confirm: Request changes",
+          "confirm": "Request changes",
           "blocked": "Reading what follows from it…"
         },
         { "step": "confirm" },
@@ -7528,6 +7568,8 @@
         { "step": "press", "button": "Adjust plan" },
         {
           "step": "confirmation_shows",
+          "title": "Confirm: Adjust plan",
+          "confirm": "Adjust plan",
           "lines": [
             "Goes back to plan. You can send it back 2 more times after this.",
             "Nothing goes with it. The agent only learns that you sent it back."
@@ -7548,6 +7590,7 @@
         { "step": "press", "button": "Adjust plan" },
         {
           "step": "confirmation_shows",
+          "confirm": "Adjust plan",
           "lines": ["Goes back to plan."],
           "notes": [
             {
@@ -8508,7 +8551,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "words_would_go",
@@ -8549,7 +8592,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "words_would_go",
@@ -8576,7 +8619,7 @@
         { "step": "run_moves", "to": "planning_again" },
         {
           "step": "confirmation_shows",
-          "title": "Confirm: Adjust plan",
+          "title": "Confirm: Request changes",
           "blocked": "Sending…",
           "reads_again": false
         },
@@ -8828,7 +8871,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         { "step": "link", "state": "offline" },
         { "step": "link", "state": "online" },
@@ -8866,7 +8909,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "words_would_go",
@@ -8916,7 +8959,7 @@
         { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "words_would_go",
@@ -8971,7 +9014,7 @@
       "steps": [
         { "step": "open" },
         { "step": "write", "text": "Prove attempt 64." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         { "step": "words_read", "text": "Prove attempt 64." },
         {
           "step": "words_would_go",
@@ -9514,7 +9557,7 @@
           "words": "Cap the delay at one minute"
         },
         { "step": "write", "text": "Name the constant." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         {
           "step": "words_read",
           "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "Name the constant." }]
@@ -9571,7 +9614,7 @@
           "words": "Cap the delay at one minute"
         },
         { "step": "write", "text": "Name the constant MAX_ATTEMPTS." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         {
           "step": "words_read",
           "notes": [
@@ -9772,7 +9815,7 @@
           ]
         },
         { "step": "write", "text": "Make it a setting." },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         {
           "step": "words_read",
           "notes": [{ "part": { "kind": "choice", "id": "where" }, "text": "Make it a setting." }]
@@ -9872,7 +9915,7 @@
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
-        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "press", "button": "Request changes" },
         {
           "step": "words_read",
           "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "See the quoted line." }]
@@ -12759,7 +12802,7 @@
               "kind": "relay",
               "models": "Opus 5.6 → GPT 6.2 Sol",
               "label": "flagged request",
-              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.2 Sol, which gets the files as they are and a summary.",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. second takes over as builder with GPT 6.2 Sol, which gets the files as they are and a summary.",
               "along": "through"
             },
             {
@@ -12992,6 +13035,19 @@
       "rule": "Nothing was used and nothing limits it, so there is nothing to say.",
       "at": "building",
       "steps": [{ "step": "open" }, { "step": "no_meter" }, { "step": "no_usage_card" }]
+    },
+    {
+      "name": "the_meter_advances_during_a_turn",
+      "rule": "A request can report usage before the log advances. An earlier read at the same revision cannot take it back.",
+      "at": "planning",
+      "steps": [
+        { "step": "open" },
+        { "step": "no_meter" },
+        { "step": "run_moves", "to": "planning_with_usage" },
+        { "step": "meter_shows", "amount": "$4.76", "level": "clear" },
+        { "step": "late_answer", "of": "planning" },
+        { "step": "meter_shows", "amount": "$4.76", "level": "clear" }
+      ]
     },
     {
       "name": "the_meter_opens_into_what_it_is_made_of",

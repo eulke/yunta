@@ -1108,9 +1108,17 @@ async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets
     );
 }
 
+/// A native resume keeps the runner's instructions in its history. A fresh conversation after
+/// a failed resume needs them again.
+///
+/// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_fails() {
-    let (_tmp, engine) = setup_engine_with_workflow("resume-turn1-fallback");
+    let style = "Report risks first.";
+    let (_tmp, engine) = setup_engine_with_config(&format!(
+        "version: 1\nrunners:\n  builder: {{ provider: claude, model: sonnet, personality: {style} }}\n"
+    ));
+    save_ask_workflow(&engine, "resume-turn1-fallback");
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::LateHandleFailResumedTurn1,
@@ -1184,6 +1192,10 @@ async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_f
         "resumed open must receive late-learned handle from SessionClosed"
     );
     assert_eq!(opens[2].resume_handle, None);
+    for (open, expected) in opens.iter().zip([1, 0, 1]) {
+        let prompt = open.prompts.first().expect("a turn");
+        assert_eq!(prompt.matches(style).count(), expected, "{prompt}");
+    }
     let fallback_prompt = opens[2].prompts.first().expect("fallback prompt");
     assert!(
         fallback_prompt.contains("confirm: true"),

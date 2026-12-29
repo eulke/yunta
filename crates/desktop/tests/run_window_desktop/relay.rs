@@ -4,6 +4,7 @@
 
 use gpui::{point, px, Bounds, Modifiers, MouseButton, Pixels, Point};
 use serde_json::json;
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_domain::session_model::{RelayCause, StandInView};
 use yunta_protocol::methods::Role;
@@ -331,10 +332,17 @@ fn a_line_runs_beside_everything_the_other_model_does() -> Outcome {
 /// Who wrote an answer stands after its words, at the right: on the last line when it fits there,
 /// and on one of its own when it does not. Nobody copies it with the answer.
 ///
-/// Reached by: `crates/render/src/run_window/listening.rs`
+/// Reached by: `crates/render/src/run_window/listening.rs`, `crates/desktop/src/views/run_window/paint/relay.rs`
 #[test]
 fn who_wrote_an_answer_stands_after_its_words() -> Outcome {
-    let mut run = Cap::at("building", Role::Approver)?;
+    let mut run = Cap::after("building", Role::Approver, |daemon| {
+        let mut served = daemon.served();
+        let mut sessions = served.at.run.sessions.iter_mut();
+        let session = sessions
+            .find(|session| session.id == cap())
+            .expect("it caps");
+        session.icon = Some(RunnerIcon::Owl);
+    })?;
     let other = opus_4_8();
     run.says("I read the policy first.", None)?;
     run.says("The limit lives in one place.", Some(&other))?;
@@ -353,6 +361,10 @@ fn who_wrote_an_answer_stands_after_its_words() -> Outcome {
     );
     let (own, other_words) = (named("talk#0"), named("talk#1"));
     let name = run.bounds(&named("say:2:0/by"))?;
+    assert_eq!(
+        run.desk.label(&named("say:2:0/by/runner")),
+        "Runner: builder"
+    );
     let words = run.bounds(&other_words)?;
     assert!(name.top() < words.bottom() && name.bottom() <= words.bottom() + px(1.));
 
@@ -542,6 +554,32 @@ fn a_relay_to_another_runner_comes_in_too() -> Outcome {
     let node = run.bounds(&format!("{}/node", relay.id))?;
     assert!(node.size.width < px(20.));
     assert_eq!(run.told().len(), 1);
+    Ok(())
+}
+
+/// The incoming runner owns the relay, while the step and recipient keep their original role.
+///
+/// Reached by: `crates/render/src/relay.rs`, `crates/desktop/src/views/run_window/paint/relay.rs`
+#[test]
+fn a_named_fallback_takes_the_relay_and_the_recipient() -> Outcome {
+    let mut run = Cap::after("capping_on_sol", Role::Approver, |daemon| {
+        for session in &mut daemon.served().at.run.sessions {
+            session.icon = Some(if session.runner == "second" {
+                RunnerIcon::Fox
+            } else {
+                RunnerIcon::Helmet
+            });
+        }
+    })?;
+    let relay = run.relay()?;
+    assert_eq!(
+        run.desk.label(&format!("{}/runner", relay.id)),
+        "Runner: second"
+    );
+    assert_eq!(run.desk.label(&format!("{STEP}/runner")), "Runner: second");
+    let recipient = run.desk.at("run-recipient")?;
+    assert_eq!(recipient.value, "To cap · builder");
+    assert_eq!(recipient.description, "Runner: second");
     Ok(())
 }
 

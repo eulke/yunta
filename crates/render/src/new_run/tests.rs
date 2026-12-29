@@ -320,6 +320,43 @@ fn correction() -> Screen {
 
 // The pills.
 
+/// Picking one model for two runners keeps the owner of each row and its open picker.
+///
+/// Reached by: `crates/protocol/src/views.rs`
+#[test]
+fn picking_the_same_model_keeps_each_runners_identity() {
+    let mut screen = Screen::with("deep", |script| {
+        for runner in &mut script.runners {
+            runner.icon = match runner.name.as_str() {
+                "builder" => Some(RunnerIcon::Helmet),
+                "fixer" => Some(RunnerIcon::Owl),
+                _ => None,
+            };
+        }
+        script.runners.reverse();
+    });
+    screen.report(vec![], &[]);
+    screen.pick_model(Some("All steps"), "Sonnet 5.6");
+    screen.models(ModelsAction::Open);
+    let steps = screen.step_models();
+    let all = steps.all.expect("a choice for every step");
+    assert_eq!((all.runner, all.icon), (None, None));
+    for (label, name, icon) in [
+        ("plan, implement", "builder", RunnerIcon::Helmet),
+        ("fix", "fixer", RunnerIcon::Owl),
+    ] {
+        let row = steps.rows.iter().find(|row| row.label == label).unwrap();
+        assert_eq!(row.reads, "Sonnet 5.6 · Medium");
+        assert_eq!(row.runner.as_ref().map(RunnerName::as_str), Some(name));
+        assert_eq!(row.icon, Some(icon));
+        screen.models(ModelsAction::Enter(row.sessions.clone()));
+        let models = screen.row_models();
+        assert_eq!(models.runner, row.runner);
+        assert_eq!(models.icon, row.icon);
+        screen.models(ModelsAction::Back);
+    }
+}
+
 /// A provider that has not said which version a rule stands for leaves the words of the rule.
 #[test]
 fn a_model_whose_version_nobody_knows_reads_as_its_rule() {

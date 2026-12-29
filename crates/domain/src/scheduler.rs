@@ -2677,10 +2677,8 @@ nodes:
         cfg.run.runners.insert(
             crate::id::RunnerName::parse("builder").unwrap(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("claude-sonnet-4-6".to_string()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg

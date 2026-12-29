@@ -328,9 +328,17 @@ impl RunWindowView {
                 div()
                     .flex_shrink_0()
                     .w(relative(SESSION_SHARE))
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(5.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.ink_primary())
-                    .child(line.about.clone()),
+                    .children(
+                        line.runner
+                            .as_ref()
+                            .map(|runner| runner.draw(&row.key, t, 18.)),
+                    )
+                    .child(div().min_w_0().child(line.about.clone())),
             )
             .child(
                 div()

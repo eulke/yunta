@@ -181,7 +181,7 @@ describe("what a person writes on a card", () => {
     await press(quote as HTMLElement);
     await user.type(within(box()).getByRole("textbox"), "Ask me first.");
     await settle();
-    await press(within(box()).getByRole("button", { name: /^Adjust plan/ }));
+    await press(within(box()).getByRole("button", { name: /^Request changes/ }));
     // The page asks what the notes would do before it lets anybody sign.
     const asked = daemon.next(({ method }) => method === "decision.get");
     await act(async () => asked.answer(decisionAt(daemon.at, asked.params.decision_id)));
@@ -189,7 +189,7 @@ describe("what a person writes on a card", () => {
     await passes(HELD);
     const confirmation = document.getElementById("run-confirmation") as HTMLElement;
     await press(within(confirmation).getByRole("checkbox"));
-    await press(within(confirmation).getByRole("button", { name: /^Adjust plan/ }));
+    await press(within(confirmation).getByRole("button", { name: /^Request changes/ }));
 
     const sent = daemon.resolved?.params;
     expect(sent?.option).toBe("adjust");
@@ -214,6 +214,8 @@ describe("what a person writes on a card", () => {
     const [quote] = within(claim as HTMLElement).getAllByRole("button", { name: /^Quote in/ });
     await press(quote as HTMLElement);
     await user.type(within(box()).getByRole("textbox"), "Why this one?");
+    await press(within(box()).getByRole("button", { name: "Recipient: Side chat" }));
+    await press(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
     await press(within(box()).getByRole("button", { name: /^Send/ }));
     const sent = daemon.next(({ method }) => method === "session.steer");
     expect(sent.params.message).toBe(`> the claim  ${text.data.slice(3, 16)}\nWhy this one?`);

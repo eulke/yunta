@@ -9,7 +9,7 @@ export function StepInside({ entry, step }: { entry: string; step: Step }) {
   const { sessions, state, output, findings, why } = step;
   return (
     <>
-      <Talk of={entry} sessions={sessions} working={state.kind === "running"} />
+      <Talk of={entry} sessions={sessions} working={state.kind === "running"} hasBy={!!step.by} />
       {output ? <pre className="run-output">{output}</pre> : null}
       {findings.length > 0 ? (
         <div className="run-findings">

@@ -22,6 +22,7 @@ use gpui::{
 };
 
 use super::paint::relay::room_for;
+use super::piece::Byline;
 use super::RunWindowView;
 use crate::theme::{mono_font_family, DesktopTheme};
 
@@ -54,7 +55,7 @@ pub(super) struct End<'a> {
     /// Its agent writes on, so it ends in a caret.
     pub(super) goes_on: bool,
     /// Who wrote it, whose name is painted over the room it takes here.
-    pub(super) by: Option<&'a SharedString>,
+    pub(super) by: Option<&'a Byline>,
 }
 
 /// Letters that take their room and show nothing. A color with no ink does not say that: a style
@@ -227,7 +228,7 @@ impl RunWindowView {
         let (fill, code) = (selected_look(t), code_look(t));
         let end = words.plain.len();
         let caret = if after.goes_on { CARET } else { "" };
-        let room = after.by.map(|by| room_for(by)).unwrap_or_default();
+        let room = after.by.map(room_for).unwrap_or_default();
         let writing = HighlightStyle {
             color: Some(t.tone_accent_fg()),
             ..HighlightStyle::default()

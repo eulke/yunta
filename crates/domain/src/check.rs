@@ -4234,12 +4234,7 @@ nodes:
         let mut config = Config::default();
         config.run.runners.insert(
             crate::id::RunnerName::parse("inspect").unwrap(),
-            crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
-                model: None,
-                effort: None,
-                fallback: Vec::new(),
-            },
+            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         let check = |yaml: &str, profile| {
             check_workflow(
@@ -4612,10 +4607,8 @@ nodes:
         cfg.run.runners.insert(
             crate::id::RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("claude-sonnet-4-6".into()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 5;
@@ -4675,10 +4668,8 @@ nodes:
         cfg.run.runners.insert(
             crate::id::RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("claude-sonnet-4-6".into()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         cfg.run.limits.call_depth = 4;
@@ -5030,10 +5021,8 @@ nodes:
         config.run.runners.insert(
             crate::id::RunnerName::parse("r").unwrap(),
             crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
                 model: Some("claude-sonnet-4-6".into()),
-                effort: None,
-                fallback: Vec::new(),
+                ..crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap())
             },
         );
         for (leaf, expected) in [(builds.as_str(), true), (plans, false)] {
@@ -5052,12 +5041,7 @@ nodes:
         let mut cfg = Config::default();
         cfg.run.runners.insert(
             RunnerName::parse("r").unwrap(),
-            crate::config::RunnerConfig {
-                provider: crate::id::ProviderId::parse("claude").unwrap(),
-                model: None,
-                effort: None,
-                fallback: Vec::new(),
-            },
+            crate::config::RunnerConfig::new(crate::id::ProviderId::parse("claude").unwrap()),
         );
         cfg.run.limits.call_depth = 3;
 

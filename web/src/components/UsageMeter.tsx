@@ -155,7 +155,13 @@ export function LevelMark({ level }: { level: MeterLevel }) {
 }
 
 /** `$22.31 of $25`, the figure first and what surrounds it with less weight. */
-export function MeterAmount({ of: { amount, aside } }: { of: Pick<Meter, "amount" | "aside"> }) {
+export function MeterAmount({
+  of: { amount, aside },
+  compact = false,
+}: {
+  of: Pick<Meter, "amount" | "aside">;
+  compact?: boolean;
+}) {
   const [, before = "", figure = amount, after = ""] =
     /^(at least )?(.+?)( of .+)?$/.exec(amount) ?? [];
   return (
@@ -163,7 +169,7 @@ export function MeterAmount({ of: { amount, aside } }: { of: Pick<Meter, "amount
       <span className="usage-amount">
         {before}
         <b>{figure}</b>
-        {after}
+        {compact ? after.replace(/^ of (?=[$\d])/, " / ") : after}
       </span>
       {aside ? (
         <>

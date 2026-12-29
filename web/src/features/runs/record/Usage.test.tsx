@@ -169,13 +169,16 @@ it("says of each session the model it ran and the one that answered there, and w
     const stand_in = { model_name: "Opus 4.8", from: "Opus 5.6", because: "flagged" } as const;
     run.sessions = run.sessions.map((session, at) => ({
       ...sessionOf(session, at, `${9 - at}.00`),
+      icon: session.runner === "second" ? "owl" : "fox",
       ...(at === 0 ? { stand_in } : {}),
     }));
   });
   expect(sessions()).toEqual([
-    "task-0Opus 5.6 then Opus 4.8 visit 1$9.00",
-    "task-1GPT 6.2 Sol · Medium visit 1$8.00",
-    "task-2Opus 5.6 · High visit 1$7.00",
+    "task-0builder Opus 5.6 then Opus 4.8 visit 1$9.00",
+    "task-1second GPT 6.2 Sol · Medium visit 1$8.00",
+    "task-2builder Opus 5.6 · High visit 1$7.00",
   ]);
+  const usage = within(screen.getByRole("region", { name: "By session" }));
+  expect(usage.getByText("second").querySelector('[data-face="owl"]')).toBeTruthy();
   expect(screen.getAllByText(SENTENCES.output_counts_reasoning)).toHaveLength(3);
 });

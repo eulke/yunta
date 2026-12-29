@@ -884,22 +884,31 @@ impl PaintedTable {
         let fallbacks = fallbacks.map(|at| edge + at);
         let sign = format!("{} ", grid.theme.cursor_glyph());
         let bare = |words: &str| words.trim_start_matches(&sign).to_string();
+        // A configured icon has its own column. All names start at the same cell,
+        // including the ones with a blank in that column.
+        let name = grid
+            .words(heading + 1, edge + 2..width - edge)
+            .first()
+            .map_or(edge + 2, |(x, words)| {
+                x + words.split_once("] ").map_or(0, |(icon, _)| icon.len() + 2)
+            });
         let mut seen = Self::default();
         for y in heading + 1..screen.len() {
-            let name = edge + 2;
-            let words = grid.words(y, edge..width - edge);
+            let full = inside(y);
+            let full = bare(full.trim());
+            if full.trim_start_matches("+ ") == "Add runner" {
+                break;
+            }
+            let words = grid.words(y, name..width - edge);
             let Some((x, first)) = words.first() else {
                 break;
             };
-            if bare(first).trim_start_matches("+ ") == "Add runner" {
-                break;
-            }
-            let starts = grid.text(y, name..name + 1).trim() != "";
-            if starts && grid.ink(name, y) == Ink::Warning {
+            let starts = *x == name;
+            if grid.ink(edge + 2, y) == Ink::Warning {
                 let row = seen.rows.last_mut();
                 if let Some(row) = row {
                     let said = row.problem.take().map(|said| format!("{said} "));
-                    row.problem = Some(said.unwrap_or_default() + first);
+                    row.problem = Some(said.unwrap_or_default() + &full);
                 }
                 continue;
             }
@@ -912,7 +921,7 @@ impl PaintedTable {
                     ..ShownRunner::default()
                 };
                 let is_on = (edge..width - edge).any(|x| grid.ink(x, y) == Ink::Selected);
-                if is_on || *x == edge {
+                if is_on || grid.text(y, edge..edge + 2) == sign {
                     seen.on = Some(row.name.clone());
                 }
                 seen.rows.push(row);

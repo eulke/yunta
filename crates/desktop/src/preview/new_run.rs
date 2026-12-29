@@ -510,6 +510,7 @@ fn execution(run: &RunRequest, now: Timestamp) -> ExecutionPlan {
         .into_iter()
         .map(|(name, config)| ExecutionRunner {
             name,
+            icon: config.icon,
             rule: models::rule_of(&config),
             model: models::today(&config),
             blocked: blocked(&config.provider),

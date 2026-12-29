@@ -41,7 +41,7 @@ use crate::exec_loop::steps::LEAVE_OUT;
 use crate::left_out::steps_left_out;
 use crate::limit_stops::{LimitStops, Now};
 use crate::model_views::{
-    models_run, nobody_left, reviews_done, seat_views, sessions_that_went_on,
+    models_run, nobody_left, reviews_done, runner_icon, seat_views, sessions_that_went_on,
 };
 use crate::next_steps::NextSteps;
 use crate::notes::{
@@ -400,6 +400,10 @@ pub(crate) fn project_run_view_spending(
                 };
                 let own = ran.own();
                 let before = went_on.get(session);
+                let (runner, icon) = match runner_name {
+                    Some(name) => (name.to_string(), runner_icon(&state, name)),
+                    None => (provider.to_string(), None),
+                };
                 sessions_map.insert(
                     session.clone(),
                     SessionView {
@@ -411,10 +415,8 @@ pub(crate) fn project_run_view_spending(
                         id: session.clone(),
                         node: node.clone(),
                         visit: *visit,
-                        runner: runner_name
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| provider.to_string()),
+                        runner,
+                        icon,
                         provider: provider.to_string(),
                         cli: *cli,
                         model: own.id.clone(),
@@ -3441,6 +3443,58 @@ mod tests {
     use yunta_protocol::error::ErrorCode;
     use yunta_store::blobs::LocalBlobStore;
     use yunta_testkit::plans;
+
+    /// Two runners on the same model keep their own icons. A rebind changes only sessions that
+    /// open after it, and an old session with only a provider has no runner icon.
+    ///
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/model_views.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn a_session_keeps_its_runners_icon_as_it_opens() {
+        use serde_json::json;
+        use yunta_domain::config::RunnerIcon::{Fox, Helmet, Owl};
+
+        let bind = |runner: &str, icon: &str| {
+            json!({
+                "kind": "runner_rebound", "runner": runner,
+                "config": { "provider": "claude", "icon": icon, "personality": "Private style." }
+            })
+        };
+        let opens = |id, runner: Option<&str>| {
+            json!({
+                "kind": "session_opened", "session": SessionId::from_parts(1, id),
+                "node": "build", "visit": 1, "provider": "claude", "model": "opus",
+                "runner_name": runner, "review_role": "builder",
+                "launch": yunta_domain::launch::SessionLaunch::example()
+            })
+        };
+        let events = log_of(vec![
+            bind("builder", "helmet"),
+            bind("claude", "owl"),
+            opens(1, Some("builder")),
+            opens(2, Some("claude")),
+            bind("builder", "fox"),
+            opens(3, Some("builder")),
+            opens(4, None),
+            opens(5, Some("other")),
+        ]);
+        let run = project_run_view(&RunId::example(), &events, None, None, &|_| None);
+        let identities = run.sessions.iter().map(|it| (it.runner.as_str(), it.icon));
+        assert_eq!(
+            identities.collect::<Vec<_>>(),
+            [
+                ("builder", Some(Helmet)),
+                ("claude", Some(Owl)),
+                ("builder", Some(Fox)),
+                ("claude", None),
+                ("other", None),
+            ]
+        );
+        let view = serde_json::to_value(&run).unwrap();
+        let sessions = &view["sessions"];
+        assert_eq!(sessions[0]["icon"], "helmet");
+        assert!(sessions[3].get("icon").is_none());
+        assert!(!view.to_string().contains("Private style."));
+    }
 
     /// A read of a run has each visit that failed, and its command's status without what it
     /// printed. The limit of visits that the run reaches next is no failure of the step it did not

@@ -94,7 +94,7 @@ fn models(tell: &mut Telling, receipt: &Receipt) {
         }
         let who = Who {
             before: SharedString::default(),
-            titles: false,
+            runner: None,
             after: figure.label().unwrap_or_default().to_string().into(),
             heard: heard(&figure).into(),
             figure,

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28">
+  <title>Robot</title>
+  <path d="M12.6 4.6H11a1.8 1.8 0 1 1 0-3.6h6a1.8 1.8 0 1 1 0 3.6h-1.6V7h3.8a4 4 0 0 1 4 4v1H4.8v-1a4 4 0 0 1 4-4h3.8ZM2 14h1v7H2q-1.6 0-1.6-2v-3q0-2 1.6-2Zm24 0h-1v7h1q1.6 0 1.6-2v-3q0-2-1.6-2Z"/>
+  <path fill-rule="evenodd" d="M4.8 13.6h18.4V20q0 5-5 5H9.8q-5 0-5-5ZM9.1 17.5v2.2a1.4 1.4 0 0 0 2.8 0v-2.2a1.4 1.4 0 0 0-2.8 0Zm7 0v2.2a1.4 1.4 0 0 0 2.8 0v-2.2a1.4 1.4 0 0 0-2.8 0Z"/>
+</svg>

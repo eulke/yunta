@@ -2138,6 +2138,16 @@ impl<'a> Driver<'a> {
         stated("note", words, note.as_ref())?;
 
         for button in &held.buttons {
+            let to = button.to.as_ref().map(|to| {
+                let arrow = if to.is_return() { "↩" } else { "→" };
+                format!(" {arrow} {}", to.node())
+            });
+            let more = if button.recommended {
+                " · recommended"
+            } else {
+                ""
+            };
+            stays(&format!("{}{}{more}", button.label, to.unwrap_or_default()))?;
             let Some(model) = &button.model else {
                 continue;
             };
@@ -2151,22 +2161,13 @@ impl<'a> Driver<'a> {
         }
         let offered = held.buttons.into_iter().map(|button| ShownButton {
             label: button.label,
-            to: button.to,
+            to: button.to.map(|to| to.node().to_string()),
             main: button.main,
             recommended: button.recommended,
             off: button.off,
             model: button.model.map(|model| model.label),
         });
         let offered: Vec<ShownButton> = offered.collect();
-        for button in &offered {
-            let to = button.to.as_ref().map(|to| format!(" → {to}"));
-            let more = if button.recommended {
-                " · recommended"
-            } else {
-                ""
-            };
-            stays(&format!("{}{}{more}", button.label, to.unwrap_or_default()))?;
-        }
         // As they stand, from the left of the first row to the right of the last.
         let labels: Vec<&str> = offered.iter().map(|button| button.label.as_str()).collect();
         here.says_in_order(&the_box, labels)?;

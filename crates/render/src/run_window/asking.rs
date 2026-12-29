@@ -260,7 +260,7 @@ impl RunWindow {
         let Some(draft) = self.draft_in_the_box() else {
             return Reaction::default();
         };
-        let question = std::mem::take(&mut draft.text).trim().to_string();
+        let question = draft.take_message().trim().to_string();
         self.chat.open = true;
         let reaction = self.ask(question.clone(), false);
         if reaction.send.is_empty() {
@@ -350,6 +350,9 @@ impl RunWindow {
                 self.chat.give_the_question_back();
             }
             self.chat.problem = None;
+            if chat.unavailable.is_some() && self.chat.takes_questions(self.may_ask()) {
+                self.keep_questions_private();
+            }
             self.chat.chat = Some(chat);
         }
         self.chat_wakes()

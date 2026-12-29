@@ -1,29 +1,50 @@
 /* biome-ignore-all lint/style/noDescendingSpecificity: the rule compares the last part of a selector alone, and these are parts of different controls */
 
-/* What a run uses, wherever its window says it: the meter of the header and its card, the amounts
-   that raise a limit, the line of the side chat, and the record. */
-
-/* The meter of the header. */
 .run-meter {
-  display: inline-flex;
+  display: flex;
+  flex: 0 1 auto;
   align-items: center;
-  min-height: 30px;
+  gap: 7px;
+  min-width: 0;
+  min-height: 44px;
   margin-left: auto;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: var(--s-radius-md);
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+  overflow-wrap: anywhere;
 }
 .run-meter:hover {
-  --meter-surface: color-mix(in srgb, var(--s-border-strong) 13%, var(--s-surface-base));
-  background: var(--meter-surface);
+  background: var(--hover);
 }
 .run-meter[data-state="open"] {
-  --meter-surface: color-mix(in srgb, var(--s-border-strong) 24%, var(--s-surface-base));
-  border-color: var(--s-border-default);
-  background: var(--meter-surface);
+  background: var(--press);
 }
-.run-meter ~ .run-opens-record {
-  margin-left: 0;
+.run-meter .usage-amounts {
+  justify-content: flex-end;
+  text-align: right;
+}
+.run-meter .usage-amount b {
+  color: var(--s-ink-body);
+}
+.run-meter[data-level="near"] b {
+  color: var(--s-tone-warning-fg);
+}
+.run-meter[data-level="reached"] b {
+  color: var(--s-tone-danger-fg);
+}
+.run-meter .run-arc {
+  width: 17px;
+  height: 17px;
+}
+.run-delivery .run-meter {
+  max-width: 54%;
+}
+.run-delivery[data-private="true"] .run-meter:has(.run-arc)::before {
+  font-size: 12px;
+  content: "Run";
 }
 
 /* Its card. */
@@ -482,39 +503,12 @@
   padding-bottom: 9px;
 }
 
-/* The room around the words of the meter is part of the gap to what stands beside it, so what the
-   run waits for keeps to one line. */
-@container (width >= 640px) {
-  .run-calm + .run-meter {
-    margin-left: -4px;
-  }
-  .run-meter + .run-opens-record {
-    margin-left: -6px;
-  }
-}
-
-/* Under this width the meter leaves no room beside it for what the run is doing, so both take a
-   line under the buttons. */
-@container (width < 640px) {
-  .run-meta:has(> :is(.run-calm, .run-meter))::after {
-    flex: 0 0 100%;
-    order: 8;
-    content: "";
-  }
-  .run-meta > .run-status {
-    flex: 1;
-    min-width: 0;
-    white-space: normal;
-  }
-  .run-meta > .run-calm {
-    order: 9;
-  }
-  .run-meta > .run-meter {
-    order: 10;
-    margin-right: -10px;
-  }
-}
 @container (width < 520px) {
+  .run-meter {
+    gap: 5px;
+    padding-inline: 4px;
+    font-size: 12px;
+  }
   /* An agent against its own limit has the name of its step over its bar. */
   .run-step-used:has(.usage-meter) {
     grid-row: 2;
@@ -522,10 +516,12 @@
     justify-content: flex-start;
   }
 }
-@media (width < 520px), (pointer: coarse) {
-  .run-meter {
-    min-height: 44px;
+@container (width < 382px) {
+  .run-delivery[data-private="true"] .run-meter:has(.run-arc)::before {
+    display: none;
   }
+}
+@media (width < 520px), (pointer: coarse) {
   .usage-card-foot > .picker-link {
     min-height: 44px;
   }

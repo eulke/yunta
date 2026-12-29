@@ -4,6 +4,7 @@ import type {
   Distinct,
   KnownCli,
   RelayCause,
+  RunnerIcon,
   SeatView,
   SessionView,
   StandInView,
@@ -32,6 +33,7 @@ interface SaidOfSession {
   node?: string;
   visit?: number;
   runner?: string;
+  icon?: RunnerIcon;
   task?: string;
   review_role?: string;
   distinct?: Distinct;
@@ -67,9 +69,9 @@ interface Cases {
     visits: number;
     standing?: StepStanding | null;
     review_roles?: Record<string, number | null>;
-    seats: Pick<SeatView, "role" | "cli" | "model">[];
+    seats: (Pick<SeatView, "role" | "model"> & Partial<SeatView>)[];
     sessions: SaidOfSession[];
-    agents: { role?: string; figure: string }[];
+    agents: { role?: string; runner: string | null; icon?: RunnerIcon; figure: string }[];
   }[];
 }
 const cases = casesJson as unknown as Cases;
@@ -115,6 +117,34 @@ function partsOf({ parts }: Figure): string[] {
 // Reached by: `crates/testkit/data/relay.json`, `crates/render/src/relay.rs`,
 // `crates/domain/src/relay.rs`
 describe("who answers in a run", () => {
+  it("keeps the runner of each answer through a fallback, a CLI swap and a rebind", () => {
+    const standIn = { from: "Opus 5.6", model_name: "Opus 4.8", because: "flagged" } as const;
+    const sessions: SessionView[] = [
+      sessionOf({ id: 1, runner: "builder", icon: "cat" }),
+      {
+        ...sessionOf({ id: 2, goes_on_from: 1, runner: "reserve", icon: "owl" }),
+        took_over: { from: "Opus 5.6", because: "down" },
+        stand_in: standIn,
+      },
+      sessionOf({ id: 3, goes_on_from: 2, runner: "reserve", icon: "fox" }),
+    ];
+    const [conversation] = conversations(sessions);
+    if (!conversation) throw new Error("the sessions share a conversation");
+    const entries = entriesOf([
+      { session: 3, seq: 1 },
+      { session: 1, seq: 1 },
+      { session: 2, seq: 1, stand_in: standIn },
+    ]);
+    const { lines } = threadOf(conversation, entries);
+    expect(lines).toMatchObject([
+      { kind: "said", author: { name: "Opus 5.6", runner: "builder", icon: "cat" } },
+      { kind: "relay", runner: "reserve", icon: "owl" },
+      { kind: "relay", runner: "reserve", icon: "owl", listOf: "builder" },
+      { kind: "said", author: { name: "Opus 4.8", runner: "reserve", icon: "owl" } },
+      { kind: "said", author: { name: "Opus 5.6", runner: "reserve", icon: "fox" } },
+    ]);
+  });
+
   it.each(cases.conversations)("a conversation: $case", ({ sessions, entries: heard, reads }) => {
     const entries = entriesOf(heard);
     const read = conversations(sessions.map(sessionOf)).map((conversation) => {
@@ -174,16 +204,20 @@ describe("who answers in a run", () => {
     const node = {
       path: "build",
       visits: step.visits,
-      seats: step.seats as SeatView[],
+      seats: step.seats.map((seat) => ({ runner: seat.role, picked: false, ...seat })),
       standing: step.standing ?? ({ kind: "running" } as const),
       review_roles: Object.fromEntries(
         reviews.map(([role, session]) => [role, session === null ? null : String(session)]),
       ),
     };
-    const read = stepAgents(sessions.map(sessionOf), node).map(({ role, figure }) => ({
-      ...(role === null ? {} : { role }),
-      figure: plainFigure(figure),
-    }));
+    const read = stepAgents(sessions.map(sessionOf), node).map(
+      ({ role, runner, icon, figure }) => ({
+        ...(role === null ? {} : { role }),
+        runner,
+        ...(icon === null ? {} : { icon }),
+        figure: plainFigure(figure),
+      }),
+    );
     expect(read).toEqual(agents);
   });
 });

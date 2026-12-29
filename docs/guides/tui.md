@@ -30,8 +30,10 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 
 1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a part of the [plan](web.md#read-a-plan) or a file. `G` goes to the end.
 2. To comment on a passage, open it, choose its lines with `Shift+↑` and `Shift+↓`, and press `n`. Write the note and keep it.
-3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
+3. Press the number of an option, or write first and then choose the option with `Tab`. `↩` points back to a step. `→` shows where the run goes next. In ASCII these read `<-` and `->`. `Enter` on an empty text never answers.
 4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
+
+When you write a note on a plan with one way back, **Request changes** appears both in the box and in the confirmation. If the workflow offers several ways back, each keeps its own name.
 
 A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
@@ -137,6 +139,7 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
 - Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
 - Press `→` on a runner and `Enter` to choose who takes over, in order, when its provider refuses the account or a request is flagged. `Enter` adds the runner you are on. On **Another model** it opens the models of every provider: `/` searches them, `Enter` adds one and `Esc` closes them. A [model in the list](../reference/language.md#fallbacks-and-picks) shows its name and level, with its provider at the right. `x` removes a row and, from two on, `←` and `→` move it. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
+- Press `f` on a runner to edit its [identity](../reference/language.md#runner-identity). Use `←` and `→` to choose an icon or `Home` to reset it. Press `Tab` for **Personality** and `Ctrl+N` for a new line. `Enter` keeps the edit in the draft and `Esc` cancels it. Press `w` to save.
 - Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
 - Press `Enter` on **When a step needs something outside the plan** to see [its options](web.md#when-a-step-needs-something-outside-the-plan). Move with `↑` and `↓`, and pick one with `Enter`. `e` writes the places where a step asks or goes on, `x` removes one, and `r` goes back to what the other layers say.
 - Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.

@@ -184,6 +184,7 @@ pub(crate) fn plan(
         let own = versions.and_then(|versions| versions.own.as_ref());
         plan.runners.push(ExecutionRunner {
             name: name.clone(),
+            icon: runner.icon,
             provider: cfg.host.launches_as(&runner.provider),
             rule: request.providers.rule_of(runner),
             model: said(name, &Origin::Runner, own),

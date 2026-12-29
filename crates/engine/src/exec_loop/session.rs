@@ -28,7 +28,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
+    Digest, GateId, NodePath, OptionId, OutputName, RunId, RunnerName, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
@@ -1144,7 +1144,7 @@ pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
     live_check_ctx: Arc<Mutex<(String, super::tasks::ClosedTasks)>>,
     session_id: SessionId,
-    runner_name: String,
+    runner_name: RunnerName,
     provider_id: yunta_domain::id::ProviderId,
     /// Whether the model it says is the one its provider runs by default in this run.
     runs_the_default: bool,
@@ -1639,7 +1639,7 @@ impl OpenTaskSession {
                         self.say(engine, frame);
                     }
                     SessionEvent::Usage(request) => {
-                        turn.hears(request, self.runs(), &engine.pricing());
+                        let changed = turn.hears(request, self.runs(), &engine.pricing());
                         let passed = match self.passes_a_limit(engine, &active, &turn) {
                             Ok(passed) => passed,
                             Err(err) => {
@@ -1650,6 +1650,9 @@ impl OpenTaskSession {
                         if passed.is_some() && !is_cut && terminal_fail.is_none() {
                             is_cut = true;
                             self.interrupt().await;
+                        }
+                        if changed {
+                            engine.emit_run_usage(&self.inv.run_id);
                         }
                     }
                     SessionEvent::CapabilityDegraded(deg) => {
@@ -3154,21 +3157,24 @@ async fn run_assigned_session(
             // A reviewer starts another conversation: what the one before read can be of other
             // inputs than the ones its review is counted on.
             let is_a_review = review.is_some();
-            let mut why = "another runner goes on";
-            if let Next::Same { handle } = &cut.next {
-                pending_native_handle = handle.clone().filter(|_| !is_a_review);
-                if handle.is_none() && !is_a_review {
-                    push_pending_degraded(
-                        &mut pending_degraded,
-                        "resume",
-                        format!(
-                            "session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                            cut.session
-                        ),
-                    );
+            let why = match &cut.next {
+                Next::Same { handle } => {
+                    pending_native_handle = handle.clone().filter(|_| !is_a_review);
+                    if handle.is_none() && !is_a_review {
+                        push_pending_degraded(
+                            &mut pending_degraded,
+                            "resume",
+                            format!(
+                                "session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                                cut.session
+                            ),
+                        );
+                    }
+                    "its conversation does not go on"
                 }
-                why = "its conversation does not go on";
-            }
+                Next::Rebound => "the runner's configuration changed",
+                Next::Other | Next::After { .. } => "another runner goes on",
+            };
             if pending_native_handle.is_none() {
                 handover = Some(build_handover_digest(
                     engine,
@@ -4024,7 +4030,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         "provider does not support session resume",
                         &[],
                         &[],
@@ -4056,7 +4062,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         &format!("native resume failed: {err}"),
                         &[],
                         &[],
@@ -4125,7 +4131,7 @@ async fn run_assigned_session(
                 model_name,
                 cli: runner.declaration.builtin,
                 effort: requested_effort.clone(),
-                runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
+                runner_name: Some(runner.name.clone()),
                 resume_handle: opened_handle,
                 launch: session_launch,
             }];
@@ -4222,6 +4228,7 @@ async fn run_assigned_session(
                 // `SessionSpec.system_prompt` above).
                 build_compiled_visit_prompt(
                     &inv,
+                    &runner.name,
                     draft.as_deref(),
                     &knowledge.markdown,
                     handover.as_ref(),
@@ -4324,7 +4331,7 @@ async fn run_assigned_session(
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
-                        &runner.name,
+                        runner.name.as_str(),
                         &detail,
                         &open.last_green_criteria,
                         &open.last_red_criteria,
@@ -4358,7 +4365,7 @@ async fn run_assigned_session(
                 handover = Some(build_handover_digest(
                     engine,
                     &open.inv,
-                    &runner.name,
+                    runner.name.as_str(),
                     &format!("native resume failed on first turn: {err_detail}"),
                     &open.last_green_criteria,
                     &open.last_red_criteria,
@@ -4474,7 +4481,7 @@ mod tests {
     use super::*;
     use yunta_domain::document::{FindingLocation, FindingSeverity};
     use yunta_domain::event::{ActorKind, TurnAllocation};
-    use yunta_domain::id::{FindingId, RunnerName, Seq, Timestamp};
+    use yunta_domain::id::{FindingId, Seq, Timestamp};
 
     /// A native resume finds the session that first recorded its handle for the same provider,
     /// whether that session was opened with the handle or learned it before it closed; a handle

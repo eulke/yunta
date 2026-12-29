@@ -1101,7 +1101,7 @@
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows ask for a runner by name. Here you choose the model that plays it in payments-api."
+          "words": "Workflows use runners by name. Choose each runner's icon, personality, and model in payments-api."
         },
         {
           "step": "runners_show",
@@ -1158,7 +1158,7 @@
       "steps": [
         {
           "step": "lead_says",
-          "words": "Workflows ask for a runner by name. Here you choose the model that plays it in every project."
+          "words": "Workflows use runners by name. Choose each runner's icon, personality, and model in every project."
         }
       ]
     },
@@ -2172,7 +2172,9 @@
               "provider": "claude",
               "model": "opus",
               "effort": "high",
-              "fallback": ["reviewer"]
+              "fallback": ["reviewer"],
+              "icon": "owl",
+              "personality": "Check the assumptions.\nList the risks."
             },
             "reviewer": { "provider": "codex" }
           }
@@ -2200,7 +2202,9 @@
                 "provider": "claude",
                 "model": "sonnet",
                 "effort": "high",
-                "fallback": ["reviewer"]
+                "fallback": ["reviewer"],
+                "icon": "owl",
+                "personality": "Check the assumptions.\nList the risks."
               }
             }
           ]

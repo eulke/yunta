@@ -585,6 +585,27 @@ mod tests {
         );
     }
 
+    /// The run preview identifies the active runner even when the review role has a different name.
+    /// Reached by: `crates/render/src/relay.rs`, `crates/tui/src/views/runs.rs`
+    #[cfg(unix)]
+    #[test]
+    fn runner_icons_keep_the_active_reviewer_and_its_model_in_the_run_preview() {
+        let mut run = yunta_testkit::run_thread::RecordedRun::in_state("beside_reviewing")
+            .unwrap()
+            .run;
+        let agent = run.sessions.iter_mut().find(|s| s.active).unwrap();
+        agent.runner = "rescue".into();
+        agent.icon = Some(yunta_domain::config::RunnerIcon::Fox);
+        let mut app = seeded_app();
+        app.runs.clear();
+        app.apply_news(News::RunsLoaded(vec![run]));
+        app.screen = ScreenId::Runs;
+        app.show_all_runs = true;
+        let grid = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_ascii());
+        assert!(grid.contains("review / [Fox] rescue - reviewer"), "{grid}");
+        assert!(grid.contains("Opus 5.6"), "{grid}");
+    }
+
     /// Reached by: `crates/render/src/views.rs`, `crates/domain/src/mark.rs`, `crates/domain/src/breakdown.rs`
     #[test]
     fn runs_stand_in_groups_that_count_what_failed() {
@@ -1897,6 +1918,7 @@ nodes:
         };
         let mut statuses = script.statuses(&[("codex".to_string(), not_installed)].into());
         let latest = RunnerModelView {
+            icon: None,
             rule: ModelRule::Latest {
                 family: ModelFamily {
                     id: "opus".into(),
@@ -1908,7 +1930,15 @@ nodes:
             newer: None,
             from_starter: false,
         };
-        statuses[0].runner_models = [("builder".to_string(), latest)].into();
+        let reviewer = RunnerModelView {
+            icon: Some(yunta_domain::config::RunnerIcon::Owl),
+            ..latest.clone()
+        };
+        statuses[0].runner_models = [
+            ("builder".to_string(), latest),
+            ("reviewer".to_string(), reviewer),
+        ]
+        .into();
         let changes = CaseLists {
             changes: [
                 (
@@ -1962,6 +1992,7 @@ nodes:
                 "Opus    5.6, 5.5",
                 "Sonnet  5.6 (not allowed)",
                 "builder: Latest Opus",
+                "[Owl] reviewer: Latest Opus",
             ],
             &["Doesn't say its default", "Codex did not answer in time."],
             &["Doesn't say its default", "Checked 2 hours ago"],

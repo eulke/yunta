@@ -89,8 +89,15 @@ it("say the model they start with, whose it is among several, and then the ones 
       step("docs", { ...visited, seats: [...visited.seats] }),
       step("review", {
         seats: [
-          { ...seat, role: "reviewer", cli: "claude", model: "Opus 5.6 · High" },
-          { ...seat, role: "reviewer-2", cli: null, model: "Antigravity default" },
+          { ...seat, role: "reviewer", icon: "fox", cli: "claude", model: "Opus 5.6 · High" },
+          {
+            ...seat,
+            runner: "auditor",
+            role: "reviewer-2",
+            icon: "robot",
+            cli: null,
+            model: "Antigravity default",
+          },
         ],
       }),
       step("ship", { kind: "gate" }),
@@ -102,6 +109,8 @@ it("say the model they start with, whose it is among several, and then the ones 
         ...session,
         id: "01J0000000000000000DRAFT02",
         node: "draft",
+        runner: "backup",
+        icon: "owl",
         provider: "codex",
         cli: "codex",
         model: "gpt-6.2-sol",
@@ -113,11 +122,13 @@ it("say the model they start with, whose it is among several, and then the ones 
       { ...session, id: "01J00000000000000000DOCS01", node: "docs" },
     ],
   );
-  expect(draft).toContain("Haiku 5.5 then GPT 6.2 Sol out of quota");
+  expect(draft).toContain("backup Haiku 5.5 then GPT 6.2 Sol out of quota");
+  expect(screen.getByText("backup").querySelector('[data-face="owl"]')).toBeTruthy();
   expect(draft).not.toContain("builder");
-  expect(docs).toContain("Haiku 5.5 · High");
-  expect(review).toContain("reviewer Opus 5.6 · High");
-  expect(review).toContain("reviewer-2 Antigravity default");
+  expect(docs).toContain("builder Haiku 5.5 · High");
+  expect(review).toContain("reviewer builder Opus 5.6 · High");
+  expect(review).toContain("reviewer-2 auditor Antigravity default");
+  expect(screen.getByText("auditor").querySelector('[data-face="robot"]')).toBeTruthy();
   expect(ship).toBe("shipnot started");
 });
 

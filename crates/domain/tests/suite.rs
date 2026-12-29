@@ -1557,10 +1557,9 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     cfg.runners.insert(
         RunnerName::parse("builder").unwrap(),
         RunnerConfig {
-            provider: ProviderId::parse("claude").unwrap(),
             model: Some("sonnet".to_string()),
             effort: Some("medium".to_string()),
-            fallback: vec![],
+            ..RunnerConfig::new(ProviderId::parse("claude").unwrap())
         },
     );
     cfg.mcp.insert(

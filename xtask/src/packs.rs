@@ -24,15 +24,7 @@ pub fn run() -> Result<(), String> {
     for runner in ["builder", "triage", "reviewer", "reviewer-alt", "fixer"] {
         let name = RunnerName::parse(runner).map_err(|e| e.to_string())?;
         let provider = ProviderId::parse("codex").map_err(|e| e.to_string())?;
-        cfg.run.runners.insert(
-            name,
-            RunnerConfig {
-                provider,
-                model: None,
-                effort: None,
-                fallback: Vec::new(),
-            },
-        );
+        cfg.run.runners.insert(name, RunnerConfig::new(provider));
     }
     let test_cmd = CommandName::parse("test").map_err(|e| e.to_string())?;
     cfg.run.commands.insert(

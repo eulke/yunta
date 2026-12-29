@@ -78,18 +78,28 @@ pub(super) fn rows(
 /// of the models where it fits whole.
 pub(super) fn explained(
     figure: &Figure,
+    runner: Option<String>,
     sign: Span<'static>,
     width: usize,
     inks: Inks,
     theme: &TuiTheme,
 ) -> Vec<Line<'static>> {
     let mut rows = rows(figure, width, inks, theme);
+    let between = Span::styled(format!(" {} ", theme.sep()), inks.quiet);
+    if let Some(name) = runner {
+        let name = Span::styled(name, inks.quiet);
+        match rows.first_mut() {
+            Some(first) if name.width() + between.width() + first.width() <= width => {
+                first.spans.splice(..0, [name, between.clone()]);
+            }
+            _ => rows.insert(0, Line::from(name)),
+        }
+    }
     let label = figure
         .label()
         .map(|label| Span::styled(format!("{label} "), inks.quiet));
     let why: Vec<Span<'static>> = label.into_iter().chain([sign]).collect();
     let cells: usize = why.iter().map(Span::width).sum();
-    let between = Span::styled(format!(" {} ", theme.sep()), inks.quiet);
     match rows.last_mut() {
         Some(last) if last.width() + between.width() + cells <= width => {
             last.push_span(between);

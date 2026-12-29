@@ -210,7 +210,7 @@ fn a_link_leaves_a_note_and_a_second_press_takes_it_out() {
     assert_eq!(reader.window.note_on(&choice, PREFER), Some(NoteOn::Held));
     assert_eq!(reader.notes(), [format!("* {PREFER}")]);
     let main = reader.the_box().main().map(|main| main.label.clone());
-    assert_eq!(main.as_deref(), Some("Ask for changes with this note"));
+    assert_eq!(main.as_deref(), Some("Request changes"));
 
     // Another option of the same choice takes its place: a person prefers one.
     reader.leaves(choice.clone(), "Prefer: no limit");
@@ -222,6 +222,30 @@ fn a_link_leaves_a_note_and_a_second_press_takes_it_out() {
 
     reader.leaves(choice.clone(), "Prefer: no limit");
     assert_eq!(reader.notes(), [""; 0]);
+}
+
+#[test]
+fn several_ways_to_send_a_plan_back_keep_their_names_with_a_note() {
+    let mut run = RecordedRun::in_state("plan_gate").expect("the run is recorded");
+    let menu = &mut run.decision.as_mut().expect("the plan waits").menu;
+    let back = menu
+        .iter()
+        .find(|entry| entry.to_node.is_some())
+        .expect("a way back");
+    let mut again = back.clone();
+    again.option = "restart".parse().expect("an option");
+    again.label = "Start over".to_string();
+    menu.push(again);
+    let mut reader = Reader::at(run);
+    reader.leaves(reader.choice(), PREFER);
+    let writing = reader.the_box();
+    let labels: Vec<_> = writing
+        .buttons
+        .iter()
+        .map(|button| button.label.as_str())
+        .collect();
+    assert!(labels.contains(&"Ask for changes with this note"));
+    assert!(labels.contains(&"Start over with this note"));
 }
 
 #[test]

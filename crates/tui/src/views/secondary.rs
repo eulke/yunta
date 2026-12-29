@@ -1633,6 +1633,7 @@ fn provider_runner_lines(
     lines.push(Line::default());
     lines.push(Line::styled("Runners", theme.primary()));
     for (name, model) in runners {
+        let name = crate::theme::with_runner_icon(name, model.icon);
         let words = theme.words(&format!("{name}: {}", runner_model_words(model)));
         for chunk in wrapped(&words, width) {
             lines.push(Line::styled(chunk, theme.body()));

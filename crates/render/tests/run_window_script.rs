@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 
 use jiff::tz::TimeZone;
+use yunta_domain::config::RunnerIcon;
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{SessionId, Timestamp};
 use yunta_domain::mark::Marked;
@@ -23,14 +24,15 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::ThreadEntryBody;
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{RunView, SeatView};
 use yunta_render::model_picker::PickerAction;
 use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Granted,
-    KeptNote, LeewayAct, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
-    RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox, TOOLS,
+    Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, Destination, ExchangeView,
+    Focus, Granted, KeptNote, LeewayAct, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted,
+    Reaction, RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing,
+    WritingBox, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
@@ -59,6 +61,140 @@ fn the_model_runs_the_whole_script() {
         script.cases.len(),
         failed.join("\n")
     );
+}
+
+fn chosen_runner(screen: &Screen<'_>) -> Result<(Option<String>, Option<RunnerIcon>), String> {
+    let mut listed = screen.writing()?.recipients.into_iter();
+    let chosen = listed.find(|it| it.chosen).ok_or("a chosen recipient")?;
+    Ok((chosen.runner, chosen.icon))
+}
+
+/// The labels name the work. Each recipient follows the session that receives the message.
+///
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/render/src/relay.rs`, `crates/testkit/data/run_window_script.json`
+#[test]
+fn recipients_follow_their_sessions_through_a_handoff_on_a_shared_model() -> Outcome {
+    let script = RunWindowScript::load().expect("the script parses");
+    let case = script
+        .cases
+        .iter()
+        .find(|case| case.at == "building")
+        .ok_or("building")?;
+    let mut screen = Screen::new(&script, case)?;
+    let [cap, overflow] = screen.at.run.sessions.as_mut_slice() else {
+        return Err("two tasks are at work".into());
+    };
+    let first = cap.id.clone();
+    cap.icon = Some(RunnerIcon::Cat);
+    overflow.runner = "reserve".into();
+    overflow.icon = Some(RunnerIcon::Owl);
+    let addressees = &mut screen.at.thread.addressees;
+    let to = addressees.first().ok_or("a recipient")?.to.clone();
+    addressees.reverse();
+    screen.act(Action::Open)?;
+    screen.act(Action::WriteTo(to))?;
+    let recipients = screen.writing()?.recipients;
+    let shown = recipients
+        .iter()
+        .map(|it| (it.runner.as_deref(), it.icon, it.chosen));
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [
+            (Some("reserve"), Some(RunnerIcon::Owl), false),
+            (Some("builder"), Some(RunnerIcon::Cat), true),
+        ]
+    );
+
+    let mut after = script.moment("capping_on_sol")?;
+    after.thread.addressees.reverse();
+    let fallback = after
+        .run
+        .sessions
+        .iter_mut()
+        .find(|it| it.goes_on_from.as_ref() == Some(&first));
+    fallback.ok_or("a fallback takes over")?.icon = Some(RunnerIcon::Fox);
+    screen.model.thread_read(after.thread);
+    assert_eq!(chosen_runner(&screen)?, (None, None));
+    screen.model.run_read(after.run, screen.now);
+    assert_eq!(
+        chosen_runner(&screen)?,
+        (Some("second".into()), Some(RunnerIcon::Fox))
+    );
+    Ok(())
+}
+
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/testkit/data/run_window_script.json`
+#[test]
+fn the_next_agent_has_a_runner_only_when_its_seat_is_known() -> Outcome {
+    let script = RunWindowScript::load().expect("the script parses");
+    let case = script
+        .cases
+        .iter()
+        .find(|case| case.at == "before_building")
+        .ok_or("before building")?;
+    let mut screen = Screen::new(&script, case)?;
+    let seat = SeatView {
+        role: "worker".parse().expect("a role"),
+        runner: "maker".parse().expect("a runner"),
+        icon: Some(RunnerIcon::Sprout),
+        cli: None,
+        model: "Opus 5.6".into(),
+        picked: true,
+    };
+    let other = SeatView {
+        role: "reader".parse().expect("a role"),
+        runner: "other".parse().expect("a runner"),
+        ..seat.clone()
+    };
+    screen.act(Action::Open)?;
+    let maker = (Some("maker".into()), Some(RunnerIcon::Sprout));
+    for (seats, expected) in [
+        (vec![], (None, None)),
+        (vec![seat.clone()], maker),
+        (vec![seat, other], (None, None)),
+    ] {
+        let mut run = screen.at.run.clone();
+        let mut nodes = run.route.nodes.iter_mut();
+        let build = nodes
+            .find(|node| node.path.as_str() == "build")
+            .ok_or("the build step")?;
+        build.seats = seats;
+        screen.model.run_read(run, screen.now);
+        assert_eq!(chosen_runner(&screen)?, expected);
+    }
+    let stopped = script.moment("stopped_at_the_failure")?;
+    screen.model.run_read(stopped.run, screen.now);
+    screen.model.thread_read(stopped.thread);
+    let others = screen.writing()?.recipients;
+    assert_eq!(others.len(), 2);
+    assert!(others
+        .iter()
+        .all(|it| it.runner.is_none() && it.icon.is_none()));
+    Ok(())
+}
+
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/testkit/data/run_window_script.json`
+#[test]
+fn the_same_step_receives_answers_going_forward_and_a_plan_sent_back() -> Outcome {
+    let script = RunWindowScript::load().expect("the script of a run's window parses");
+    for (at, expected) in [
+        ("questions", vec![Destination::Forward("plan".into())]),
+        (
+            "plan_gate",
+            vec![
+                Destination::Return("plan".into()),
+                Destination::Forward("build".into()),
+            ],
+        ),
+    ] {
+        let case = script.cases.iter().find(|case| case.at == at).ok_or(at)?;
+        let mut screen = Screen::new(&script, case)?;
+        screen.act(Action::Open)?;
+        let buttons = screen.writing()?.buttons;
+        let routes: Vec<_> = buttons.into_iter().filter_map(|button| button.to).collect();
+        assert_eq!(routes, expected, "{at}");
+    }
+    Ok(())
 }
 
 /// The cases show every window with the answers that a question about files outside the plan has
@@ -1103,7 +1239,7 @@ impl<'a> Screen<'a> {
         stated("note", seen.note.unwrap_or_default(), note.as_ref())?;
         let offered = seen.buttons.into_iter().map(|button| ShownButton {
             label: button.label,
-            to: button.to,
+            to: button.to.map(|to| to.node().to_string()),
             main: button.main,
             recommended: button.recommended,
             off: button.off,

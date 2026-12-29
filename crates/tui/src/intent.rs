@@ -1351,9 +1351,9 @@ impl TextEditBuffer {
         self.insert(&clean_lines(raw));
     }
 
-    /// Keep literal command whitespace. Reject unsafe controls as a unit so
-    /// removing them cannot join tokens or change what the shell executes.
-    pub(crate) fn insert_command(&mut self, raw: &str) -> bool {
+    /// Commands and runner instructions keep literal whitespace. Reject unsafe controls as
+    /// a unit so removing them cannot join tokens or change what the person asks for.
+    pub(crate) fn insert_literal(&mut self, raw: &str) -> bool {
         let text = raw.replace("\r\n", "\n").replace('\r', "\n");
         if text
             .split(['\t', '\n'])

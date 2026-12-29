@@ -57,12 +57,21 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open its run. Desktop alerts, where supported, open the run only when you select them.
 2. Read what the run asks. A step of the [plan](web.md#read-a-plan), a file or a finding opens beside the thread, or over it in a narrow window.
 3. Choose a line and then **Quote in note** to comment on it. **Shift+click** takes in the lines between.
-4. Choose an option. The confirmation takes the place of the box. Read it to its last line and choose its button, or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
+4. Choose an option. **↩** points back to a step and **→** shows where the run goes next. Read the confirmation to its last line. Choose its button or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
 5. Press **Cmd+Shift+I** to return to the tab you left.
 
-[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), [read a change of model](web.md#when-another-model-answers), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
+To send a plan back, write a note and choose **Request changes**. Review the note and choose **Request changes** again to send it. If the workflow has several ways back, each keeps its own name.
 
-- The status bar shows what the open run used so far, of its limit when it has one.
+The box shows how much the run uses. If the run has a limit, the ring shows the share used and the amount sits beside the limit. Select the amount to see the breakdown. Press **Esc** to return to the box. When another tab covers the run, the status bar shows its usage.
+
+The name below your message shows who receives it. If you let Yunta choose, a question can select **Side chat**. To send it to the agent, select **Side chat** and choose the agent. Your choice stays with the draft until you send it or choose again, even if you erase all the text.
+
+To end an agent's turn, select its name and choose **Interrupt turn…**.
+
+You can also open [Side chat](web.md#ask-about-a-run) from the question bubble beside **⋯**. Choose **⋯ › Record** or press **[** to open the record.
+
+[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), and [read a change of model](web.md#when-another-model-answers) explain the other actions. Desktop also keeps track of your work across windows.
+
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
 - **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.
@@ -113,8 +122,8 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
-- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
+- The button beside **Start run** shows the current limit or **No limit**. Open it to set a cost, a token limit, or both. You can also see what recent runs of the workflow used. Once the run starts, the thread shows usage in the same place. [How limits work](costs-and-limits.md#set-a-limit)
 
 The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
@@ -150,6 +159,7 @@ Under **Limits**, each limit of cost and tokens is one line with two amounts, su
 
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
+- Select the icon beside a runner to edit its [identity](../reference/language.md#runner-identity). Choose an icon and write how it should work in **Personality**. **Done** keeps the edit in the draft. **Escape** cancels it. Choose **Default** and clear the text to reset both. **Review changes** and **Save** include the edit while it is open.
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
 - Open **If it can't run** to choose who takes over, in order: other runners, or a model of any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [level of the runner](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.

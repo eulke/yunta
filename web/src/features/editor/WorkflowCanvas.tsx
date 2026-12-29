@@ -35,6 +35,7 @@ import { Button } from "../../components/ui";
 import { useTheme } from "../../lib/theme";
 import { counted } from "../../lib/words";
 import type { SurcoThemeTokens } from "../../tokens/surco";
+import { RunnerName } from "../models/RunnerName";
 import {
   buildStudioFlowElements,
   focusConnections,
@@ -88,7 +89,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
   data,
 }: NodeProps & { data: WorkflowNodeData }) {
   const { tokens } = useTheme();
-  const { node, faults, stands, visits, selected } = data;
+  const { node, faults, stands, visits, selected, runnerIcon } = data;
   const accent = kindAccentColor(node.kind, node.standby, tokens);
   const hasFaults = faults.length > 0;
 
@@ -160,7 +161,12 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
       {/* Body summary */}
       <div className="border-t border-border-subtle px-3 py-1.5 text-caption text-ink-muted space-y-0.5">
         {node.runner ? (
-          <p className="truncate font-mono text-ink-body">runner: {node.runner}</p>
+          <p
+            className="flex items-center gap-1 whitespace-nowrap font-mono text-ink-body"
+            title={node.runner}
+          >
+            runner: <RunnerName name={node.runner} icon={runnerIcon} />
+          </p>
         ) : node.detail ? (
           <p className="truncate text-ink-body">{node.detail}</p>
         ) : null}
@@ -479,6 +485,7 @@ export class WorkflowCanvas extends Component<WorkflowCanvasProps, { failed: boo
 
 function CanvasView({
   graph,
+  runners,
   diagnostics,
   selectedNodeId,
   overlayRun,
@@ -490,8 +497,8 @@ function CanvasView({
 }: WorkflowCanvasProps) {
   const { tokens, resolvedTheme, reducedMotion } = useTheme();
   const layout = useMemo(
-    () => buildStudioFlowElements({ graph, diagnostics, selectedNodeId, overlayRun }),
-    [graph, diagnostics, selectedNodeId, overlayRun],
+    () => buildStudioFlowElements({ graph, runners, diagnostics, selectedNodeId, overlayRun }),
+    [graph, runners, diagnostics, selectedNodeId, overlayRun],
   );
   const { nodes, edges } = useMemo(
     () => focusConnections(layout, focusEnabled ? selectedNodeId : null),

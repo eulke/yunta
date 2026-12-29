@@ -36,6 +36,19 @@ export type SubscriptionTopic =
 
 export const SUBSCRIPTION_EVENT_METHOD = "subscription.event" as const;
 
+export const RUNNER_ICONS = [
+  "helmet",
+  "robot",
+  "cat",
+  "owl",
+  "fox",
+  "wizard",
+  "sprout",
+  "astronaut",
+] as const satisfies readonly RunnerIcon[];
+
+export const RUNNER_PERSONALITY_MAX_CHARS = 2000;
+
 export const CAP_KINDS = [
   "cost",
   "tokens",
@@ -819,8 +832,10 @@ export type ConfigQuantity = "duration" | "bytes" | "money" | "tokens";
 export type ConfigRunnerChoice = {
   effort?: string | null | undefined;
   fallback: Array<string>;
+  icon?: RunnerIcon | null | undefined;
   model?: string | null | undefined;
   name: string;
+  personality?: RunnerPersonality | null | undefined;
   provider: string;
 };
 
@@ -1819,6 +1834,7 @@ export type ExecutionRunner = {
   };
   effort?: string | null | undefined;
   fallback: Array<ExecutionFallback>;
+  icon?: RunnerIcon | null | undefined;
   model?: ExactModel | null | undefined;
   name: RunnerName;
   provider: ProviderId;
@@ -4875,12 +4891,17 @@ export type RunnerChangeView = {
 export type RunnerConfig = {
   effort?: string | null | undefined;
   fallback?: Array<Fallback> | undefined;
+  icon?: RunnerIcon | null | undefined;
   model?: string | null | undefined;
+  personality?: RunnerPersonality | null | undefined;
   provider: ProviderId;
 };
 
+export type RunnerIcon = "helmet" | "robot" | "cat" | "owl" | "fox" | "wizard" | "sprout" | "astronaut";
+
 export type RunnerModelView = {
   from_starter?: boolean | undefined;
+  icon?: RunnerIcon | null | undefined;
   label: string;
   newer?: string | null | undefined;
   rule: ModelRule;
@@ -4888,6 +4909,8 @@ export type RunnerModelView = {
 };
 
 export type RunnerName = string;
+
+export type RunnerPersonality = string;
 
 export type RunnerVersions = {
   fallback?: Record<string, ExactModel> | undefined;
@@ -4987,6 +5010,7 @@ export type ScreenView = {
 
 export type SeatView = {
   cli?: KnownCli | null | undefined;
+  icon?: RunnerIcon | null | undefined;
   model: string;
   picked: boolean;
   role: RunnerName;
@@ -5118,6 +5142,7 @@ export type SessionView = {
   earlier_stand_ins?: Array<StandInView> | undefined;
   effort?: string | null | undefined;
   goes_on_from?: SessionId | null | undefined;
+  icon?: RunnerIcon | null | undefined;
   id: SessionId;
   model: string;
   model_name: string;
@@ -5395,6 +5420,7 @@ export type StopReason = {
 
 export type StoppedSessionView = {
   distinct?: DistinctFrom | null | undefined;
+  icon?: RunnerIcon | null | undefined;
   model?: ExactModel | null | undefined;
   provider: ProviderId;
   refused?: Array<ExactModel> | undefined;

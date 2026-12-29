@@ -1542,6 +1542,7 @@ export function WorkflowStudioPage({
             {checkResult?.graph?.nodes.length ? (
               <WorkflowCanvas
                 graph={checkResult.graph}
+                runners={effectiveConfig?.runners}
                 diagnostics={diagnostics}
                 selectedNodeId={selectedNodeId}
                 overlayRun={overlay}

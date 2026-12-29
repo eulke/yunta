@@ -449,8 +449,21 @@ impl Window<'_, '_> {
             hints.extend(search);
             hints.push(("r", "look for new"));
         }
+        let model = self.screen.writing().and_then(|writing| {
+            writing
+                .buttons
+                .iter()
+                .find_map(|button| button.model.as_ref())
+        });
+        let title = match model.filter(|model| model.icon.is_some()) {
+            Some(model) => format!(
+                "Model for {}",
+                crate::theme::with_runner_icon(model.runner.as_str(), model.icon)
+            ),
+            None => "Model".to_string(),
+        };
         let extras = Extras {
-            title: "Model".to_string(),
+            title,
             ..Extras::default()
         };
         let width = model_picker::model_cells(usize::from(area.width));

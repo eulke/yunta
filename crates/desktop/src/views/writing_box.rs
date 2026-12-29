@@ -16,14 +16,17 @@ use crate::theme::{rgba_to_hsla, DesktopTheme};
 /// The column of both screens: a line of it reads in one look.
 pub(crate) const COLUMN_WIDTH: f32 = 696.;
 
-/// How round the box is: rounder than the buttons it holds, so it reads as what holds them.
-const CORNER: f32 = 12.;
+/// Below this width the box and the thread give the words more room at their edges.
+pub(crate) const NARROW_TALK: f32 = 520.;
 
 /// The letters of what a person writes.
 pub(crate) const LETTER: f32 = 16.;
 
 /// The rows of what a person writes.
 pub(crate) const LINE: f32 = 24.;
+
+/// Room for two rows and the start of a third before the box grows.
+pub(crate) const LEAST_HEIGHT: f32 = 50.;
 
 /// Eight rows. Past it the text scrolls inside, so what is under the box stays in sight.
 pub(crate) const MOST_HEIGHT: f32 = 192.;
@@ -39,11 +42,50 @@ pub(crate) const SEND_KEYS: &str = "⌘↵";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const SEND_KEYS: &str = "Ctrl ↵";
 
+pub(crate) fn box_corner(narrow: bool, t: &DesktopTheme) -> Pixels {
+    t.scaled(if narrow { 17. } else { 21. })
+}
+
+/// Keeps the box on the same column when a request becomes a conversation.
+pub(crate) fn writing_column(content: Div, narrow: bool, t: &DesktopTheme) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(t.scaled(if narrow { 10. } else { 20. }))
+        .child(
+            content
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .max_w(t.scaled(COLUMN_WIDTH))
+                .flex()
+                .flex_col(),
+        )
+}
+
+pub(crate) fn writing_area(t: &DesktopTheme) -> Div {
+    div().px(t.scaled(19.)).pt(t.scaled(16.)).pb(t.scaled(2.))
+}
+
+pub(crate) fn delivery_bar(narrow: bool, t: &DesktopTheme) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .min_h(t.scaled(52.))
+        .gap(t.scaled(if narrow { 3. } else { 7. }))
+        .px(t.scaled(if narrow { 6. } else { 9. }))
+        .pb(t.scaled(7.))
+}
+
 /// The frame, in the color of the focus while the person writes in it.
 pub(crate) fn writing_box(
     id: &'static str,
     label: impl Into<SharedString>,
     writing: bool,
+    narrow: bool,
     t: &DesktopTheme,
 ) -> Stateful<Div> {
     div()
@@ -61,14 +103,8 @@ pub(crate) fn writing_box(
         } else {
             t.border_default()
         })
-        .rounded(t.scaled(CORNER))
+        .rounded(box_corner(narrow, t))
         .shadow(soft_shadow(t))
-}
-
-/// How round what fills the top of the box from side to side is, inside its border. The framework
-/// clips to a rectangle, so a fill with square corners shows past the box's round ones.
-pub(crate) fn inner_corner(t: &DesktopTheme) -> Pixels {
-    t.scaled(CORNER) - px(1.)
 }
 
 /// Lifts the box off the page without the weight of a panel that floats over it.
@@ -123,9 +159,9 @@ pub(crate) fn send_button(
         .items_center()
         .justify_center()
         .gap(t.scaled(8.))
-        .h(t.scaled(34.))
-        .px(t.scaled(12.))
-        .rounded(t.scaled(8.))
+        .h(t.scaled(38.))
+        .px(t.scaled(13.))
+        .rounded_full()
         .bg(if off {
             t.surface_subtle()
         } else {
@@ -144,7 +180,7 @@ pub(crate) fn send_button(
                     .active(|button| button.bg(t.control_primary_active()))
             }
         })
-        .focus_visible(|button| button.border_2().border_color(t.border_focus()))
+        .focus_visible(|button| button.shadow(focus_ring(t)))
         .on_mouse_down(MouseButton::Left, |_, window: &mut Window, _| {
             window.prevent_default();
         })

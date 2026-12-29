@@ -7,7 +7,7 @@ import type {
   WasmWorkflowGraph,
 } from "../../lib/domainWasm";
 import type { Marked } from "../../lib/marks";
-import type { RunView, VisitsSign } from "../../protocol/generated";
+import type { Config, RunnerIcon, RunView, VisitsSign } from "../../protocol/generated";
 import { stepStands } from "../runs/runView";
 
 export const NODE_WIDTH = 236;
@@ -21,6 +21,7 @@ const STANDBY_OFFSET_Y = 72;
 
 export interface WorkflowNodeData extends Record<string, unknown> {
   node: WasmGraphNode;
+  runnerIcon: RunnerIcon | null;
   faults: WasmDiagnostic[];
   /** How the step stands in the run laid over the graph, and its visits. */
   stands: Marked | undefined;
@@ -55,6 +56,7 @@ function estimateNodeHeight(node: WasmGraphNode): number {
 
 export interface StudioLayoutInput {
   graph: WasmWorkflowGraph | undefined;
+  runners?: Config["runners"];
   diagnostics: readonly WasmDiagnostic[];
   selectedNodeId: string | null;
   overlayRun?: RunView | undefined;
@@ -64,7 +66,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
   nodes: StudioFlowNode[];
   edges: StudioFlowEdge[];
 } {
-  const { graph, diagnostics, selectedNodeId, overlayRun } = args;
+  const { graph, runners, diagnostics, selectedNodeId, overlayRun } = args;
   if (!graph || graph.nodes.length === 0) {
     return { nodes: [], edges: [] };
   }
@@ -85,6 +87,17 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     ]),
   );
 
+  const dataOf = (node: WasmGraphNode): WorkflowNodeData => {
+    const inRun = ofTheRun.get(node.id);
+    return {
+      node,
+      runnerIcon: node.runner ? (runners?.[node.runner]?.icon ?? null) : null,
+      faults: faultsByNode.get(node.id) ?? [],
+      stands: inRun?.stands,
+      visits: inRun?.visits,
+      selected: node.id === selectedNodeId,
+    };
+  };
   const heightOf = (node: WasmGraphNode) =>
     estimateNodeHeight(node) + (ofTheRun.has(node.id) ? 28 : 0);
   const primaryNodes = graph.nodes.filter((n) => !n.standby);
@@ -116,7 +129,6 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     const x = pos ? Math.round(pos.x - NODE_WIDTH / 2) : 24;
     const y = pos ? Math.round(pos.y - height / 2) : 24;
     maxBottomY = Math.max(maxBottomY, y + height);
-    const inRun = ofTheRun.get(n.id);
     flowNodes.push({
       id: n.id,
       ariaLabel: `${n.id}, ${n.kind}`,
@@ -125,13 +137,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
       initialWidth: NODE_WIDTH,
       initialHeight: height,
       selected: n.id === selectedNodeId,
-      data: {
-        node: n,
-        faults: faultsByNode.get(n.id) ?? [],
-        stands: inRun?.stands,
-        visits: inRun?.visits,
-        selected: n.id === selectedNodeId,
-      },
+      data: dataOf(n),
     });
   }
 
@@ -156,7 +162,6 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
     });
 
     standbyNodes.forEach((n, idx) => {
-      const inRun = ofTheRun.get(n.id);
       flowNodes.push({
         id: n.id,
         ariaLabel: `${n.id}, ${n.kind}`,
@@ -170,13 +175,7 @@ export function buildStudioFlowElements(args: StudioLayoutInput): {
           y: STANDBY_PAD_TOP,
         },
         selected: n.id === selectedNodeId,
-        data: {
-          node: n,
-          faults: faultsByNode.get(n.id) ?? [],
-          stands: inRun?.stands,
-          visits: inRun?.visits,
-          selected: n.id === selectedNodeId,
-        },
+        data: dataOf(n),
       });
     });
   }

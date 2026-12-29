@@ -2361,12 +2361,14 @@ impl EventBody {
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
     /// session diagnostics that name a private gateway, a provider path or a local policy, and
     /// unredacted repository URLs or unsafe remote names in historical `run_created` config.
+    /// A runner keeps its icon but leaves its instructions in the local record.
     /// An issue keeps the code, message and fix written for a remote reader.
     pub fn redact_launch_for_remote(&mut self) {
         match self {
             Self::RunCreated { config, .. } => {
-                **config = config.redacted_for_wire();
+                **config = config.redacted_for_remote_wire();
             }
+            Self::RunnerRebound { config, .. } => config.personality = None,
             Self::SessionOpened { launch, .. } => *launch = launch.redacted_for_remote(),
             Self::NodeFailed {
                 failure: Failure::LaunchRefused { issues },
@@ -2717,6 +2719,29 @@ mod tests {
             );
             assert!(cause.fix(false).unwrap().contains("network.ca_bundle"));
         }
+    }
+
+    /// Rebinding a runner cannot disclose instructions from a local layer to remote readers.
+    /// Reached by: `crates/domain/src/config.rs`
+    #[test]
+    fn a_remote_reader_sees_the_runner_icon_but_not_the_personality_on_rebind() {
+        let config = RunnerConfig {
+            personality: Some("Keep it short.".parse().unwrap()),
+            icon: Some(crate::config::RunnerIcon::Owl),
+            ..RunnerConfig::new(crate::id::ProviderId::parse("codex").unwrap())
+        };
+        let mut body = EventBody::RunnerRebound {
+            runner: RunnerName::parse("check").unwrap(),
+            config,
+            versions: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        body.redact_launch_for_remote();
+        let EventBody::RunnerRebound { config, .. } = body else {
+            panic!("the event keeps its kind");
+        };
+        assert_eq!(config.icon, Some(crate::config::RunnerIcon::Owl));
+        assert!(config.personality.is_none());
     }
 
     /// A remote reader sees redacted repository metadata for historical `run_created` events:

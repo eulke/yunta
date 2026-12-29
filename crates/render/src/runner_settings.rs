@@ -1,5 +1,5 @@
 //! The runners in Settings: what the screen of one configuration layer holds while a person
-//! chooses the model that plays each runner. No I/O, no clock and no painting.
+//! chooses each runner's identity, model and fallbacks. No I/O, no clock and no painting.
 //!
 //! A person who configures writes a rule, not a version: what the provider runs by default, the
 //! newest of a family, or one version that stays. The picker is the one of a run
@@ -17,7 +17,8 @@
 //! 2. [`RunnerSettings::runners`] to paint the table, under [`RunnerSettings::lead`].
 //! 3. [`RunnerSettings::act`] for each thing the person does. Its [`RunnersReaction::edits`] go to
 //!    the draft at once, the way the screen applies any other edit, and the form the daemon gives
-//!    back for that draft goes to `form_read` again.
+//!    back for that draft goes to `form_read` again. The editor keeps the text draft and applies
+//!    both identity fields with [`RunnersAction::SetIdentity`].
 //! 4. [`RunnerSettings::open_view`] to paint what is open, if anything is: the rule of a runner or
 //!    its fallbacks.
 //! 5. Before it saves, [`RunnersAction::CreateRunner`], whose edits write the runner being added.
@@ -32,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
-use yunta_domain::config::{knows_effort, provider_name, KnownCli};
+use yunta_domain::config::{knows_effort, provider_name, KnownCli, RunnerConfig, RunnerIcon};
 use yunta_domain::id::{IdError, ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{at_effort, Fallback, FallbackModel, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{ConfigEdit, ConfigForm, ConfigRunnerChoice};
@@ -106,6 +107,12 @@ impl Tab {
 /// What a person does with the runners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnersAction {
+    /// Applies the editor's draft. A missing icon or blank personality clears that field.
+    SetIdentity {
+        runner: RunnerRef,
+        icon: Option<RunnerIcon>,
+        personality: String,
+    },
     /// Opens the rule of a runner, on the tab in force.
     OpenModel(RunnerRef),
     /// Opens what a run does without the runner.
@@ -154,6 +161,8 @@ pub struct RunnerRow {
     pub runner: RunnerRef,
     /// The text of the field for the one being added.
     pub name: String,
+    pub icon: Option<RunnerIcon>,
+    pub personality: Option<String>,
     /// `None` for a runner nobody chose a model for:
     /// [`CHOOSE_A_MODEL`](crate::model_picker::CHOOSE_A_MODEL).
     pub model: Option<RuleWords>,
@@ -240,6 +249,8 @@ pub struct FallbackList {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackRow {
     pub kind: FallbackKind,
+    /// An inline model keeps the icon of the runner that lists it.
+    pub icon: Option<RunnerIcon>,
     /// `reviewer` or `GPT 6.3 Astra`: what the table calls it, and what is done with it.
     pub name: String,
     /// `GPT 6.3 Astra · High`. `None` for a runner nobody defines.
@@ -281,6 +292,8 @@ struct Entry {
     model: Option<String>,
     effort: Option<String>,
     fallback: Vec<Fallback>,
+    icon: Option<RunnerIcon>,
+    personality: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -341,7 +354,7 @@ impl RunnerSettings {
             None => "in every project".to_owned(),
         };
         format!(
-            "Workflows ask for a runner by name. Here you choose the model that plays it {place}."
+            "Workflows use runners by name. Choose each runner's icon, personality, and model {place}."
         )
     }
 
@@ -407,6 +420,19 @@ impl RunnerSettings {
     /// Takes a step. One the screen does not offer now does nothing.
     pub fn act(&mut self, action: RunnersAction) -> RunnersReaction {
         let edits = match action {
+            RunnersAction::SetIdentity {
+                runner,
+                icon,
+                personality,
+            } => {
+                let Some(mut after) = self.entry(&runner).cloned() else {
+                    return RunnersReaction::default();
+                };
+                let text = personality.trim();
+                after.icon = icon;
+                after.personality = (!text.is_empty()).then(|| text.to_owned());
+                self.write(&runner, after)
+            }
             RunnersAction::Picker(PickerAction::LookForNew)
             | RunnersAction::FallbackModels(PickerAction::LookForNew) => {
                 return RunnersReaction {
@@ -525,6 +551,8 @@ impl RunnerSettings {
             Some(RunnerRow {
                 runner: RunnerRef::Named(name.clone()),
                 name: name.clone(),
+                icon: entry.icon,
+                personality: entry.personality.clone(),
                 model: self.words_of(entry),
                 fallbacks: Some(match names.as_slice() {
                     [] => STOP_THE_RUN.to_owned(),
@@ -538,6 +566,8 @@ impl RunnerSettings {
         let new = self.new.as_ref().map(|new| RunnerRow {
             runner: RunnerRef::New,
             name: new.name.clone(),
+            icon: new.entry.icon,
+            personality: new.entry.personality.clone(),
             model: self.words_of(&new.entry),
             fallbacks: None,
             inherited: false,
@@ -567,11 +597,15 @@ impl RunnerSettings {
                 let others = self.names().into_iter();
                 let others =
                     others.filter(|other| *other != name && !has_runner(&entry.fallback, other));
-                let other = |other: &String| FallbackRow {
-                    kind: FallbackKind::Runner,
-                    name: other.clone(),
-                    model: self.named(other).and_then(|entry| self.words_of(entry)),
-                    problem: None,
+                let other = |other: &String| {
+                    let entry = self.named(other)?;
+                    Some(FallbackRow {
+                        kind: FallbackKind::Runner,
+                        name: other.clone(),
+                        icon: entry.icon,
+                        model: self.words_of(entry),
+                        problem: None,
+                    })
                 };
                 Some(OpenView::Fallbacks(FallbackList {
                     title: format!("If {name} can't run"),
@@ -582,7 +616,7 @@ impl RunnerSettings {
                     } else {
                         "Then try"
                     },
-                    others: others.map(other).collect(),
+                    others: others.filter_map(other).collect(),
                     entries,
                     models: (models.as_ref()).map(|picker| self.models_to_add(entry, picker, now)),
                 }))
@@ -980,7 +1014,7 @@ impl RunnerSettings {
             provider: Some(had.unwrap_or_else(|| self.lists.to_write(&rule.provider))),
             model: rule.written(),
             effort,
-            fallback: before.fallback.clone(),
+            ..before.clone()
         };
         if let Some(Open::Rule { tab, picker, .. }) = &mut self.open {
             picker.note = note;
@@ -1214,7 +1248,8 @@ impl RunnerSettings {
 
     fn runner_row(&self, list: &ListSoFar<'_>, next: &str) -> FallbackRow {
         let name = list.name;
-        let problem = match self.named(next) {
+        let found = self.named(next);
+        let problem = match found {
             _ if next == name => Some(format!("{name} can't take over from itself.")),
             None => Some(format!("There is no runner called {next}.")),
             Some(_) if has_runner(list.before, next) => {
@@ -1226,7 +1261,8 @@ impl RunnerSettings {
         FallbackRow {
             kind: FallbackKind::Runner,
             name: next.to_owned(),
-            model: self.named(next).and_then(|entry| self.words_of(entry)),
+            icon: found.and_then(|entry| entry.icon),
+            model: found.and_then(|entry| self.words_of(entry)),
             problem,
         }
     }
@@ -1244,6 +1280,7 @@ impl RunnerSettings {
         FallbackRow {
             kind: FallbackKind::Model,
             name: label,
+            icon: list.entry.icon,
             model: Some(self.words(&rule, effort.as_deref())),
             problem,
         }
@@ -1551,6 +1588,11 @@ impl Entry {
             model: text("model"),
             effort: text("effort"),
             fallback: entries_in(fallback),
+            icon: entry
+                .get("icon")
+                .and_then(Value::as_str)
+                .and_then(|key| key.parse().ok()),
+            personality: text("personality"),
         }
     }
 
@@ -1573,6 +1615,8 @@ impl Entry {
             ("model", self.model.as_ref().map(text)),
             ("effort", self.effort.as_ref().map(text)),
             ("fallback", (!self.fallback.is_empty()).then(fallback)),
+            ("icon", self.icon.map(|icon| Value::from(icon.as_str()))),
+            ("personality", self.personality.as_ref().map(text)),
         ];
         let keys = keys.into_iter();
         keys.filter_map(|(key, value)| Some((key.to_owned(), value?)))
@@ -1593,8 +1637,11 @@ impl Entry {
                 (_, None) => Some(ConfigEdit::Unset { path }),
             }
         };
-        let keys = ["provider", "model", "effort", "fallback"];
-        keys.into_iter().filter_map(edit).collect()
+        RunnerConfig::KEYS
+            .iter()
+            .copied()
+            .filter_map(edit)
+            .collect()
     }
 
     fn yaml(&self, rule: Option<&ProviderRule>) -> Vec<(&'static str, String)> {
@@ -1619,6 +1666,11 @@ impl From<&ConfigRunnerChoice> for Entry {
             model: runner.model.clone(),
             effort: runner.effort.clone(),
             fallback: entries_in(runner.fallback.iter().map(String::as_str)),
+            icon: runner.icon,
+            personality: runner
+                .personality
+                .as_ref()
+                .map(|text| text.as_str().to_owned()),
         }
     }
 }

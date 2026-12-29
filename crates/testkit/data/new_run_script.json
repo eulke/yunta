@@ -850,8 +850,8 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "1 option changed", "state": "problem" }
+            { "name": "Options", "label": "1 option changed", "state": "problem" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "notice_says", "words": null },
@@ -887,8 +887,8 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "1 option changed", "state": "changed" }
+            { "name": "Options", "label": "1 option changed", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -1045,8 +1045,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+            { "name": "Options", "label": "Options", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -1151,8 +1151,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+            { "name": "Options", "label": "Options", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "start_says", "words": "Starting…" },
@@ -1201,8 +1201,8 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+            { "name": "Options", "label": "Options", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -2467,8 +2467,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+            { "name": "Options", "label": "Options", "state": "default" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "recents_show", "runs": [] },
@@ -2584,8 +2584,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "1 option off", "state": "changed" }
+            { "name": "Options", "label": "1 option off", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "type", "field": "scope", "text": "docs" },
@@ -2601,8 +2601,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "2 options changed", "state": "changed" }
+            { "name": "Options", "label": "2 options changed", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         },
         { "step": "choose", "field": "dry", "value": "true" },
@@ -2614,8 +2614,8 @@
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
             { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "1 option changed", "state": "changed" }
+            { "name": "Options", "label": "1 option changed", "state": "changed" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]
@@ -4362,8 +4362,8 @@
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
             { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
-            { "name": "Limit", "label": "No limit", "state": "default" },
-            { "name": "Options", "label": "1 option changed", "state": "problem" }
+            { "name": "Options", "label": "1 option changed", "state": "problem" },
+            { "name": "Limit", "label": "No limit", "state": "default" }
           ]
         }
       ]

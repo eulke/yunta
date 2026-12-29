@@ -8,7 +8,7 @@ use yunta_domain::mark::Marked;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::mark::tone_of;
 use yunta_render::method_views::format_utc_timestamp_ms;
-use yunta_render::relay::{step_agents, StepAgent};
+use yunta_render::relay::step_agents;
 use yunta_render::run_window::record::{
     accepted_says, at_event, by_session, decision_came, details_facts, diagnostic_of,
     receipt_covers, show_all, step_says, steps_facts, steps_in_order, task_says, visits_of, Fact,
@@ -408,7 +408,15 @@ impl Tells<'_> {
         };
         for spent in sessions.iter().take(shown) {
             let left = self.pen.row();
-            let left = left.say(self.pen.clean(&spent.title()), theme.body());
+            let session = spent.session;
+            let role = session
+                .accounting
+                .as_ref()
+                .filter(|counts| counts.task.is_none())
+                .and_then(|counts| counts.review_role.as_deref());
+            let title =
+                crate::theme::with_runner(&spent.title(), role, &session.runner, session.icon);
+            let left = left.say(self.pen.clean(&title), theme.body());
             let cost = self.pen.clean(&spent.cost().unwrap_or_default());
             let right = self.pen.row().say(cost, theme.tone(Tone::Strong));
             let row = self.pen.between(left, right).line;
@@ -485,9 +493,21 @@ impl Tells<'_> {
             None => self.lines(vec![name], None),
         }
         self.quiet(&step_says(run, node));
-        for StepAgent { role, figure } in step_agents(&run.sessions, node) {
-            let role = role.map(|role| format!("{role}: "));
-            self.quiet(&format!("{}{figure}", role.unwrap_or_default()));
+        for agent in step_agents(&run.sessions, node) {
+            let who = match (agent.runner, agent.icon) {
+                (Some(name), Some(icon)) => {
+                    let role = agent.role.as_deref().unwrap_or(&name);
+                    Some(crate::theme::with_runner(
+                        role,
+                        Some(role),
+                        &name,
+                        Some(icon),
+                    ))
+                }
+                _ => agent.role,
+            };
+            let prefix = who.map(|name| format!("{name}: ")).unwrap_or_default();
+            self.quiet(&format!("{prefix}{}", agent.figure));
         }
         let thread = self.screen.window.thread();
         for visit in thread.map_or(&[][..], |thread| visits_of(thread, &node.path)) {

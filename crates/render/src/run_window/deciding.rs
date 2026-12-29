@@ -653,17 +653,17 @@ impl RunWindow {
             return Vec::new();
         };
         let main = main_option(&view.menu, written).filter(|_| !asks);
+        let with_note = return_with_note(view);
         let options = view.menu.iter().rev().flat_map(|entry| {
             let words = self.name_of(decision, entry);
-            let carries = written && entry.to_node.is_some();
             let option = Button {
                 press: Press::Option(entry.option.clone()),
-                label: if carries {
-                    format!("{words} with this note")
+                label: if written && entry.to_node.is_some() {
+                    with_note.map_or_else(|| format!("{words} with this note"), str::to_string)
                 } else {
                     words
                 },
-                to: leads_to(view, entry).map(ToString::to_string),
+                to: leads_to(view, entry),
                 main: main == Some(&entry.option),
                 recommended: entry.recommended,
                 off: (!entry.offered).then(|| {
@@ -1088,6 +1088,12 @@ pub(super) fn proposes(entry: &DecisionMenuEntry, amount: &str) -> bool {
     (entry.grant.as_ref()).is_some_and(|grant| grant.amount == amount)
 }
 
+/// A plan with several ways back needs each option's own name.
+pub(super) fn return_with_note(view: &DecisionView) -> Option<&'static str> {
+    let returns = view.menu.iter().filter(|entry| entry.to_node.is_some());
+    (view.approval.is_some() && returns.count() == 1).then_some("Request changes")
+}
+
 /// Whether `entry` starts the step the decision is about and no other, which the box says already.
 /// A decision about the checks that failed before a step is not about that step.
 pub(super) fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -> bool {
@@ -1095,10 +1101,15 @@ pub(super) fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -
     its_own && !view.about_the_checks
 }
 
-fn leads_to<'a>(view: &DecisionView, entry: &'a DecisionMenuEntry) -> Option<&'a NodePath> {
-    let next = || entry.next_nodes.first();
-    let next = next().filter(|_| !repeats_its_step(view, entry));
-    entry.to_node.as_ref().or(next)
+fn leads_to(view: &DecisionView, entry: &DecisionMenuEntry) -> Option<Destination> {
+    if let Some(node) = &entry.to_node {
+        return Some(match view.kind {
+            DecisionKind::Questions => Destination::Forward(node.to_string()),
+            _ => Destination::Return(node.to_string()),
+        });
+    }
+    let next = entry.next_nodes.first()?;
+    (!repeats_its_step(view, entry)).then(|| Destination::Forward(next.to_string()))
 }
 
 /// The option the box's own key presses. With words it is the one that sends work back, since it

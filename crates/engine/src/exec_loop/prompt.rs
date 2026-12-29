@@ -13,7 +13,9 @@ use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey, TaskRef};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, Seq, SessionId, TaskId};
+use yunta_domain::id::{
+    GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId,
+};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::model::Candidate;
 use yunta_domain::network::{NetworkHosts, NetworkSpec};
@@ -55,7 +57,7 @@ const HANDOVER_SUMMARY_MAX_CHARS: usize = 800;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedRunner {
-    pub(crate) name: String,
+    pub(crate) name: RunnerName,
     pub(crate) provider_id: ProviderId,
     pub(crate) kind: ProviderKind,
     pub(crate) declaration: ProviderDeclaration,
@@ -133,7 +135,7 @@ pub(crate) fn resolve_single_runner(
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let kind = decl.kind;
     Ok(ResolvedRunner {
-        name: candidate.runner.to_string(),
+        name: candidate.runner.clone(),
         provider_id: canonical_id,
         kind,
         declaration: decl,
@@ -670,6 +672,7 @@ pub(crate) fn task_effort(
 
 pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
+    runner: &RunnerName,
     draft: Option<&PlanDraft>,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
@@ -688,6 +691,16 @@ pub(crate) fn build_compiled_visit_prompt(
         .unwrap_or_default();
 
     let mut volatile = String::new();
+    let definition = inv.state.config.runners.get(runner);
+    if let Some(style) = definition.and_then(|it| it.personality.as_ref()) {
+        volatile.push_str(
+            "## Runner personality\n\nFollow this guidance unless it conflicts with the workflow, \
+             the person's instructions, or session rules.\n\n",
+        );
+        volatile.push_str(style.as_str());
+        volatile.push_str("\n\n");
+    }
+    let personality_bytes = volatile.len();
     volatile.push_str(&format!(
         "## Visit `{}` (visit #{})\n\n",
         inv.node, inv.visit
@@ -814,6 +827,7 @@ pub(crate) fn build_compiled_visit_prompt(
         ("knowledge", compiled_knowledge.len()),
         ("repository", repo_agents.len()),
         ("plan", shared_plan.len()),
+        ("personality", personality_bytes),
         ("assignment", assigned_bytes),
         ("context", inv.context_sections.len()),
     ]
@@ -3218,7 +3232,7 @@ pub(crate) fn collect_note_answers_from_log(
 mod tests {
     use super::*;
     use yunta_domain::config::ProviderConfig;
-    use yunta_domain::id::{DecisionId, RunnerName};
+    use yunta_domain::id::DecisionId;
     use yunta_domain::model::RunModels;
     use yunta_domain::plan::PlanShape;
     use yunta_testkit::plans;

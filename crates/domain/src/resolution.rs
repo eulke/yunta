@@ -154,10 +154,8 @@ mod tests {
 
     fn runner(provider: &str, model: &str) -> RunnerConfig {
         RunnerConfig {
-            provider: ProviderId::parse(provider).unwrap(),
             model: Some(model.into()),
-            effort: None,
-            fallback: Vec::new(),
+            ..RunnerConfig::new(ProviderId::parse(provider).unwrap())
         }
     }
 

@@ -20,7 +20,7 @@
 ^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
-^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan → plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
 ^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
 ^[[0;1m  Enter^[[0m Quote in note^[[0;1m  a^[[0m Ask about this^[[0;1m  1 2^[[0m Answer^[[0;1m  o^[[0m Change it for this plan^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
 
@@ -46,7 +46,7 @@
 ^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mAlways ask first      ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m                  ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan  ^[[0;90mThe step does without it and says so.^[[0m                                 ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
-^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan → plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
 ^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m1 more above^[[0m ^[[0;90m─┘^[[0m
 ^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
 
@@ -72,7 +72,7 @@
 ^[[0;90m│^[[0;96m▸^[[0m  ^[[0;94m●  ^[[0;1;44mAlways ask first^[[0m      ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m                  ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan  ^[[0;90mThe step does without it and says so.^[[0m                                 ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
-^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan → plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
 ^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m1 more above^[[0m ^[[0;90m─┘^[[0m
 ^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys
 
@@ -98,7 +98,7 @@
 ^[[0;90m│^[[0m   2 steps. review recommends Approve plan: It covers the request.                                ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m   ^[[0;33m1 step has no proof.^[[0m                                                                           ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
-^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan → plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
 ^[[0;90m└──────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
 ^[[0;1m  Enter^[[0m Change it for this plan^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
 
@@ -124,6 +124,6 @@
 ^[[0;90m│^[[0m   ^[[0;94m●  ^[[0;1mAlways ask first^[[0m         ^[[0;90mThe step waits. Steps that don’t depend on it go on.^[[0m               ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m   ^[[0;90m○  ^[[0mStay inside the plan     ^[[0;90mThe step does without it and says so.^[[0m                              ^[[0;90m│^[[0m
 ^[[0;90m│^[[0m ^[[0;90mWhat should change in the plan?^[[0m                                                                  ^[[0;90m│^[[0m
-^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan → plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
+^[[0;90m│^[[0m                                   ^[[0;94m2^[[0m  Adjust plan ↩ plan   ^[[0;94m1^[[0m ^[[0;1;97;44m Approve plan → build · recommended ^[[0m ^[[0;90m│^[[0m
 ^[[0;90m└───────────────────────────────────────────────────────────────────────────────────^[[0m ^[[0;90m5 more above^[[0m ^[[0;90m─┘^[[0m
 ^[[0;1m  ↑↓^[[0m Choose^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Close^[[0;1m  ?^[[0m Keys

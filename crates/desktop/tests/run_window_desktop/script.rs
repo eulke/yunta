@@ -222,11 +222,19 @@ fn is_of_the_bar(at: &Painted) -> bool {
 }
 
 fn shown_button(at: &Painted) -> ShownButton {
-    let (label, recommended) = match at.label.strip_suffix(", recommended") {
-        Some(label) => (label, true),
-        None => (at.label.as_str(), false),
+    let name = if at.id == "run-send" && at.label.starts_with("Send to ") {
+        "Send"
+    } else {
+        at.label.as_str()
     };
-    let (label, to) = match label.split_once(", goes to ") {
+    let (label, recommended) = match name.strip_suffix(", recommended") {
+        Some(label) => (label, true),
+        None => (name, false),
+    };
+    let destination = label
+        .split_once(", goes to ")
+        .or_else(|| label.split_once(", returns to "));
+    let (label, to) = match destination {
         Some((label, to)) => (label, Some(to.to_string())),
         None => (label, None),
     };
@@ -612,6 +620,9 @@ impl<'a> Driver<'a> {
             }
             Step::RaiseTheLimit {} => self.desk.click("run-raise-the-limit"),
             Step::OpenUsageInTheRecord {} => self.desk.click("run-open-usage"),
+            Step::Press { button } if button == "Interrupt turn…" => {
+                self.desk.pick("run-recipient", button)
+            }
             Step::Press { button } => {
                 let is = |at: &Painted| is_of_the_bar(at) && shown_button(at).label == *button;
                 let found = self.desk.find(is).ok_or("the box has no such button")?;
@@ -1235,7 +1246,9 @@ impl<'a> Driver<'a> {
         let lines = labels(self.numbered("run-line-"));
         stated("lines", lines, header.lines.as_ref())?;
         if let Some(menu) = &header.menu {
-            same(&self.desk.reads_offers("run-menu")?, menu)?;
+            let mut expected = vec!["Record".to_string()];
+            expected.extend_from_slice(menu);
+            same(&self.desk.reads_offers("run-menu")?, &expected)?;
         }
         Ok(())
     }
@@ -1413,13 +1426,36 @@ impl<'a> Driver<'a> {
         if !(to.is_empty() && it.to.as_ref().is_some_and(says_it_above)) {
             stated("to", to.clone(), it.to.as_ref())?;
         }
-        if let Some(recipients) = &it.recipients {
-            let listed = if is_a_choice {
+        let buttons = it.buttons.as_deref().unwrap_or_default();
+        let sending = buttons.iter().any(|button| button.label == "Send");
+        if it.recipients.is_some() || sending {
+            let mut listed = if is_a_choice {
                 self.desk.reads_offers("run-recipient")?
             } else {
-                Some(to).filter(|to| !to.is_empty()).into_iter().collect()
+                Some(to.clone())
+                    .filter(|to| !to.is_empty())
+                    .into_iter()
+                    .collect()
             };
-            stated("recipients", listed, Some(recipients))?;
+            if sending {
+                let asks = buttons
+                    .iter()
+                    .find(|button| button.label == "Ask in side chat");
+                let private = asks.is_some_and(|button| button.main);
+                same(&(to == "Side chat"), &private)?;
+                if asks.is_some() {
+                    same(&listed.iter().any(|word| word == "Side chat"), &true)?;
+                }
+                let interrupts = buttons
+                    .iter()
+                    .any(|button| button.label == "Interrupt turn…");
+                same(
+                    &listed.iter().any(|word| word == "Interrupt turn…"),
+                    &(interrupts && !private),
+                )?;
+            }
+            listed.retain(|label| !matches!(label.as_str(), "Side chat" | "Interrupt turn…"));
+            stated("recipients", listed, it.recipients.as_ref())?;
         }
         let done = labels(self.numbered("run-done-"));
         stated("done", done, it.done.as_deref().map(heard).as_ref())?;
@@ -1460,7 +1496,14 @@ impl<'a> Driver<'a> {
         if let Some(off) = &it.off {
             self.box_is_off(off, &bar)?;
         }
-        stated("buttons", bar, it.buttons.as_ref())?;
+        let expected = it.buttons.as_ref().map(|buttons| {
+            buttons
+                .iter()
+                .filter(|button| !sending || button.main)
+                .cloned()
+                .collect()
+        });
+        stated("buttons", bar, expected.as_ref())?;
         let mut why = labels(self.numbered("run-why-"));
         // The reason that holds the whole box stands in the same place.
         why.retain(|why| Some(why) != it.off.as_ref());

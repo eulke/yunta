@@ -216,7 +216,7 @@ nodes:
 A workflow names a runner and never a model. The same workflow then runs in projects that use other models, and nobody edits it when a version comes out. Three levels settle what a session runs:
 
 1. **The workflow** asks for a runner by its name: `runner: builder`.
-2. **The configuration** says what that name is here. Each entry under `runners:` has a `provider` and, when you want them, a `model`, an `effort` and a `fallback` list. The `model` is a rule.
+2. **The configuration** maps that name to a `provider`. A runner can also specify a `model` rule, an effort level, a fallback list and a [runner identity](#runner-identity).
 3. **The run** fixes the exact version each rule stands for when it starts, and keeps it until it ends. A version that comes out meanwhile is for the next run. The person who starts a run can [pick other models for it](cli-and-config.md#pick-the-models-of-one-run).
 
 ```yaml
@@ -249,6 +249,29 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 - When the model a rule stands for lacks the level, the session runs at the model's own level and the launch report warns about it. So `effort: xhigh` keeps working when the newest version has no such level.
 - `effort: adaptive` asks for low effort in narrow steps, medium in broader ones, and high for invariants, steps with several dependencies and integration repairs. It needs a model with those three levels.
 - `effort` never changes the routes of a workflow or its approvals.
+
+### Runner identity
+
+Give a runner an `icon` to recognize it across screens and a `personality` to guide how it works. Both are optional. Two runners can use the same model and work differently.
+
+```yaml
+version: 1
+runners:
+  reviewer:
+    provider: codex
+    icon: owl
+    personality: |-
+      Lead with the highest risk.
+      For each finding, show how to reproduce it.
+```
+
+Choose a built-in icon in **Settings → Runners**. The terminal shows its name in brackets. A step keeps its role when another runner takes over. The new runner brings its own icon and guidance. Switching only the model keeps the runner's identity.
+
+Yunta trims surrounding whitespace and accepts up to 2,000 Unicode characters. Blank text clears the personality. Yunta sends the text literally at the start of a conversation and on a fresh handoff. Resuming the same conversation keeps its context. The guidance grants no permissions and changes no workflow rules. Side chat uses its own instructions.
+
+A run keeps the definition it starts with. A [rebind](../guides/recovery.md#rebind-a-runner-after-an-account-failure) can apply a new personality. If that runner is waiting for an answer, it reads the answer in a fresh conversation with the new instructions. Other runners keep their conversations. An icon change alone takes effect on the next run.
+
+Keep secrets out. The provider receives the guidance and the local run record stores it.
 
 ### Fallbacks and picks
 

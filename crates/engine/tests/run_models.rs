@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::sync::Notify;
+use yunta_domain::config::RunnerIcon::{Fox, Owl};
 use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, Failure, RunStatus, SessionFailureCause as LoggedCause,
@@ -348,9 +349,11 @@ fn asked_of_the_clis(engine: &Engine, run: &RunView) -> Vec<String> {
 }
 
 /// The sessions of `engine` run in `mode` from here on.
-fn from_here_on(engine: &Engine, mode: ProtocolTestMode) {
-    let factory = ProtocolTestProvider::factory(mode, TestProviderTrace::new());
+fn from_here_on(engine: &Engine, mode: ProtocolTestMode) -> Arc<TestProviderTrace> {
+    let trace = TestProviderTrace::new();
+    let factory = ProtocolTestProvider::factory(mode, Arc::clone(&trace));
     engine.set_provider_factory(factory);
+    trace
 }
 
 fn quota_spent(first: usize) -> ProtocolTestMode {
@@ -361,6 +364,176 @@ fn refused_by(provider: &str, cause: SessionFailureCause) -> ProtocolTestMode {
     ProtocolTestMode::RefusedBy {
         provider: provider.to_owned(),
         cause,
+    }
+}
+
+/// A pick and a model in the list work for the same runner. A named fallback brings its own
+/// instructions. None of these instructions are workflow templates.
+///
+/// Reached by: `crates/domain/src/model.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/model_views.rs`
+#[tokio::test]
+async fn each_model_gets_only_its_runners_personality() {
+    let project = Project::new(&[("build", BUILD)]);
+    let builder = "Check the diff.\nKeep ${inputs.missing} literal.";
+    let spare = "Use café in examples.";
+    project.configure(
+        "version: 1
+runners:
+  builder:
+    provider: claude
+    model: opus
+    icon: owl
+    fallback: [codex/gpt-6.2-sol, spare]
+    personality: |
+      Check the diff.
+      Keep ${inputs.missing} literal.
+  spare: { provider: codex, model: gpt-astra, icon: fox, personality: Use café in examples. }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let trace = from_here_on(&engine, quota_spent(2));
+    let report = preflight(&engine, &request("build", &[]));
+    let runners = report
+        .execution
+        .runners
+        .iter()
+        .map(|r| (r.name.as_str(), r.icon));
+    assert_eq!(
+        runners.collect::<Vec<_>>(),
+        [("builder", Some(Owl)), ("spare", Some(Fox))]
+    );
+    let run = start(&engine, "build", &["claude-haiku-5-5"]).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(run.route.nodes[0].seats[0].icon, Some(Owl));
+    let icons = run.sessions.iter().map(|session| session.icon);
+    assert_eq!(icons.collect::<Vec<_>>(), [Some(Owl), Some(Owl), Some(Fox)]);
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [
+            "build: claude-haiku-5-5",
+            "build: gpt-6.2-sol",
+            "build: gpt-6.3-astra"
+        ]
+    );
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    for (prompt, own) in prompts.iter().zip([builder, builder, spare]) {
+        for style in [builder, spare] {
+            assert_eq!(
+                prompt.matches(style).count(),
+                usize::from(style == own),
+                "{prompt}"
+            );
+        }
+        assert!(prompt.contains("Build it"), "{prompt}");
+    }
+    let counts = run.sessions[2].accounting.as_ref().unwrap();
+    let (style, _) = prompts[2].split_once("## Visit").unwrap();
+    assert_eq!(counts.prompt_parts["personality"], style.len() as u64);
+}
+
+/// An icon alone leaves every byte of the visit as it is for a runner with no personality.
+///
+/// Reached by: `crates/domain/src/config.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[tokio::test]
+async fn a_runner_without_a_personality_keeps_the_original_prompt() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let original = "## Visit `build` (visit #1)\n\nBuild it\n\n\
+                    ### Declared Outputs (submit via `submit`, in the shape your contract shows)\n\
+                    - `summary`: text";
+    for field in ["", ", icon: owl", ", personality: '   '"] {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude{field} }}\n  \
+             other: {{ provider: claude, personality: Write a checklist. }}\n"
+        ));
+        let trace = from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(*trace.received_prompts.lock().unwrap(), [original]);
+        let counts = run.sessions[0].accounting.as_ref().unwrap();
+        assert!(!counts.prompt_parts.contains_key("personality"));
+    }
+}
+
+/// A retry reads the personality the run froze. A rebind takes the new one.
+///
+/// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn a_run_keeps_the_personality_until_rebind() {
+    let project = Project::new(&[("build", BUILD)]);
+    let set = |style, icon| {
+        project.configure(&format!(
+            "version: 1\nrunners:\n  builder: {{ provider: claude, icon: {icon}, personality: {style} }}\n"
+        ))
+    };
+    let (first, second) = ("Give an example.", "Lead with the result.");
+    set(first, "owl");
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let trace = from_here_on(&engine, quota_spent(2));
+    let run = start(&engine, "build", &[]).await;
+    set(second, "owl");
+    let decision = failure(&engine, &run);
+    let shown = serde_json::to_string(&decision).unwrap();
+    assert!(!shown.contains(first) && !shown.contains(second), "{shown}");
+    let drift = decision.config_drift.unwrap();
+    assert!(
+        drift.runners[0].to.contains("Personality updated"),
+        "{drift:?}"
+    );
+    set(second, "fox");
+    let run = answer(&engine, &run, "retry", None).await.unwrap();
+    assert_eq!(failure(&engine, &run).stopped_on.unwrap().icon, Some(Owl));
+    let run = answer(&engine, &run, "rebind", None).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let icons = run.sessions.iter().map(|session| session.icon);
+    assert_eq!(icons.collect::<Vec<_>>(), [Some(Owl), Some(Owl), Some(Fox)]);
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    for (prompt, own) in prompts.iter().zip([first, first, second]) {
+        assert_eq!(prompt.contains(first), own == first, "{prompt}");
+        assert_eq!(prompt.contains(second), own == second, "{prompt}");
+    }
+}
+
+/// An adaptive runner and its fallback can ask for the same model at the same effort. A restart
+/// keeps the runner that was at work, even when its provider opens a fresh conversation.
+///
+/// Reached by: `crates/engine/src/exec_loop/cut.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
+#[tokio::test]
+async fn a_task_keeps_its_runners_personality_when_the_fallback_matches_its_effort() {
+    let workflow = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  plan: { kind: agent, runner: planner, prompt: Plan it, outputs: { tasks: tasks } }
+  approve: { kind: gate, after: [plan], options: [{ id: go }] }
+  build: { kind: tasks, after: [approve], plan: nodes.plan.tasks, prompt: Build it }
+"#;
+    let project = Project::new(&[("build", workflow)]);
+    project.configure(
+        "version: 1
+runners:
+  planner: { provider: codex, model: gpt-astra }
+  builder: { provider: claude, model: opus, effort: adaptive, fallback: [spare], personality: Show the diff. }
+  spare: { provider: claude, model: opus, effort: high, personality: List risks. }
+",
+    );
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let run = start(&engine, "build", &[]).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let first = from_here_on(&engine, ProtocolTestMode::WaitForSteerOrInterrupt);
+    stop_the_daemon_in(&engine, passes_its_gate(&engine, &run)).await;
+    drop(engine);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let next = from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+    let run = goes_on_by_itself(&engine, &run.id).await;
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(ran(&run)[1..], ["build builder: Opus 5.6 high"; 2]);
+    for trace in [first, next] {
+        let prompts = trace.received_prompts.lock().unwrap();
+        let prompt = &prompts[0];
+        assert!(prompt.contains("Show the diff."), "{prompt}");
+        assert!(!prompt.contains("List risks."), "{prompt}");
     }
 }
 

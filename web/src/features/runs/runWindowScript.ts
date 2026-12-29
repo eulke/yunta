@@ -339,7 +339,7 @@ export type Step =
   | { step: "pick_model"; provider: string; model: string }
   | { step: "close_models" }
   | { step: "resume_from_checkpoint" }
-  /** Opens the card of the header's meter. */
+  /** Opens the run's usage card. */
   | { step: "open_usage" }
   | { step: "close_usage" }
   | { step: "raise_the_limit" }

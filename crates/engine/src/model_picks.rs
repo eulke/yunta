@@ -887,10 +887,9 @@ pub(crate) fn runners_picks_define(
             .collect();
         let model = picked?.into_iter().next()?;
         let definition = RunnerConfig {
-            provider: model.provider.clone(),
             model: Some(model.id.clone()),
             effort: model.effort.clone(),
-            fallback: Vec::new(),
+            ..RunnerConfig::new(model.provider.clone())
         };
         Some((runner.clone(), definition))
     };

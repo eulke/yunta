@@ -43,6 +43,8 @@ pub(crate) struct CutSession {
 pub(crate) enum Next {
     /// The same one of the line, in the conversation that `handle` resumes when there is one.
     Same { handle: Option<String> },
+    /// The same runner with a new definition. Its old conversation still holds the old instructions.
+    Rebound,
     /// The one after it, because `cause` ended the session. `detail` is how the log says it.
     After {
         cause: SessionFailureCause,
@@ -69,6 +71,8 @@ struct Open<'e> {
     lost: Option<(&'e SessionFailureCause, &'e str)>,
     /// The runners whose model a person picked since it opened.
     picked: BTreeSet<&'e RunnerName>,
+    /// The runners whose definitions a person replaced while this session waited.
+    rebound: BTreeSet<&'e RunnerName>,
     /// Whether a person gave the seat of its step to a runner since it opened.
     seat_given: bool,
 }
@@ -79,29 +83,31 @@ impl CutSession {
     pub(crate) fn find(events: &[Event], work: Work<'_>, line: &[ResolvedRunner]) -> Option<Self> {
         let open = last_open(events_of_this_call(events, work.step), work)?;
         let chosen_since = open.seat_given
-            || line.first().is_some_and(|first| {
-                let mut picked = open.picked.iter();
-                picked.any(|runner| runner.as_str() == first.name)
-            });
-        let ran = |one: &&ResolvedRunner| {
-            one.provider_id == *open.provider
+            || line
+                .first()
+                .is_some_and(|first| open.picked.contains(&first.name));
+        let mut candidates = line.iter().enumerate().filter(|(_, one)| {
+            open.runner.is_none_or(|name| name == &one.name)
+                && one.provider_id == *open.provider
                 && one.model.as_deref().unwrap_or(UNSAID) == open.model
-        };
+        });
         // An adaptive runner gives each task its own level, so one with the exact level is first.
-        let exact = |one: &ResolvedRunner| ran(&one) && one.effort.as_deref() == open.effort;
-        let adaptive = |one: &ResolvedRunner| ran(&one) && one.adapts_to_the_task().is_some();
-        let place = line.iter().position(exact);
-        let place = place.or_else(|| line.iter().position(adaptive));
+        let exact = candidates
+            .clone()
+            .find(|(_, one)| one.effort.as_deref() == open.effort);
+        let place =
+            exact.or_else(|| candidates.find(|(_, one)| one.adapts_to_the_task().is_some()));
         let place = place.filter(|_| !chosen_since);
         let (at, next) = match (open.lost, place) {
             (Some((cause, detail)), place) => (
-                place.map_or(0, |at| at + 1),
+                place.map_or(0, |(at, _)| at + 1),
                 Next::After {
                     cause: cause.clone(),
                     detail: detail.to_owned(),
                 },
             ),
-            (None, Some(at)) => {
+            (None, Some((at, one))) if open.rebound.contains(&one.name) => (at, Next::Rebound),
+            (None, Some((at, _))) => {
                 let handle = open.handle.filter(|_| open.was_told);
                 let handle = handle.map(str::to_owned);
                 (at, Next::Same { handle })
@@ -167,6 +173,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     answered: false,
                     lost: None,
                     picked: BTreeSet::new(),
+                    rebound: BTreeSet::new(),
                     seat_given: false,
                 });
             }
@@ -238,6 +245,9 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                     }
                 }
             },
+            EventBody::RunnerRebound { runner, .. } => {
+                open.rebound.insert(runner);
+            }
             EventBody::ModelPicked { pick, .. } => {
                 let is_for_it = pick.step.as_ref().is_none_or(|step| step == work.step)
                     && (pick.role.as_ref()).is_none_or(|role| Some(role) == work.role);
@@ -310,7 +320,7 @@ mod tests {
         };
         let declaration = ProviderDeclaration::resolve_checked(provider, None).unwrap();
         ResolvedRunner {
-            name: name.to_owned(),
+            name: runner(name),
             provider_id: ProviderId::parse(provider).unwrap(),
             kind: declaration.kind,
             declaration,
@@ -335,7 +345,7 @@ mod tests {
             cli: None,
             effort: one.effort,
             review_role: None,
-            runner_name: Some(runner(&one.name)),
+            runner_name: Some(one.name),
             goes_on_from: None,
             launch: SessionLaunch::example(),
         }
@@ -509,6 +519,7 @@ mod tests {
         };
         let how = match cut.next {
             Next::Same { handle } => handle.unwrap_or_else(|| "no handle".to_owned()),
+            Next::Rebound => "fresh".to_owned(),
             Next::After { detail, .. } => format!("after, {detail}"),
             Next::Other => "other".to_owned(),
         };
@@ -525,10 +536,23 @@ mod tests {
         use DecisionKind::{OutsidePlan, Questions, Reopen};
         let opus = |number| opens(number, "builder claude opus high");
         let astra = |number| opens(number, "spare codex astra low");
+        let mut unnamed = astra(1);
+        if let EventBody::SessionOpened { runner_name, .. } = &mut unnamed {
+            *runner_name = None;
+        }
         let fails = || EventBody::NodeFailed {
             node: step(),
             visit: 1,
             failure: Failure::Session { cause: FLAGGED },
+        };
+        let rebind = |name| EventBody::RunnerRebound {
+            runner: runner(name),
+            config: yunta_domain::config::RunnerConfig {
+                personality: Some("Check the evidence.".parse().unwrap()),
+                ..yunta_domain::config::RunnerConfig::new(ProviderId::parse("claude").unwrap())
+            },
+            versions: BTreeMap::new(),
+            warnings: Vec::new(),
         };
         let routed = || EventBody::NodeRouted {
             from: step(),
@@ -544,6 +568,12 @@ mod tests {
                 daemon,
                 vec![opus(1), turn(1), resumes(None)],
                 "0 handle-1",
+            ),
+            (
+                "a restart with no runner name in the log",
+                daemon,
+                vec![unnamed, turn(1), resumes(None)],
+                "1 handle-1",
             ),
             (
                 "a restart before the session was told a thing",
@@ -624,6 +654,32 @@ mod tests {
                     turn(1),
                     asks(1, OutsidePlan),
                     fails(),
+                    answer("approve"),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "an answer after the waiting runner gets new instructions",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    rebind("builder"),
+                    answer("approve"),
+                ],
+                "0 fresh, answered",
+            ),
+            (
+                "an answer after a different runner gets new instructions",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    rebind("reviewer"),
                     answer("approve"),
                 ],
                 "0 handle-1, answered",

@@ -54,22 +54,51 @@
   padding-left: 12px;
 }
 .runner-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   max-width: 190px;
   overflow-wrap: anywhere;
 }
-.runner-name > b {
+.runner-identity-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 36px;
+  margin-left: -5px;
+  padding: 4px 5px;
+  border-radius: 8px;
+  text-align: left;
+  color: var(--s-ink-primary);
+}
+.runner-identity-trigger:not(:disabled) {
+  cursor: pointer;
+}
+.runner-identity-trigger:not(:disabled):hover,
+.runner-identity-trigger[data-state="open"] {
+  background: var(--s-ctrl-highlight);
+}
+.runner-identity-trigger > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--s-ink-muted);
+}
+.runner-identity-trigger b {
   display: block;
   font-weight: 600;
   color: var(--s-ink-primary);
 }
-.runner-name > small {
+.runner-identity-trigger small {
   display: block;
   font-size: 12px;
   line-height: 16px;
   color: var(--s-ink-muted);
 }
 .runner-name > input {
+  min-width: 0;
   width: 100%;
   height: 36px;
   padding: 0 10px;
@@ -92,9 +121,152 @@
   min-width: 0;
 }
 .runner-name > input:focus-visible,
+.runner-identity-trigger:focus-visible,
 .runner-remove:focus-visible {
   outline: 2px solid var(--s-border-focus);
   outline-offset: 1px;
+}
+.runner-name:has(input) .runner-identity-trigger {
+  flex: none;
+}
+.runner-name:has(input) .runner-identity-trigger > svg {
+  display: none;
+}
+
+.picker:has(.runner-identity-body):not(.picker-sheet) {
+  width: min(392px, calc(100vw - 24px));
+  border-radius: 14px;
+}
+.runner-identity-head,
+.runner-identity-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.runner-identity-head {
+  padding: 8px 12px 8px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--s-ink-primary);
+}
+.runner-identity-head strong {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.runner-identity-head button,
+.runner-identity-label button {
+  flex: none;
+  border-radius: 6px;
+  padding: 5px;
+  color: var(--s-tone-accent-fg);
+  font-weight: 500;
+}
+.runner-identity-head button:first-of-type,
+.runner-identity-head button:disabled {
+  color: var(--s-ink-muted);
+}
+.runner-identity-head button:enabled:hover,
+.runner-identity-label button:hover {
+  background: var(--hover);
+}
+.runner-identity-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 16px 16px;
+  font-size: 13px;
+}
+.runner-identity-label,
+.runner-identity-body label {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.runner-identity-label {
+  min-height: 30px;
+}
+.runner-identity-label span span {
+  margin-left: 4px;
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.runner-identity-label label + span {
+  color: var(--s-ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.runner-icons {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+  margin: 4px 0 18px;
+}
+.runner-icons button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 42px;
+  border-radius: 10px;
+}
+.runner-icons button:hover {
+  background: var(--hover);
+}
+.runner-icons [aria-checked="true"] {
+  background: var(--s-tone-accent-bg);
+  box-shadow: inset 0 0 0 1.5px var(--s-tone-accent-fg);
+}
+.runner-icons button > span:not(.runner-face) {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--s-ctrl-primary-bg);
+  color: var(--s-ctrl-primary-ink);
+}
+.runner-icons button svg {
+  width: 10px;
+  height: 10px;
+  stroke-width: 3;
+}
+.runner-identity-body textarea {
+  display: block;
+  width: 100%;
+  min-height: 84px;
+  max-height: 42dvh;
+  margin-block: 6px 8px;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 9px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--s-ink-primary);
+  background: var(--s-surface-base);
+  caret-color: var(--s-tone-accent-fg);
+}
+.runner-identity-body textarea::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+.runner-identity-body p {
+  color: var(--s-ink-muted);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+.runner-identity-body p[role="alert"] {
+  color: var(--s-tone-danger-fg);
+}
+.picker-sheet .runner-identity-body textarea {
+  font-size: 16px;
+}
+@media (width < 420px) {
+  .runner-icons {
+    grid-template-columns: repeat(4, 1fr);
+  }
 }
 .runner-control > small[data-state="newer_is_out"] {
   color: var(--s-tone-warning-fg);
@@ -353,6 +525,10 @@
   }
   .runner-name {
     max-width: none;
+  }
+  .runner-identity-trigger {
+    min-height: 44px;
+    padding-inline: 8px;
   }
   .runner-name:has(> input),
   .runner-rule,

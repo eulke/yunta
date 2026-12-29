@@ -14,6 +14,7 @@ use yunta_render::run_window::{Action, LineTone};
 use yunta_render::views::tasks_of;
 
 use super::{named, on_the_clock};
+use crate::views::components::RunnerMark;
 use crate::views::run_window::paint::relay::heard;
 use crate::views::run_window::paint::{FILLED, VISITED};
 use crate::views::run_window::piece::{
@@ -79,12 +80,24 @@ fn one_step(tell: &mut Telling, run: &RunView, node: &NodeRouteView, events: &[E
     let says = step_says(run, node);
     tell.say(&format!("{name}/state"), 0., Voice::Soft, says);
     let agents = step_agents(&run.sessions, node).into_iter();
-    for (at, StepAgent { role, figure }) in agents.enumerate() {
+    for (
+        at,
+        StepAgent {
+            role,
+            figure,
+            runner,
+            icon,
+        },
+    ) in agents.enumerate()
+    {
+        let runner = runner
+            .as_deref()
+            .and_then(|name| RunnerMark::new(name, icon));
         let before = role.map(|role| format!("{role}:")).unwrap_or_default();
         let heard = [before.clone(), heard(&figure)].join(" ");
         let who = Who {
             before: before.into(),
-            titles: false,
+            runner,
             after: figure.label().unwrap_or_default().to_string().into(),
             heard: heard.trim_start().to_string().into(),
             figure,

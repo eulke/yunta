@@ -25,6 +25,7 @@ import { useProviders } from "../../protocol/queries";
 import { LookForNew, ModelList, ModelSection } from "../models/ModelList";
 import { CHOOSE_A_MODEL, type PickerAction, SEARCH_MODELS, shownRows } from "../models/modelPicker";
 import { ProviderMark } from "../models/ProviderMark";
+import { RunnerName } from "../models/RunnerName";
 import {
   ADD_RUNNER,
   ANOTHER_MODEL,
@@ -32,7 +33,6 @@ import {
   type FallbackList,
   type FallbackModels,
   type FallbackRow,
-  FROM_OTHER_LAYERS,
   IF_IT_CANNOT_RUN,
   type OpenView,
   RULE_TABS,
@@ -43,6 +43,7 @@ import {
   SEARCH_OR_TYPE,
   sameRunner,
 } from "../models/runnerSettings";
+import { RunnerIdentity } from "./RunnerIdentity";
 import type { RunnersOfLayer } from "./useRunnerSettings";
 import "../models/runner-control.css";
 import "./runners.css";
@@ -156,8 +157,8 @@ export function Runners({
 /** Whether a runner reads every word of `search`: `opus 5.6` is `Latest Opus` and, beside it, `5.6`. */
 export function isFoundBy(search: string): (row: RunnerRow) => boolean {
   const words = search.split(/\s+/);
-  return ({ name, model }) => {
-    const reads = [name, model?.label, model?.provider, model?.state?.words].join(" ");
+  return ({ name, icon, model }) => {
+    const reads = [name, icon, model?.label, model?.provider, model?.state?.words].join(" ");
     return words.every((word) => reads.toLowerCase().includes(word));
   };
 }
@@ -170,7 +171,7 @@ function isOf(open: OpenView, { runner }: RunnerRow): boolean {
 }
 
 function Runner({
-  row: { runner, name, model, fallbacks, inherited, namedBy, problem },
+  row,
   open,
   canEdit,
   nameField,
@@ -187,6 +188,7 @@ function Runner({
   onRemove: () => void;
 }) {
   const id = useId();
+  const { runner, name, model, fallbacks, namedBy, problem } = row;
   const isNew = runner.kind === "new";
   const said = model
     ? `${model.label}, ${model.provider}.${model.state ? ` ${model.state.words}` : ""}`
@@ -202,6 +204,7 @@ function Runner({
         className="runner-name"
         data-setting-path={isNew ? JSON.stringify(["runners", ""]) : undefined}
       >
+        <RunnerIdentity row={row} act={act} canEdit={canEdit} />
         {isNew ? (
           <input
             ref={nameField}
@@ -220,10 +223,7 @@ function Runner({
               act({ kind: "open_model", runner });
             }}
           />
-        ) : (
-          <b>{name}</b>
-        )}
-        {inherited ? <small>{FROM_OTHER_LAYERS}</small> : null}
+        ) : null}
       </div>
       <div
         className="runner-rule"
@@ -285,7 +285,7 @@ function Runner({
           </Picker>
         </div>
       )}
-      {isNew || inherited || !canEdit ? null : (
+      {isNew || row.inherited || !canEdit ? null : (
         <button
           type="button"
           className="runner-remove"
@@ -434,7 +434,11 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
               <li key={`${entry.name} ${countBefore(entries, at)}`}>
                 <span aria-hidden>{at + 1}</span>
                 <div>
-                  {entry.kind === "runner" ? <b>{entry.name}</b> : null}
+                  {entry.kind === "runner" ? (
+                    <b>
+                      <RunnerName name={entry.name} icon={entry.icon} />
+                    </b>
+                  ) : null}
                   {entry.model ? (
                     <small className={entry.kind === "model" ? "fallback-model" : undefined}>
                       <ProviderMark cli={entry.model.cli} /> {entry.model.label}
@@ -499,7 +503,9 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
                     )
                   }
                 >
-                  <b>{other.name}</b>{" "}
+                  <b>
+                    <RunnerName name={other.name} icon={other.icon} />
+                  </b>{" "}
                   <span>
                     {other.model ? (
                       <>

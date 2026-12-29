@@ -19,6 +19,6 @@
 │   code?                                                  │
 │   Round 2. One step changed with your notes.             │
 │ What should change in the plan?                          │
-│ 2 [Ask for changes → plan]  1 [Approve plan → implement] │
+│ 2 [Ask for changes ↩ plan]  1 [Approve plan → implement] │
 └──────────────────────────────────────────────────────────┘
   1 2 Answer  o Change it for this plan  Esc Back  ? Keys
