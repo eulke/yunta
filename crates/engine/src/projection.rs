@@ -22,7 +22,7 @@ use yunta_domain::plan::card::{PlanCard, PlanPanes};
 use yunta_domain::plan::telling::StepQuestion;
 use yunta_domain::plan::work::PlanWork;
 use yunta_domain::plan::{PlanDocument, PlanStep};
-use yunta_domain::spend::{Prices, SpendLimit};
+use yunta_domain::spend::SpendLimit;
 use yunta_domain::visits::VisitTarget;
 use yunta_domain::workflow::{Node, NodeKind, TaskPlanSource, Workflow};
 use yunta_protocol::error::ProtocolError;
@@ -52,6 +52,7 @@ use crate::outside;
 use crate::reach::distinct;
 use crate::tasks_at_work::{self, is_built_in_one_go, TasksAtWork};
 use crate::thread::words::{checks_label, failure_asks, option_name};
+use crate::thread::RunReader;
 use crate::tools::validate::validate_spec_against_plan;
 use crate::workflows::sha256_hex;
 
@@ -1108,7 +1109,7 @@ pub fn project_decision_view<B: BlobStore>(
         workflow,
         blobs,
         &AnswerDraft::default(),
-        Prices::Shown,
+        &RunReader::default(),
     )
     .map(|(view, _)| view)
 }
@@ -1116,7 +1117,7 @@ pub fn project_decision_view<B: BlobStore>(
 /// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
 /// `shows:` list so note validation, passage quoting, and note routing share one resolver. The
 /// menu says where the notes left so far go, and what `draft` holds with them. The question and
-/// the names of the options are worded for who sees `prices`.
+/// the names of the options respect the reader’s access to host details and prices.
 pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -1124,31 +1125,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
     draft: &AnswerDraft,
-    prices: Prices,
+    reader: &RunReader,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
-    project_decision_view_with_slots_for_reader(
-        run_id,
-        decision_id,
-        events,
-        workflow,
-        blobs,
-        draft,
-        false,
-        prices,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_decision_view_with_slots_for_reader<B: BlobStore>(
-    run_id: &RunId,
-    decision_id: &DecisionId,
-    events: &[Event],
-    workflow: Option<&Workflow>,
-    blobs: &B,
-    draft: &AnswerDraft,
-    remote: bool,
-    prices: Prices,
-) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
+    let (remote, prices) = (reader.remote, reader.prices);
     let mut request_question = None;
     let mut last_failures = BTreeMap::new();
     let mut launch_issues = Vec::new();
@@ -5234,7 +5213,7 @@ nodes:
             Some(&wf),
             &blobs,
             &AnswerDraft::default(),
-            Prices::Shown,
+            &RunReader::default(),
         )
         .unwrap();
 
@@ -5518,7 +5497,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
-            Prices::Shown,
+            &RunReader::default(),
         )
         .unwrap();
         let approve = view_unqual
@@ -5637,7 +5616,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
-            Prices::Shown,
+            &RunReader::default(),
         )
         .unwrap();
         let revise = view_sub
@@ -5761,7 +5740,7 @@ nodes:
             Some(&root_wf),
             &blobs,
             &AnswerDraft::default(),
-            Prices::Shown,
+            &RunReader::default(),
         )
         .unwrap();
         assert!(

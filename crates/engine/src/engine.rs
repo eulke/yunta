@@ -9287,7 +9287,7 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
             &AnswerDraft::default(),
-            Prices::Shown,
+            &RunReader::default(),
         )?;
         let diff_files = decision_diff_files(decision_id, events, self.blobs.as_ref());
         let finding_ids: Vec<&str> = shown.findings.iter().map(|f| f.id.as_str()).collect();
@@ -12930,15 +12930,14 @@ impl Engine {
             }
         }
         let wf = self.workflow_for_run(run_id);
-        let (mut view, read_from) = crate::projection::project_decision_view_with_slots_for_reader(
+        let (mut view, read_from) = crate::projection::project_decision_view_with_slots(
             run_id,
             decision_id,
             &read,
             wf.as_ref(),
             self.blobs.as_ref(),
             draft,
-            remote,
-            prices,
+            reader,
         )?;
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let failure = view.kind == DecisionKind::Failure;
