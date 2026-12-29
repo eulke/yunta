@@ -1,5 +1,5 @@
 import { version as clientVersion } from "../../package.json";
-import { errorFromRpc, type YuntaRpcError } from "./client";
+import { isRecord, readRpcReply, type YuntaRpcError } from "./client";
 import { PROTOCOL_VERSION, SUBSCRIPTION_EVENT_METHOD, type SubscriptionEvent } from "./generated";
 
 export type WsConnectionState =
@@ -11,19 +11,6 @@ export interface WsStreamHandlers {
   onReconnected?: () => void;
   onAuthProbeNeeded?: () => void;
   onInitializeError?: (error: YuntaRpcError) => void;
-}
-
-interface WsEnvelope {
-  jsonrpc?: string;
-  id?: number | string | null;
-  method?: string;
-  params?: unknown;
-  result?: unknown;
-  error?: {
-    code?: number;
-    message?: string;
-    data?: unknown;
-  };
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -177,18 +164,20 @@ export class YuntaWsStream {
       if (typeof msg.data !== "string") {
         return;
       }
-      let frame: WsEnvelope;
+      let frame: unknown;
       try {
-        frame = JSON.parse(msg.data) as WsEnvelope;
+        frame = JSON.parse(msg.data);
       } catch {
         return;
       }
 
-      if (frame.id !== undefined && frame.id === this.initRequestId) {
+      if (!isRecord(frame)) return;
+      if (this.initRequestId !== null && frame.id === this.initRequestId) {
+        const reply = readRpcReply(frame, this.initRequestId);
         this.initRequestId = null;
-        if (frame.error) {
-          const rpcError = errorFromRpc(frame.error);
-          if (rpcError.code === "unauthenticated" || frame.error.code === -32005) {
+        if ("error" in reply) {
+          const rpcError = reply.error;
+          if (rpcError.code === "unauthenticated") {
             this.stopped = true;
             this.setState("unauthenticated");
             socket.close(1008, "unauthenticated");

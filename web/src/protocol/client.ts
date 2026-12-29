@@ -21,7 +21,7 @@ const ROLE_ORDER: Record<Role, number> = {
   deployer: 0,
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -53,9 +53,8 @@ export class YuntaRpcError extends Error {
   }
 }
 
-export function isProtocolErrorShape(value: unknown): value is ProtocolError {
-  if (!isRecord(value)) return false;
-  const obj = value;
+export function isProtocolErrorShape(obj: unknown): obj is ProtocolError {
+  if (!isRecord(obj)) return false;
   if (!isProtocolErrorCode(obj.code) || typeof obj.problem !== "string") {
     return false;
   }
@@ -80,7 +79,7 @@ export function isProtocolErrorShape(value: unknown): value is ProtocolError {
   return true;
 }
 
-function rpcFallbackCode(code: number | undefined): ProtocolErrorCode {
+function rpcFallbackCode(code: number): ProtocolErrorCode {
   switch (code) {
     case -32005:
       return "unauthenticated";
@@ -103,22 +102,59 @@ function rpcFallbackCode(code: number | undefined): ProtocolErrorCode {
   }
 }
 
-/** HTTP and WebSocket replies carry the same structured error in JSON-RPC `error.data`. */
-export function errorFromRpc(
-  error: { code?: number; message?: string; data?: unknown },
-  httpStatus?: number,
-): YuntaRpcError {
-  if (isProtocolErrorShape(error.data)) return new YuntaRpcError(error.data, httpStatus);
-  return new YuntaRpcError(
-    {
-      code: rpcFallbackCode(error.code),
-      problem:
-        typeof error.message === "string" && error.message.trim()
-          ? error.message
-          : "Daemon request failed.",
-    },
-    httpStatus,
-  );
+/** A null result is a complete response. A missing result needs an error. */
+export function readRpcReply(
+  frame: unknown,
+  id: number,
+  status?: number,
+): { result: unknown } | { error: YuntaRpcError } {
+  const failure = (error: ProtocolError) => ({ error: new YuntaRpcError(error, status) });
+  const invalid = () =>
+    failure({
+      code: "internal",
+      rule: "invalid_rpc_response",
+      problem: "Daemon returned an invalid JSON-RPC payload.",
+      fix: "Check whether the operation took effect before retrying.",
+    });
+  if (
+    !isRecord(frame) ||
+    frame.jsonrpc !== "2.0" ||
+    frame.id !== id ||
+    "method" in frame ||
+    "params" in frame
+  ) {
+    return invalid();
+  }
+  if ("result" in frame) {
+    return "error" in frame ? invalid() : { result: frame.result };
+  }
+  const error = frame.error;
+  if (
+    !isRecord(error) ||
+    typeof error.code !== "number" ||
+    !Number.isSafeInteger(error.code) ||
+    typeof error.message !== "string"
+  ) {
+    return invalid();
+  }
+  const { code, data } = error;
+  if (isProtocolErrorShape(data)) return failure(data);
+  if (
+    code === -32006 &&
+    isRecord(data) &&
+    data.code === "incompatible" &&
+    data.rule === "protocol_version" &&
+    typeof data.fix === "string" &&
+    !("problem" in data)
+  ) {
+    return failure({
+      code: "incompatible",
+      rule: "protocol_version",
+      problem: "The web app and daemon use different protocol versions.",
+      fix: "Use matching versions of the web app and daemon, then reload this page.",
+    });
+  }
+  return failure({ code: rpcFallbackCode(code), problem: "Daemon request failed." });
 }
 
 function httpError(body: unknown, status: number, fallback: ProtocolError): YuntaRpcError {
@@ -309,39 +345,17 @@ export class YuntaWebClient {
           code: "unavailable",
           rule: "http_body",
           problem: "Daemon response could not be read.",
-          fix: "Check whether the operation took effect and retry.",
-        },
-        response.status,
-      );
-    }
-
-    const rpc = body.value;
-    if (
-      !isRecord(rpc) ||
-      rpc.jsonrpc !== "2.0" ||
-      rpc.id !== id ||
-      "result" in rpc === "error" in rpc ||
-      ("error" in rpc && !isRecord(rpc.error))
-    ) {
-      throw new YuntaRpcError(
-        {
-          code: "internal",
-          rule: "invalid_rpc_response",
-          problem: "Daemon returned an invalid JSON-RPC payload.",
           fix: "Check whether the operation took effect before retrying.",
         },
         response.status,
       );
     }
 
-    if (isRecord(rpc.error)) {
-      const err = errorFromRpc(rpc.error, response.status);
-      if (err.code === "unauthenticated") {
-        this.emitAuthError(err);
-      }
-      throw err;
+    const rpc = readRpcReply(body.value, id, response.status);
+    if ("error" in rpc) {
+      if (isUnauthenticatedError(rpc.error)) this.emitAuthError(rpc.error);
+      throw rpc.error;
     }
-
     return rpc.result as MethodResult<M>;
   }
 

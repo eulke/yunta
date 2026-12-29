@@ -1,4 +1,4 @@
-import { isProtocolErrorCode } from "../protocol/client";
+import { isProtocolErrorCode, isRecord } from "../protocol/client";
 import type { ProtocolErrorCode } from "../protocol/generated";
 
 /**
@@ -43,29 +43,21 @@ function nonEmptyTrimmed(value: unknown): string | undefined {
 
 /** Only the named diagnostic fields can reach the clipboard. */
 export function presentError(error: unknown): PresentedError {
-  if (typeof error !== "object" || error === null) {
+  if (!isRecord(error)) {
     return {
       problem: nonEmptyTrimmed(error) ?? DEFAULT_PROBLEM_BY_CODE.internal,
       technical: { code: "internal" },
     };
   }
 
-  const code = "code" in error && isProtocolErrorCode(error.code) ? error.code : "internal";
-  const headline =
-    "problem" in error ? error.problem : "message" in error ? error.message : undefined;
-  const fix = "fix" in error ? nonEmptyTrimmed(error.fix) : undefined;
-  const rule = "rule" in error ? nonEmptyTrimmed(error.rule) : undefined;
-  const faultId = nonEmptyTrimmed(
-    "faultId" in error ? error.faultId : "fault_id" in error ? error.fault_id : undefined,
-  );
-  const delay =
-    "retryAfterMs" in error
-      ? error.retryAfterMs
-      : "retry_after_ms" in error
-        ? error.retry_after_ms
-        : undefined;
+  const code = isProtocolErrorCode(error.code) ? error.code : "internal";
+  const problem = nonEmptyTrimmed("problem" in error ? error.problem : error.message);
+  const fix = nonEmptyTrimmed(error.fix);
+  const rule = nonEmptyTrimmed(error.rule);
+  const faultId = nonEmptyTrimmed(error.faultId) ?? nonEmptyTrimmed(error.fault_id);
+  const delay = error.retryAfterMs ?? error.retry_after_ms;
   return {
-    problem: nonEmptyTrimmed(headline) ?? DEFAULT_PROBLEM_BY_CODE[code],
+    problem: problem ?? DEFAULT_PROBLEM_BY_CODE[code],
     ...(fix ? { fix } : {}),
     technical: {
       code,
