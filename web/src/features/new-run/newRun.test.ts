@@ -1620,6 +1620,14 @@ describe("what the daemon answers", () => {
   });
 
   it.each([
+    [
+      "connection closed before headers",
+      () => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+    ["missing JSON-RPC result", () => new Response('{"jsonrpc":"2.0","id":1}')],
+    ["invalid JSON-RPC payload", () => new Response("[]")],
     ["HTTP 408 timeout", () => new Response("Request Timeout", { status: 408 })],
     [
       "HTTP 504 gateway timeout",

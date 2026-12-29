@@ -86,6 +86,15 @@ function ThrowingBomb({ state }: { state: { shouldThrow: boolean; chunk?: boolea
 }
 
 describe("ErrorBoundary and chunk reload recovery", () => {
+  it("keeps the recovery screen available when the browser blocks session storage", () => {
+    vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new DOMException("Storage disabled", "SecurityError");
+    });
+    const reload = vi.fn();
+    expect(tryChunkReloadRecovery(undefined, reload)).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it("detects chunk load errors and loop-guards reload recovery via sessionStorage", () => {
     expect(isChunkLoadError(new Error("Failed to fetch dynamically imported module /x.js"))).toBe(
       true,
