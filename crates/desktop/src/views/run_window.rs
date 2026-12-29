@@ -65,6 +65,7 @@ use super::arrival::{is_arriving, way_gone, KeptParts};
 use super::components::{pane_width, Icon};
 use super::model_picker::ModelPanel;
 use super::picker::{focus_ring, PanelLeft};
+use super::writing_box::NARROW_TALK;
 use crate::connection::DaemonConnection;
 use crate::run_window::{Evidence, Goal, Pointed, Reading, RecordSection, RunScreen};
 use crate::theme::{eased, DesktopTheme};
@@ -103,9 +104,6 @@ const CHAT_LEAST: f32 = 300.;
 
 /// An answer in a wider column is harder to read and takes room from the thread.
 const CHAT_MOST: f32 = 380.;
-
-/// Under this much width the talk of the window goes closer to its edges.
-const NARROW_TALK: f32 = 520.;
 
 /// Under this height the header, the evidence or the thread, and the box do not all fit: the header
 /// gives way. A box that asks something and has its buttons takes about 200 of it.

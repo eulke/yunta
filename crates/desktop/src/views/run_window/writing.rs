@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, div, prelude::*, px, AnyElement, App, Context, Div, Entity, Focusable, FontWeight,
-    Hsla, MouseButton, Pixels, Role, SharedString, Stateful, Window,
+    Hsla, MouseButton, Role, SharedString, Stateful, Window,
 };
 use surco_tokens::Tone;
 use yunta_domain::mark::Marked;
@@ -31,7 +31,9 @@ use crate::views::components::{tip, Icon};
 use crate::views::picker::focus_ring;
 use crate::views::signs::sign;
 use crate::views::text_input::TextInput;
-use crate::views::writing_box::{writing_box, COLUMN_WIDTH, SEND_KEYS};
+use crate::views::writing_box::{
+    box_corner, delivery_bar, writing_area, writing_box, writing_column, SEND_KEYS,
+};
 use crate::workspaces_model::format_operation_inputs_for_display;
 
 /// The most of the window that what stands over the text takes. Past it, it scrolls: the text and
@@ -284,14 +286,6 @@ fn id_of(press: &Press) -> SharedString {
 }
 
 impl RunWindowView {
-    fn box_corner(&self, t: &DesktopTheme) -> Pixels {
-        t.scaled(if self.shares.talk < NARROW_TALK {
-            17.
-        } else {
-            21.
-        })
-    }
-
     /// What stands at the bottom of the window. `gone` says how much of its way it went when the
     /// person comes from New run.
     pub(super) fn foot(
@@ -317,11 +311,9 @@ impl RunWindowView {
         };
         let writes = self.is_in_the_box(window, cx);
         // In a short window it gives way in what scrolls, and its buttons stay in sight.
-        let framed = writing_box("run-box", "Write to the run", writes, t)
-            .rounded(self.box_corner(t))
+        let narrow = self.shares.talk < NARROW_TALK;
+        let framed = writing_box("run-box", "Write to the run", writes, narrow, t)
             .min_h_0()
-            .flex()
-            .flex_col()
             .overflow_hidden()
             .child(content);
         let framed = self.kept_parts(cx).writing_box.bring(framed, gone);
@@ -330,26 +322,11 @@ impl RunWindowView {
 
     fn around_the_box(&self, content: impl IntoElement, t: &DesktopTheme) -> Div {
         let narrow = self.shares.talk < NARROW_TALK;
-        let (sides, below) = if narrow { (10., 10.) } else { (20., 14.) };
-        div()
+        writing_column(div().child(content), narrow, t)
             .flex_shrink_1()
             .min_h_0()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(t.scaled(sides))
             .pt(t.scaled(6.))
-            .pb(t.scaled(below))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .max_w(t.scaled(COLUMN_WIDTH))
-                    .flex()
-                    .flex_col()
-                    .child(content),
-            )
+            .pb(t.scaled(if narrow { 10. } else { 14. }))
     }
 
     /// The box while a person writes. With no `writing` the thread is on its way and nothing can
@@ -364,22 +341,17 @@ impl RunWindowView {
     ) -> AnyElement {
         let above = writing.map(|writing| self.above(writing, height, t, window, cx));
         let text = self.input(&Field::Text).map(|input| {
-            let (side, top) = match writing {
-                Some(writing) if writing.heading.is_some() => {
-                    if self.shares.talk < NARROW_TALK {
-                        (12., 10.)
-                    } else {
-                        (17., 13.)
-                    }
-                }
-                _ => (19., 16.),
-            };
-            div()
+            writing_area(t)
                 .debug_selector(|| "run-text".to_string())
                 .flex_shrink_0()
-                .px(t.scaled(side))
-                .pt(t.scaled(top))
-                .pb(t.scaled(2.))
+                .when(
+                    writing.is_some_and(|writing| writing.heading.is_some()),
+                    |area| {
+                        let narrow = self.shares.talk < NARROW_TALK;
+                        area.px(t.scaled(if narrow { 12. } else { 17. }))
+                            .pt(t.scaled(if narrow { 10. } else { 13. }))
+                    },
+                )
                 .child(input)
         });
         let bar = match writing {
@@ -554,7 +526,7 @@ impl RunWindowView {
                 .bg(faded(shade))
                 .when(writing.done.is_empty(), |band| {
                     // GPUI clips to a rectangle. Keep the fill inside the frame's border.
-                    band.rounded_t(self.box_corner(t) - px(1.))
+                    band.rounded_t(box_corner(narrow, t) - px(1.))
                 })
                 .child(
                     div()
@@ -616,19 +588,11 @@ impl RunWindowView {
     /// Messages end in a round send button. Answers and signatures need room for their words.
     pub(super) fn box_bar(&self, delivery: bool, t: &DesktopTheme) -> Div {
         let narrow = self.shares.talk < NARROW_TALK;
-        let bar = div()
+        let bar = delivery_bar(narrow, t)
             .debug_selector(|| "run-bar".to_string())
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .min_h(t.scaled(52.));
+            .justify_end();
         if delivery {
-            return bar
-                .gap(t.scaled(if narrow { 3. } else { 7. }))
-                .px(t.scaled(if narrow { 6. } else { 9. }))
-                .pb(t.scaled(7.));
+            return bar;
         }
         bar.gap(t.scaled(8.))
             .pl(t.scaled(if narrow { 12. } else { 17. }))

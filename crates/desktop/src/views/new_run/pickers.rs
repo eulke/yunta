@@ -27,7 +27,8 @@ use crate::views::model_picker::{
 };
 use crate::views::picker::{
     self, beside, checkbox_row, focus_ring, group_heading, neighbor, panel_body, panel_heading,
-    search_row, select_list, select_option, separator, setting_row, OptionRow, Room, Select,
+    search_row, select_list, select_option, separator, setting_row, Beside, OptionRow, Room,
+    Select,
 };
 use crate::workspace::{DesktopStore, FactorySection};
 use crate::workspaces_model::effective_project_access;
@@ -132,11 +133,10 @@ impl NewRunView {
     /// `control`, with the panel of `picker` beside it while it is open.
     pub(super) fn with_picker(
         &self,
-        control: Stateful<Div>,
+        control: Beside,
         picker: Picker,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let control = beside(control);
         if !self.is_open(picker) {
             return control.into_any_element();
         }

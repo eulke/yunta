@@ -576,6 +576,16 @@ describe("under a hand and a keyboard", () => {
     expect(pill.dataset.pill).toBe("changed");
   });
 
+  it("names the start keys and starts from the request with Control and Enter", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    const button = screen.getByRole("button", { name: "Start run" });
+    expect(button.getAttribute("aria-keyshortcuts")).toBe("Control+Enter Meta+Enter");
+    await write("Round refunds");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await settle();
+    expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
+  });
+
   it("starts from inside a picker with the start keys", async () => {
     const { daemon } = await open("/new?workflow=tidy");
     await write("Round refunds");

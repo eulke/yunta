@@ -121,8 +121,8 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
 - **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
-- **No limit** says that nothing limits what the run may cost. Open it to write a cost, a number of tokens, or both, and to see what the last runs of the workflow used. When Settings, the workflow or your organization set a limit, the button shows it. [How limits work](costs-and-limits.md#set-a-limit)
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
+- The button beside **Start run** shows the current limit or **No limit**. Open it to set a cost, a token limit, or both. You can also see what recent runs of the workflow used. Once the run starts, the thread shows usage in the same place. [How limits work](costs-and-limits.md#set-a-limit)
 
 The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour, or how much of your plan is used when it is 80% or more. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 

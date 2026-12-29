@@ -161,7 +161,7 @@
  │  ^[[0;2mWhat to tidy^[[0m                                                              │
  │                                                                            │
  │                                                                            │
- │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m         │
+ │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m         │
  └─────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edit^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
    ^[[0;2mtidy^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -189,7 +189,7 @@
  │                                                                            │
  │  + Add a note for the agents                                               │
  │                                                                            │
- │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m          │
+ │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m          │
  └─────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edit^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
    ^[[0;2mchan^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -241,7 +241,7 @@
  ^[[0;1m│^[[0m                                                                            ^[[0;1m│^[[0m
  ^[[0;1m│^[[0m  + Add a note for the agents                                               ^[[0;1m│^[[0m
  ^[[0;1m│^[[0m                                                                            ^[[0;1m│^[[0m
- ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m          ^[[0;1m│^[[0m
+ ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m          ^[[0;1m│^[[0m
  ^[[0;1m└────────────────────────────────────────────────────────────────────────────┘^[[0m
    Edits in its own worktree and opens a PR to main. Details
    ^[[0;1m! ^[[0m91% of the 5 hours is used in Codex. This run may not fit. You can start
@@ -421,7 +421,7 @@
  │  ^[[0;2mWhat to tidy^[[0m                                                                                  │
  │                                                                                                │
  │                                                                                                │
- │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m                             │
+ │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                             │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
    ^[[0;2mtidy^[[0m                    ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -449,7 +449,7 @@
  │                                                                                                │
  │  + Add a note for the agents                                                                   │
  │                                                                                                │
- │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m                              │
+ │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                              │
  └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
    Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
    ^[[0;2mchange ──^[[0m ^[[0;2mpr^[[0m            ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -501,7 +501,7 @@
  ^[[0;1m│^[[0m                                                                                                ^[[0;1m│^[[0m
  ^[[0;1m│^[[0m  + Add a note for the agents                                                                   ^[[0;1m│^[[0m
  ^[[0;1m│^[[0m                                                                                                ^[[0;1m│^[[0m
- ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m                              ^[[0;1m│^[[0m
+ ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m                              ^[[0;1m│^[[0m
  ^[[0;1m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
    Edits in its own worktree and opens a PR to main. Details
    ^[[0;1m! ^[[0m91% of the 5 hours is used in Codex. This run may not fit. You can start anyway, or pick
@@ -717,7 +717,7 @@
                      │  ^[[0;2mWhat to tidy^[[0m                                                                                  │
                      │                                                                                                │
                      │                                                                                                │
-                     │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m                             │
+                     │  tidy^[[0;2m ▾^[[0m   Opus 5.6 · High · Claude Code^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                             │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
                        ^[[0;2mtidy^[[0m                    ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -751,7 +751,7 @@
                      │                                                                                                │
                      │  + Add a note for the agents                                                                   │
                      │                                                                                                │
-                     │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m   Options^[[0;2m ▾^[[0m                              │
+                     │  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   ^[[0;1;7mNo limit^[[0;1;2;7m ▾^[[0m                              │
                      └─────────────────────────^[[0;1m┌ Limit for this run ──────────────────────────────────────────────────┐^[[0m
                        Edits in its own worktre^[[0;1m│^[[0m ^[[0;1m▸ Cost    ^[[0;2mNo limit^[[0m                                                   ^[[0;1m│^[[0m
                        ^[[0;2mchange ──^[[0m ^[[0;2mpr^[[0m            ^[[0;1m│^[[0m ^[[0;2m  Tokens  No limit^[[0m                                                   ^[[0;1m│^[[0m
@@ -815,7 +815,7 @@
                      ^[[0;1m│^[[0m                                                                                                ^[[0;1m│^[[0m
                      ^[[0;1m│^[[0m  + Add a note for the agents                                                                   ^[[0;1m│^[[0m
                      ^[[0;1m│^[[0m                                                                                                ^[[0;1m│^[[0m
-                     ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m                              ^[[0;1m│^[[0m
+                     ^[[0;1m│^[[0m  ship^[[0;2m ▾^[[0m   GPT 6.2 Sol · Medium · Codex^[[0;2m ▾^[[0m   Options^[[0;2m ▾^[[0m   No limit^[[0;2m ▾^[[0m                              ^[[0;1m│^[[0m
                      ^[[0;1m└────────────────────────────────────────────────────────────────────────────────────────────────┘^[[0m
                        Edits in its own worktree and opens a PR to main. Details
                        ^[[0;1m! ^[[0m91% of the 5 hours is used in Codex. This run may not fit. You can start anyway, or pick

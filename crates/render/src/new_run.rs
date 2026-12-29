@@ -2222,7 +2222,7 @@ impl NewRun {
         (!self.inputs()?.iter().any(asks)).then(|| format!("{workflow} needs nothing from you."))
     }
 
-    /// The pills under the box, only the ones the workflow has a use for.
+    /// The controls below the request, in keyboard order.
     #[must_use]
     pub fn pills(&self) -> Vec<Pill> {
         let workflow = self.workflow().map(|name| Pill {
@@ -2233,8 +2233,8 @@ impl NewRun {
             workflow,
             self.model_pill(),
             self.decisions_pill(),
-            self.limit_pill(),
             self.options_pill(),
+            self.limit_pill(),
         ]
         .into_iter()
         .flatten()

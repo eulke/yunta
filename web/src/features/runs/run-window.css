@@ -105,11 +105,6 @@
   }
 }
 
-.run-col {
-  width: min(696px, 100%);
-  margin-inline: auto;
-  padding-inline: 20px;
-}
 .run-waits {
   width: min(696px, 100%);
   margin-inline: auto;
@@ -1253,23 +1248,9 @@ button.run-earlier-line:hover {
   max-height: max(128px, 62dvh - var(--keyboard-inset, 0px));
   overflow-y: auto;
   scrollbar-width: thin;
-  border-color: light-dark(#cbd2df, #444d60);
-  border-radius: 21px;
-  box-shadow:
-    0 1px 3px rgb(12 22 43 / 0.07),
-    0 6px 17px -6px rgb(12 22 43 / 0.12);
 }
-.run-foot .writing-box:has(.run-confirmation:focus-within, .run-text:focus) {
+.run-foot .writing-box:has(.run-confirmation:focus-within) {
   border-color: var(--s-border-focus);
-}
-.run-foot .run-text {
-  min-height: 60px;
-  max-height: 150px;
-  padding: 16px 19px 12px;
-  font-size: 16.5px;
-  line-height: 25px;
-  letter-spacing: -0.009em;
-  caret-color: var(--s-tone-accent-fg);
 }
 .run-box:has(.run-asked) > .run-text {
   min-height: 40px;
@@ -1543,9 +1524,6 @@ button.run-earlier-line:hover {
 }
 .run-bar.run-delivery {
   flex-wrap: nowrap;
-  gap: 7px;
-  min-height: 51px;
-  padding: 0 8px 7px 9px;
 }
 .run-to {
   display: inline-flex;
@@ -2381,10 +2359,6 @@ button.run-to:hover,
   .run-bar {
     gap: 7px;
     padding: 6px 10px 10px 12px;
-  }
-  .run-bar.run-delivery {
-    gap: 3px;
-    padding-inline: 6px;
   }
   .run-options {
     flex: 1 1 100%;

@@ -15,10 +15,7 @@ use super::piece::Piece;
 use super::{RunWindowView, SHORT};
 use crate::theme::DesktopTheme;
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::views::writing_box::{LETTER, LINE, MOST_HEIGHT};
-
-/// Two rows, and the third shows that there are more to write.
-const LEAST_HEIGHT: f32 = 50.;
+use crate::views::writing_box::{LEAST_HEIGHT, LETTER, LINE, MOST_HEIGHT};
 
 /// The most of the window the text takes. Past it the text scrolls inside the box.
 const MOST_SHARE: f32 = 0.3;

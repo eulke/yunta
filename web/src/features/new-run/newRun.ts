@@ -2077,8 +2077,8 @@ export class NewRun {
       first,
       this.modelPill(),
       this.decisionsPill(),
-      this.limitPill(),
       this.optionsPill(),
+      this.limitPill(),
     ].filter((pill) => pill !== null);
   }
 

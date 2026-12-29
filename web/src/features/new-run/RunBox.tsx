@@ -81,6 +81,10 @@ export function RunBox({
   const fields = model.fields();
   const calm = model.needsNothing();
   const pills = model.pills();
+  const limit = pills.find((pill) => pill.kind === "limit");
+  const pickerFor = (pill: Pill) => (
+    <PillPicker key={pill.kind} draft={draft} pill={pill} picker={picker} onPicker={onPicker} />
+  );
   const wrong = [
     ...fields.map(({ input, words }): [Field, string | null] => [
       { kind: "input", name: input },
@@ -112,29 +116,24 @@ export function RunBox({
       </div>
       {notice}
       <div
-        className="box-foot"
+        className="box-foot run-delivery"
         onPointerDown={({ currentTarget, target }) => {
           // An open picker is no part of the foot, though its presses reach it through React.
           if (currentTarget.contains(target as Node)) onPress();
         }}
       >
         <div className="pills">
-          {pills.map((pill) => (
-            <PillPicker
-              key={pill.kind}
-              draft={draft}
-              pill={pill}
-              picker={picker}
-              onPicker={onPicker}
-            />
-          ))}
+          {pills.filter((pill) => pill.kind !== "limit").map(pickerFor)}
           {pills.length === 0 && listing ? (
             <span role="status" className="pills-coming">
               Loading workflows…
             </span>
           ) : null}
         </div>
-        <StartButton draft={draft} withheld={withheld} onStart={onStart} />
+        <div className="box-launch">
+          {limit ? pickerFor(limit) : null}
+          <StartButton draft={draft} withheld={withheld} onStart={onStart} />
+        </div>
       </div>
     </WritingBox>
   );
@@ -183,6 +182,7 @@ function BoxTextField({
         {text.label}
       </label>
       <GrowingText
+        className={alone ? "run-text" : ""}
         spellCheck={false}
         placeholder={text.placeholder}
         value={text.text}
@@ -214,6 +214,7 @@ function PillPicker({
       label={PICKER_LABELS[kind]}
       trigger={<PillButton pill={pill} />}
       open={picker?.name === kind && !model.isStarting()}
+      align={kind === "limit" ? "end" : "start"}
       onOpenChange={(open) => onPicker(open ? { name: kind } : null)}
       startAt={picker?.startAt ?? (kind === "limit" ? LIMIT_STARTS_AT : undefined)}
       sheetTitle={kind === "limit" ? PICKER_LABELS.limit : undefined}
@@ -266,6 +267,7 @@ function PillButton({ pill, ...rest }: { pill: Pill } & ComponentProps<"button">
       type="button"
       {...rest}
       className="pill"
+      data-kind={pill.kind}
       data-pill={pill.state}
       disabled={!pill.opens}
       aria-label={pill.spoken}
@@ -302,12 +304,12 @@ function StartButton({
   const begin = () => {
     beganEarly.current = draft.model.awaitsWorkflows();
   };
-  const [verb, ...rest] = label.split(" ");
   return (
     <button
       type="button"
       className="start"
       aria-label={label}
+      aria-keyshortcuts="Control+Enter Meta+Enter"
       aria-disabled={withheld || starting || draft.model.awaitsWorkflows()}
       onPointerDown={begin}
       onKeyDown={(event) => {
@@ -322,10 +324,7 @@ function StartButton({
       }}
     >
       {starting ? <LoaderCircle aria-hidden className="animate-spin" /> : null}
-      <span aria-hidden>
-        {verb}
-        <span className="roomy"> {rest.join(" ")}</span>
-      </span>
+      {label}
       {starting ? null : <kbd aria-hidden>{START_KEYS}</kbd>}
     </button>
   );

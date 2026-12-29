@@ -58,12 +58,16 @@ const FADE_HEIGHT: f32 = 34.;
 pub(crate) struct Room {
     /// The tallest it may be. Past it the panel scrolls inside.
     pub(crate) most: Pixels,
+    width: Pixels,
     /// The control it belongs to. A press there is not a press outside the panel.
     pub(crate) control: Bounds<Pixels>,
 }
 
 /// Where the left of an open panel stands, see [`Beside::stays_at`].
 pub(crate) type PanelLeft = Rc<Cell<Option<Pixels>>>;
+
+/// The whole row a panel opens above or below, when other controls wrap around its own.
+pub(crate) type PanelRow = Rc<Cell<Bounds<Pixels>>>;
 
 type PaintPanel = Box<dyn FnOnce(Room, &mut Window, &mut App) -> AnyElement>;
 
@@ -73,6 +77,7 @@ pub(crate) struct Beside {
     control: AnyElement,
     least: Option<Pixels>,
     left: Option<PanelLeft>,
+    row: Option<PanelRow>,
     panel: Option<(usize, PaintPanel)>,
 }
 
@@ -81,11 +86,17 @@ pub(crate) fn beside(control: impl IntoElement) -> Beside {
         control: control.into_any_element(),
         least: None,
         left: None,
+        row: None,
         panel: None,
     }
 }
 
 impl Beside {
+    pub(crate) fn in_row(mut self, row: &PanelRow) -> Self {
+        self.row = Some(Rc::clone(row));
+        self
+    }
+
     /// Opens `paint`'s panel, over the panels of a lower `layer`.
     pub(crate) fn panel(
         mut self,
@@ -148,26 +159,29 @@ impl Element for Beside {
             return;
         };
         let view = window.viewport_size();
-        let below = view.height - control.bottom() - GAP - MARGIN;
+        let row = self.row.as_ref().map_or(control, |row| row.get());
+        let below = view.height - row.bottom() - GAP - MARGIN;
         let under_buttons = cfg!(target_os = "macos") && control.left() < WINDOW_BUTTONS.x;
         let top = if under_buttons {
             WINDOW_BUTTONS.y
         } else {
             MARGIN
         };
-        let above = control.top() - GAP - top;
+        let above = row.top() - GAP - top;
         let stays_below = below >= self.least.unwrap_or(px(ENOUGH_ROOM)) || below >= above;
         let most = if stays_below { below } else { above };
         let least = self.least.unwrap_or_default();
         let most = most.max(least.min(view.height - MARGIN - top));
-        let room = Room { most, control };
+        let width = (view.width - MARGIN * 2.).max(px(0.));
+        let room = Room {
+            most,
+            width,
+            control,
+        };
         let panel = paint(room, window, cx);
         let mut panel = deferred(panel).with_priority(layer).into_any_element();
         let natural = panel.layout_as_root(
-            size(
-                AvailableSpace::Definite(view.width - MARGIN * 2.),
-                AvailableSpace::MaxContent,
-            ),
+            size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
             window,
             cx,
         );
@@ -179,9 +193,9 @@ impl Element for Beside {
         let x = left.min(view.width - natural.width - MARGIN).max(MARGIN);
         let short = self.least.is_none() && natural.height <= below;
         let y = if stays_below || short {
-            control.bottom() + GAP
+            row.bottom() + GAP
         } else {
-            control.top() - GAP - natural.height
+            row.top() - GAP - natural.height
         };
         let y = y.min(view.height - MARGIN - natural.height).max(top);
         panel.prepaint_at(point(x, y), window, cx);
@@ -294,7 +308,7 @@ pub(crate) fn panel(id: &'static str, label: &str, room: &Room, t: &DesktopTheme
         .role(Role::Dialog)
         .aria_label(label.to_string())
         .debug_selector(move || id.to_string())
-        .w(t.scaled(PANEL_WIDTH))
+        .w(t.scaled(PANEL_WIDTH).min(room.width))
         .rounded(t.scaled(10.))
 }
 
