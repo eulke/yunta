@@ -42,8 +42,8 @@ pub enum RuleId {
     ProtectedPaths,
     SilencersForbidden,
     ToolNotOffered,
-    /// The session ended before its CLI heard of it. Not a rule of [`RULES`]: no session can keep
-    /// it, so no contract says it.
+    /// The turn or session ends before the tool can finish. The agent cannot correct the
+    /// call in that turn, so this refusal stays out of [`RULES`].
     SessionOver,
 }
 

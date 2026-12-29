@@ -35,7 +35,9 @@ pub struct SubmitToolParams {
     /// Declared output name on this node (or `tasks` when `plan: self`).
     pub output: String,
     /// The document, in the shape your contract shows for this output, or the plain value.
-    pub value: Value,
+    /// Omit this field only when the last reply for `output` includes `running`.
+    #[serde(default)]
+    pub value: Option<Value>,
 }
 
 /// Parameters for `patch_submission`.
@@ -298,15 +300,15 @@ fn tool_descriptor_object(tool: RunTool) -> (&'static str, JsonObject) {
             schema_object::<TaskToolParams>(),
         ),
         RunTool::Check => (
-            "Run closing judgment now (tree audit, scope, silencers, criteria, and guards) and return distilled verdicts.",
+            "Run closing checks now. If the reply says `incomplete`, check one `criterion` or end the turn for full judgment.",
             schema_object::<CheckToolParams>(),
         ),
         RunTool::Submit => (
-            "Submit a typed node output or document (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`, or scalar).",
+            "Submit a typed output. If the reply includes `running`, call `submit` again with only the same `output`.",
             schema_object::<SubmitToolParams>(),
         ),
         RunTool::PatchSubmission => (
-            "Patch a single rejected field, step, or JSON Pointer path on the previous `submit` payload and re-validate.",
+            "Edit one field or step of the last submission. If the reply includes `running`, call `submit` with only the same `output`.",
             schema_object::<PatchSubmissionToolParams>(),
         ),
         RunTool::Ask => (
@@ -421,6 +423,13 @@ mod tests {
                 tool.as_str()
             );
         }
+    }
+
+    #[test]
+    fn a_submit_poll_requires_only_the_output_name() {
+        let (_, schema) = tool_descriptor(RunTool::Submit);
+        assert_eq!(schema["required"], json!(["output"]));
+        assert!(schema["properties"].get("value").is_some());
     }
 
     #[test]

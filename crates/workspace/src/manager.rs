@@ -39,6 +39,29 @@ pub struct JudgmentTree {
     _lease: Option<TreeLease>,
 }
 
+/// A check owns its checkout until the check finishes or is cancelled. Removal runs before
+/// its exclusive [`TreeLease`] expires.
+#[derive(Debug)]
+pub struct TemporaryJudgmentTree {
+    tree: JudgmentTree,
+    manager: WorktreeManager,
+}
+
+impl std::ops::Deref for TemporaryJudgmentTree {
+    type Target = JudgmentTree;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tree
+    }
+}
+
+impl Drop for TemporaryJudgmentTree {
+    fn drop(&mut self) {
+        // best-effort: GC can reclaim a checkout that remains busy after the check exits.
+        let _ = self.manager.remove_tree(&self.path);
+    }
+}
+
 /// A checkout under the root of the folders of runs, as [`WorktreeManager::list_trees`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedTree {
@@ -772,6 +795,15 @@ impl WorktreeManager {
         Ok(jt)
     }
 
+    /// Remove this checkout when its owner goes out of scope, including on cancellation.
+    #[must_use]
+    pub fn temporary(&self, tree: JudgmentTree) -> TemporaryJudgmentTree {
+        TemporaryJudgmentTree {
+            tree,
+            manager: self.clone(),
+        }
+    }
+
     /// Removes a temporary task or judgment worktree cleanly.
     pub fn remove_tree(&self, tree_path: &Path) -> Result<(), WorkspaceError> {
         self.unmount_tree_overlays(tree_path);
@@ -1354,6 +1386,20 @@ fn read_fast_git_head_cached(
     read_fast_git_head_from_store(&store)
 }
 
+/// A project without Git checks the inline proof in a private directory. Use the same path
+/// rules as a Git checkout and remove partial files if any input fails.
+pub fn prepare_proof_without_git(
+    parent: &Path,
+    files: &[(String, String)],
+) -> Result<tempfile::TempDir, WorkspaceError> {
+    std::fs::create_dir_all(parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix("proof-fallback-")
+        .tempdir_in(parent)?;
+    overlay_proofs(dir.path(), None, &[], files)?;
+    Ok(dir)
+}
+
 /// An omitted proof can turn a missing file into a false negative on the base.
 /// Only copy regular files between the two private checkouts.
 fn overlay_proofs(
@@ -1797,6 +1843,28 @@ pub(crate) mod tests {
         assert!(active_tree.exists());
         assert!(!dirty_tree.exists());
         assert_eq!(removed_later, [dirty_tree]);
+    }
+
+    /// A partial proof leaves no files behind on setup failure or when its owner goes away.
+    /// Reached by: `crates/engine/src/exec_loop/closing.rs`
+    #[test]
+    fn a_proof_without_git_stays_in_its_temporary_directory() {
+        let root = TempDir::new().unwrap();
+        let parent = root.path().join("run");
+        let file = ("tests/case".into(), "proof".into());
+        let dir = prepare_proof_without_git(&parent, std::slice::from_ref(&file)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tests/case")).unwrap(),
+            "proof"
+        );
+        drop(dir);
+        let result =
+            prepare_proof_without_git(&parent, &[file, ("../escaped".into(), "bad".into())]);
+        assert!(matches!(
+            result,
+            Err(WorkspaceError::InvalidProofDestination(_))
+        ));
+        assert!(std::fs::read_dir(parent).unwrap().next().is_none());
     }
 
     /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -2397,5 +2465,25 @@ pub(crate) mod tests {
                 "from-link\n"
             );
         }
+    }
+
+    /// A check releases its checkout and lease together, so GC sees no orphan after cancellation.
+    #[test]
+    fn dropping_a_temporary_judgment_removes_its_checkout_and_releases_its_lease() {
+        let (tmp, repo) = init_temp_repo();
+        let wm = WorktreeManager::new(
+            repo,
+            tmp.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
+        let head = wm.resolve_base(None).unwrap();
+        let tree = wm.temporary(wm.prepare_judgment_tree("drop-check", &head).unwrap());
+        let path = tree.path.clone();
+        assert!(path.exists());
+        assert_eq!(wm.leases.active_count(&path), 1);
+        drop(tree);
+        assert!(!path.exists());
+        assert_eq!(wm.leases.active_count(&path), 0);
     }
 }

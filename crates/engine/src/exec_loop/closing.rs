@@ -1,4 +1,4 @@
-//! Live closing judgment, synchronous criterion evaluation (`red-at-base`,
+//! Live closing judgment, confined criterion evaluation (`red-at-base`,
 //! `spec-red`, `finding-fails-now`), live `check` execution, and findings projection.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +32,7 @@ use yunta_exec::judge::{
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::process::ProcessMark;
 use yunta_store::traits::BlobStore;
+use yunta_workspace::manager::prepare_proof_without_git;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
@@ -902,18 +903,20 @@ pub(crate) async fn evaluate_closing_judgment(
 
         if !runnable_specs.is_empty() {
             let nonce = next_temp_nonce();
-            let sess_dir = engine
-                .data_dir()
-                .join("r")
-                .join(short_run_id(&inv.run_id))
-                .join(format!("close-judge-{}-{nonce}", inv.visit));
+            let sess_dir = ScratchDir(
+                engine
+                    .data_dir()
+                    .join("r")
+                    .join(short_run_id(&inv.run_id))
+                    .join(format!("close-judge-{}-{nonce}", inv.visit)),
+            );
             let env_bindings = engine.active_run_env_bindings(&inv.run_id);
             let report = match judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Work,
                 &runnable_specs,
                 &inv.tree,
-                &sess_dir,
+                sess_dir.path(),
                 &ProcessMark::new(
                     engine.data_dir(),
                     &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
@@ -1212,6 +1215,75 @@ pub(crate) async fn evaluate_closing_judgment(
     })
 }
 
+/// Scratch can contain read-only tools. Remove it after the child and proxy, even on cancellation.
+#[derive(Debug)]
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // best-effort: a busy file must not replace the verdict or the setup error.
+        let _ = yunta_blocking::run(|| yunta_sandbox::tools_home::remove_all(self.path()));
+    }
+}
+
+/// Every command gets a fresh checkout. Only compiler intermediates survive between
+/// plain Cargo commands at the same commit, until the plan check ends.
+#[derive(Default, Debug)]
+pub struct BaseChecks {
+    cargo: Option<CargoBuild>,
+}
+
+#[derive(Debug)]
+struct CargoBuild {
+    commit: String,
+    // Cargo can bake the checkout path into a binary, so reuse its name across clean checkouts.
+    checkout: u64,
+    dir: ScratchDir,
+}
+
+impl BaseChecks {
+    fn take_build(&mut self, root: &Path, commit: &str, nonce: u64) -> Option<CargoBuild> {
+        if let Some(build) = self.cargo.take().filter(|build| build.commit == commit) {
+            return Some(build);
+        }
+        // Caching is optional. A read-only or full cache parent leaves the command unchanged.
+        std::fs::create_dir_all(root).ok()?;
+        let dir = tempfile::Builder::new()
+            .prefix("tool-build-")
+            .tempdir_in(root)
+            .ok()?;
+        Some(CargoBuild {
+            commit: commit.to_owned(),
+            checkout: nonce,
+            dir: ScratchDir(dir.keep()),
+        })
+    }
+}
+
+fn plain_cargo_check(cmd: &str) -> bool {
+    let Ok(parsed) = yunta_domain::shell::parse_shell_command(cmd) else {
+        return false;
+    };
+    let Some(simple) = parsed.as_single_safe_simple() else {
+        return false;
+    };
+    let [program, subcommand, ..] = simple.argv.as_slice() else {
+        return false;
+    };
+    !simple.has_expansion
+        && program == "cargo"
+        && matches!(
+            subcommand.as_str(),
+            "test" | "check" | "build" | "clippy" | "nextest" | "xtask"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn eval_criterion_command(
     engine: &EngineRuntimeHandle,
@@ -1221,53 +1293,51 @@ pub(crate) async fn eval_criterion_command(
     base_sha: &str,
     cmd: &str,
     command_name: Option<&CommandName>,
-    target: CommandEvalTarget,
+    target: CommandEvalTarget<'_>,
 ) -> Result<CommandEvalOutcome, String> {
     let short_run = short_run_id(run_id);
     let nonce = next_temp_nonce();
-    let has_git = engine.project_root.join(".git").exists();
-    let (eval_tree, mut temp_judgment_tree, temp_fallback_dir) = match target {
-        CommandEvalTarget::CurrentTree => (current_tree.to_path_buf(), None, None),
-        CommandEvalTarget::Base if !has_git => (current_tree.to_path_buf(), None, None),
-        CommandEvalTarget::Base => {
-            // Never link build caches from an untrusted session worktree into a base judgment tree.
-            let jt = engine
-                .workspace
+    let has_git = has_checkout(&engine.project_root, base_sha);
+    let cmd_spec = command_name.and_then(|cn| config.run.commands.get(cn));
+    let workspace = &engine.workspace;
+    let warm = &config.run.workspace.warm;
+    let root = engine.data_dir.join("r").join(short_run);
+    let checkout;
+    let mut cargo = None;
+    let fallback;
+    let eval_tree: &Path = match target {
+        CommandEvalTarget::CurrentTree => current_tree,
+        CommandEvalTarget::Base(batch) => {
+            if warm.is_empty()
+                && cmd_spec.is_none_or(|spec| {
+                    spec.secrets.is_empty() && spec.network.is_none() && spec.environment.is_none()
+                })
+                && plain_cargo_check(cmd)
+            {
+                // The call owns the build until the child exits. Cancellation drops it.
+                cargo = batch
+                    .take_build(&root, base_sha, nonce)
+                    .map(|build| (batch, build));
+            }
+            let id = cargo.as_ref().map_or(nonce, |(_, build)| build.checkout);
+            let tree = workspace
                 .prepare_judgment_tree_with_warm(
-                    &format!("base-{short_run}-{nonce}"),
+                    &format!("base-{short_run}-{id}"),
                     base_sha,
-                    &config.run.workspace.warm,
+                    warm,
                     None,
                 )
                 .map_err(|e| format!("cannot prepare base judgment tree: {e}"))?;
-            let p = jt.path.clone();
-            (p, Some(jt), None)
+            checkout = workspace.temporary(tree);
+            &checkout.path
         }
         CommandEvalTarget::ProofOverBase { files } if !has_git => {
-            let dir = engine
-                .data_dir
-                .join("r")
-                .join(short_run)
-                .join(format!("proof-fallback-{nonce}"));
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| format!("cannot create proof directory: {e}"))?;
-            for (rel, content) in &files {
-                let dst = dir.join(rel);
-                if let Some(parent) = dst.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("cannot create proof parent directory: {e}"))?;
-                }
-                tokio::fs::write(&dst, content)
-                    .await
-                    .map_err(|e| format!("cannot write proof file `{rel}`: {e}"))?;
-            }
-            (dir.clone(), None, Some(dir))
+            fallback = yunta_blocking::run(|| prepare_proof_without_git(&root, &files))
+                .map_err(|e| format!("cannot prepare proof directory: {e}"))?;
+            fallback.path()
         }
         CommandEvalTarget::ProofOverBase { files } => {
-            let jt = engine
-                .workspace
+            let tree = workspace
                 .prepare_proof_tree(
                     &format!("proof-{short_run}-{nonce}"),
                     base_sha,
@@ -1275,21 +1345,16 @@ pub(crate) async fn eval_criterion_command(
                     None,
                     &[],
                     &files,
-                    &config.run.workspace.warm,
+                    warm,
                 )
                 .map_err(|e| format!("cannot prepare proof judgment tree: {e}"))?;
-            let p = jt.path.clone();
-            (p, Some(jt), None)
+            checkout = workspace.temporary(tree);
+            &checkout.path
         }
     };
 
-    let sess_dir = engine
-        .data_dir
-        .join("r")
-        .join(short_run)
-        .join(format!("tool-eval-{nonce}"));
+    let sess_dir = ScratchDir(root.join(format!("tool-eval-{nonce}")));
     let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
-    let cmd_spec = command_name.and_then(|cn| config.run.commands.get(cn));
     let mut existing_secrets: Vec<String> = engine
         .cached_resolved_secrets
         .lock()
@@ -1304,9 +1369,9 @@ pub(crate) async fn eval_criterion_command(
         existing_secrets.extend(hook());
     }
     let process_mark = ProcessMark::new(&engine.data_dir, &format!("eval-{short_run}-{nonce}"));
-    let spec_runtime = match prepare_command_spec_runtime(
-        &sess_dir,
-        &eval_tree,
+    let spec_runtime = prepare_command_spec_runtime(
+        sess_dir.path(),
+        eval_tree,
         &engine.project_root,
         &engine.data_dir,
         &engine.host_paths,
@@ -1317,30 +1382,18 @@ pub(crate) async fn eval_criterion_command(
         existing_secrets,
     )
     .await
-    {
-        Ok(rt) => rt,
-        Err(failure) => {
-            if let Some(jt) = temp_judgment_tree.take() {
-                // best-effort: clean up temporary judgment tree after runtime setup error.
-                let _ = engine.workspace.remove_tree(&jt.path);
-                drop(jt);
-            }
-            if let Some(tmp_dir) = temp_fallback_dir {
-                // best-effort: clean up temporary non-git proof directory after runtime setup error.
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            }
-            return Err(format!(
-                "cannot prepare command runtime: {}",
-                failure.into_text(engine.is_remote_mode())
-            ));
-        }
-    };
-    let built = build_command_confinement(&CommandConfinementInput {
-        tree: &eval_tree,
+    .map_err(|failure| {
+        format!(
+            "cannot prepare command runtime: {}",
+            failure.into_text(engine.is_remote_mode())
+        )
+    })?;
+    let mut conf = build_command_confinement(&CommandConfinementInput {
+        tree: eval_tree,
         project_root: &engine.project_root,
         git_folder: engine.workspace.git_folder(),
         data_dir: &engine.data_dir,
-        session_dir: &sess_dir,
+        session_dir: sess_dir.path(),
         process_mark: &process_mark,
         step_id: Some("tool-eval"),
         writable_tree: true,
@@ -1353,34 +1406,27 @@ pub(crate) async fn eval_criterion_command(
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         host_paths: &engine.host_paths,
     })
-    .map_err(|e| e.to_string());
-    let built = match built {
-        Ok(mut c) => spec_runtime
-            .ca_bundle
-            .stage(&sess_dir, &mut c)
-            .await
-            .map(|()| c)
-            .map_err(|issue| {
-                LaunchFailure::Refused(issue.into()).into_text(engine.is_remote_mode())
-            }),
-        Err(e) => Err(e),
-    };
-    let conf = match built {
-        Ok(c) => c,
-        Err(e) => {
-            drop(spec_runtime.proxy);
-            if let Some(jt) = temp_judgment_tree.take() {
-                // best-effort: clean up temporary judgment tree after confinement error.
-                let _ = engine.workspace.remove_tree(&jt.path);
-                drop(jt);
-            }
-            if let Some(tmp_dir) = temp_fallback_dir {
-                // best-effort: clean up temporary non-git proof directory after confinement error.
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            }
-            return Err(format!("cannot build confinement: {e}"));
+    .map_err(|e| format!("cannot build confinement: {e}"))?;
+    if let Some((_, build)) = &cargo {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            conf.env.entry("CARGO_BUILD_BUILD_DIR".into())
+        {
+            let dir = build.dir.path();
+            entry.insert(dir.display().to_string());
+            conf.readable.push(dir.to_owned());
+            conf.writable.push(dir.to_owned());
         }
-    };
+    }
+    spec_runtime
+        .ca_bundle
+        .stage(sess_dir.path(), &mut conf)
+        .await
+        .map_err(|issue| {
+            format!(
+                "cannot build confinement: {}",
+                LaunchFailure::Refused(issue.into()).into_text(engine.is_remote_mode())
+            )
+        })?;
     let res = run_confined_command(
         &conf,
         cmd,
@@ -1393,18 +1439,11 @@ pub(crate) async fn eval_criterion_command(
     .await;
     drop(spec_runtime.proxy);
 
-    if let Some(jt) = temp_judgment_tree.take() {
-        // best-effort: clean up temporary judgment tree while still holding its lease.
-        let _ = engine.workspace.remove_tree(&jt.path);
-        drop(jt);
-    }
-    if let Some(tmp_dir) = temp_fallback_dir {
-        // best-effort: clean up temporary non-git proof directory after criterion evaluation.
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-    }
-
     match res {
         Ok(outcome) => {
+            if let Some((batch, build)) = cargo {
+                batch.cargo = Some(build);
+            }
             let put_res = engine
                 .blobs
                 .put(outcome.full_output().as_bytes(), MAX_STORED_OUTPUT_BYTES);
@@ -1449,7 +1488,7 @@ struct AuditedTree {
 
 /// Projects outside Git use a null base. A missing checkout with a real base
 /// still requires an audit and must fail if that audit cannot run.
-fn has_checkout(tree: &Path, base: &str) -> bool {
+pub(super) fn has_checkout(tree: &Path, base: &str) -> bool {
     base.bytes().any(|b| b != b'0') || tree.join(".git").exists()
 }
 
@@ -1727,11 +1766,13 @@ pub(crate) async fn run_live_check(
     if !specs.is_empty() && touched_protected.is_empty() {
         let short_run = short_run_id(run_id);
         let nonce = next_temp_nonce();
-        let sess_dir = engine
-            .data_dir
-            .join("r")
-            .join(short_run)
-            .join(format!("live-check-{nonce}"));
+        let sess_dir = ScratchDir(
+            engine
+                .data_dir
+                .join("r")
+                .join(short_run)
+                .join(format!("live-check-{nonce}")),
+        );
         let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
         let mut existing_secrets: Vec<String> = engine
             .cached_resolved_secrets
@@ -1754,7 +1795,7 @@ pub(crate) async fn run_live_check(
             &engine.workspace,
             &engine.data_dir,
             &engine.host_paths,
-            &sess_dir,
+            sess_dir.path(),
             &ProcessMark::new(&engine.data_dir, &format!("chk-{short_run}-{nonce}")),
             Some("check"),
             config,
@@ -1906,6 +1947,7 @@ impl ProofBase<'_> {
             &[],
             &self.config.run.workspace.warm,
         )?;
+        let jt = engine.workspace().temporary(jt);
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
                 (None, Some(name)) => {
@@ -1934,17 +1976,19 @@ impl ProofBase<'_> {
                 Some(l) => Some((l.sandbox_endpoints.clone(), l.env_vars.clone())),
                 None => task_step.map(|_| engine.active_run_env_bindings(self.run_id)),
             };
-            let sess_dir = engine
-                .data_dir()
-                .join("r")
-                .join(short)
-                .join(format!("proof-judge-{nonce}"));
+            let sess_dir = ScratchDir(
+                engine
+                    .data_dir()
+                    .join("r")
+                    .join(short)
+                    .join(format!("proof-judge-{nonce}")),
+            );
             let report = Box::pin(judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Proof,
                 std::slice::from_ref(spec),
                 &jt.path,
-                &sess_dir,
+                sess_dir.path(),
                 &ProcessMark::new(engine.data_dir(), &format!("pf-{short}-{nonce}")),
                 task_step.map(StepId::as_str),
                 self.config,
@@ -1959,8 +2003,6 @@ impl ProofBase<'_> {
             report
         }
         .await;
-        // best-effort: preserve the verdict or setup error on checkout cleanup failure.
-        let _ = engine.workspace().remove_tree(&jt.path);
         result.map_err(ProofError::from)
     }
 
@@ -2333,5 +2375,211 @@ mod tests {
             .await;
         assert!(named.owed.is_empty(), "{:?}", named.owed);
         assert_eq!(named.touched_protected, [""; 0]);
+    }
+
+    #[cfg(unix)]
+    mod criteria {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe;
+        use tokio::time::timeout;
+
+        struct Checks {
+            runtime: EngineRuntimeHandle,
+            config: Config,
+            base: String,
+            _tmp: tempfile::TempDir,
+        }
+
+        impl Checks {
+            fn new(cargo: &str) -> Self {
+                let tree = Audited::new(&["tracked"]);
+                tree.write(&["Cargo.toml"], "[workspace]\n");
+                tree.write(&[".gitignore"], "target/\n*.tmp\n");
+                let base = tree
+                    .workspace
+                    .git()
+                    .commit_all(&tree.repo, "Cargo project")
+                    .unwrap()
+                    .unwrap();
+                let root = tree._tmp.path();
+                let host = yunta_testkit::host::host_paths(root.join("home"));
+                let stub = host.home.join(".local/bin/cargo");
+                std::fs::write(&stub, format!("#!/bin/sh\nset -eu\n{cargo}\n")).unwrap();
+                std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let engine = Engine::open(
+                    tree.repo,
+                    root.join("person"),
+                    root.join("data"),
+                    Arc::new(yunta_forge::port::InMemoryForge::new()),
+                    Arc::new(|| yunta_domain::id::Timestamp::from_millis(1_750_000_000_000)),
+                    true,
+                    host,
+                )
+                .unwrap();
+                Self {
+                    runtime: engine.runtime_handle(),
+                    config: Config::default(),
+                    base,
+                    _tmp: tree._tmp,
+                }
+            }
+
+            async fn run(&self, cmd: &str, target: CommandEvalTarget<'_>) {
+                let result = eval_criterion_command(
+                    &self.runtime,
+                    &RunId::example(),
+                    &self.config,
+                    &self.runtime.project_root,
+                    &self.base,
+                    cmd,
+                    None,
+                    target,
+                )
+                .await
+                .unwrap();
+                assert!(result.passed, "{cmd}: {result:?}");
+            }
+
+            fn has_scratch(&self, prefix: &str) -> bool {
+                let root = self
+                    .runtime
+                    .data_dir
+                    .join("r")
+                    .join(short_run_id(&RunId::example()));
+                std::fs::read_dir(root).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(prefix)
+                })
+            }
+        }
+
+        /// Every criterion starts with a fresh tree. Cargo alone shares its intermediate files
+        /// across commands in one batch, never the final artifacts or an unrelated target file.
+        /// Reached by: `crates/workspace/src/manager.rs`, `crates/domain/src/shell.rs`
+        #[tokio::test]
+        async fn only_cargo_checks_in_one_batch_share_compiler_intermediates() {
+            let mut checks = Checks::new(
+                r#"
+case "$1" in
+    build)
+        test ! -e target
+        if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
+            test ! -e "$CARGO_BUILD_BUILD_DIR/artifact"
+            touch "$CARGO_BUILD_BUILD_DIR/artifact"
+            mkdir "$CARGO_BUILD_BUILD_DIR/readonly"
+            touch "$CARGO_BUILD_BUILD_DIR/readonly/file"
+            chmod a-w "$CARGO_BUILD_BUILD_DIR/readonly"
+        fi
+        mkdir -p target/debug sub/target
+        touch target/debug/artifact target/web-dist sub/target/artifact marker.tmp untracked
+        echo dirty > tracked
+        git init -q nested
+        ;;
+    check)
+        test -f proof
+        test -z "${CARGO_BUILD_BUILD_DIR:-}"
+        test ! -e target
+        mkdir target
+        touch target/proof
+        ;;
+    xtask)
+        test ! -e target
+        test -f "$CARGO_BUILD_BUILD_DIR/artifact"
+        test "$(cat tracked)" = "// base"
+        for file in marker.tmp untracked sub/target nested proof target/proof; do
+            test ! -e "$file"
+        done
+        ;;
+esac"#,
+            );
+            let mut batch = BaseChecks::default();
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run(
+                    "cargo check",
+                    CommandEvalTarget::ProofOverBase {
+                        files: vec![("proof".into(), "test".into())],
+                    },
+                )
+                .await;
+            checks
+                .run("test ! -e target", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run("cargo build && true", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run("cargo xtask quick", CommandEvalTarget::Base(&mut batch))
+                .await;
+            checks
+                .run(
+                    "cargo build",
+                    CommandEvalTarget::Base(&mut BaseChecks::default()),
+                )
+                .await;
+            checks.config.run.workspace.warm.push("target".into());
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            assert!(!checks.has_scratch("tool-eval-"));
+            assert!(checks.has_scratch("tool-build-"));
+            drop(batch);
+            assert!(!checks.has_scratch("tool-build-"));
+            assert!(checks.runtime.workspace.list_trees().unwrap().is_empty());
+        }
+
+        /// The child keeps a pipe open until it exits. Cancelling its check closes the pipe,
+        /// removes scratch and releases the checkout even while the batch still exists.
+        /// Reached by: `crates/exec/src/command.rs`, `crates/sandbox/src/process.rs`, `crates/workspace/src/manager.rs`
+        #[tokio::test]
+        async fn cancelling_a_check_stops_the_child_and_discards_its_partial_build() {
+            let checks = Checks::new(
+                r#"
+if [ "$1" = build ]; then touch "$CARGO_BUILD_BUILD_DIR/artifact"; exit 0; fi
+test -f "$CARGO_BUILD_BUILD_DIR/artifact"
+exec 3>"$HOME/ready"
+printf R >&3
+exec cat "$HOME/hold""#,
+            );
+            let home = &checks.runtime.host_paths.home;
+            let ready = home.join("ready");
+            for fifo in [&ready, &home.join("hold")] {
+                nix::unistd::mkfifo(fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            }
+            let mut reader = pipe::OpenOptions::new().open_receiver(&ready).unwrap();
+            // Prevent EOF before the child opens its end.
+            let sender = pipe::OpenOptions::new().open_sender(&ready).unwrap();
+            let mut batch = BaseChecks::default();
+            checks
+                .run("cargo build", CommandEvalTarget::Base(&mut batch))
+                .await;
+            let mut check = Box::pin(checks.run("cargo test", CommandEvalTarget::Base(&mut batch)));
+            let limit = Duration::from_secs(10);
+            tokio::select! {
+                () = &mut check => panic!("command exits before cancellation"),
+                byte = timeout(limit, reader.read_u8()) => assert_eq!(byte.unwrap().unwrap(), b'R'),
+            }
+            assert!(checks.has_scratch("tool-eval-"));
+            assert_eq!(checks.runtime.workspace.list_trees().unwrap().len(), 1);
+            drop(sender);
+            drop(check);
+            assert_eq!(
+                timeout(limit, reader.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert!(!checks.has_scratch("tool-eval-"));
+            assert!(!checks.has_scratch("tool-build-"));
+            assert!(checks.runtime.workspace.list_trees().unwrap().is_empty());
+        }
     }
 }

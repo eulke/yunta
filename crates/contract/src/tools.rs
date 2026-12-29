@@ -117,7 +117,7 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
     if writes {
         add(
             RunTool::Check,
-            "Run closing checks and return audit results. If a check reports no_result, end the turn for infrastructure review.",
+            "Run closing checks. For `incomplete`, check one criterion or end the turn. For `no_result`, end the turn for infrastructure review.",
         );
         add(
             RunTool::GoOutsidePlan,
@@ -125,7 +125,10 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
         );
     }
     if ctx.has_outputs || (ctx.node_kind == SessionNodeKind::Tasks && ctx.plan_self) {
-        add(RunTool::Submit, "Submit a typed node output or document.");
+        add(
+            RunTool::Submit,
+            "Submit a typed output. If `submit` or `patch_submission` returns `running`, call `submit` again with only the same `output`.",
+        );
         add(
             RunTool::PatchSubmission,
             "Patch a step, criterion, or field of the prior submission and validate the full document.",

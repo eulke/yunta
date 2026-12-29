@@ -8,6 +8,8 @@
 //! A CLI can move a session to another model by itself. When `SessionPolicy` turns that model
 //! down, the session takes nothing of it and ends, and the next one of the chain goes on.
 
+mod tool_log;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -58,8 +60,8 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::closing::{
-    collect_findings_json, eval_criterion_command, evaluate_closing_judgment, run_live_check,
-    ClosingVerdict,
+    collect_findings_json, eval_criterion_command, evaluate_closing_judgment, has_checkout,
+    run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
     bind_provider_network, build_session_box, exemptible_protected_patterns,
@@ -80,7 +82,6 @@ use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::gap::Gap;
 use crate::model_picks::Reviewers;
 use crate::model_views::{asked_model, reviews_done, reviews_of, Reviews, UNSAID};
 use crate::outside::{Assignment, Outside, PlanInForce};
@@ -1365,6 +1366,12 @@ impl OpenTaskSession {
         self.voice_due = waits.then(|| due.unwrap_or_else(in_a_second));
     }
 
+    async fn interrupt(&self) {
+        self.tool_server.gate().interrupt_turn();
+        // best-effort: the provider can already be disconnected.
+        let _ = self.session.control.interrupt().await;
+    }
+
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
     /// the session parks, attempts exhaust, or a fallback-eligible failure occurs.
     async fn drive_turns(
@@ -1475,6 +1482,7 @@ impl OpenTaskSession {
             let mut is_cut = false;
             let mut buffered = None;
             let mut told_to_end = false;
+            let turn_guard = self.tool_server.gate().begin_turn(active.start);
             if let Err(err) = self
                 .session
                 .control
@@ -1485,12 +1493,14 @@ impl OpenTaskSession {
                 .await
             {
                 if engine.is_shutting_down() {
+                    turn_guard.finish().await;
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 let message = self
                     .redactor
                     .redact(&format!("cannot send turn to {}: {err}", self.runner_name));
                 if matches!(err, yunta_providers::port::ProviderError::NotSent(_)) {
+                    turn_guard.finish().await;
                     active.finish(
                         engine,
                         EventBody::TurnFinished {
@@ -1509,8 +1519,7 @@ impl OpenTaskSession {
                 // A failed acknowledgement can follow delivery. Reconcile queued counters
                 // through the same path as a normal stream and retain any unresolved balance.
                 terminal_fail = Some(SessionFailureCause::ProtocolError { message });
-                // best-effort: the provider can already be disconnected.
-                let _ = self.session.control.interrupt().await;
+                self.interrupt().await;
                 buffered = Some(self.session.events.len());
             }
 
@@ -1535,15 +1544,13 @@ impl OpenTaskSession {
                         Ok(()) = active.limit.changed(), if !is_cut && terminal_fail.is_none() => {
                             is_cut = active.limit.borrow_and_update().is_some();
                             if is_cut {
-                                // best-effort: a sibling crosses the shared ceiling while this provider streams.
-                                let _ = self.session.control.interrupt().await;
+                                self.interrupt().await;
                             }
                             continue;
                         }
                         () = until_called_off(self.inv.called_off.as_mut()), if !told_to_end => {
                             told_to_end = true;
-                            // best-effort: the turn ends by itself when the provider does not hear it.
-                            let _ = self.session.control.interrupt().await;
+                            self.interrupt().await;
                             continue;
                         }
                         () = async {
@@ -1552,8 +1559,7 @@ impl OpenTaskSession {
                                 None => std::future::pending().await,
                             }
                         } => {
-                            // best-effort: interrupt the provider at the node deadline.
-                            let _ = self.session.control.interrupt().await;
+                            self.interrupt().await;
                             let limit = self
                                 .inv
                                 .node_timeout
@@ -1643,8 +1649,7 @@ impl OpenTaskSession {
                         };
                         if passed.is_some() && !is_cut && terminal_fail.is_none() {
                             is_cut = true;
-                            // best-effort: signal interrupt to provider when a limit is passed.
-                            let _ = self.session.control.interrupt().await;
+                            self.interrupt().await;
                         }
                         if changed {
                             engine.emit_run_usage(&self.inv.run_id);
@@ -1674,8 +1679,7 @@ impl OpenTaskSession {
                         }
                         if turned_down.is_some() {
                             failed_before_turned_down = is_cut || terminal_fail.is_some();
-                            // best-effort: end a turn that nothing more is taken of.
-                            let _ = self.session.control.interrupt().await;
+                            self.interrupt().await;
                         }
                     }
                     // The payer heard the last two.
@@ -1721,6 +1725,7 @@ impl OpenTaskSession {
                 );
                 self.say(engine, frame);
             }
+            turn_guard.finish().await;
             // Whatever ended the turn, before anything below returns.
             self.keep_unwritten_voice(engine);
             if let Some(err) = stream_error {
@@ -2091,7 +2096,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self.tool_server);
+        self.tool_server.close().await;
         self.checks.ended(self.redactor, proxy_stats)
     }
 
@@ -2129,7 +2134,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self.tool_server);
+        self.tool_server.close().await;
         let end = self.checks.ended(self.redactor, proxy_stats);
         let closed = EventBody::SessionClosed {
             session: self.session_id.clone(),
@@ -2165,7 +2170,7 @@ impl OpenTaskSession {
         for bridge in std::mem::take(&mut self.loopback_bridges) {
             bridge.close().await;
         }
-        drop(self.tool_server);
+        self.tool_server.close().await;
         let end = self.checks.ended(self.redactor, proxy_stats);
         if let Err(err) = engine.append_next_event(
             &self.inv.run_id,
@@ -3346,76 +3351,16 @@ async fn run_assigned_session(
                     review_findings(&run_events, &inv.node, &assignment.role);
             }
             let tool_state = Arc::new(Mutex::new(initial_tool_state));
-            let rt_handle = tokio::runtime::Handle::current();
+            let tool_gate = crate::tools::SessionGate::default();
 
             // Wire the callbacks of the run tools against live engine state.
-            let engine_ref = engine.runtime_handle();
-            let run_id_ev = inv.run_id.clone();
-            let session_plan = inv.checked.clone();
             let reviewer = review.as_ref().map(|_| Actor {
                 kind: yunta_domain::event::ActorKind::Agent,
                 id: session_id.to_string(),
                 ..Actor::engine()
             });
-            // Of several reviewers, the log says which one posted a finding.
-            let signs = move |body: &EventBody| match body {
-                EventBody::FindingPosted { .. } => reviewer.clone().unwrap_or_else(Actor::engine),
-                _ => Actor::engine(),
-            };
-            let signs_together = signs.clone();
-            let expected_reopen_parent = inv.node.parent();
-            let append_event = Arc::new(move |body: EventBody| {
-                if let EventBody::DecisionOpened {
-                    decision_kind: yunta_domain::event::DecisionKind::Reopen,
-                    node,
-                    menu,
-                    ..
-                } = &body
-                {
-                    if node.parent() != expected_reopen_parent {
-                        return Err("reopen target must belong to the requesting workflow frame"
-                            .to_string());
-                    }
-                    let events = engine_ref
-                        .events_for_run(&run_id_ev)
-                        .map_err(|e| e.to_string())?;
-                    let state = events
-                        .iter()
-                        .fold(RunState::default(), yunta_domain::fold::fold);
-                    let (scoped_state, local_gate_node) = match node.parent() {
-                        Some(call_path) => {
-                            let Some(frame) = state.active_calls.get(&call_path) else {
-                                return Err("the enclosing sub-workflow call is no longer active"
-                                    .to_string());
-                            };
-                            (
-                                yunta_domain::scheduler::project_call_state(
-                                    &state, &call_path, frame,
-                                ),
-                                NodePath::from_node(&node.leaf()),
-                            )
-                        }
-                        None => (state, node.clone()),
-                    };
-                    // A reopen request places the proposed answer before the keep choice.
-                    if !menu.first().is_some_and(|target| {
-                        yunta_domain::scheduler::may_request_reopen(
-                            &scoped_state,
-                            &session_plan,
-                            &local_gate_node,
-                            &target.id,
-                        )
-                    }) {
-                        return Err(
-                            "the current workflow does not offer this reopen choice".to_string()
-                        );
-                    }
-                }
-                engine_ref
-                    .append_next_event(&run_id_ev, signs(&body), body)
-                    .map_err(|e| e.to_string())
-            });
-
+            let (read_log, append_together) =
+                tool_log::callbacks(engine, &inv, Arc::clone(&policy), reviewer);
             let engine_dec = engine.runtime_handle();
             let next_decision_id = Arc::new(move || engine_dec.next_decision_id());
 
@@ -3428,57 +3373,29 @@ async fn run_assigned_session(
                 collect_findings_json(&engine_find, &run_id_find, include_closed)
             });
 
-            let engine_log = engine.runtime_handle();
-            let run_id_log = inv.run_id.clone();
-            let read_log = Arc::new(move || {
-                let events = engine_log.events_for_run(&run_id_log);
-                events.map_err(|e| e.to_string())
-            });
-
-            let engine_take = engine.runtime_handle();
-            let run_id_take = inv.run_id.clone();
-            let policy_take = Arc::clone(&policy);
-            let append_together = Arc::new(
-                move |seen: u64, places: &[String], bodies: Vec<EventBody>| {
-                    engine_take.gaps.pass(Gap::BeforeTaken);
-                    let bodies = bodies.into_iter();
-                    let batch = bodies.map(|body| (signs_together(&body), body)).collect();
-                    let record = || {
-                        let appended = engine_take.append_right_after(&run_id_take, seen, batch);
-                        appended.map_err(|e| e.to_string())
-                    };
-                    let taken = policy_take.let_into(places, record);
-                    taken.map_err(|e| e.to_string())
-                },
-            );
-
-            // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
             let engine_cmd = engine.runtime_handle();
-            let rt_cmd = rt_handle.clone();
             let run_id_cmd = inv.run_id.clone();
             let tree_cmd = inv.tree.clone();
             let base_sha_cmd = inv.state.base_sha.clone();
             let cfg_cmd = inv.launch_config.clone();
-            let eval_command = Arc::new(
-                move |cmd: &str,
-                      cmd_name: Option<&yunta_domain::id::CommandName>,
-                      target: CommandEvalTarget| {
-                    let cmd_owned = cmd.to_string();
-                    let cmd_name_owned = cmd_name.cloned();
+            let eval_command: crate::tools::session_handler::CommandCheckFn = Arc::new(
+                move |cmd: String,
+                      cmd_name: Option<yunta_domain::id::CommandName>,
+                      target: CommandEvalTarget<'_>| {
                     let engine_c = engine_cmd.clone();
                     let run_id_c = run_id_cmd.clone();
                     let tree_c = tree_cmd.clone();
                     let base_c = base_sha_cmd.clone();
                     let cfg_c = cfg_cmd.clone();
-                    rt_cmd.block_on(async move {
+                    Box::pin(async move {
                         eval_criterion_command(
                             &engine_c,
                             &run_id_c,
                             &cfg_c,
                             &tree_c,
                             &base_c,
-                            &cmd_owned,
-                            cmd_name_owned.as_ref(),
+                            &cmd,
+                            cmd_name.as_ref(),
                             target,
                         )
                         .await
@@ -3486,9 +3403,7 @@ async fn run_assigned_session(
                 },
             );
 
-            // Synchronous `check` callback running live closing judgment.
             let engine_chk = engine.runtime_handle();
-            let rt_chk = rt_handle.clone();
             let run_id_chk = inv.run_id.clone();
             let checked_chk = inv.checked.clone();
             let node_chk = inv.node.clone();
@@ -3508,56 +3423,56 @@ async fn run_assigned_session(
             let node_criteria_chk = inv.node_criteria.clone();
             let approved_judges_chk = inv.approved_judge_paths.clone();
             let state_chk = Arc::clone(&tool_state);
-            let live_check = Arc::new(move |filter: Option<&str>| {
-                let filter_owned = filter.map(String::from);
-                let engine_c = engine_chk.clone();
-                let run_id_c = run_id_chk.clone();
-                let checked_c = checked_chk.clone();
-                let node_c = node_chk.clone();
-                let tree_c = tree_chk.clone();
-                let (base_c, closed_guards_c) = live_check_ctx_chk
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let cfg_c = cfg_chk.clone();
-                let outside_c = outside_chk.clone();
-                let task_c = task_chk.clone();
-                let spec_c = spec_chk.clone();
-                let spec_prot_c = spec_prot_chk.clone();
-                let ncrit_c = node_criteria_chk.clone();
-                let approved_j_c = approved_judges_chk.clone();
-                let st_c = Arc::clone(&state_chk);
-                rt_chk.block_on(async move {
-                    let (plan_self_tasks, submitted_spec) = st_c
+            let live_check: crate::tools::session_handler::LiveCheckFn =
+                Arc::new(move |filter: Option<String>| {
+                    let engine_c = engine_chk.clone();
+                    let run_id_c = run_id_chk.clone();
+                    let checked_c = checked_chk.clone();
+                    let node_c = node_chk.clone();
+                    let tree_c = tree_chk.clone();
+                    let (base_c, closed_guards_c) = live_check_ctx_chk
                         .lock()
-                        .map(|g| (g.accepted_tasks.clone(), g.accepted_spec.clone()))
+                        .map(|g| g.clone())
                         .unwrap_or_default();
-                    let effective_spec = submitted_spec.or(spec_c);
-                    let res = run_live_check(
-                        &engine_c,
-                        &run_id_c,
-                        &checked_c,
-                        &node_c,
-                        &cfg_c,
-                        &tree_c,
-                        &base_c,
-                        &outside_c,
-                        repairs_chk,
-                        writes_chk,
-                        task_c.as_ref(),
-                        plan_self_tasks.as_ref(),
-                        effective_spec.as_ref(),
-                        &closed_guards_c,
-                        &spec_prot_c,
-                        &ncrit_c,
-                        &approved_j_c,
-                        filter_owned.as_deref(),
-                    )
-                    .await
-                    .map_err(|e| refusal(RuleId::Shape, Some(&e)))?;
-                    Ok(res)
-                })
-            });
+                    let cfg_c = cfg_chk.clone();
+                    let outside_c = outside_chk.clone();
+                    let task_c = task_chk.clone();
+                    let spec_c = spec_chk.clone();
+                    let spec_prot_c = spec_prot_chk.clone();
+                    let ncrit_c = node_criteria_chk.clone();
+                    let approved_j_c = approved_judges_chk.clone();
+                    let st_c = Arc::clone(&state_chk);
+                    Box::pin(async move {
+                        let (plan_self_tasks, submitted_spec) = st_c
+                            .lock()
+                            .map(|g| (g.accepted_tasks.clone(), g.accepted_spec.clone()))
+                            .unwrap_or_default();
+                        let effective_spec = submitted_spec.or(spec_c);
+                        let res = run_live_check(
+                            &engine_c,
+                            &run_id_c,
+                            &checked_c,
+                            &node_c,
+                            &cfg_c,
+                            &tree_c,
+                            &base_c,
+                            &outside_c,
+                            repairs_chk,
+                            writes_chk,
+                            task_c.as_ref(),
+                            plan_self_tasks.as_ref(),
+                            effective_spec.as_ref(),
+                            &closed_guards_c,
+                            &spec_prot_c,
+                            &ncrit_c,
+                            &approved_j_c,
+                            filter.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| refusal(RuleId::Shape, Some(&e)))?;
+                        Ok(res)
+                    })
+                });
 
             let knowledge_handler = has_on_demand_knowledge.then(|| {
                 SessionRunToolHandler::<yunta_store::backend::BlobBackend>::knowledge_handler(
@@ -3590,129 +3505,98 @@ async fn run_assigned_session(
                         .as_ref()
                         .is_some_and(|p| p.rag_allow_untrusted_with_edit);
                     let redactor_for_rag = redactor.clone();
-                    let append_for_rag = Arc::clone(&append_event);
                     let rag_attrs_for_query = rag_attributes.clone();
-                    let handle_for_rag = tokio::runtime::Handle::current();
-                    Arc::new(move |source_id: &str, query: &str| {
-                        if !rt_for_rag.rag.has_source(source_id) {
-                            return Ok(None);
-                        }
-                        if !declared_rag_sources.contains(source_id) {
-                            return Err(yunta_contract::rules::ToolRefusal {
-                                rule: yunta_contract::rules::RuleId::ToolNotOffered,
-                                why: format!(
-                                    "RAG source `{source_id}` is not declared in this node's `knowledge_rag` list"
-                                ),
-                                remedy: "only query RAG sources explicitly declared in the node's `knowledge_rag`".to_string(),
-                            });
-                        }
-                        let step_id = yunta_domain::id::StepId::derive(
-                            &node_for_rag,
-                            visit_for_rag,
-                            None,
-                            yunta_domain::id::StepKind::SessionOpen,
-                            1,
-                        );
-                        let ctx = crate::rag::RagQueryContext {
-                            run_id: run_id_for_rag.clone(),
-                            node_path: node_for_rag.clone(),
-                            visit_index: visit_for_rag,
-                            step_id: step_id.clone(),
-                            project_id: project_for_rag.clone(),
-                            actor_kind: starter_actor_kind,
-                            actor_groups: Vec::new(),
-                            actor_subject: None,
-                            actor_oidc_token: None,
-                            project_attributes: rag_attrs_for_query.clone(),
-                            network_is_none,
-                            node_is_edit,
-                            policy_allow_untrusted_with_edit: allow_untrusted,
-                            use_replay_cache: true,
-                        };
-                        let res = if matches!(
-                            handle_for_rag.runtime_flavor(),
-                            tokio::runtime::RuntimeFlavor::MultiThread
-                        ) {
-                            tokio::task::block_in_place(|| {
-                                handle_for_rag.block_on(rt_for_rag.rag.query(
-                                    source_id,
-                                    query,
-                                    &ctx,
-                                    &redactor_for_rag,
-                                    &rt_for_rag.blobs,
-                                ))
-                            })
-                        } else {
-                            let rt_clone = rt_for_rag.clone();
-                            let sid_owned = source_id.to_string();
-                            let query_owned = query.to_string();
-                            let ctx_clone = ctx.clone();
-                            let redactor_clone = redactor_for_rag.clone();
-                            std::thread::spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|e| {
-                                        ProtocolError::new(
-                                            ErrorCode::Internal,
-                                            Some("rag_runtime"),
-                                            e.to_string(),
-                                        )
+                    let rag: crate::tools::session_handler::RagSearchFn =
+                        Arc::new(move |source_id: String, query: String| {
+                            let rt_for_rag = rt_for_rag.clone();
+                            let run_id_for_rag = run_id_for_rag.clone();
+                            let node_for_rag = node_for_rag.clone();
+                            let project_for_rag = project_for_rag.clone();
+                            let declared_rag_sources = declared_rag_sources.clone();
+                            let redactor_for_rag = redactor_for_rag.clone();
+                            let rag_attrs_for_query = rag_attrs_for_query.clone();
+                            Box::pin(async move {
+                                if !rt_for_rag.rag.has_source(&source_id) {
+                                    return Ok(None);
+                                }
+                                if !declared_rag_sources.contains(&source_id) {
+                                    return Err(yunta_contract::rules::ToolRefusal {
+                                        rule: yunta_contract::rules::RuleId::ToolNotOffered,
+                                        why: format!(
+                                            "RAG source `{source_id}` is not declared in this node's `knowledge_rag` list"
+                                        ),
+                                        remedy: "only query RAG sources explicitly declared in the node's `knowledge_rag`".to_string(),
+                                    });
+                                }
+                                let step_id = yunta_domain::id::StepId::derive(
+                                    &node_for_rag,
+                                    visit_for_rag,
+                                    None,
+                                    yunta_domain::id::StepKind::SessionOpen,
+                                    1,
+                                );
+                                let ctx = crate::rag::RagQueryContext {
+                                    run_id: run_id_for_rag.clone(),
+                                    node_path: node_for_rag.clone(),
+                                    visit_index: visit_for_rag,
+                                    step_id: step_id.clone(),
+                                    project_id: project_for_rag,
+                                    actor_kind: starter_actor_kind,
+                                    actor_groups: Vec::new(),
+                                    actor_subject: None,
+                                    actor_oidc_token: None,
+                                    project_attributes: rag_attrs_for_query,
+                                    network_is_none,
+                                    node_is_edit,
+                                    policy_allow_untrusted_with_edit: allow_untrusted,
+                                    use_replay_cache: true,
+                                };
+                                let (rag_res, op, typed_source) = rt_for_rag
+                                    .rag
+                                    .query(
+                                        &source_id,
+                                        &query,
+                                        &ctx,
+                                        &redactor_for_rag,
+                                        &rt_for_rag.blobs,
+                                    )
+                                    .await
+                                    .map_err(|e| yunta_contract::rules::ToolRefusal {
+                                        rule: yunta_contract::rules::RuleId::Shape,
+                                        why: e.into_inner().problem,
+                                        remedy: "verify RAG source permissions, network policy, and query"
+                                            .to_string(),
                                     })?;
-                                rt.block_on(rt_clone.rag.query(
-                                    &sid_owned,
-                                    &query_owned,
-                                    &ctx_clone,
-                                    &redactor_clone,
-                                    &rt_clone.blobs,
-                                ))
+                                // best-effort: pin RAG result blob to run GC root set.
+                                let _ = yunta_store::traits::EventStore::record_object_ref(
+                                    &*rt_for_rag.store,
+                                    yunta_store::traits::ObjectRefOwner::Run,
+                                    run_id_for_rag.as_str(),
+                                    &rag_res.result_digest,
+                                );
+                                let item_count =
+                                    u32::try_from(rag_res.chunks.len()).unwrap_or(u32::MAX);
+                                let consulted = EventBody::KnowledgeConsulted {
+                                    node: node_for_rag,
+                                    visit: visit_for_rag,
+                                    step: step_id,
+                                    source_id: typed_source,
+                                    op,
+                                    query_digest: rag_res.query_digest.clone(),
+                                    result_digest: rag_res.result_digest.clone(),
+                                    item_count,
+                                    status: rag_res.status,
+                                };
+                                serde_json::to_value(rag_res).map(|value| Some((value, consulted))).map_err(|e| {
+                                    yunta_contract::rules::ToolRefusal {
+                                        rule: yunta_contract::rules::RuleId::Shape,
+                                        why: e.to_string(),
+                                        remedy: "retry with valid query".to_string(),
+                                    }
+                                })
                             })
-                            .join()
-                            .unwrap_or_else(|_| {
-                                Err(ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("rag_runtime"),
-                                    "RAG worker thread panicked",
-                                ))
-                            })
-                        }
-                        .map_err(|e| {
-                            yunta_contract::rules::ToolRefusal {
-                                rule: yunta_contract::rules::RuleId::Shape,
-                                why: e.into_inner().problem,
-                                remedy: "verify RAG source permissions, network policy, and query"
-                                    .to_string(),
-                            }
-                        })?;
-                        let (rag_res, op, typed_source) = res;
-                        // best-effort: pin RAG result blob to run GC root set.
-                        let _ = yunta_store::traits::EventStore::record_object_ref(
-                            &*rt_for_rag.store,
-                            yunta_store::traits::ObjectRefOwner::Run,
-                            run_id_for_rag.as_str(),
-                            &rag_res.result_digest,
-                        );
-                        let item_count = u32::try_from(rag_res.chunks.len()).unwrap_or(u32::MAX);
-                        // best-effort: record KnowledgeConsulted event for session RAG lookup.
-                        let _ = append_for_rag(EventBody::KnowledgeConsulted {
-                            node: node_for_rag.clone(),
-                            visit: visit_for_rag,
-                            step: step_id,
-                            source_id: typed_source,
-                            op,
-                            query_digest: rag_res.query_digest.clone(),
-                            result_digest: rag_res.result_digest.clone(),
-                            item_count,
-                            status: rag_res.status,
                         });
-                        serde_json::to_value(rag_res).map(Some).map_err(|e| {
-                            yunta_contract::rules::ToolRefusal {
-                                rule: yunta_contract::rules::RuleId::Shape,
-                                why: e.to_string(),
-                                remedy: "retry with valid query".to_string(),
-                            }
-                        })
-                    }) as crate::tools::session_handler::RagSearchFn
+                    rag
                 });
 
             let max_object_bytes = if inv.state.config.limits.object_size.0 == 0 {
@@ -3795,9 +3679,9 @@ async fn run_assigned_session(
                 blobs: Arc::clone(engine.blobs()),
                 knowledge: knowledge_handler,
                 rag_search,
-                append_event,
                 next_decision_id,
                 next_finding_id,
+                has_base_checkout: has_checkout(engine.project_root(), &inv.state.base_sha),
                 eval_command,
                 live_check,
                 list_findings,
@@ -3825,7 +3709,7 @@ async fn run_assigned_session(
                     .is_object_scoped_to_run(&run_id_for_read, digest)
                     .unwrap_or(false)
             });
-            let tool_server = RunToolServer::bind_scoped(
+            let tool_server = RunToolServer::bind_scoped_with_gate(
                 &tool_sock,
                 allowed_tools,
                 handler,
@@ -3834,6 +3718,7 @@ async fn run_assigned_session(
                 Some(is_run_blob),
                 max_object_bytes,
                 effective_inline_limit(&inv.state.config),
+                tool_gate.clone(),
             )
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
@@ -3906,13 +3791,13 @@ async fn run_assigned_session(
             {
                 Ok(network) => network,
                 Err(LaunchFailure::Refused(issue)) => {
-                    drop(tool_server);
+                    tool_server.close().await;
                     return Ok(VisitOutcome::Failed(Failure::LaunchRefused {
                         issues: vec![issue],
                     }));
                 }
                 Err(LaunchFailure::Engine(err)) => {
-                    drop(tool_server);
+                    tool_server.close().await;
                     return Err(err);
                 }
             };
@@ -4036,7 +3921,7 @@ async fn run_assigned_session(
                     for b in loopback_bridges {
                         b.close().await;
                     }
-                    drop(tool_server);
+                    tool_server.close().await;
                     return match failure {
                         LaunchFailure::Refused(issue) => {
                             Ok(VisitOutcome::Failed(Failure::LaunchRefused {
@@ -4130,7 +4015,7 @@ async fn run_assigned_session(
                     for b in loopback_bridges {
                         b.close().await;
                     }
-                    drop(tool_server);
+                    tool_server.close().await;
                     if let Some(change) = checks.login_changed() {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
                     }
@@ -4162,7 +4047,7 @@ async fn run_assigned_session(
                     for b in loopback_bridges {
                         b.close().await;
                     }
-                    drop(tool_server);
+                    tool_server.close().await;
                     if let Some(change) = checks.login_changed() {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
                     }
@@ -4195,7 +4080,7 @@ async fn run_assigned_session(
                     for b in loopback_bridges {
                         b.close().await;
                     }
-                    drop(tool_server);
+                    tool_server.close().await;
                     let end = checks.ended(session_redactor, proxy_stats);
                     if engine.is_shutting_down() {
                         record_login_change(engine, &inv, end.into_login_change());
@@ -4274,6 +4159,7 @@ async fn run_assigned_session(
                 LiveSessionHandle {
                     run_id: inv.run_id.clone(),
                     control: Arc::clone(&session.control),
+                    gate: tool_gate,
                     steer_inbox: Arc::clone(&steer_inbox),
                     voice: voice.clone(),
                 },
@@ -4290,7 +4176,7 @@ async fn run_assigned_session(
                 for b in loopback_bridges {
                     b.close().await;
                 }
-                drop(tool_server);
+                tool_server.close().await;
                 record_login_change(engine, &inv, checks.login_changed());
                 if engine.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
                 {
@@ -4322,7 +4208,7 @@ async fn run_assigned_session(
                     for b in loopback_bridges {
                         b.close().await;
                     }
-                    drop(tool_server);
+                    tool_server.close().await;
                     record_login_change(engine, &inv, checks.login_changed());
                     if engine.is_shutting_down()
                         || err.rule.as_deref() == Some("daemon_shutting_down")

@@ -3501,6 +3501,7 @@ impl Engine {
             }
         };
         futures_util::future::join_all(handles.into_iter().map(|handle| async move {
+            handle.gate.close();
             // best-effort: give the active turn a brief interrupt window before closing the session.
             let _ = tokio::time::timeout(
                 Duration::from_secs(SESSION_INTERRUPT_TIMEOUT_SECS),
@@ -10561,6 +10562,7 @@ impl Engine {
                 .collect()
         };
         for handle in handles {
+            handle.gate.close();
             // best-effort: interrupt any in-flight provider turn before closing the session.
             let _ = handle.control.interrupt().await;
             // best-effort: shut down the provider process and release its handle.
@@ -12659,7 +12661,7 @@ impl Engine {
             delivery_key,
         } = asked.into();
         let msg = params.message.as_deref().unwrap_or("");
-        let (target, digest) = loop {
+        let (target, digest, seen) = loop {
             let events = self.events_for_run(&params.run_id)?;
             let key = params.idempotency_key.as_deref();
             if key.is_some_and(|key| has_message(&events, key, &actor)) {
@@ -12696,7 +12698,7 @@ impl Engine {
             ) {
                 Ok(Some(_)) => {
                     self.emit_run_event(&params.run_id);
-                    break (target, digest);
+                    break (target, digest, state.last_seq);
                 }
                 Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 // The run moved: the same message may be in it, and its target may not.
@@ -12719,8 +12721,14 @@ impl Engine {
                         })?
                         .push_back((msg.to_string(), digest, interrupt));
                 }
-                if interrupt {
-                    handle.control.interrupt().await.map_err(|_|ProtocolError::refused("interrupt_unconfirmed","Yunta records the request but the agent does not confirm interruption. Check the session before retrying."))?;
+                if interrupt && handle.gate.interrupt_through(seen) {
+                    handle.control.interrupt().await.map_err(|_| {
+                        ProtocolError::refused(
+                            "interrupt_unconfirmed",
+                            "Yunta records the interruption and stops tool calls for this turn. The agent does not confirm it.",
+                        )
+                        .with_fix("Check the session before retrying.")
+                    })?;
                 }
                 Ok(None)
             }

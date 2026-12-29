@@ -1254,6 +1254,7 @@ pub(crate) fn compute_run_changed_paths_with_git(
 pub(crate) struct LiveSessionHandle {
     pub(crate) run_id: RunId,
     pub(crate) control: Arc<dyn SessionControl>,
+    pub(crate) gate: crate::tools::SessionGate,
     pub(crate) steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
     pub(crate) voice: crate::voice::Voice,
 }
