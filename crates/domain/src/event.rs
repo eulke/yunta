@@ -756,22 +756,10 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    match raw.as_str() {
-        "open_pull_request" => Ok(ForgeAction::OpenPullRequest),
-        "update_pull_request" => Ok(ForgeAction::UpdatePullRequest),
-        "render_pull_request_title" => Ok(ForgeAction::RenderPullRequestTitle),
-        "push_branch" => Ok(ForgeAction::PushBranch),
-        other if other == "push" || other.starts_with("push ") => Ok(ForgeAction::PushBranch),
-        other => Err(serde::de::Error::unknown_variant(
-            other,
-            &[
-                "open_pull_request",
-                "update_pull_request",
-                "render_pull_request_title",
-                "push_branch",
-            ],
-        )),
+    if raw == "push" || raw.starts_with("push ") {
+        return Ok(ForgeAction::PushBranch);
     }
+    ForgeAction::deserialize(serde::de::IntoDeserializer::into_deserializer(raw))
 }
 
 /// Typed infrastructure failure cause recorded on [`Failure::Infra`].
@@ -873,7 +861,7 @@ impl InfraCause {
 }
 
 /// Closed typed failure enum carried by `node_failed`. Never text-only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Failure {
     Criteria {
@@ -947,6 +935,7 @@ pub enum Failure {
         network: Vec<String>,
         secrets: Vec<String>,
     },
+    #[serde(deserialize_with = "deserialize_infra_failure")]
     Infra {
         cause: InfraCause,
         retries: u32,
@@ -961,154 +950,25 @@ pub enum Failure {
     },
 }
 
-#[derive(Deserialize)]
-struct InfraFailureDe {
-    #[serde(default)]
-    cause: Option<InfraCause>,
-    #[serde(default)]
-    detail: Option<String>,
-    retries: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum FailureDe {
-    Criteria {
-        red: Vec<String>,
-    },
-    Guards {
-        red: Vec<String>,
-    },
-    Scope {
-        paths: Vec<String>,
-    },
-    Protected {
-        paths: Vec<(String, String)>,
-    },
-    Silenced {
-        lines: Vec<String>,
-    },
-    Document {
-        output: OutputName,
-        problems: Vec<String>,
-    },
-    Findings {
-        severity: FindingSeverity,
-        open_count: u32,
-    },
-    Notes {
-        unanswered: Vec<NoteKey>,
-    },
-    Command {
-        exit_code: Option<i32>,
-        output: Option<Digest>,
-    },
-    Merge {
-        conflicts: Vec<String>,
-        broken_criteria: Vec<String>,
-    },
-    Forge {
-        #[serde(deserialize_with = "deserialize_forge_action")]
-        action: ForgeAction,
-        #[serde(default)]
-        target: Option<String>,
-        response: String,
-        no_changes: bool,
-    },
-    Session {
-        cause: SessionFailureCause,
-    },
-    Independence {
-        reason: String,
-    },
-    Contested {
-        criterion: String,
-        reason: String,
-    },
-    Cap(LimitStop),
-    Checkout {
-        expected: String,
-        found: String,
-    },
-    Interrupted {
-        step: StepId,
-        network: Vec<String>,
-        secrets: Vec<String>,
-    },
-    Infra(Box<InfraFailureDe>),
-    LaunchRefused {
-        issues: Vec<crate::launch::LaunchIssue>,
-    },
-}
-
-impl<'de> Deserialize<'de> for Failure {
-    #[inline(never)]
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match FailureDe::deserialize(deserializer)? {
-            FailureDe::Criteria { red } => Ok(Self::Criteria { red }),
-            FailureDe::Guards { red } => Ok(Self::Guards { red }),
-            FailureDe::Scope { paths } => Ok(Self::Scope { paths }),
-            FailureDe::Protected { paths } => Ok(Self::Protected { paths }),
-            FailureDe::Silenced { lines } => Ok(Self::Silenced { lines }),
-            FailureDe::Document { output, problems } => Ok(Self::Document { output, problems }),
-            FailureDe::Findings {
-                severity,
-                open_count,
-            } => Ok(Self::Findings {
-                severity,
-                open_count,
-            }),
-            FailureDe::Notes { unanswered } => Ok(Self::Notes { unanswered }),
-            FailureDe::Command { exit_code, output } => Ok(Self::Command { exit_code, output }),
-            FailureDe::Merge {
-                conflicts,
-                broken_criteria,
-            } => Ok(Self::Merge {
-                conflicts,
-                broken_criteria,
-            }),
-            FailureDe::Forge {
-                action,
-                target,
-                response,
-                no_changes,
-            } => Ok(Self::Forge {
-                action,
-                target,
-                response,
-                no_changes,
-            }),
-            FailureDe::Session { cause } => Ok(Self::Session { cause }),
-            FailureDe::Independence { reason } => Ok(Self::Independence { reason }),
-            FailureDe::Contested { criterion, reason } => Ok(Self::Contested { criterion, reason }),
-            FailureDe::Cap(stop) => Ok(Self::Cap(stop)),
-            FailureDe::Checkout { expected, found } => Ok(Self::Checkout { expected, found }),
-            FailureDe::Interrupted {
-                step,
-                network,
-                secrets,
-            } => Ok(Self::Interrupted {
-                step,
-                network,
-                secrets,
-            }),
-            FailureDe::Infra(infra) => {
-                let cause = match (infra.cause, infra.detail) {
-                    (Some(cause), _) => cause,
-                    (None, Some(detail)) => InfraCause::Other { detail },
-                    (None, None) => return Err(serde::de::Error::missing_field("cause")),
-                };
-                Ok(Self::Infra {
-                    cause,
-                    retries: infra.retries,
-                })
-            }
-            FailureDe::LaunchRefused { issues } => Ok(Self::LaunchRefused { issues }),
-        }
+/// An infrastructure failure in the log can carry a plain `detail` in place of a typed `cause`.
+fn deserialize_infra_failure<'de, D>(deserializer: D) -> Result<(InfraCause, u32), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct InfraFailure {
+        cause: Option<InfraCause>,
+        detail: Option<String>,
+        retries: u32,
     }
+
+    let failure = InfraFailure::deserialize(deserializer)?;
+    let cause = match (failure.cause, failure.detail) {
+        (Some(cause), _) => cause,
+        (None, Some(detail)) => InfraCause::Other { detail },
+        (None, None) => return Err(serde::de::Error::missing_field("cause")),
+    };
+    Ok((cause, failure.retries))
 }
 
 impl Failure {
