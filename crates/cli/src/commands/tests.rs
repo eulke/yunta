@@ -5988,6 +5988,35 @@ async fn the_link_of_an_account_is_sent_as_it_was_written() {
     }
 }
 
+/// Scripts can show the invalid command or argument separately from the usage hint.
+/// Reached by: `crates/cli/src/commands/mod.rs`, `crates/cli/src/help.rs`
+#[tokio::test]
+async fn json_usage_errors_separate_the_offending_input_from_the_fix() {
+    let transport = RecordingTransport::new(Value::Null);
+    for (args, input, hint) in [
+        (
+            &["--json", "not-a-real-subcommand"][..],
+            "not-a-real-subcommand",
+            "yunta",
+        ),
+        (&["--json", "--no-such-option"], "--no-such-option", "yunta"),
+        (&["--json", "--color", "bad"], "--color", "never"),
+        (&["--json", "run"], "WORKFLOW", "yunta run"),
+    ] {
+        let output = run_cli_with_context(&argv(args), &transport, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 2);
+        assert!(output.stdout.is_empty());
+        let error: ProtocolError = serde_json::from_str(&output.stderr).unwrap();
+        assert_eq!(error.rule.as_deref(), Some("cli_usage"));
+        assert!(error.problem.contains(input), "{}", error.problem);
+        assert!(!error.problem.contains('\n'), "{}", error.problem);
+        assert!(
+            error.fix.as_deref().is_some_and(|fix| fix.contains(hint)),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn render_error_output_formats_cleanly_supports_verbose_and_never_leaks_data() {
     use yunta_protocol::methods::PreflightMode;
