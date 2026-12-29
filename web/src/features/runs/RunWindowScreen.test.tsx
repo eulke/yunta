@@ -242,6 +242,31 @@ describe("the thread under the person who reads", () => {
     expect(daemon.sent.map(({ method }) => method)).toEqual(["side_chat.ask"]);
   });
 
+  it("keeps Side chat selected while the writer replaces the entire message", async () => {
+    const { user, daemon } = await open("building");
+    await user.type(message(), "Explain the change.");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "Side chat" }));
+    await user.clear(message());
+    await user.type(message(), "Describe the risk.");
+    expect(daemon.sent).toEqual([]);
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "side_chat.ask", params: { question: "Describe the risk." } },
+    ]);
+  });
+
+  it("respects the agent chosen before the writer types a question", async () => {
+    const { user, daemon } = await open("building");
+    await user.click(button(/^Recipient:/));
+    await user.click(screen.getByRole("menuitemradio", { name: "To cap · builder" }));
+    await user.type(message(), "Can you add a test?");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(daemon.sent).toMatchObject([
+      { method: "session.steer", params: { message: "Can you add a test?" } },
+    ]);
+  });
+
   it("keeps an existing question out of the run if the side chat stops answering", async () => {
     const { user, daemon } = await open("building");
     await user.type(message(), "What did it cost?");

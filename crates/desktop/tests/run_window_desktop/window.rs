@@ -381,6 +381,42 @@ fn a_private_message_never_steers_the_agent() -> Outcome {
     Ok(())
 }
 
+/// Clearing and replacing all the words keeps the recipient the writer chose.
+/// Reached by: `crates/render/src/run_window/writing.rs`
+#[test]
+fn a_private_draft_stays_private_while_the_writer_replaces_every_word() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    seen.desk.write("run-text", "Explain the change.")?;
+    seen.desk.pick("run-recipient", "Side chat")?;
+    seen.desk.write("run-text", "")?;
+    let words = "Describe the risk.";
+    seen.desk.write("run-text", words)?;
+    assert!(seen.sent().is_empty());
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SideChatAsk);
+    assert_eq!(sent[0].params["question"], words);
+    Ok(())
+}
+
+/// Choosing the current agent makes the next question a message to that agent.
+/// Reached by: `crates/render/src/run_window/writing.rs`, `crates/desktop/src/views/run_window/writing.rs`
+#[test]
+fn a_question_goes_to_the_agent_chosen_before_writing() -> Outcome {
+    let mut seen = Seen::at("planning", SHORT)?;
+    let recipient = seen.desk.at("run-recipient")?.value;
+    seen.desk.pick("run-recipient", &recipient)?;
+    let words = "Can you add a test?";
+    seen.desk.write("run-text", words)?;
+    seen.desk.press(&primary("enter"))?;
+    let sent = seen.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::SessionSteer);
+    assert_eq!(sent[0].params["message"], words);
+    Ok(())
+}
+
 /// The agent starting its step cannot take over a draft addressed to the side chat.
 /// Reached by: `crates/render/src/run_window/writing.rs`
 #[test]
