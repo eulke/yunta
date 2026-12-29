@@ -1,0 +1,30 @@
+{
+  "name": "github",
+  "title": "GitHub",
+  "description": "Start runs from issues and post progress in comments.",
+  "help": "https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks#creating-a-repository-webhook",
+  "permission": "List repositories, read issue and pull request events, and post comments as the token owner.",
+  "source": "repository",
+  "sources": "repositories",
+  "mode": "links",
+  "per_source": true,
+  "api_env": "GITHUB_API_URL",
+  "headers": ["x-hub-signature-256", "x-github-delivery", "x-github-event"],
+  "fields": [
+    {
+      "key": "GITHUB_TOKEN",
+      "label": "Personal access token",
+      "kind": "secret",
+      "hint": "Use a bot account. Grant read and write access to Issues and Pull requests for the repositories you choose."
+    },
+    {
+      "key": "YUNTA_GITHUB_WEBHOOK_SECRET",
+      "label": "Webhook secret",
+      "kind": "secret",
+      "hint": "Use the same secret on each repository webhook. Select application/json, Issues, Issue comments, Pull requests and Pull request reviews."
+    }
+  ],
+  "endpoints": [
+    { "label": "Repository webhook", "path": "/github/webhook" }
+  ]
+}

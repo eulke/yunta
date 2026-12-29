@@ -215,7 +215,7 @@ Yunta asks each installed Claude Code, Codex, and Antigravity for its own models
 | `YUNTA_CA_CERT` / `YUNTA_CLIENT_IDENTITY_PEM` | Client-side processes | Enterprise CA bundle trusted on top of the system's roots, and mTLS client identity. The daemon reads `network.ca_bundle` instead |
 | `YUNTA_ORG_CONFIG` | Daemon | Explicit path to the organization configuration layer |
 | `YUNTA_LOG` | Daemon | Structured JSON log filter for `<data_dir>/logs/daemon.log*` |
-| `YUNTA_RELEASES_URL` | `yunta bridge install` | Where a copy of the files of every release is, for a computer that does not reach GitHub: `<url>/v<version>/<file>`. It has to use HTTPS, unless it is on the same computer |
+| `YUNTA_RELEASES_URL` | **Settings → Connectors** and `yunta bridge install` | Use a trusted mirror with `<url>/v<version>/checksums.txt` and the archives beside it. Set this on the host that installs the programs. Use HTTPS, loopback HTTP or an absolute local URL such as `file:///opt/yunta/releases`. Anyone who can change both the archives and their checksums can supply code to that host. |
 | `YUNTA_NO_BROWSER` | `yunta open` | Print the loopback login URL without opening a browser |
 | `YUNTA_WEB_DIST` | Development daemon | Serve an unpacked web bundle directory |
 

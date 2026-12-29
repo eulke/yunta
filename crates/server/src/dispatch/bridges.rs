@@ -158,6 +158,7 @@ impl Dispatcher {
         };
         let relayed = Relayed {
             bridge: bridge.clone(),
+            account: account.to_owned(),
             delivery,
         };
         Ok(Some(auth.for_person(subject, role, relayed)))
@@ -284,15 +285,16 @@ impl Dispatcher {
             }
             "bridge.forget" => {
                 let BridgeNameParams { name } = parse_params(params)?;
-                let _teams_stay = self.project_register_lock.lock().map_err(|_| conflict())?;
-                self.is_let_in_nowhere(&name)?;
-                // Whoever takes the name later would speak for the people of the old one.
-                let had_links = self.engine.unlink_accounts_of(&name)?;
-                if !self.known_bridges()?.1.contains_key(&name) && !had_links {
-                    return Err(ProtocolError::not_found("bridge", name.as_str()));
-                }
-                self.change_bridges(|known| {
-                    known.remove(&name);
+                self.connectors.forget(&name, |reserved| {
+                    let _teams_stay = self.project_register_lock.lock().map_err(|_| conflict())?;
+                    self.is_let_in_nowhere(&name)?;
+                    let had_links = self.engine.unlink_accounts_of(&name)?;
+                    if !reserved && !had_links && !self.known_bridges()?.1.contains_key(&name) {
+                        return Err(ProtocolError::not_found("bridge", name.as_str()));
+                    }
+                    self.change_bridges(|known| {
+                        known.remove(&name);
+                    })
                 })?;
                 done()
             }
@@ -374,7 +376,7 @@ impl Dispatcher {
         Err(refused.with_data(json!({ "workspaces": teams })))
     }
 
-    fn known_bridges(&self) -> Result<(i64, Known), ProtocolError> {
+    pub(super) fn known_bridges(&self) -> Result<(i64, Known), ProtocolError> {
         let head = self.engine.store_arc().workspace_head(BRIDGES);
         match head.map_err(store_err)? {
             Some((revision, body)) => Ok((
@@ -387,7 +389,7 @@ impl Dispatcher {
 
     /// Applies `change` over what the store holds. Bridges start together and several servers can
     /// share a store, so whoever writes second applies its change again over the other's.
-    fn change_bridges(&self, change: impl Fn(&mut Known)) -> Result<(), ProtocolError> {
+    pub(super) fn change_bridges(&self, change: impl Fn(&mut Known)) -> Result<(), ProtocolError> {
         loop {
             let (revision, known) = self.known_bridges()?;
             let mut changed = known.clone();

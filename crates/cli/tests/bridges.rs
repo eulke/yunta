@@ -12,7 +12,9 @@ use std::process::Command;
 
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
+use yunta::bridges::{Installed, Release};
 use yunta_client::credentials::{save_credential, StoredCredential};
+use yunta_domain::id::BridgeName;
 
 /// A program that says what it was given and ends with a code of its own.
 const TELLS: &str = "#!/bin/sh\n\
@@ -189,6 +191,78 @@ fn a_bridge_of_the_release_is_installed_by_its_name_and_yunta_becomes_it() {
     let told = "option <--listen>\noption <two words>\noption <--help>\noption <>\n\
                 server <https://yunta.acme.test>\ntoken <of the bridge>\n";
     assert_eq!(out, told);
+}
+
+/// A local copy of the release has the same layout and checks as a network download.
+///
+/// Reached by: `crates/cli/src/bridges.rs`
+#[tokio::test]
+async fn a_local_release_installs_offline_and_rejects_a_changed_archive() {
+    let home = TempDir::new().unwrap();
+    let root = home.path().join("Local releases");
+    let version = env!("CARGO_PKG_VERSION");
+    let folder = root.join(format!("v{version}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = format!("#!/bin/sh\necho 'managed yunta-bridge-chat {version}'\n");
+    let filename = archive_of("chat");
+    let bytes = archive("chat", &program);
+    let sum = const_hex::encode(Sha256::digest(&bytes));
+    std::fs::write(folder.join("checksums.txt"), format!("{sum}  {filename}\n")).unwrap();
+    std::fs::write(folder.join(&filename), &bytes).unwrap();
+    let source = url::Url::from_directory_path(&root).unwrap();
+    let mirror = Release::of_this_version(Some(source.into()));
+    let installed = Installed::in_data(home.path());
+    let name = BridgeName::parse("chat").unwrap();
+    installed.install_release(&name, &mirror).await.unwrap();
+    std::fs::write(folder.join(&filename), b"truncated").unwrap();
+    let error = installed.install_release(&name, &mirror).await.unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
+    let original = home.path().join("bridges/yunta-bridge-chat");
+    assert_eq!(std::fs::read_to_string(original).unwrap(), program);
+}
+
+/// A matching checksum alone cannot tell Settings whether the program can run under its care.
+/// A failed check leaves the working program in place.
+///
+/// Reached by: `crates/cli/src/bridges.rs`
+#[tokio::test]
+async fn only_a_managed_program_of_this_name_and_release_replaces_the_installed_one() {
+    let home = TempDir::new().unwrap();
+    let installed = Installed::in_data(home.path());
+    let name = BridgeName::parse("chat").unwrap();
+    let offer = |program: &str| {
+        let files = [(archive_of("chat"), archive("chat", program))];
+        Release::of_this_version(Some(release(&files, &files)))
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let reply = format!("echo 'managed yunta-bridge-chat {version}'");
+    let working = format!(
+        r#"#!/bin/sh
+[ "$YUNTA_CONNECTOR_MODE" = support ] && [ "$#" = 0 ] && [ -z "$HOME" ] || exit 1
+if read -r input; then exit 1; fi
+{reply}
+"#
+    );
+    installed
+        .install_release(&name, &offer(&working))
+        .await
+        .unwrap();
+    let program = home.path().join("bridges/yunta-bridge-chat");
+    assert_eq!(std::fs::read_to_string(&program).unwrap(), working);
+    for incompatible in [
+        "exit 0".to_owned(),
+        format!("echo 'managed yunta-bridge-tracker {version}'"),
+        "echo 'managed yunta-bridge-chat 0.0.0'".to_owned(),
+        format!("{reply}\necho extra"),
+        format!("{reply}\nexit 1"),
+    ] {
+        let release = offer(&format!("#!/bin/sh\n{incompatible}\n"));
+        assert!(
+            installed.install_release(&name, &release).await.is_err(),
+            "{incompatible}"
+        );
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), working);
+    }
 }
 
 /// The program can be of anybody, so what a person stored to act as themselves is not among what

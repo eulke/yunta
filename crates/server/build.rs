@@ -3,6 +3,7 @@
 //! else an empty fallback directory so dev builds compile without a web bundle).
 //!
 //! Expects a complete Vite SPA bundle (`index.html` + non-empty `assets/` directory).
+//! Only the descriptions shipped beside bridge binaries supply installable programs.
 
 use std::env;
 use std::fs;
@@ -17,6 +18,7 @@ fn main() -> Result<(), std::io::Error> {
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| manifest_dir.clone());
+    bundle_connectors(&workspace_root)?;
     let dist_dir = env::var("YUNTA_WEB_DIST")
         .ok()
         .map(|s| s.trim().to_string())
@@ -90,6 +92,32 @@ fn emit_rerun_recursive(dir: &Path) -> Result<bool, std::io::Error> {
         }
     }
     Ok(found_file)
+}
+
+fn bundle_connectors(root: &Path) -> std::io::Result<()> {
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("Cargo.toml").display()
+    );
+    let mut descriptions = Vec::new();
+    for entry in fs::read_dir(root.join("crates"))? {
+        let entry = entry?;
+        let path = entry.path().join("connector.json");
+        if entry.file_name().to_string_lossy().starts_with("bridge-") && path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+            descriptions.push(path);
+        }
+    }
+    descriptions.sort();
+    let descriptions = descriptions
+        .into_iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let out = env::var_os("OUT_DIR").ok_or_else(|| std::io::Error::other("missing OUT_DIR"))?;
+    fs::write(
+        PathBuf::from(out).join("connectors.json"),
+        format!("[{}]", descriptions.join(",")),
+    )
 }
 
 fn canonical_literal(path: &Path) -> String {

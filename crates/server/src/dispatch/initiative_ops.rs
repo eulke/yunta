@@ -549,6 +549,7 @@ impl Dispatcher {
                 explanation: None,
             };
             let mut handoff_record = Record {
+                connector_account: None,
                 initiative: None,
                 revision: 0,
                 catalog_revision: catalog.revision,
@@ -2090,6 +2091,7 @@ mod tests {
         let work_id = "cas-merge-work";
         save_initiative_binding(&dispatcher, init_id, work_id)?;
         let mut initial = Record {
+            connector_account: None,
             initiative: None,
             revision: 0,
             catalog_revision: 1,

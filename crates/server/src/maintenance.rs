@@ -226,6 +226,7 @@ impl SharedDaemonState {
 /// Pre-parsed and pre-validated daemon startup configuration applied identically at normal
 /// boot and during an atomic `Maintenance -> Ready` transition.
 pub struct DaemonRuntimeConfig {
+    pub connector_installer: Option<crate::connectors::Installer>,
     pub build_id: Option<String>,
     pub exe_path: Option<String>,
     pub exe_fingerprint: Option<String>,
@@ -248,6 +249,7 @@ pub struct DaemonRuntimeConfig {
 impl Default for DaemonRuntimeConfig {
     fn default() -> Self {
         Self {
+            connector_installer: None,
             build_id: None,
             exe_path: None,
             exe_fingerprint: None,
@@ -274,6 +276,11 @@ pub fn configure_dispatcher(
 ) -> Result<(), ProtocolError> {
     if cfg.remote_mode {
         dispatcher.set_remote_mode(true);
+    }
+    if let Some(install) = cfg.connector_installer {
+        if !engine.store_arc().is_postgres() {
+            dispatcher.connectors.enable(install, &cfg.ca_bundle)?;
+        }
     }
     if let Some(ref renderer) = cfg.receipt_renderer {
         engine.set_receipt_renderer(Arc::clone(renderer));
@@ -1127,6 +1134,7 @@ impl DaemonService {
                 };
                 to_val(InitializeResult {
                     supports_criterion_scopes: false,
+                    can_link_accounts: false,
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities: vec![Capability::Web],

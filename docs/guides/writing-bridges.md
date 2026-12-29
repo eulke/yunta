@@ -204,7 +204,7 @@ Your token reaches these methods. [The reference](../reference/protocol.md) says
 | For whom | Methods |
 | --- | --- |
 | Itself | `bridge.register`, `ingestion.submit`, `events.since`, `events.ack`, `run.sync`, `workspace.enabled`, `daemon.status` |
-| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened` |
+| A person | `work.submit`, `work.respond`, `work.list`, `work.diagnose`, `workspace.workflows`, `run.grant_preview`, `decision.mark_opened`, `connector.choices` |
 | A person, once for each `delivery` | `decision.resolve`, `decision.note`, `run.grant`, `session.steer`, `session.interrupt`, `delivery.claim` |
 | A person, once for each `delivery`, or itself on a run of its own | `run.stop`, `run.resume`, `run.close` |
 | A person or itself | `run.list`, `run.get`, `run.link`, `run.thread`, `run.plan`, `run.changes`, `run.receipt`, `decision.list`, `decision.get` |

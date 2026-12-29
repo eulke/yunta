@@ -86,6 +86,7 @@ impl Method {
             | Self::BridgeRegister => Some(BridgeUse::Itself),
 
             Self::WorkSubmit
+            | Self::ConnectorChoices
             | Self::WorkRespond
             | Self::WorkList
             | Self::WorkDiagnose

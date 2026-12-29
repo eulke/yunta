@@ -30,8 +30,8 @@ use super::workspaces::{denied, permitted, Catalog};
 use super::*;
 use yunta_domain::id::BridgeName;
 use yunta_domain::ingestion::{
-    plain_destinations, AskedWork, ContentTrust, Destination, IngestionInputBindings,
-    WorkItemEnvelope, WorkItemPayload, WorkItemSource,
+    plain_destinations, plain_rule_destinations, AskedWork, ContentTrust, Destination,
+    IngestionInputBindings, WorkItemEnvelope, WorkItemPayload, WorkItemSource,
 };
 use yunta_domain::routing::{rule_matches, AutomationRule, NamedPlace, RoutingInput};
 use yunta_domain::workspaces::{Access, Workspace};
@@ -58,6 +58,8 @@ struct Sender {
 /// An envelope and what all of its destinations have in common.
 struct Submission<'a> {
     auth: &'a AuthContext,
+    /// A managed source needs a fresh link and destination check at admission.
+    connector: Option<BridgeName>,
     at_ms: i64,
     sender: Sender,
     envelope: WorkItemEnvelope,
@@ -167,13 +169,39 @@ impl Dispatcher {
             None => self.is_of_no_bridge(auth, &envelope, at_ms)?,
         }
         let scope = auth.project.as_deref();
-        let catalog = self.catalog()?;
+        let mut catalog = self.catalog()?;
         let managed = catalog.revision > 0;
-        if managed && Sought::by(&envelope, scope).is_nothing(&catalog) {
+        let targets = match &bridge {
+            Some(name) => self.connector_targets(&catalog, name, &envelope.payload.facts)?,
+            None => None,
+        };
+        if let (Some(bridge), Some(targets)) = (&bridge, &targets) {
+            let account = &envelope.trigger_actor.external_account_id;
+            if account.trim().is_empty() {
+                return Err(not_linked(bridge, account));
+            }
+            targets.restrict(&mut catalog);
+        } else if managed && Sought::by(&envelope, scope).is_nothing(&catalog) {
             return Ok(None);
         }
-        let sender = self.sender_of(&envelope, auth, surface, bridge, managed)?;
+        let sender = self.sender_of(
+            &envelope,
+            auth,
+            surface,
+            bridge.as_ref(),
+            managed || targets.is_some(),
+        )?;
+        if (managed || targets.is_some()) && sender.auth.relayed.is_some() {
+            // Whoever asks for the work is not always whoever wrote the item.
+            envelope.content_trust = ContentTrust::ExternalUntrusted;
+        }
 
+        if let (Some(targets), Some(command)) = (&targets, envelope.asked.as_mut()) {
+            if trim_non_empty(command.project.as_deref()).is_none() {
+                let workspace = trim_non_empty(command.workspace.as_deref());
+                command.project = Some(targets.sole_project(&catalog, &sender.auth, workspace)?);
+            }
+        }
         let asked = envelope.asked.as_ref();
         let asked_project = asked.and_then(|asked| trim_non_empty(asked.project.as_deref()));
         let asked_workspace = asked.and_then(|asked| trim_non_empty(asked.workspace.as_deref()));
@@ -214,30 +242,52 @@ impl Dispatcher {
             envelope.target.project_id = base;
         }
 
-        let mut checked = None;
-        let places = if managed {
-            if sender.auth.relayed.is_some() {
-                // Whoever asks for the work is not always whoever wrote the item.
-                envelope.content_trust = ContentTrust::ExternalUntrusted;
+        let rules_only = targets.is_some() && asked.is_none();
+        let plain = |routes: &[_]| {
+            if rules_only {
+                plain_rule_destinations(routes, &envelope)
+            } else {
+                plain_destinations(routes, &envelope, sender.known)
             }
+        };
+        let mut checked = None;
+        let mut places = if managed {
             let installed = |project: &str, workflow: &str| {
                 self.workflow_available(project, workflow).unwrap_or(false)
             };
             let sought = Sought::by(&envelope, scope);
-            managed_destinations(&catalog, &sender.auth, &sought, installed)?
+            managed_destinations(&catalog, &sender.auth, &sought, installed, rules_only)?
         } else if only_project {
             let config = config_for_start(&engine, auth.remote).await?;
             let routes = &config.config.run.ingestion_routes;
-            let places = plain_destinations(routes, &envelope, sender.known);
+            let places = plain(routes);
             checked = Some(config);
             places
         } else {
             let loaded = engine.shared_config_report(!auth.remote).await;
             let routes = &loaded.effective.run.ingestion_routes;
-            plain_destinations(routes, &envelope, sender.known)
+            plain(routes)
         };
+        if let Some(targets) = &targets {
+            places.retain(|to| targets.allows(to.workspace.as_deref(), &to.project_id));
+            if asked.is_some() {
+                match places.as_slice() {
+                    [] => return Err(denied()),
+                    [_] => {}
+                    _ => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Conflict,
+                            Some("ambiguous_routing_rule"),
+                            "More than one workflow matches this project.",
+                        )
+                        .with_fix("Choose one workflow for the request."))
+                    }
+                }
+            }
+        }
         let sent = Submission {
             auth,
+            connector: bridge.filter(|_| targets.is_some()),
             at_ms,
             sender,
             envelope,
@@ -250,13 +300,32 @@ impl Dispatcher {
 
     /// Refuses an item that somebody brings by hand as one of a bridge that works for this server:
     /// the bridge would find its run, and the rules would read facts that its tool never said. An
-    /// administrator can, to try a rule out.
+    /// administrator can try a rule out only for an external bridge.
     fn is_of_no_bridge(
         &self,
         auth: &AuthContext,
         envelope: &WorkItemEnvelope,
         at_ms: i64,
     ) -> Result<(), ProtocolError> {
+        let fingerprint = envelope
+            .fingerprint
+            .split_once(':')
+            .and_then(|(name, _)| BridgeName::parse(name).ok())
+            .filter(|name| Some(name) != envelope.source.bridge());
+        for name in envelope
+            .source
+            .bridge()
+            .into_iter()
+            .chain(fingerprint.as_ref())
+        {
+            if self.connectors.managed(name)? {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("bridge_source"),
+                    "Only the managed connector can submit its items.",
+                ));
+            }
+        }
         if auth.role == Role::Admin {
             return Ok(());
         }
@@ -284,15 +353,15 @@ impl Dispatcher {
     /// whoever asked for it and not the bridge. An item nobody in particular brought is the bridge's
     /// own, and a workspace gives it access as `bridge:<name>`.
     ///
-    /// On a server with workspaces nobody is let in by an account that is not linked. On a plain one
-    /// they are recorded by it, and `known` says how much of what they write counts.
+    /// Workspaces and managed connectors require a linked account. A plain server records an
+    /// unlinked sender of an external bridge by account and checks what the bridge vouches for.
     fn sender_of(
         &self,
         envelope: &WorkItemEnvelope,
         auth: &AuthContext,
         surface: Surface,
-        bridge: Option<BridgeName>,
-        managed: bool,
+        bridge: Option<&BridgeName>,
+        requires_link: bool,
     ) -> Result<Sender, ProtocolError> {
         let Some(bridge) = bridge else {
             return Ok(Sender {
@@ -301,7 +370,7 @@ impl Dispatcher {
                 known: true,
             });
         };
-        let known = managed || envelope.trigger_actor.trusted;
+        let known = requires_link || envelope.trigger_actor.trusted;
         let account = &envelope.trigger_actor.external_account_id;
         if account.trim().is_empty() {
             return Ok(Sender {
@@ -310,15 +379,15 @@ impl Dispatcher {
                 known,
             });
         }
-        if let Some(person) = self.linked_person(auth, &bridge, account, None)? {
+        if let Some(person) = self.linked_person(auth, bridge, account, None)? {
             return Ok(Sender {
                 actor: person.actor(Surface::Bridge),
                 auth: person,
                 known: true,
             });
         }
-        if managed {
-            return Err(not_linked(&bridge, account));
+        if requires_link {
+            return Err(not_linked(bridge, account));
         }
         Ok(Sender {
             auth: auth.clone(),
@@ -379,6 +448,29 @@ impl Dispatcher {
                 config
             }
         };
+        if let Some(bridge) = &sent.connector {
+            let catalog = self.catalog()?;
+            let targets = self.confirmed_targets(
+                &catalog,
+                bridge,
+                &sent.envelope.trigger_actor.external_account_id,
+                &sent.sender.auth.actor_id,
+                &sent.envelope.payload.facts,
+            )?;
+            if !targets.allows(to.workspace.as_deref(), &to.project_id) {
+                return Err(denied());
+            }
+            if let Some(id) = &to.workspace {
+                if !permitted(
+                    catalog.get(id)?,
+                    &sent.sender.auth,
+                    &to.project_id,
+                    Access::Run,
+                ) {
+                    return Err(denied());
+                }
+            }
+        }
         let work = WorkToAdmit {
             envelope: sent.envelope.clone(),
             destination: to.clone(),
@@ -403,7 +495,11 @@ impl Dispatcher {
         }
         if let Some(workspace) = &to.workspace {
             let run = &admitted.run.run_id;
-            self.link_ingestion(&sent.catalog, &sent.envelope, workspace, run)?;
+            let account = sent
+                .connector
+                .as_ref()
+                .map(|_| sent.envelope.trigger_actor.external_account_id.clone());
+            self.link_ingestion(&sent.catalog, &sent.envelope, workspace, run, account)?;
         }
         Ok(admitted.run)
     }
@@ -593,6 +689,7 @@ fn managed_destinations(
     person: &AuthContext,
     sought: &Sought<'_>,
     installed: impl Fn(&str, &str) -> bool,
+    rules_only: bool,
 ) -> Result<Vec<Destination>, ProtocolError> {
     let (envelope, named) = (sought.envelope, sought.named);
     let command = envelope.asked.as_ref();
@@ -617,6 +714,9 @@ fn managed_destinations(
     let mut offers: Vec<Offer<'_>> = Vec::new();
     for team in &teams {
         for rule in sought.rules_of(team) {
+            if rules_only && rule.is_default() {
+                continue;
+            }
             let by_another = rule.is_for_another(named);
             let given = named.project.or(rule.project.as_deref());
             let workflow = named.workflow.or(rule.workflow.as_deref());
@@ -675,6 +775,7 @@ fn managed_destinations(
         return match sought.before {
             Some(_) => Ok(Vec::new()),
             None if a_rule_holds => Err(denied()),
+            None if rules_only => Ok(Vec::new()),
             None => place_of_the_target(catalog, person, sought).map(|place| vec![place]),
         };
     }

@@ -854,6 +854,142 @@ export type ConfigSourceView = {
   source: string;
 };
 
+export type ConnectorCatalog = {
+  targets: Array<ConnectorTarget>;
+  teams: Array<ConnectorTeam>;
+};
+
+export type ConnectorChange = {
+  name: BridgeName;
+  revision: number;
+};
+
+export type ConnectorCheckParams = {
+  credentials: Record<string, string>;
+  name: BridgeName;
+  revision: number;
+};
+
+export type ConnectorChoicesParams = {
+  facts: Record<string, Fact>;
+  operation?: string | null | undefined;
+  workflow?: string | null | undefined;
+};
+
+export type ConnectorChoicesResult = {
+  identity: string;
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorDescription = {
+  description: string;
+  endpoints: Array<ConnectorEndpoint>;
+  fields: Array<ConnectorField>;
+  help: string;
+  mode: ConnectorMode;
+  name: BridgeName;
+  permission: string;
+  source: string;
+  sources: string;
+  title: string;
+};
+
+export type ConnectorDiscovery = {
+  account: string;
+  account_label?: string | null | undefined;
+  sources: Array<ConnectorSource>;
+};
+
+export type ConnectorEndpoint = {
+  label: string;
+  path: string;
+};
+
+export type ConnectorField = {
+  hint: string;
+  key: string;
+  kind: ConnectorFieldKind;
+  label: string;
+};
+
+export type ConnectorFieldKind = "secret" | "url" | "email";
+
+export type ConnectorListResult = {
+  can_manage: boolean;
+  catalog: ConnectorCatalog;
+  items: Array<ConnectorView>;
+  remote: boolean;
+  supported: boolean;
+};
+
+export type ConnectorListener = {
+  callback?: string | null | undefined;
+  port: number;
+  received: boolean;
+  running: boolean;
+  source?: string | null | undefined;
+};
+
+export type ConnectorMode = "links" | "groups";
+
+export type ConnectorPolicy = {
+  routes: Record<string, ConnectorScope>;
+  sources: Array<ConnectorSource>;
+};
+
+export type ConnectorPreviewResult = {
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorSaveParams = {
+  credentials: Record<string, string>;
+  name: BridgeName;
+  revision: number;
+  routes: Record<string, ConnectorScope>;
+};
+
+export type ConnectorScope = {
+  kind: "all";
+} | {
+  items: Array<string>;
+  kind: "teams";
+} | {
+  items: Array<ConnectorTarget>;
+  kind: "projects";
+};
+
+export type ConnectorSettings = {
+  account?: string | null | undefined;
+  listeners: Array<ConnectorListener>;
+  policy: ConnectorPolicy;
+  revision: number;
+};
+
+export type ConnectorSource = {
+  facts: Record<string, string>;
+  id: string;
+  title: string;
+};
+
+export type ConnectorState = "available" | "unavailable" | "external" | "installed" | "paused" | "running" | "stopped" | "needs_update";
+
+export type ConnectorTarget = {
+  project: string;
+  workspace?: string | null | undefined;
+};
+
+export type ConnectorTeam = {
+  id: string;
+  name: string;
+  targets: Array<ConnectorTarget>;
+};
+
+export type ConnectorView = {
+  description: ConnectorDescription;
+  settings?: ConnectorSettings | null | undefined;
+  state: ConnectorState;
+};
+
 export type ContentTrust = "internal" | "external_untrusted";
 
 export type Cost = {
@@ -2276,6 +2412,7 @@ export type InitializeParams = {
 export type InitializeResult = {
   actor_id: string;
   build_id?: string | null | undefined;
+  can_link_accounts?: boolean | undefined;
   capabilities: Array<Capability>;
   exe_fingerprint?: string | null | undefined;
   exe_path?: string | null | undefined;
@@ -6588,6 +6725,13 @@ export const PROTOCOL_METHODS = [
   "knowledge.sync",
   "bridge.list",
   "bridge.forget",
+  "connector.list",
+  "connector.install",
+  "connector.check",
+  "connector.save",
+  "connector.preview",
+  "connector.remove",
+  "connector.choices",
   "identity.link",
   "identity.unlink",
   "identity.list",
@@ -7320,6 +7464,48 @@ export interface MethodMap {
     params: BridgeNameParams;
     result: AckResult;
     minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.list": {
+    params: EmptyParams;
+    result: ConnectorListResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "connector.install": {
+    params: ConnectorChange;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.check": {
+    params: ConnectorCheckParams;
+    result: ConnectorDiscovery;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.save": {
+    params: ConnectorSaveParams;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.preview": {
+    params: ConnectorScope;
+    result: ConnectorPreviewResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.remove": {
+    params: ConnectorChange;
+    result: AckResult;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "connector.choices": {
+    params: ConnectorChoicesParams;
+    result: ConnectorChoicesResult;
+    minRole: "runner";
     errors: ProtocolErrorCode;
   };
   "identity.link": {

@@ -1,0 +1,32 @@
+{
+  "name": "slack",
+  "title": "Slack",
+  "description": "Use /yunta in a channel to choose projects and start runs.",
+  "help": "https://api.slack.com/apps",
+  "permission": "List public and private channels the app can see, receive commands and mentions, and post replies.",
+  "source": "channel",
+  "sources": "channels",
+  "mode": "groups",
+  "per_source": false,
+  "api_env": "YUNTA_SLACK_API_URL",
+  "headers": ["x-slack-request-timestamp", "x-slack-signature"],
+  "fields": [
+    {
+      "key": "YUNTA_SLACK_BOT_TOKEN",
+      "label": "Bot token",
+      "kind": "secret",
+      "hint": "Install the app with channels:read, groups:read, commands, app_mentions:read and chat:write. Invite it to each channel."
+    },
+    {
+      "key": "YUNTA_SLACK_SIGNING_SECRET",
+      "label": "Signing secret",
+      "kind": "secret",
+      "hint": "Copy the signing secret from Basic Information in your Slack app settings."
+    }
+  ],
+  "endpoints": [
+    { "label": "Event subscriptions", "path": "/slack/events" },
+    { "label": "/yunta command", "path": "/slack/commands" },
+    { "label": "Interactivity and Select Menus (Options Load URL)", "path": "/slack/interactions" }
+  ]
+}

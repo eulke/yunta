@@ -419,6 +419,7 @@ impl LocalDaemon {
                             && svc.requests().is_empty()
                             && svc.live_running_count() == 0
                             && !svc.has_active_schedules()
+                            && !svc.ready_dispatcher().is_some_and(|d| d.connectors.active())
                             && !svc.has_active_web_sessions();
                         if is_idle {
                             let since = *idle_since.get_or_insert_with(Instant::now);

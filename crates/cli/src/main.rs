@@ -2664,6 +2664,14 @@ async fn run_daemon_start(
     }
 
     let runtime_cfg = DaemonRuntimeConfig {
+        connector_installer: Some(|data, name| {
+            Box::pin(async move {
+                let release = Release::of_this_version(env_non_empty("YUNTA_RELEASES_URL"));
+                Installed::in_data(&data)
+                    .install_release(&name, &release)
+                    .await
+            })
+        }),
         build_id,
         exe_path,
         exe_fingerprint,

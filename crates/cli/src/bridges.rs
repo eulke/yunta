@@ -1,7 +1,7 @@
 //! The bridges installed on this computer.
 //!
-//! A bridge is a program named `yunta-bridge-<name>`, whoever wrote it, and Yunta has no list of
-//! them. `yunta bridge install` leaves one in the person's data folder, from the release of this
+//! A bridge is a program named `yunta-bridge-<name>`, whoever wrote it. The CLI accepts any name.
+//! `yunta bridge install` leaves one in the person's data folder, from the release of this
 //! version or from a file, and `yunta bridge <name>` runs the one with that name. None comes with
 //! Yunta. The rejected alternative, bridges inside `yunta`, had everybody carry the ones they never
 //! use, and left whoever writes another one with fewer means than ours.
@@ -13,12 +13,13 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use clap::CommandFactory as _;
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
 use url::Url;
 use yunta_client::http::{http_client_builder, ClientCaBundle};
 use yunta_domain::id::BridgeName;
@@ -28,6 +29,9 @@ use crate::cli::Cli;
 
 /// What the program of every bridge is called before the bridge's own name.
 const PROGRAM: &str = "yunta-bridge-";
+
+/// A cold start can take seconds, but the support check needs no network or credentials.
+const SUPPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn program_of(name: &BridgeName) -> String {
     format!("{PROGRAM}{name}")
@@ -90,7 +94,7 @@ impl Installed {
                 "`yunta bridge {name}` is a command of Yunta, so no bridge can have that name"
             ));
         }
-        let kept = self.keep(&name, &program);
+        let kept = self.keep(&name, program, None).await;
         let place = kept.map_err(|why| {
             format!(
                 "cannot install `{name}` in {}: {why}",
@@ -100,19 +104,73 @@ impl Installed {
         Ok((name, place))
     }
 
+    /// Settings installs only a release program that identifies itself as a managed bridge.
+    pub async fn install_release(
+        &self,
+        name: &BridgeName,
+        release: &Release,
+    ) -> Result<(), String> {
+        let program = release.program(name).await?;
+        self.keep(name, program, Some(&release.version))
+            .await
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    }
+
     /// Leaves `program` as the one of `name`. It is a new file, never the old one with other
     /// contents: a bridge at work goes on with its own, and macOS ends a program whose file
     /// changed.
-    fn keep(&self, name: &BridgeName, program: &[u8]) -> io::Result<PathBuf> {
-        std::fs::create_dir_all(&self.folder)?;
-        let mut new = tempfile::NamedTempFile::new_in(&self.folder)?;
-        new.write_all(program)?;
-        new.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        new.as_file().sync_all()?;
-        let place = self.folder.join(program_of(name));
+    async fn keep(
+        &self,
+        name: &BridgeName,
+        program: Vec<u8>,
+        managed_version: Option<&str>,
+    ) -> io::Result<PathBuf> {
+        let folder = self.folder.clone();
+        let new = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            std::fs::create_dir_all(&folder)?;
+            let mut new = tempfile::NamedTempFile::new_in(folder)?;
+            new.write_all(&program)?;
+            new.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            new.as_file().sync_all()?;
+            // Linux refuses to execute a file while a writer still holds it open.
+            Ok(new.into_temp_path())
+        })
+        .await??;
+        let program = program_of(name);
+        if let Some(version) = managed_version {
+            let expected = format!("managed {program} {version}\n");
+            tokio::time::timeout(SUPPORT_TIMEOUT, self.check_support(&new, &expected)).await??;
+        }
+        let place = self.folder.join(program);
         new.persist(&place).map_err(|failed| failed.error)?;
         Ok(place)
+    }
+
+    async fn check_support(&self, program: &Path, expected: &str) -> io::Result<()> {
+        let mut child = tokio::process::Command::new(program)
+            .current_dir(&self.folder)
+            .env_clear()
+            .env("YUNTA_CONNECTOR_MODE", "support")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let unsupported = || io::Error::other("the release does not support managed connectors");
+        let mut reply = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or_else(unsupported)?
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut reply)
+            .await?;
+        if reply != expected.as_bytes() || !child.wait().await?.success() {
+            return Err(unsupported());
+        }
+        Ok(())
     }
 
     /// The program of `name`: the installed one, or else the first in `folders`.
@@ -186,7 +244,29 @@ impl Release {
         let releases = self.releases.trim_end_matches('/');
         let address = Url::parse(releases);
         let address = address.map_err(|why| format!("`{releases}` is no address: {why}"))?;
-        let is_here = address.host_str().is_some_and(is_canonical_loopback_host);
+        if address.scheme() == "file" {
+            let local = || format!("`{releases}` must name an absolute local release folder");
+            if !releases.starts_with("file:///")
+                || address.query().is_some()
+                || address.fragment().is_some()
+            {
+                return Err(local());
+            }
+            let root = address.to_file_path().map_err(|()| local())?;
+            let folder = root.join(format!("v{}", self.version));
+            return self
+                .verified_program(name, |file| {
+                    let path = folder.join(file);
+                    async move {
+                        tokio::fs::read(&path)
+                            .await
+                            .map_err(|why| format!("cannot read {}: {why}", path.display()))
+                    }
+                })
+                .await;
+        }
+        let is_here = address.scheme() == "http"
+            && address.host_str().is_some_and(is_canonical_loopback_host);
         if !is_here && address.scheme() != "https" {
             return Err(format!(
                 "`{releases}` does not use HTTPS, so somebody on the way could change what is installed"
@@ -199,18 +279,31 @@ impl Release {
             .and_then(|http| http.read_timeout(LONGEST_SILENCE).build())
             .map_err(|why| format!("cannot start a download: {why}"))?;
         let folder = format!("{releases}/v{}", self.version);
-        let download = async |file: &str| {
+        self.verified_program(name, |file| {
             let url = format!("{folder}/{file}");
-            let answer = http.get(&url).send().await;
-            let body = match answer.and_then(|answer| answer.error_for_status()) {
-                Ok(answer) => answer.bytes().await,
-                Err(why) => Err(why),
-            };
-            body.map_err(|why| format!("cannot download {url}: {}", why.without_url()))
-        };
+            let http = &http;
+            async move {
+                let answer = http.get(&url).send().await;
+                let body = match answer.and_then(|answer| answer.error_for_status()) {
+                    Ok(answer) => answer.bytes().await,
+                    Err(why) => Err(why),
+                };
+                body.map_err(|why| format!("cannot download {url}: {}", why.without_url()))
+            }
+        })
+        .await
+    }
 
+    async fn verified_program<
+        Bytes: AsRef<[u8]>,
+        Download: std::future::Future<Output = Result<Bytes, String>>,
+    >(
+        &self,
+        name: &BridgeName,
+        download: impl Fn(&str) -> Download,
+    ) -> Result<Vec<u8>, String> {
         let checksums = download("checksums.txt").await?;
-        let bridges = self.bridges(&String::from_utf8_lossy(&checksums));
+        let bridges = self.bridges(&String::from_utf8_lossy(checksums.as_ref()));
         let Some(expected) = bridges.get(name) else {
             let has: Vec<_> = bridges.keys().map(BridgeName::as_str).collect();
             let has = if has.is_empty() {
@@ -231,7 +324,7 @@ impl Release {
                 "{file} is not the one of the release: its SHA-256 is {found} and has to be {expected}"
             ));
         }
-        let program = file_in(&archive, &program_of(name));
+        let program = file_in(archive.as_ref(), &program_of(name));
         program.map_err(|why| format!("cannot open {file}: {why}"))
     }
 }
@@ -348,8 +441,8 @@ mod tests {
 
     /// Whoever packages Yunta can put the bridges beside it, and somebody who writes one can
     /// have it in `PATH`.
-    #[test]
-    fn an_installed_program_goes_before_any_other_of_its_name() {
+    #[tokio::test]
+    async fn an_installed_program_goes_before_any_other_of_its_name() {
         let folder = tempfile::tempdir().unwrap();
         let [first, second] = ["first", "second"].map(|name| folder.path().join(name));
         for place in [&first, &second] {
@@ -359,7 +452,10 @@ mod tests {
         let installed = Installed::in_data(folder.path());
         let found = || installed.program(&name("chat"), [first.clone(), second.clone()]);
         assert_eq!(found(), Some(first.join("yunta-bridge-chat")));
-        let place = installed.keep(&name("chat"), b"").unwrap();
+        let place = installed
+            .keep(&name("chat"), Vec::new(), None)
+            .await
+            .unwrap();
         assert_eq!(found(), Some(place));
         assert_eq!(installed.program(&name("tracker"), [first.clone()]), None);
     }

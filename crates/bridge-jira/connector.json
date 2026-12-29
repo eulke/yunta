@@ -1,0 +1,42 @@
+{
+  "name": "jira",
+  "title": "Jira",
+  "description": "Start runs from tickets and post results in comments.",
+  "help": "https://developer.atlassian.com/cloud/jira/platform/webhooks/",
+  "permission": "List projects, read issue and comment events, and post comments and pull request links as the connected account.",
+  "source": "project",
+  "sources": "projects",
+  "mode": "links",
+  "per_source": false,
+  "api_env": "YUNTA_JIRA_API_URL",
+  "headers": ["x-hub-signature", "x-hub-signature-256", "x-jira-webhook-timestamp", "x-atlassian-webhook-timestamp"],
+  "fields": [
+    {
+      "key": "YUNTA_JIRA_URL",
+      "label": "Jira Cloud site",
+      "kind": "url",
+      "hint": "Enter the HTTPS address ending in .atlassian.net without a project path."
+    },
+    {
+      "key": "YUNTA_JIRA_EMAIL",
+      "label": "Account email",
+      "kind": "email",
+      "hint": "Use the email of a dedicated Atlassian account with access to the projects you choose."
+    },
+    {
+      "key": "YUNTA_JIRA_API_TOKEN",
+      "label": "API token",
+      "kind": "secret",
+      "hint": "Create an API token without scopes in the account’s security settings for direct access to the site."
+    },
+    {
+      "key": "YUNTA_JIRA_WEBHOOK_SECRET",
+      "label": "Webhook secret",
+      "kind": "secret",
+      "hint": "In Jira administration, create a webhook for issue and comment events and copy its secret here."
+    }
+  ],
+  "endpoints": [
+    { "label": "Issue and comment webhook", "path": "/jira/webhook" }
+  ]
+}

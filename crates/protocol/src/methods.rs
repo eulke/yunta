@@ -49,6 +49,7 @@ use crate::bridges::{
     BridgeListResult, BridgeNameParams, BridgeUse, IdentityListParams, IdentityListResult,
     IdentityUnlinkParams, OnBehalfOf,
 };
+use crate::connectors::*;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::side_chat::{RunReference, SideChat};
 use crate::thread::{RunChanges, RunPlan, RunThread};
@@ -326,6 +327,13 @@ method_table! {
     // Bridges, in their own words, and whose accounts in their tools are whose
     BridgeList => "bridge.list",
     BridgeForget => "bridge.forget",
+    ConnectorList => "connector.list",
+    ConnectorInstall => "connector.install",
+    ConnectorCheck => "connector.check",
+    ConnectorSave => "connector.save",
+    ConnectorPreview => "connector.preview",
+    ConnectorRemove => "connector.remove",
+    ConnectorChoices => "connector.choices",
     IdentityLink => "identity.link",
     IdentityUnlink => "identity.unlink",
     IdentityList => "identity.list",
@@ -412,6 +420,13 @@ impl Method {
                 | Self::Unsubscribe
                 | Self::DeliveryClaim
                 | Self::BridgeRegister
+                | Self::ConnectorList
+                | Self::ConnectorInstall
+                | Self::ConnectorCheck
+                | Self::ConnectorSave
+                | Self::ConnectorPreview
+                | Self::ConnectorRemove
+                | Self::ConnectorChoices
                 | Self::RunLink
                 | Self::WorkerRegister
                 | Self::WorkerClaim
@@ -487,6 +502,7 @@ impl Method {
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
             | Self::BridgeList
+            | Self::ConnectorList
             | Self::DeliveryClaim
             | Self::AdoptionStatus
             | Self::MetricsSummary
@@ -517,6 +533,7 @@ impl Method {
             | Self::IngestionSubmit
             | Self::WorkRespond
             | Self::WorkSubmit
+            | Self::ConnectorChoices
             | Self::MergeQueueEnqueue
             | Self::MergeQueuePause
             | Self::MergeQueueResume
@@ -564,6 +581,11 @@ impl Method {
             | Self::AuditExport
             | Self::KnowledgeSync
             | Self::BridgeForget
+            | Self::ConnectorInstall
+            | Self::ConnectorCheck
+            | Self::ConnectorSave
+            | Self::ConnectorPreview
+            | Self::ConnectorRemove
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -616,6 +638,11 @@ impl Method {
             | Self::PolicySave
             | Self::AuditExport
             | Self::BridgeForget
+            | Self::ConnectorInstall
+            | Self::ConnectorCheck
+            | Self::ConnectorSave
+            | Self::ConnectorPreview
+            | Self::ConnectorRemove
             | Self::IdentityLink
             | Self::IdentityUnlink
             | Self::IdentityList
@@ -709,6 +736,8 @@ impl Method {
             | Self::KnowledgeGet
             | Self::KnowledgeSync
             | Self::BridgeList
+            | Self::ConnectorList
+            | Self::ConnectorChoices
             | Self::BridgeRegister
             | Self::IngestionSubmit
             | Self::WorkRespond
@@ -783,6 +812,9 @@ pub struct InitializeResult {
     /// Advertise separately so clients with a closed capability enum can still initialize.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_criterion_scopes: bool,
+    /// A project administrator can edit a project without controlling account links for the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_link_accounts: bool,
     pub actor_id: String,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2384,6 +2416,29 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<BridgeListResult>(),
         ),
         Method::BridgeForget => (schema_val::<BridgeNameParams>(), schema_val::<AckResult>()),
+        Method::ConnectorList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<ConnectorListResult>(),
+        ),
+        Method::ConnectorInstall | Method::ConnectorRemove => {
+            (schema_val::<ConnectorChange>(), schema_val::<AckResult>())
+        }
+        Method::ConnectorCheck => (
+            schema_val::<ConnectorCheckParams>(),
+            schema_val::<ConnectorDiscovery>(),
+        ),
+        Method::ConnectorSave => (
+            schema_val::<ConnectorSaveParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ConnectorPreview => (
+            schema_val::<ConnectorScope>(),
+            schema_val::<ConnectorPreviewResult>(),
+        ),
+        Method::ConnectorChoices => (
+            schema_val::<ConnectorChoicesParams>(),
+            schema_val::<ConnectorChoicesResult>(),
+        ),
         Method::IdentityLink => (schema_val::<AccountLink>(), schema_val::<AccountLink>()),
         Method::IdentityUnlink => (
             schema_val::<IdentityUnlinkParams>(),

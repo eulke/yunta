@@ -40,6 +40,7 @@ use yunta_protocol::views::{
 };
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_server::maintenance::{configure_dispatcher, DaemonRuntimeConfig};
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
 use yunta_server::schedules::ScheduleStore;
 use yunta_server::socket::LocalDaemon;
@@ -613,12 +614,37 @@ async fn a_client_of_an_earlier_protocol_is_refused_at_initialize() {
 }
 
 #[tokio::test]
-async fn authz_matrix_walks_every_method_and_role_over_http() {
+async fn authz_matrix_walks_every_method_and_role_over_https() {
     let (_tmp, _forge, disp) = setup_server_fixture();
-    let server = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
+    let host = DaemonRuntimeConfig {
+        env_backend_pref: Some("inmemory".into()),
+        connector_installer: Some(|_, _| panic!("empty parameters cannot install a program")),
+        ..Default::default()
+    };
+    configure_dispatcher(disp.engine(), &disp, &host).unwrap();
+    let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let pem = key.cert.pem();
+    let server = RemoteServer::bind_tls_pem(
+        "127.0.0.1:0".parse().unwrap(),
+        disp.clone(),
+        pem.as_bytes(),
+        key.signing_key.serialize_pem().as_bytes(),
+        None,
+    )
+    .await
+    .unwrap();
+    let endpoint = format!("https://{}", server.local_addr());
+    let connect = async |token: &str, surface| {
+        HttpClient::connect_with_ca_pem(
+            &endpoint,
+            token,
+            pem.as_bytes(),
+            "matrix-test",
+            "0.1.0",
+            surface,
+        )
         .await
-        .expect("bind remote server");
-    let endpoint = server.local_addr().to_string();
+    };
 
     // Mint one token per role in Role::ALL. That of a bridge has the name of the bridge, which is in
     // lowercase.
@@ -637,11 +663,8 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
         tokens_by_role.push((role, created.token));
     }
 
-    // Walk every (Method, Role) pair over live HTTP and assert exact allow vs Forbidden parity.
     for (role, token) in &tokens_by_role {
-        let client = HttpClient::connect(&endpoint, token, "matrix-test", "0.1.0", Surface::Cli)
-            .await
-            .expect("connect");
+        let client = connect(token, Surface::Cli).await.expect("connect");
 
         for &method in Method::ALL {
             if matches!(method, Method::DaemonStop | Method::DaemonRestart) {
@@ -689,7 +712,7 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
         })
         .unwrap();
     disp.tokens().revoke(&temp.meta.id).unwrap();
-    let err = HttpClient::connect(&endpoint, &temp.token, "revoked", "0.1.0", Surface::Cli)
+    let err = connect(&temp.token, Surface::Cli)
         .await
         .err()
         .expect("revoked token must fail");
@@ -706,7 +729,7 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
             expires_at_ms: None,
         })
         .unwrap();
-    let bearer_err = HttpClient::connect(&endpoint, &web_tok.token, "web", "0.1.0", Surface::Web)
+    let bearer_err = connect(&web_tok.token, Surface::Web)
         .await
         .err()
         .expect("web token must be rejected as Bearer on /rpc");

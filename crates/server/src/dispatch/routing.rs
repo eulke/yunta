@@ -244,7 +244,7 @@ impl Dispatcher {
         p: WorkspaceWorkflowsParams,
         auth: &AuthContext,
     ) -> Result<Answer, ProtocolError> {
-        let catalog = self.managed_catalog()?;
+        let (catalog, _) = self.routing_catalog(auth, &p.facts)?;
         // Nobody has asked for anything yet, so the rules only have where the question comes from.
         let source = auth.source();
         let request = asked_by(&source, "", &[], &p.facts);
@@ -306,7 +306,7 @@ impl Dispatcher {
                 "Provide a request to diagnose.",
             ));
         }
-        let catalog = self.managed_catalog()?;
+        let (catalog, account) = self.routing_catalog(auth, &p.facts)?;
         let named = NamedPlace {
             project: trim_non_empty(p.project.as_deref()),
             workflow: trim_non_empty(p.workflow.as_deref()),
@@ -402,7 +402,10 @@ impl Dispatcher {
             DiagnosisAttempt::Attempted(maybe_model) => {
                 // Recheck the workspace, project grants, and installed workflows after the
                 // async model call so grants revoked mid-flight cannot leak into the reply.
-                let live_catalog = self.managed_catalog()?;
+                let (live_catalog, live_account) = self.routing_catalog(auth, &p.facts)?;
+                if live_account != account {
+                    return Err(denied());
+                }
                 let live_w = live_catalog.workspace_for(auth, workspace, named, &request, level)?;
                 if !live_w
                     .projects

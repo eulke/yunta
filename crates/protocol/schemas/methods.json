@@ -148,6 +148,10 @@
               "null"
             ]
           },
+          "can_link_accounts": {
+            "description": "A project administrator can edit a project without controlling account links for the host.",
+            "type": "boolean"
+          },
           "capabilities": {
             "items": {
               "$ref": "#/$defs/Capability"
@@ -83439,6 +83443,1075 @@
           "ok"
         ],
         "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.list",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorCatalog": {
+            "properties": {
+              "targets": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorTarget"
+                },
+                "type": "array"
+              },
+              "teams": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorTeam"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "targets",
+              "teams"
+            ],
+            "type": "object"
+          },
+          "ConnectorDescription": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "endpoints": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorEndpoint"
+                },
+                "type": "array"
+              },
+              "fields": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorField"
+                },
+                "type": "array"
+              },
+              "help": {
+                "type": "string"
+              },
+              "mode": {
+                "$ref": "#/$defs/ConnectorMode"
+              },
+              "name": {
+                "$ref": "#/$defs/BridgeName"
+              },
+              "permission": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "sources": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "description",
+              "help",
+              "permission",
+              "source",
+              "sources",
+              "mode",
+              "fields",
+              "endpoints"
+            ],
+            "type": "object"
+          },
+          "ConnectorEndpoint": {
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "path"
+            ],
+            "type": "object"
+          },
+          "ConnectorField": {
+            "properties": {
+              "hint": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ConnectorFieldKind"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label",
+              "kind",
+              "hint"
+            ],
+            "type": "object"
+          },
+          "ConnectorFieldKind": {
+            "enum": [
+              "secret",
+              "url",
+              "email"
+            ],
+            "type": "string"
+          },
+          "ConnectorListener": {
+            "properties": {
+              "callback": {
+                "description": "Relative HTTPS prefix on a remote host. Append one of the bundled endpoint paths.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "received": {
+                "type": "boolean"
+              },
+              "running": {
+                "type": "boolean"
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "port",
+              "running",
+              "received"
+            ],
+            "type": "object"
+          },
+          "ConnectorMode": {
+            "oneOf": [
+              {
+                "const": "links",
+                "description": "One set of pairs, editable from either side.",
+                "type": "string"
+              },
+              {
+                "const": "groups",
+                "description": "Each source may follow a team's projects as membership changes.",
+                "type": "string"
+              }
+            ]
+          },
+          "ConnectorPolicy": {
+            "properties": {
+              "routes": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ConnectorScope"
+                },
+                "type": "object"
+              },
+              "sources": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorSource"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "sources",
+              "routes"
+            ],
+            "type": "object"
+          },
+          "ConnectorScope": {
+            "description": "Membership permits a request. It never requests a run.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "all",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "const": "teams",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "items"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "items": {
+                      "$ref": "#/$defs/ConnectorTarget"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "const": "projects",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "items"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "ConnectorSettings": {
+            "description": "Only the operator receives provider details, permitted destinations and listener addresses.",
+            "properties": {
+              "account": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "listeners": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorListener"
+                },
+                "type": "array"
+              },
+              "policy": {
+                "$ref": "#/$defs/ConnectorPolicy"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "revision",
+              "policy",
+              "listeners"
+            ],
+            "type": "object"
+          },
+          "ConnectorSource": {
+            "properties": {
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "facts"
+            ],
+            "type": "object"
+          },
+          "ConnectorState": {
+            "enum": [
+              "available",
+              "unavailable",
+              "external",
+              "installed",
+              "paused",
+              "running",
+              "stopped",
+              "needs_update"
+            ],
+            "type": "string"
+          },
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          },
+          "ConnectorTeam": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "targets": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorTarget"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "targets"
+            ],
+            "type": "object"
+          },
+          "ConnectorView": {
+            "properties": {
+              "description": {
+                "$ref": "#/$defs/ConnectorDescription"
+              },
+              "settings": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ConnectorSettings"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/ConnectorState"
+              }
+            },
+            "required": [
+              "description",
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "can_manage": {
+            "type": "boolean"
+          },
+          "catalog": {
+            "$ref": "#/$defs/ConnectorCatalog"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/ConnectorView"
+            },
+            "type": "array"
+          },
+          "remote": {
+            "type": "boolean"
+          },
+          "supported": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "remote",
+          "can_manage",
+          "supported",
+          "catalog"
+        ],
+        "title": "ConnectorListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.install",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "revision"
+        ],
+        "title": "ConnectorChange",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.check",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Omitted fields retain their saved values. The host checks the combined credentials\nagainst the provider before it accepts a change.",
+        "properties": {
+          "credentials": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "credentials"
+        ],
+        "title": "ConnectorCheckParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ConnectorSource": {
+            "properties": {
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "facts"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "account_label": {
+            "description": "A name people recognize. The listener identifies itself with the stable account id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/$defs/ConnectorSource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "sources"
+        ],
+        "title": "ConnectorDiscovery",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.save",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          },
+          "ConnectorScope": {
+            "description": "Membership permits a request. It never requests a run.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "all",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "const": "teams",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "items"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "items": {
+                      "$ref": "#/$defs/ConnectorTarget"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "const": "projects",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "items"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "credentials": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "routes": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ConnectorScope"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "credentials",
+          "routes"
+        ],
+        "title": "ConnectorSaveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.preview",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Membership permits a request. It never requests a run.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "all",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "kind": {
+                "const": "teams",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "items"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/ConnectorTarget"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "kind": {
+                "const": "projects",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "items"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "ConnectorScope"
+      },
+      "result_schema": {
+        "$defs": {
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "targets": {
+            "items": {
+              "$ref": "#/$defs/ConnectorTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "targets"
+        ],
+        "title": "ConnectorPreviewResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.remove",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BridgeName": {
+            "description": "Name of a bridge, the program that connects a tool to Yunta, and of every work item it brings.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/BridgeName"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "revision"
+        ],
+        "title": "ConnectorChange",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "connector.choices",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "runner",
+      "for_bridges": "for_a_person",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Fact": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "One thing a bridge says of an item: a text, or several where the item has more than one, such as\nthe boards it is on."
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "facts": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Fact"
+            },
+            "type": "object"
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "facts"
+        ],
+        "title": "ConnectorChoicesParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ConnectorTarget": {
+            "additionalProperties": false,
+            "description": "One project can belong to several workspaces with different grants.",
+            "properties": {
+              "project": {
+                "type": "string"
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "identity": {
+            "description": "Binds a private review to the same account link through confirmation and retries.",
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/$defs/ConnectorTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "identity",
+          "targets"
+        ],
+        "title": "ConnectorChoicesResult",
         "type": "object"
       }
     },

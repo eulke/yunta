@@ -636,6 +636,7 @@ fn build_router(state: HttpAppState) -> Router {
             "/internal/opened-places",
             get(handle_opened_places_get).post(handle_opened_places_post),
         )
+        .route("/hooks/{*path}", post(handle_connector_delivery))
         .route("/rpc", post(handle_rpc))
         .route("/assets/{*path}", get(handle_static_asset))
         .fallback(handle_fallback)
@@ -644,6 +645,23 @@ fn build_router(state: HttpAppState) -> Router {
         .layer(compression)
         .layer(cors)
         .with_state(state)
+}
+
+async fn handle_connector_delivery(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if !effective_is_tls(&state, peer.ip(), &headers) || has_invalid_host_or_origin(&headers) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let daemon = state
+        .service
+        .ready_dispatcher()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    daemon.connectors.deliver(uri.path(), headers, body).await
 }
 
 async fn handle_ws(
@@ -689,7 +707,7 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(
+    let (mut auth, ws_guard) = match authenticate_ws(
         &state.service,
         bearer,
         &jar,
@@ -707,6 +725,7 @@ async fn handle_ws(
         }
     }
 
+    auth.transport = request_transport(&state, peer_addr.ip(), &headers);
     let ws_upgrade = match ws {
         Ok(u) => u,
         Err(rejection) => {
@@ -1645,7 +1664,7 @@ async fn handle_rpc(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, surface) = if using_cookie {
+    let (mut auth, surface) = if using_cookie {
         let sid = jar
             .get(WEB_SESSION_COOKIE_NAME)
             .map(Cookie::value)
@@ -1681,6 +1700,7 @@ async fn handle_rpc(
         }
     };
 
+    auth.transport = request_transport(&state, peer_addr.ip(), &headers);
     let resp = match parse_frame(&body) {
         Ok(RpcFrame::Request(req)) => {
             // In a task of its own: the server drops what runs here when the caller hangs up, and
@@ -2265,6 +2285,18 @@ fn check_common_host_origin(
         ));
     }
     None
+}
+
+fn request_transport(
+    state: &HttpAppState,
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+) -> crate::auth::Transport {
+    if state.mode == ServerMode::LocalWeb || effective_is_tls(state, peer_ip, headers) {
+        crate::auth::Transport::Protected
+    } else {
+        crate::auth::Transport::Network
+    }
 }
 
 fn effective_is_tls(state: &HttpAppState, peer_ip: IpAddr, headers: &HeaderMap) -> bool {

@@ -21,6 +21,8 @@
 
 mod access;
 mod bridges;
+pub(crate) mod connector_routes;
+mod connectors;
 mod ingestion;
 mod initiative_ops;
 mod organizations;
@@ -340,6 +342,7 @@ type WorkflowDraftLocks = Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mute
 
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
+    pub(crate) connectors: crate::connectors::Connectors,
     engine: Arc<yunta_engine::engine::Engine>,
     voice: VoiceRing,
     tokens: Arc<TokenStore>,
@@ -660,6 +663,7 @@ impl Dispatcher {
         let inst_lo = RandomState::new().build_hasher().finish();
         let instance_id = format!("pod-{inst_hi:016x}{inst_lo:016x}");
         Ok(Self {
+            connectors: crate::connectors::Connectors::open(engine.data_dir())?,
             engine,
             voice,
             tokens,
@@ -1859,6 +1863,7 @@ impl Dispatcher {
         let known = Method::parse(method);
         if let Some(method) = known {
             auth.authorize(method)?;
+            self.connectors.admit(auth, method, params)?;
         }
         if known != Some(Method::Initialize) {
             self.policy.check_rate_limit(&auth.actor_id, now_ms)?;
@@ -1999,6 +2004,10 @@ impl Dispatcher {
                 return self.workspace_method(method, params, auth)
             }
             "workspace.workflows" => return self.workspace_workflows(parse_params(params)?, auth),
+            "connector.choices" => return self.connector_choices(params, auth),
+            name if name.starts_with("connector.") => {
+                return Box::pin(self.connector_method(method, params, auth)).await
+            }
             "bridge.list" | "bridge.register" | "bridge.forget" | "delivery.claim" => {
                 return self.bridge_method(method, params, auth)
             }
@@ -2108,6 +2117,7 @@ impl Dispatcher {
                 };
                 to_val(InitializeResult {
                     supports_criterion_scopes: true,
+                    can_link_accounts: workspaces::manager(auth),
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities,
@@ -7302,6 +7312,9 @@ impl Dispatcher {
             Arc::new(move || wh_disp.is_active_leader()),
         )?;
         handles.push(wh_handle);
+        if self.connectors.enabled() {
+            handles.push(crate::connectors::supervise(self));
+        }
 
         let every = schedule_poll.max(Duration::from_millis(50));
         handles.extend([
