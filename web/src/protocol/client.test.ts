@@ -259,7 +259,38 @@ describe("YuntaWebClient", () => {
     });
   });
 
-  it("validates ProtocolError shapes and normalizes v9 fields and HTTP/network failures", async () => {
+  it("distinguishes a null result from missing, malformed or mismatched replies", async () => {
+    const call = (reply: unknown) =>
+      new YuntaWebClient({ fetchImpl: async () => Response.json(reply) }).call("daemon.status", {});
+    const frame = { jsonrpc: "2.0", id: 1 };
+    await expect(call({ ...frame, result: null })).resolves.toBeNull();
+    for (const reply of [
+      frame,
+      { ...frame, error: null },
+      { ...frame, error: { code: -32602, message: "Bad input." }, result: null },
+      { ...frame, result: true, id: 2 },
+      { ...frame, result: true, jsonrpc: "1.0" },
+    ]) {
+      await expect(call(reply)).rejects.toMatchObject({ rule: "invalid_rpc_response" });
+    }
+  });
+
+  it("does not present unexpected proxy JSON as a daemon error", async () => {
+    const client = new YuntaWebClient({
+      fetchImpl: async () =>
+        Response.json({ message: "private upstream diagnostic" }, { status: 502 }),
+    });
+    await expect(client.call("daemon.status", {})).rejects.toMatchObject({
+      rule: "http_status",
+      problem: "Daemon returned HTTP 502.",
+    });
+  });
+
+  it("validates protocol errors and normalizes HTTP and network failures", async () => {
+    expect(isProtocolErrorShape({ code: "unknown", problem: "Bad input." })).toBe(false);
+    expect(
+      isProtocolErrorShape({ code: "invalid", problem: "Bad input.", retry_after_ms: 0.5 }),
+    ).toBe(false);
     expect(isProtocolErrorShape({ code: "invalid", problem: "Bad input." })).toBe(true);
     expect(
       isProtocolErrorShape({
