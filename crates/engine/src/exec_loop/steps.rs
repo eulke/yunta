@@ -637,8 +637,7 @@ impl<'a> Loop<'a> {
             return Ok(false);
         }
         let git = self.visit.engine.workspace().git();
-        git.is_dirty(self.visit.run_tree)
-            .map_err(workspace_error)
+        git.is_dirty(self.visit.run_tree).map_err(workspace_error)
     }
 
     /// Whether the tree of the run stands on a commit that this run made and its log does not know.

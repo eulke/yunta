@@ -86,7 +86,9 @@ pub async fn execute_run_tasks(
                     "adoption_level_0_test_paths_required",
                     "adoption level 0 requires non-empty `workspace.test_paths`",
                 )
-                .with_fix("Configure `workspace.test_paths` in `.yunta/config.yaml` before running."));
+                .with_fix(
+                    "Configure `workspace.test_paths` in `.yunta/config.yaml` before running.",
+                ));
             }
             None
         }

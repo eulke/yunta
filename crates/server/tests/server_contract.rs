@@ -300,7 +300,10 @@ async fn clients_must_distinguish_base_proof_from_full_approval() {
             )
             .await;
         assert_eq!(
-            reply.error.and_then(|e| e.data.into_inner().rule).as_deref(),
+            reply
+                .error
+                .and_then(|e| e.data.into_inner().rule)
+                .as_deref(),
             Some("criterion_scopes_required")
         );
         assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, rev);

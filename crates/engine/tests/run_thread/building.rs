@@ -843,7 +843,10 @@ async fn an_answer_to_a_question_of_a_plan_that_was_replaced_says_so() {
         .sends(&run, &of_the_first, "start_it", ana(), |_| {})
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("question_ended"), "{refused}");
-    assert!(refused.problem.contains("another plan replaced"), "{refused}");
+    assert!(
+        refused.problem.contains("another plan replaced"),
+        "{refused}"
+    );
     at.sends(&run, &of_the_second, "start_it", ana(), |_| {})
         .unwrap();
     at.goes_on(&run);
