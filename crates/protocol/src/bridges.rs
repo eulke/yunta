@@ -32,19 +32,10 @@ const ON_BEHALF_OF: &str = "on_behalf_of";
 
 /// Rules that refuse what a bridge asks. It tells them apart to know what to say, and to whom.
 pub mod rule {
-    /// Nobody of this server is linked to the account. The error has the account and the name of
-    /// the bridge as data, for whoever can link it.
-    pub const ACCOUNT_NOT_LINKED: &str = "account_not_linked";
-    /// The delivery was used up by a request that was applied before.
-    pub const DELIVERY_SEEN: &str = "delivery_seen";
-    /// The person may approve, but the policy of the organization does not take it from a bridge.
-    pub const TRUSTED_IDENTITY_MAPPING: &str = "trusted_identity_mapping";
-    /// Several workspaces fit the request. The error has their ids as data.
-    pub const WORKSPACE_REQUIRED: &str = "workspace_required";
-    /// Several projects of the workspace fit the request. The error has their ids as data.
-    pub const PROJECT_REQUIRED: &str = "project_required";
-    /// Neither the request nor a rule says which workflow to run.
-    pub const WORKFLOW_REQUIRED: &str = "workflow_required";
+    pub use crate::error::rule::{
+        ACCOUNT_NOT_LINKED, DELIVERY_SEEN, PROJECT_REQUIRED, TRUSTED_IDENTITY_MAPPING,
+        WORKFLOW_REQUIRED, WORKSPACE_REQUIRED,
+    };
 }
 
 /// For whom a bridge uses a method.
@@ -147,8 +138,9 @@ impl OnBehalfOf {
         let Some(members) = params.as_object_mut() else {
             return Err(ProtocolError::invalid(
                 "serialize_params",
-                "a request for a person takes its parameters by name",
-            ));
+                "request parameters are not a JSON object",
+            )
+            .with_fix("Pass request parameters by name in a JSON object."));
         };
         members.insert(ON_BEHALF_OF.to_owned(), crate::to_value_checked(self)?);
         Ok(())
@@ -161,8 +153,12 @@ impl OnBehalfOf {
             .as_object_mut()
             .and_then(|members| members.remove(ON_BEHALF_OF));
         said.map(|person| {
-            serde_json::from_value(person)
-                .map_err(|e| ProtocolError::invalid(ON_BEHALF_OF, format!("`{ON_BEHALF_OF}`: {e}")))
+            serde_json::from_value(person).map_err(|e| {
+                ProtocolError::invalid(
+                    ON_BEHALF_OF,
+                    format!("invalid `{ON_BEHALF_OF}` payload: {e}"),
+                )
+            })
         })
         .transpose()
     }

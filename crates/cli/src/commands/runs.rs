@@ -407,9 +407,10 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
             Err(err) => return ctx.render_error(&err),
         };
         let Some(source) = run_from_result(Method::RunGet, &value) else {
-            return ctx.render_error(&ProtocolError::internal(
-                "Cannot read the run to follow. Inspect it with yunta status.",
-            ));
+            return ctx.render_error(
+                &ProtocolError::internal("Cannot read the run to follow.")
+                    .with_fix("Inspect it with `yunta status`."),
+            );
         };
         project = project.or(source.project);
         workspace = source.target.and_then(|target| target.workspace);
@@ -542,16 +543,14 @@ async fn preflight(
 /// prints that report, as JSON with `--json`, and exits with the report's code; any other error
 /// prints as an error, an unknown name as a usage error.
 fn start_refused(ctx: &CommandCtx<'_>, err: &ProtocolError) -> CliOutput {
-    if let Some(report) = PreflightReport::of_refusal(err) {
-        let rendered = if ctx.flags.json {
-            format!(
+    if ctx.flags.json {
+        if let Some(report) = PreflightReport::of_refusal(err) {
+            let rendered = format!(
                 "{}\n",
                 serde_json::to_string_pretty(&report).unwrap_or_default()
-            )
-        } else {
-            ctx.draw(&yunta_render::views::render_preflight(&report), true)
-        };
-        return CliOutput::err(rendered, preflight_exit_code(&report));
+            );
+            return CliOutput::err(rendered, preflight_exit_code(&report));
+        }
     }
     let mut out = ctx.render_error(err);
     if err.code == yunta_protocol::error::ErrorCode::NotFound {
@@ -1007,7 +1006,8 @@ async fn read_plan(
 
 fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolError> {
     serde_json::from_value(value).map_err(|err| {
-        ProtocolError::internal(format!("the daemon answered in an unknown shape: {err}"))
+        tracing::warn!(error = %err, "unexpected daemon payload shape");
+        ProtocolError::internal("The daemon answered in an unknown shape.")
     })
 }
 
@@ -1111,7 +1111,7 @@ fn growing_region(ctx: &CommandCtx<'_>) -> Option<LiveRegion<io::Stderr>> {
     let env = TerminalEnv::from_lookup(
         |name| {
             let asked = (name == super::YUNTA_ENV_NAMES.glyphs).then(|| glyphs.clone());
-            asked.flatten().or_else(|| std::env::var(name).ok())
+            asked.flatten().or_else(|| ctx.stream.env_var(name))
         },
         &super::YUNTA_ENV_NAMES,
         ctx.stream.stdout_tty,
@@ -1199,9 +1199,9 @@ pub(super) async fn handle_resume(
         Ok(answer) => answer,
         Err(mut err) => {
             if let Some(RunGrantResult { granted, .. }) = granted {
-                err.fix = format!(
+                err.problem = format!(
                     "{}. {granted}, and that stands: try again without --grant.",
-                    err.fix.trim_end_matches('.')
+                    err.problem.trim_end_matches('.')
                 );
             }
             return ctx.render_error(&err);
@@ -1383,10 +1383,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             let page: Page<DecisionSummaryView> = match serde_json::from_value(list_val) {
                 Ok(p) => p,
                 Err(e) => {
+                    tracing::warn!(error = %e, "invalid decision list payload");
                     return ctx.render_error(&ProtocolError::new(
                         yunta_protocol::error::ErrorCode::Internal,
                         Some("invalid_decision_list"),
-                        format!("invalid decision list: {e}"),
+                        "The daemon returned an unreadable decision list.",
                     ));
                 }
             };
@@ -1399,12 +1400,15 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 let err = ProtocolError::invalid(
                     "ambiguous_decision",
                     format!(
-                        "run `{}` has {}; pass `--decision <id>` with one of: {}",
+                        "Run `{}` has {}.",
                         args.run,
                         counted(page.items.len(), "open decision", "open decisions"),
-                        ids.join(", ")
                     ),
-                );
+                )
+                .with_fix(format!(
+                    "Pass `--decision <id>` with one of: {}",
+                    ids.join(", ")
+                ));
                 return ctx.render_error(&err);
             }
             match page.items.first() {
@@ -1471,10 +1475,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         let dec_view = match serde_json::from_value::<DecisionView>(dec_val) {
             Ok(v) => v,
             Err(err) => {
+                tracing::warn!(error = %err, "failed to decode decision snapshot");
                 return ctx.render_error(&ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Internal,
                     Some("invalid_decision_view"),
-                    format!("failed to decode decision snapshot: {err}"),
+                    "The daemon returned an unreadable decision snapshot.",
                 ));
             }
         };
@@ -2121,8 +2126,11 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
         };
         let proto = ProtocolError::refused(
             "remote_web_uses_oidc",
-            format!("Open {target} in your browser and sign in with OIDC."),
-        );
+            "Remote web login requires OIDC in your browser.",
+        )
+        .with_fix(format!(
+            "Open {target} in your browser and sign in with OIDC."
+        ));
         return ctx.render_error(&proto);
     }
     match ctx
@@ -2152,8 +2160,9 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                 let err = ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Unavailable,
                     Some("local_web_unavailable"),
-                    "local daemon did not return a loopback web URL (daemon may be outdated or running without a local web listener); run `yunta daemon restart` and retry `yunta open`",
-                );
+                    "The local daemon did not return a loopback web URL.",
+                )
+                .with_fix("Run `yunta daemon restart` and retry `yunta open`.");
                 return ctx.render_error(&err);
             };
             if ctx.flags.json {
@@ -2171,7 +2180,8 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
             }
             let mut out = CliOutput::ok(format!("{url}\n"));
             if val.get("web_bundle_available").and_then(Value::as_bool) == Some(false) {
-                out.stderr = "yunta: warning: local daemon has no built web bundle; run `cargo xtask web` and rebuild `yunta` (or set `YUNTA_WEB_DIST`)\n".to_string();
+                out.stderr =
+                    "yunta: warning: the web UI bundle is unavailable on this daemon\n".to_string();
             }
             out
         }

@@ -37,7 +37,8 @@ use yunta_render::run_window::{
 };
 
 use crate::workspace::{
-    ConnectionState, DesktopStore, EditorTab, OperationalState, TabKind, WindowOrigin,
+    ConnectionState, DaemonProblem, DesktopStore, EditorTab, OperationalState, TabKind,
+    WindowOrigin,
 };
 
 pub use evidence::{Evidence, Paper, PlanPage, Pointed, RecordSection};
@@ -512,8 +513,13 @@ impl DesktopStore {
                 reason: reason.clone(),
             };
         }
-        if matches!(self.operational_state, OperationalState::Error(_)) {
-            return Link::Offline;
+        if let OperationalState::Error(problem) = &self.operational_state {
+            return match problem {
+                DaemonProblem::Maintenance(info) => Link::Maintenance {
+                    reason: info.problem.clone(),
+                },
+                _ => Link::Offline,
+            };
         }
         match self.connection_state {
             ConnectionState::Connected | ConnectionState::Preview => Link::Online,

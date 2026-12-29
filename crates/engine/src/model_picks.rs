@@ -91,17 +91,20 @@ impl Problem {
     }
 
     pub(crate) fn refusal(&self) -> ProtocolError {
-        let (code, text) = match self.kind {
+        match self.kind {
             // The policy's words already say who refuses, and its own fix is for a report.
-            ProblemKind::Policy => (ErrorCode::Refused, self.message.clone()),
-            ProblemKind::Request => (ErrorCode::Invalid, self.sentence()),
-            ProblemKind::Provider(_) => (ErrorCode::Refused, self.sentence()),
-        };
-        ProtocolError::new(code, Some(self.rule), text)
-    }
-
-    fn sentence(&self) -> String {
-        format!("{} {}", self.message, self.fix)
+            ProblemKind::Policy => {
+                ProtocolError::new(ErrorCode::Refused, Some(self.rule), &self.message)
+            }
+            ProblemKind::Request => {
+                ProtocolError::new(ErrorCode::Invalid, Some(self.rule), &self.message)
+                    .with_fix(&self.fix)
+            }
+            ProblemKind::Provider(_) => {
+                ProtocolError::new(ErrorCode::Refused, Some(self.rule), &self.message)
+                    .with_fix(&self.fix)
+            }
+        }
     }
 }
 
@@ -1359,10 +1362,8 @@ runners:
         let read = reading(&config(CONFIG), picks, None);
         assert_eq!(read.problems.len(), 1, "{:?}", read.problems);
         let problem = &read.problems[0];
-        assert_eq!(
-            problem.refusal().fix,
-            format!("{} {}", problem.message, problem.fix)
-        );
+        assert_eq!(problem.refusal().problem, problem.message);
+        assert_eq!(problem.refusal().fix.as_deref(), Some(problem.fix.as_str()));
         (problem.message.clone(), problem.fix.clone())
     }
 
@@ -1570,7 +1571,14 @@ runners:
                 providers: &Providers::new(&local.host, lists),
                 policy: None,
             });
-            let said = read.problems.iter().map(|problem| problem.refusal().fix);
+            let said = read.problems.iter().map(|problem| {
+                let r = problem.refusal();
+                let r = r.into_inner();
+                match r.fix {
+                    Some(fix) => format!("{} {fix}", r.problem),
+                    None => r.problem,
+                }
+            });
             let kept = read.picks.iter().map(|pick| pick.model.id.clone());
             said.chain(kept).collect::<Vec<_>>()
         };

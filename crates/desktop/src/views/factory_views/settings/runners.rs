@@ -14,7 +14,6 @@ use gpui::{
 };
 use yunta_domain::settings::{ConfigEdit, ConfigForm};
 use yunta_protocol::methods::Refresh;
-use yunta_protocol::views::ProviderModelsView;
 use yunta_render::model_picker::{ModelRef, CHOOSE_A_MODEL, SEARCH_MODELS};
 use yunta_render::runner_settings::{
     FallbackKind, FallbackList, FallbackModels, FallbackRow, OpenView, ProviderRule, RulePicker,
@@ -24,6 +23,7 @@ use yunta_render::runner_settings::{
 
 use super::{layer, Layer};
 use crate::actions::DismissOverlay;
+use crate::connection::models::ModelsOutcome;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
 use crate::views::components::{heading, marked, Chevron, Icon};
@@ -336,9 +336,9 @@ impl RunnersView {
     fn ask(&self, on: Layer, refresh: Refresh, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         self.connection.update(cx, |conn, cx| {
-            conn.list_models(refresh, cx, move |lists, cx| {
+            conn.list_models(refresh, cx, move |outcome, cx| {
                 // best-effort: the window can close before its lists come.
-                let _ = view.update(cx, |view, cx| view.listed(on, refresh, lists, cx));
+                let _ = view.update(cx, |view, cx| view.listed(on, refresh, outcome, cx));
             });
         });
     }
@@ -347,16 +347,27 @@ impl RunnersView {
         &mut self,
         on: Layer,
         refresh: Refresh,
-        lists: Option<Vec<ProviderModelsView>>,
+        outcome: ModelsOutcome,
         cx: &mut Context<Self>,
     ) {
         cx.notify();
         let Some(held) = self.layers.get_mut(&on) else {
             return;
         };
-        let Some(lists) = lists else {
-            held.settings.models_unlisted(refresh);
-            return;
+        let lists = match outcome {
+            ModelsOutcome::Listed(lists) => lists,
+            ModelsOutcome::Failed(err) => {
+                self.store.update(cx, |s, cx| {
+                    s.status_notice = Some(crate::workspace::StatusNotice::of_protocol_error(&err));
+                    cx.notify();
+                });
+                held.settings.models_unlisted(refresh);
+                return;
+            }
+            ModelsOutcome::StaleDaemon => {
+                held.settings.models_unlisted(refresh);
+                return;
+            }
         };
         if let Some(refresh) = held.settings.models_listed(refresh, lists) {
             self.ask(on, refresh, cx);

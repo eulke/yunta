@@ -7,6 +7,7 @@ Check `yunta status <run-id> --json` before taking recovery actions. A **waiting
 | Symptom | First step |
 | --- | --- |
 | Cannot connect locally | Run `yunta daemon status` and inspect `<data_dir>/logs/daemon.log*`. |
+| `An internal daemon error occurred` with `fault_id` | Retry the operation; if it persists, search `<data_dir>/logs/daemon.log*` for the matching `fault_id` (`flt_...`). |
 | Schema or projection blocks startup | Run `yunta migrate --check`, back up the store, then `yunta migrate --apply`. |
 | Preflight, `yunta provider status`, or a failure decision reports `protected_symlink_escape` | A file the provider must not change (such as `~/.claude/settings.json`) is a symbolic link inside a directory the CLI writes, which the sandbox cannot keep read-only. Replace the link with a regular copy of the file it points to. |
 | Session fails on a symlinked protected path in the repository | The link leads out of the repository. Replace it with a regular copy. A link to another file of the repository, such as `CLAUDE.md` to `AGENTS.md`, works. |

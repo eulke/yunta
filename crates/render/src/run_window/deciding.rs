@@ -562,7 +562,7 @@ impl RunWindow {
     pub fn decision_unread(&mut self, ticket: Ticket, error: ProtocolError) -> Reaction {
         let again = self.asked_again.take_if(|(asked, _)| *asked == ticket);
         if again.is_some() {
-            self.done = vec![TonedLine::bad(error.fix)];
+            self.done = vec![TonedLine::bad(saying::present_inline(&error))];
             return Reaction::default();
         }
         if self.confirmation_waits_for(ticket) {
@@ -967,13 +967,13 @@ impl RunWindow {
     pub fn note_refused(&mut self, ticket: Ticket, error: &ProtocolError) -> Reaction {
         let mut notes = self.desks.values_mut().flat_map(|desk| &mut desk.keeping);
         if let Some(note) = notes.find(|note| note.ticket == ticket) {
-            note.refused = Some(error.fix.clone());
+            note.refused = Some(saying::present_inline(error));
         } else if self.is_outgoing(ticket) {
             return self.message_refused(ticket, error);
         } else {
             self.done = vec![TonedLine::bad(format!(
                 "The note is still there. {}",
-                error.fix
+                saying::present_inline(error)
             ))];
         }
         self.note_answered(ticket)

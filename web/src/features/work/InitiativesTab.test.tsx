@@ -345,7 +345,8 @@ describe("InitiativesTab", () => {
         throw new YuntaRpcError({
           code: "invalid",
           rule: "workspace_required",
-          fix: "Several workspaces fit this request. Say which one it is for.",
+          problem: "Several workspaces fit this request.",
+          fix: "Say which one it is for.",
           data: { workspaces: ["payments", "shop"] },
         });
       }

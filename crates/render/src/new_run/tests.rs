@@ -754,7 +754,10 @@ fn a_start_that_failed_says_so_and_can_be_sent_again() {
     let (says, ways_out) = screen.notice();
     assert_eq!(
         says,
-        [pair("The daemon lost its store; start it again.", "")]
+        [pair(
+            "The daemon lost its store; start it again.",
+            "Inspect daemon logs or run `yunta doctor`."
+        )]
     );
     assert_eq!(ways_out, ["Try again"]);
     let try_again = WayOut::Here(Remedy::TryAgain);
@@ -1828,7 +1831,10 @@ fn a_correction_that_cannot_learn_its_commit_says_why_and_can_be_sent_again() {
     let error = ProtocolError::internal("the daemon lost its store; start it again");
     let failed = screen.model.check_failed(question, error);
     screen.react(failed);
-    let says = vec![pair("The daemon lost its store; start it again.", "")];
+    let says = vec![pair(
+        "The daemon lost its store; start it again.",
+        "Inspect daemon logs or run `yunta doctor`.",
+    )];
     assert_eq!(screen.notice(), (says, vec!["Try again".to_string()]));
     let try_again = WayOut::Here(Remedy::TryAgain);
     assert_eq!(screen.focus, Some(Focus::WayOut(try_again.clone())));
@@ -2103,4 +2109,163 @@ fn an_answer_with_no_start_in_flight_changes_nothing() {
     let late = screen.model.start_failed(ProtocolError::internal("late"));
     assert_eq!(late, Reaction::default());
     assert_eq!(screen.model.notice(), None);
+}
+
+#[test]
+fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completion() {
+    let mut screen = Screen::on("tidy");
+    screen.write(Field::Text, "Fix the crash");
+    screen.act(Action::LeaveField);
+    screen.act(Action::Start);
+    let first = screen.start.take().expect("first draft start");
+    let first_key = first
+        .run
+        .idempotency_key
+        .clone()
+        .expect("draft start carries idempotency_key");
+    assert!(!first_key.is_empty());
+
+    // Retrying the same failed intent reuses the exact same key.
+    let pre_send = ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(yunta_protocol::error::rule::DAEMON_UNREACHABLE),
+        "Local daemon is not running.",
+    )
+    .with_fix("Start it with `yunta daemon start`.");
+    let failed = screen.model.start_failed(pre_send);
+    screen.react(failed);
+    assert_eq!(
+        screen.notice(),
+        (
+            vec![pair(
+                "Local daemon is not running.",
+                "Start it with `yunta daemon start`."
+            )],
+            vec!["Try again".to_string()],
+        )
+    );
+    screen.act(Action::Take(Remedy::TryAgain));
+    let retried = screen.start.take().expect("retried start");
+    assert_eq!(retried.run.idempotency_key.as_ref(), Some(&first_key));
+
+    // Editing the request away and back resets the intent so a fresh key is minted.
+    let failed = screen.model.start_failed(ProtocolError::internal("retry"));
+    screen.react(failed);
+    screen.write(Field::Text, "Fix another crash");
+    screen.act(Action::LeaveField);
+    screen.write(Field::Text, "Fix the crash");
+    screen.act(Action::LeaveField);
+    screen.act(Action::Start);
+    let edited = screen.start.take().expect("edited start");
+    assert_ne!(edited.run.idempotency_key.unwrap(), first_key);
+
+    // Completing a run resets the retained key even if the next run has an identical request.
+    screen.model.started();
+    screen.act(Action::Open);
+    screen.act(Action::PickWorkflow("check".into()));
+    screen.act(Action::Start);
+    let check_1 = screen.start.take().expect("first check start");
+    screen.model.started();
+    screen.act(Action::Open);
+    screen.act(Action::Start);
+    let check_2 = screen.start.take().expect("second check start");
+    assert_ne!(
+        check_1.run.idempotency_key.unwrap(),
+        check_2.run.idempotency_key.unwrap()
+    );
+}
+
+#[test]
+fn draft_start_distinguishes_lost_response_after_send_from_pre_send_and_preflight_errors() {
+    use yunta_protocol::error::rule;
+
+    for lost_rule in [
+        rule::DAEMON_DISCONNECTED,
+        rule::REQUEST_TIMEOUT,
+        rule::HTTP_BODY,
+    ] {
+        let mut screen = Screen::on("tidy");
+        screen.write(Field::Text, "Fix the crash");
+        screen.act(Action::Start);
+        let first = screen.start.take().expect("start sent");
+        let err = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(lost_rule),
+            "Connection dropped.",
+        )
+        .with_fault_id("flt_lost_1")
+        .with_data(serde_json::json!({ "secret": "hidden" }));
+        let failed = screen.model.start_failed(err);
+        screen.react(failed);
+        assert_eq!(
+            screen.notice(),
+            (
+                vec![pair(
+                    "Yunta lost the connection before confirming whether the run started.",
+                    "Check runs.",
+                )],
+                vec!["Try again".to_string()],
+            )
+        );
+        let presented = screen
+            .model
+            .failed_error()
+            .expect("failed_error exposes allowlisted technical metadata");
+        assert_eq!(presented.technical.rule.as_deref(), Some(lost_rule));
+        assert_eq!(presented.fix.as_deref(), Some("Check runs."));
+        assert_eq!(presented.technical.fault_id.as_deref(), Some("flt_lost_1"));
+        assert!(!presented.technical.copy_text().contains("hidden"));
+
+        screen.act(Action::Take(Remedy::TryAgain));
+        let retry = screen.start.take().expect("retry sent");
+        assert_eq!(retry.run.idempotency_key, first.run.idempotency_key);
+    }
+
+    for pre_send_rule in [
+        rule::DAEMON_UNREACHABLE,
+        rule::DAEMON_START_TIMEOUT,
+        rule::SERVER_UNREACHABLE,
+        rule::TLS_UNTRUSTED,
+        rule::NETWORK_UNREACHABLE,
+        rule::DAEMON_CLOSED,
+    ] {
+        let mut screen = Screen::on("tidy");
+        screen.write(Field::Text, "Fix the crash");
+        screen.act(Action::Start);
+        let _ = screen.start.take().expect("start sent");
+        let err = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(pre_send_rule),
+            "could not reach daemon",
+        )
+        .with_fix("check daemon status");
+        let failed = screen.model.start_failed(err);
+        screen.react(failed);
+        assert_eq!(
+            screen.notice(),
+            (
+                vec![pair("Could not reach daemon.", "Check daemon status.")],
+                vec!["Try again".to_string()],
+            )
+        );
+    }
+
+    // A preflight check failure during a correction never claims a run may have started.
+    let mut screen = correction();
+    screen.act(Action::Start);
+    let (question, _) = screen.asked.clone().expect("preflight asked");
+    let err = ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::DAEMON_DISCONNECTED),
+        "connection dropped during preflight",
+    );
+    let failed = screen.model.check_failed(question, err);
+    screen.react(failed);
+    assert_eq!(
+        screen.notice(),
+        (
+            vec![pair("Connection dropped during preflight.", "")],
+            vec!["Try again".to_string()],
+        )
+    );
 }

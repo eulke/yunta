@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, AnyElement, Context, Div, Focusable, FontWeight, HighlightStyle, Hsla,
-    MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
+    div, prelude::*, AnyElement, ClipboardItem, Context, Div, Focusable, FontWeight,
+    HighlightStyle, Hsla, MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
 };
 use yunta_domain::id::Timestamp;
 use yunta_protocol::views::{RemediationAction, RunOutline, RunTargetView};
@@ -26,7 +26,7 @@ use crate::views::route_rail::route_rail;
 use crate::views::writing_box::{
     send_button, side_button, writing_box, SendFace, COLUMN_WIDTH, LETTER, LINE,
 };
-use crate::workspace::DesktopStore;
+use crate::workspace::{DaemonProblem, DesktopStore, StatusNotice};
 
 /// The labels of the fields line up, and a name of twenty letters fits in one row.
 const LABEL_WIDTH: f32 = 148.;
@@ -511,6 +511,98 @@ impl NewRunView {
                     }))
             });
         let setup_preview = sets_up.then(|| project_setup::preview(store, t)).flatten();
+        let problem = store.start_access_problem();
+        let mut extra_actions: Vec<AnyElement> = Vec::new();
+        if let Some(problem) = problem {
+            match problem {
+                DaemonProblem::Unauthenticated(_) => {
+                    let id = SharedString::from("new-run-access-signin");
+                    let handle = self.handle(&id, cx);
+                    let is_remote = store.active_daemon.is_remote;
+                    let label = if is_remote { "Sign in" } else { "Reconnect" };
+                    extra_actions.push(
+                        side_button(id.clone(), label, false, t)
+                            .debug_selector(move || id.to_string())
+                            .track_focus(&handle)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.connection.update(cx, |c, cx| {
+                                    if is_remote {
+                                        c.switch_to_unconfigured(cx);
+                                    } else {
+                                        c.refresh_all(cx);
+                                    }
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                DaemonProblem::Forbidden(_) => {
+                    if store.available_daemons.len() > 1 || store.active_daemon.is_remote {
+                        let id = SharedString::from("new-run-access-switch");
+                        let handle = self.handle(&id, cx);
+                        extra_actions.push(
+                            side_button(id.clone(), "Switch server", false, t)
+                                .debug_selector(move || id.to_string())
+                                .track_focus(&handle)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.store.update(cx, |s, cx| {
+                                        s.daemon_popover_open = true;
+                                        cx.notify();
+                                    });
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                DaemonProblem::Incompatible(_) => {
+                    let id = SharedString::from("new-run-access-switch");
+                    let handle = self.handle(&id, cx);
+                    extra_actions.push(
+                        side_button(id.clone(), "Switch daemon", false, t)
+                            .debug_selector(move || id.to_string())
+                            .track_focus(&handle)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.store.update(cx, |s, cx| {
+                                    s.daemon_popover_open = true;
+                                    cx.notify();
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                DaemonProblem::Offline(_)
+                | DaemonProblem::Maintenance(_)
+                | DaemonProblem::RequestFailed(_) => {}
+            }
+        }
+        let technical_copy = problem
+            .and_then(|p| p.info().technical_copy_text())
+            .or_else(|| {
+                store
+                    .new_run()
+                    .and_then(NewRun::failed_error)
+                    .map(|e| e.technical.copy_text())
+            });
+        if let Some(copy_text) = technical_copy {
+            let id = SharedString::from("new-run-copy-details");
+            let handle = self.handle(&id, cx);
+            extra_actions.push(
+                side_button(id.clone(), "Copy details", false, t)
+                    .debug_selector(move || id.to_string())
+                    .track_focus(&handle)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        view.store.update(cx, |s, cx| {
+                            s.status_notice = Some(StatusNotice {
+                                message: "Copied technical details.".to_string(),
+                                is_error: false,
+                            });
+                            cx.notify();
+                        });
+                    }))
+                    .into_any_element(),
+            );
+        }
         div()
             .id("new-run-notice")
             .debug_selector(|| "new-run-notice".to_string())
@@ -537,17 +629,21 @@ impl NewRunView {
                     "Ask a project Admin to initialize `.yunta/config.yaml`.",
                 ))
             })
-            .when(!buttons.is_empty() || look.is_some(), |notice| {
-                notice.child(
-                    div()
-                        .mt(t.scaled(4.))
-                        .flex()
-                        .flex_wrap()
-                        .gap(t.scaled(6.))
-                        .children(buttons)
-                        .children(look),
-                )
-            })
+            .when(
+                !buttons.is_empty() || look.is_some() || !extra_actions.is_empty(),
+                |notice| {
+                    notice.child(
+                        div()
+                            .mt(t.scaled(4.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(t.scaled(6.))
+                            .children(buttons)
+                            .children(look)
+                            .children(extra_actions),
+                    )
+                },
+            )
             .into_any_element()
     }
 

@@ -449,7 +449,8 @@ async fn a_run_from_elsewhere_is_reached_in_its_thread_or_by_its_name() {
 
     let answer = server.command("one", "stop").await;
     let answer = answer["text"].as_str().unwrap();
-    assert!(answer.starts_with("not found [run_not_found]"), "{answer}");
+    assert!(answer.starts_with("not found: /yunta stop"), "{answer}");
+    assert!(!answer.contains("run_not_found"), "{answer}");
     assert_eq!(server.status(&run.id), RunStatus::Waiting);
     let answer = server.reply(&thread, "/yunta stop").await;
     assert_eq!(answer["run_id"], json!(run.id));
@@ -543,9 +544,10 @@ async fn words_in_a_thread_reach_the_agent_they_are_for_or_none() {
     assert_eq!(
         told()[0]["text"],
         format!(
-            "invalid [ambiguous_session]: /yunta say {words}\n\
-             fix: several agents are at work in run `{}`; name one with `--session`: \
-             {step} ({first}), {step} ({second})",
+            "invalid: /yunta say {words}\n\
+             Several agents are at work in run `{}`.\n\
+             fix: Name one with `--session`: \
+             {step} ({first}), {step} ({second}).",
             run.id
         )
     );
@@ -580,8 +582,8 @@ async fn a_command_that_starts_nothing_is_answered_in_private() {
     assert_eq!(answer["response_type"], "ephemeral");
     assert_eq!(
         answer["text"],
-        "not found [not_found]: /yunta run nothing Fix the cart --project mobile\n\
-         fix: verify `workflow` identifier `nothing` exists"
+        "not found: /yunta run nothing Fix the cart --project mobile\n\
+         workflow `nothing` was not found"
     );
     hears_all(&server.dispatcher).await;
     assert_eq!(server.api.public().len(), 0);
@@ -598,8 +600,8 @@ async fn the_app_that_does_not_start_is_told_with_its_own_command() {
         let fix = format!("{project}/.yunta/workflows/fix.yaml");
         std::fs::remove_file(server.folder.path().join(fix)).unwrap();
         format!(
-            "not found [not_found]: /yunta run fix --project {project} 'Fix the cart, as in #42'\n\
-             fix: verify `workflow` identifier `fix` exists"
+            "not found: /yunta run fix --project {project} 'Fix the cart, as in #42'\n\
+             workflow `fix` was not found"
         )
     };
     let mobile = without_fix("mobile");
@@ -655,7 +657,8 @@ async fn a_command_in_a_channel_with_two_runs_never_picks_one_by_itself() {
     let (one, other) = (mobile.id.short_id(), shop.id.short_id());
     let both = format!("stop --run {one} --run {other}");
     let answer = server.command("both", &both).await;
-    let refused = format!("invalid [invalid_bridge_command]: /yunta {both}\nfix: ");
+    let refused =
+        format!("invalid: /yunta {both}\nFlag `--run` cannot be used more than once.\nfix: ");
     assert!(
         answer["text"].as_str().unwrap().starts_with(&refused),
         "{answer}"

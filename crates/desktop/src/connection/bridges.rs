@@ -10,6 +10,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, EmptyParams, Method};
 
 use super::DaemonConnection;
+use crate::errors::present_protocol_inline;
 use crate::workspaces_model::{account_holder, unlink_first, AccountDraft, WorkspaceAdminState};
 
 /// Puts `link` in the list, in the order the server gives.
@@ -31,7 +32,7 @@ fn refuse_link(admin: &mut WorkspaceAdminState, error: &ProtocolError) {
             keep_link(admin, holder);
             why
         }
-        None => error.to_string(),
+        None => present_protocol_inline(error),
     };
     admin.account_draft.refusal = Some(why);
 }
@@ -83,7 +84,9 @@ impl DaemonConnection {
                             admin.account_links = Some(links.items);
                             admin.account_links_error = None;
                         }
-                        Err(error) => admin.account_links_error = Some(error.to_string()),
+                        Err(error) => {
+                            admin.account_links_error = Some(present_protocol_inline(&error))
+                        }
                     }
                     cx.notify();
                 });
@@ -207,7 +210,7 @@ impl DaemonConnection {
                     // It said to unlink an account first, and that is done.
                     admin.account_draft.refusal = None;
                 }
-                Err(error) => admin.account_links_error = Some(error.to_string()),
+                Err(error) => admin.account_links_error = Some(present_protocol_inline(&error)),
             }
             cx.notify();
         });

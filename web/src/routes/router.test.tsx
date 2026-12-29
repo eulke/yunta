@@ -3,8 +3,22 @@
 //
 // Reached by: `crates/bridge/src/links.rs`.
 
-import { expect, it } from "vitest";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { router } from "./router";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const RUN = "/runs/run-1";
 
@@ -21,4 +35,49 @@ it.each([
   const last = router.matchRoutes(path, router.options.parseSearch(query)).at(-1);
   expect(last?.pathname).toBe(path);
   expect(last?.search).toEqual(shows);
+});
+
+it("configures defaultErrorComponent and recovers when a route error resets", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  expect(router.options.defaultErrorComponent).toBeDefined();
+  const DefaultError = router.options.defaultErrorComponent;
+  if (!DefaultError) {
+    throw new Error("defaultErrorComponent missing");
+  }
+
+  let shouldFail = true;
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const boomRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/boom",
+    component: () => {
+      if (shouldFail) {
+        throw new Error("Route render exploded");
+      }
+      return <p>Route healthy</p>;
+    },
+  });
+  const inboxRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/inbox",
+    component: () => <p>Inbox</p>,
+  });
+  const testRouter = createRouter({
+    routeTree: rootRoute.addChildren([boomRoute, inboxRoute]),
+    defaultErrorComponent: DefaultError,
+    history: createMemoryHistory({ initialEntries: ["/boom"] }),
+  });
+
+  render(<RouterProvider router={testRouter} />);
+
+  await waitFor(() => {
+    expect(screen.getByRole("heading", { name: "Something went wrong" })).toBeTruthy();
+  });
+  expect(screen.getByRole("alert").textContent).toContain("Route render exploded");
+
+  shouldFail = false;
+  fireEvent.click(screen.getByRole("button", { name: /retry/i }));
+  await waitFor(() => {
+    expect(screen.getByText("Route healthy")).toBeTruthy();
+  });
 });

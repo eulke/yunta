@@ -939,7 +939,7 @@ mod tests {
             extract_passage(&part, Some(at), Some(&plan), &none, &BTreeMap::new())
         };
         assert_eq!(quoted(3).unwrap(), vec![(3, "tail1".to_string())]);
-        assert!(quoted(5).unwrap_err().fix.contains("4 lines"));
+        assert!(quoted(5).unwrap_err().problem.contains("4 lines"));
     }
 
     #[test]
@@ -982,7 +982,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap_err();
-        assert!(err.fix.contains("7 lines"), "got {}", err.fix);
+        assert!(err.problem.contains("7 lines"), "got {}", err.problem);
 
         // Non-passage part refuses passage.
         assert!(extract_passage(

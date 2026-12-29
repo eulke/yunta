@@ -35,12 +35,12 @@ use tokio::sync::Mutex;
 use yunta_domain::id::{RunId, RunRef, Timestamp};
 use yunta_domain::model::ModelPick;
 use yunta_domain::outside_plan::OutsidePlan;
-use yunta_protocol::error::{ErrorCode as ProtocolErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode as ProtocolErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     methods_document, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method,
     PartNote, Role, RunIdParams, WorkflowGraphParams,
 };
-use yunta_protocol::views::{DecisionView, RunView, WorkflowGraphView};
+use yunta_protocol::views::{DecisionView, PreflightReport, RunView, WorkflowGraphView};
 use yunta_render::plan::card::Reading;
 
 /// JSON-RPC 2.0 application error code for refused note anchors or invalid note payloads (`-32001`).
@@ -527,9 +527,75 @@ impl<T: McpTransport + 'static> ServerHandler for McpServer<T> {
     }
 }
 
+fn format_presented_error(presented: &yunta_render::views::PresentedError) -> String {
+    let mut lines = vec![presented.problem.clone()];
+    if let Some(fix) = &presented.fix {
+        lines.push(format!("fix: {fix}"));
+    }
+    if let Some(fault_id) = &presented.technical.fault_id {
+        lines.push(format!("Fault ID: {fault_id}"));
+    }
+    lines.join("\n")
+}
+
+fn format_preflight_refusal_message(
+    report: &PreflightReport,
+    presented: &yunta_render::views::PresentedError,
+) -> String {
+    if report.issues.is_empty() {
+        return format_presented_error(presented);
+    }
+    if let [issue] = report.issues.as_slice() {
+        let problem = if issue.message.trim().is_empty() {
+            presented.problem.as_str()
+        } else {
+            issue.message.trim()
+        };
+        let fix = if issue.fix.trim().is_empty() {
+            presented.fix.as_deref()
+        } else {
+            Some(issue.fix.trim())
+        };
+        let mut lines = vec![problem.to_owned()];
+        if let Some(fix) = fix {
+            lines.push(format!("fix: {fix}"));
+        }
+        if let Some(fault_id) = &presented.technical.fault_id {
+            lines.push(format!("Fault ID: {fault_id}"));
+        }
+        return lines.join("\n");
+    }
+    let mut lines = Vec::with_capacity(report.issues.len() * 2 + 1);
+    for issue in &report.issues {
+        let msg = issue.message.trim();
+        if !msg.is_empty() {
+            lines.push(format!("- {msg}"));
+        }
+        let fix = issue.fix.trim();
+        if !fix.is_empty() {
+            lines.push(format!("  fix: {fix}"));
+        }
+    }
+    if lines.is_empty() {
+        return format_presented_error(presented);
+    }
+    if let Some(fault_id) = &presented.technical.fault_id {
+        lines.push(format!("Fault ID: {fault_id}"));
+    }
+    lines.join("\n")
+}
+
+fn format_protocol_error_message(err: &ProtocolError) -> String {
+    let presented = yunta_render::views::present_error(err);
+    if let Some(report) = PreflightReport::of_refusal(err) {
+        return format_preflight_refusal_message(&report, &presented);
+    }
+    format_presented_error(&presented)
+}
+
 fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
     let data = serde_json::to_value(err).ok();
-    let msg = err.to_string();
+    let msg = format_protocol_error_message(err);
     match err.code {
         ProtocolErrorCode::Invalid => {
             let is_anchor_refusal = matches!(
@@ -562,7 +628,10 @@ fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
         ProtocolErrorCode::Refused => {
             let is_unavailable_state = matches!(
                 err.rule.as_deref(),
-                Some("decision_not_open" | "run_closed" | "decision_already_resolved")
+                Some(r)
+                    if r == rule::DECISION_NOT_OPEN
+                        || r == rule::RUN_CLOSED
+                        || r == rule::DECISION_ALREADY_RESOLVED
             );
             if is_unavailable_state {
                 McpError::new(JsonRpcErrorCode(JSONRPC_UNAVAILABLE_ACTION), msg, data)
@@ -595,16 +664,21 @@ fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
         }
         ProtocolErrorCode::Conflict => {
             if method == Method::DecisionResolve
-                && err.rule.as_deref() == Some("stale_review_revision")
+                && err.rule.as_deref() == Some(rule::STALE_REVIEW_REVISION)
             {
                 let mut data = data;
                 let remedy = "Read run_get and decision_get again, then request a new preview at the current revision.";
                 if let Some(Value::Object(fields)) = &mut data {
                     fields.insert("remedy".into(), json!(remedy));
                 }
+                let final_msg = if msg.contains(remedy) {
+                    msg
+                } else {
+                    format!("{msg}\n{remedy}")
+                };
                 McpError::new(
                     JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                    format!("{msg} {remedy}"),
+                    final_msg,
                     data,
                 )
             } else {
@@ -1048,9 +1122,9 @@ async fn resolve_canonical_run_id<T: McpTransport>(
         .invoke(Method::RunGet, json!({ "run_id": trimmed }))
         .await
         .map_err(|err| map_protocol_error(Method::RunGet, &err))?;
-    let view: RunView = serde_json::from_value(run_val).map_err(|err| {
+    let view: RunView = serde_json::from_value(run_val).map_err(|_| {
         McpError::internal_error(
-            format!("failed to decode resolved run reference `{raw}`: {err}"),
+            format!("Cannot decode the resolved snapshot for run `{raw}`."),
             None,
         )
     })?;
@@ -1152,9 +1226,9 @@ async fn prepare_single_decision_note_args<T: McpTransport>(
         normalized.insert("run_id".to_string(), json!(canonical.as_str()));
     }
     let val = Value::Object(normalized);
-    let _: DecisionNoteParams = serde_json::from_value(val.clone()).map_err(|err| {
+    let _: DecisionNoteParams = serde_json::from_value(val.clone()).map_err(|_| {
         McpError::invalid_params(
-            format!("invalid `decision_note` anchor or parameters: {err}"),
+            "`decision_note` received invalid anchor or note parameters.",
             Some(json!({ "tool": "decision_note" })),
         )
     })?;
@@ -1204,9 +1278,9 @@ async fn prepare_workflow_graph_args<T: McpTransport>(
         cleaned.insert("run_id".to_string(), json!(canonical.as_str()));
     }
     let val = Value::Object(cleaned);
-    let _: WorkflowGraphParams = serde_json::from_value(val.clone()).map_err(|err| {
+    let _: WorkflowGraphParams = serde_json::from_value(val.clone()).map_err(|_| {
         McpError::invalid_params(
-            format!("invalid `workflow_graph` parameters: {err}"),
+            "`workflow_graph` received invalid parameters.",
             Some(json!({ "tool": "workflow_graph" })),
         )
     })?;
@@ -1264,9 +1338,9 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     }
     let clean_val = Value::Object(clean_args);
     let params: DecisionResolveParams =
-        serde_json::from_value(clean_val.clone()).map_err(|err| {
+        serde_json::from_value(clean_val.clone()).map_err(|_| {
             McpError::invalid_params(
-                format!("invalid `decision_resolve` parameters: {err}"),
+                "`decision_resolve` received invalid parameters.",
                 Some(json!({ "tool": "decision_resolve" })),
             )
         })?;
@@ -1282,9 +1356,8 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         )
         .await
         .map_err(|err| map_protocol_error(Method::RunGet, &err))?;
-    let run: RunView = serde_json::from_value(run_val).map_err(|err| {
-        McpError::internal_error(format!("failed to decode live run snapshot: {err}"), None)
-    })?;
+    let run: RunView = serde_json::from_value(run_val)
+        .map_err(|_| McpError::internal_error("Cannot decode the live run snapshot.", None))?;
 
     let dec_val = transport
         .invoke(
@@ -1299,12 +1372,8 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         )
         .await
         .map_err(|err| map_protocol_error(Method::DecisionGet, &err))?;
-    let dec: DecisionView = serde_json::from_value(dec_val).map_err(|err| {
-        McpError::internal_error(
-            format!("failed to decode live decision snapshot: {err}"),
-            None,
-        )
-    })?;
+    let dec: DecisionView = serde_json::from_value(dec_val)
+        .map_err(|_| McpError::internal_error("Cannot decode the live decision snapshot.", None))?;
 
     if !dec.open {
         if let Some(token) = confirmation_token {
@@ -1353,11 +1422,14 @@ async fn handle_decision_resolve_call<T: McpTransport>(
                 Method::DecisionResolve,
                 &ProtocolError::new(
                     ProtocolErrorCode::Conflict,
-                    Some("stale_review_revision"),
+                    Some(rule::STALE_REVIEW_REVISION),
                     format!(
-                        "decision review revision mismatch (expected r{expected_rev}, live r{})",
+                        "The decision review changed from r{expected_rev} to r{}.",
                         run.revision
                     ),
+                )
+                .with_fix(
+                    "Read run_get and decision_get again, then request a new preview at the current revision.",
                 ),
             ));
         }
@@ -2195,6 +2267,16 @@ mod tests {
             let refusal = report.refusal().expect("a report with an issue refuses");
             let mapped = map_protocol_error(Method::RunStart, &refusal);
             assert_eq!(mapped.code.0, code, "{mapped:?}");
+            assert!(
+                mapped.message.contains("the start is blocked")
+                    && mapped.message.contains("unblock it"),
+                "{mapped:?}"
+            );
+            assert!(
+                !mapped.message.contains("(preflight_blocked):")
+                    && !mapped.message.contains("[preflight_blocked]"),
+                "{mapped:?}"
+            );
             let carried: ProtocolError =
                 serde_json::from_value(mapped.data.expect("the error carries its data")).unwrap();
             assert_eq!(PreflightReport::of_refusal(&carried), Some(report));
@@ -2601,5 +2683,129 @@ mod tests {
         let ref_err = validate_schema_types("test_tool", &broken_ref_schema, &ref_args)
             .expect_err("unresolvable $ref must fail closed");
         assert_eq!(ref_err.code.0, -32602);
+    }
+
+    #[tokio::test]
+    async fn map_protocol_error_formats_human_problem_fix_fault_id_and_preflight_summary() {
+        use yunta_protocol::methods::PreflightMode;
+        use yunta_protocol::views::{PreflightIssue, PreflightIssueKind};
+
+        // 1. Plain problem without fix emits no `fix:` or `{code} ({rule}):` prefix.
+        let refused = ProtocolError::refused("parallel_runs", "All parallel run slots are busy.");
+        let mapped_refused = map_protocol_error(Method::RunStart, &refused);
+        assert_eq!(mapped_refused.code.0, JSONRPC_POLICY_OR_AUTH_REFUSED);
+        assert_eq!(mapped_refused.message, "All parallel run slots are busy.");
+
+        // 2. Problem with fix and fault_id formats both cleanly on `-32603`.
+        let internal = ProtocolError::internal("An internal daemon error occurred.")
+            .with_fix("Retry the operation. If it persists, check daemon logs with this fault ID.")
+            .with_fault_id("flt_deadbeef");
+        let mapped_internal = map_protocol_error(Method::RunGet, &internal);
+        assert_eq!(mapped_internal.code.0, -32603);
+        assert!(
+            mapped_internal
+                .message
+                .contains("An internal daemon error occurred.")
+                && mapped_internal
+                    .message
+                    .contains("fix: Retry the operation.")
+                && mapped_internal.message.contains("Fault ID: flt_deadbeef"),
+            "{mapped_internal:?}"
+        );
+        assert!(
+            !mapped_internal.message.contains("internal (internal):")
+                && !mapped_internal.message.contains("[internal]"),
+            "{mapped_internal:?}"
+        );
+
+        // 3. Stale review revision keeps `-32002` and includes `remedy` without duplicating it.
+        let stale = ProtocolError::new(
+            ProtocolErrorCode::Conflict,
+            Some(rule::STALE_REVIEW_REVISION),
+            "The decision review changed from r1 to r2.",
+        )
+        .with_fix("Read run_get and decision_get again, then request a new preview at the current revision.");
+        let mapped_stale = map_protocol_error(Method::DecisionResolve, &stale);
+        assert_eq!(mapped_stale.code.0, JSONRPC_CONFIRMATION_REQUIRED);
+        assert_eq!(
+            mapped_stale
+                .message
+                .matches("Read run_get and decision_get again")
+                .count(),
+            1,
+            "{mapped_stale:?}"
+        );
+        assert_eq!(
+            mapped_stale.data.as_ref().unwrap()["remedy"],
+            "Read run_get and decision_get again, then request a new preview at the current revision."
+        );
+
+        // 4. Multi-issue PreflightReport summarizes every blocker and fix cleanly while keeping `-32003` and report data.
+        let multi_report = PreflightReport {
+            outline: Default::default(),
+            execution: Default::default(),
+            mode: PreflightMode::Launch,
+            target: None,
+            workflow: "fix".into(),
+            base_sha: None,
+            follows: None,
+            warnings: Vec::new(),
+            issues: vec![
+                PreflightIssue {
+                    kind: PreflightIssueKind::BaseRefInvalid,
+                    message: "Base ref `missing` was not found.".into(),
+                    fix: "Choose an existing branch or commit.".into(),
+                    remediation: None,
+                },
+                PreflightIssue {
+                    kind: PreflightIssueKind::WorkflowNotFound {
+                        workflow: "fix".into(),
+                    },
+                    message: "Workflow `fix` was not found.".into(),
+                    fix: "Pick a workflow from workflow_list.".into(),
+                    remediation: None,
+                },
+            ],
+            project_initialized: true,
+            inputs: Vec::new(),
+        };
+        let multi_refusal = multi_report.refusal().unwrap();
+        let mapped_multi = map_protocol_error(Method::RunStart, &multi_refusal);
+        assert_eq!(mapped_multi.code.0, -32602);
+        assert!(
+            mapped_multi
+                .message
+                .contains("Base ref `missing` was not found.")
+                && mapped_multi
+                    .message
+                    .contains("Choose an existing branch or commit.")
+                && mapped_multi
+                    .message
+                    .contains("Workflow `fix` was not found.")
+                && mapped_multi
+                    .message
+                    .contains("Pick a workflow from workflow_list.")
+                && !mapped_multi.message.contains("(preflight_blocked):"),
+            "{mapped_multi:?}"
+        );
+
+        // 5. Decode failures never leak raw `serde_json` error details.
+        let decode_err = prepare_single_decision_note_args(
+            &EchoTransport,
+            json!({
+                "run_id": RunId::example(),
+                "part": { "kind": "plan" },
+                "text": "Missing decision_id"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(decode_err.code.0, -32602);
+        assert!(
+            !decode_err.message.contains("missing field") && !decode_err.message.contains("serde"),
+            "{decode_err:?}"
+        );
     }
 }

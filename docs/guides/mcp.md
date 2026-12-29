@@ -26,7 +26,7 @@ Start a new session in the repository. For local runs, Yunta uses the directory 
 
 Ask your assistant to use `workflow_list` and report which project it can see. If the tools are missing, check the command and working directory with `yunta mcp --help` and restart the client session. The server uses standard output for MCP messages. Run [shell commands](cli.md) in a separate terminal.
 
-The server supplies a short guide on connection. Each tool description includes the minimum role. Tool responses include a suggested next step when one is available. Clients can read the protocol data in `structuredContent`. The suggestion performs no operation.
+The server supplies a short guide on connection. Each tool description includes the minimum role. Tool responses include a suggested next step when one is available. Clients can read the protocol data in `structuredContent`. The suggestion performs no operation. When a call fails, the MCP error message carries the plain-English problem and recovery hint (or preflight issue summary on a refused start, plus `Fault ID` when an unexpected daemon fault occurs) while preserving JSON-RPC codes (`-32001` to `-32005`) and structured `data`.
 
 For a new project, ask the assistant to preview `project_init` with `dry_run` set to `true`. Check the root, proposed configuration and provider before allowing a write. To add a workflow, check its source with `workflow_check`, inspect the diagnostics and approve `workflow_save` with `expected` set to `{"kind":"absent"}`. For edits, use `{"kind":"revision","sha256":"<revision>"}` with the revision from `workflow_get`. Read a conflict again before saving.
 

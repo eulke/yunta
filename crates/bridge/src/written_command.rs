@@ -114,8 +114,9 @@ impl WrittenCommand {
         if run.is_some() && matches!(command, BridgeCommand::Run(_)) {
             return Err(ProtocolError::invalid(
                 "unsupported_run_flag",
-                "`/yunta run` starts a run of its own, so it takes no `--run`",
-            ));
+                "`/yunta run` starts a new run and does not accept `--run`.",
+            )
+            .with_fix("Remove `--run` to start a new run."));
         }
         Ok(Self {
             command,

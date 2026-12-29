@@ -16,13 +16,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::Connector;
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{InitializeResult, SubscribeParams, SubscribeResult};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{RunViewSurface, SubscriptionEvent};
 
 use crate::core::ClientCore;
-use crate::http::{load_env_pem, normalize_base_url, surface_wire_name, ClientCaBundle};
+use crate::http::{
+    format_retry_wait, load_env_pem, normalize_base_url, parse_retry_after_ms, rustls_error_in,
+    surface_wire_name, tls_error_to_protocol, try_parse_protocol_error_body, ClientCaBundle,
+    CA_CERT_ENV,
+};
 
 /// Broadcast channel buffer capacity for incoming remote server push notifications.
 const NOTIFICATION_BUFFER_CAP: usize = 256;
@@ -293,11 +297,20 @@ impl WssClient {
         method: &str,
         params: &P,
     ) -> Result<R, ProtocolError> {
-        let raw_params = serde_json::to_value(params)
-            .map_err(|e| ProtocolError::invalid("serialize_params", e.to_string()))?;
+        let raw_params = serde_json::to_value(params).map_err(|_| {
+            ProtocolError::invalid(
+                "serialize_params",
+                "Failed to encode RPC request parameters.",
+            )
+        })?;
         let val = self.call_raw(method, raw_params).await?;
-        serde_json::from_value(val)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))
+        serde_json::from_value(val).map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode"),
+                "Remote server returned a response with an unexpected shape.",
+            )
+        })
     }
 
     /// Calls `method` with raw JSON parameters over the multiplexed WSS connection.
@@ -309,17 +322,19 @@ impl WssClient {
         if self.is_closed() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("ws_closed"),
-                "remote WebSocket client is closed",
-            ));
+                Some(rule::DAEMON_CLOSED),
+                "Remote WebSocket client is closed.",
+            )
+            .with_fix("Reconnect to the remote server."));
         }
         let req = {
             let mut core = self.shared.core.lock().map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Internal,
-                    Some("lock_poisoned"),
-                    "WebSocket client core lock poisoned",
+                    Some(rule::INTERNAL),
+                    "Remote client state became unavailable after an unexpected internal failure.",
                 )
+                .with_fix("Reconnect to the remote server.")
             })?;
             core.build_raw_request(method, params)
         };
@@ -333,25 +348,28 @@ impl WssClient {
             .map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("ws_closed"),
-                    "remote WebSocket supervisor has stopped",
+                    Some(rule::DAEMON_CLOSED),
+                    "Remote WebSocket connection closed before sending the request.",
                 )
+                .with_fix("Reconnect to the remote server.")
             })?;
         tokio::time::timeout(Duration::from_secs(RPC_TIMEOUT_SECS), reply_rx)
             .await
             .map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("rpc_timeout"),
-                    format!("timed out waiting for `{method}` reply over WebSocket"),
+                    Some(rule::REQUEST_TIMEOUT),
+                    format!("Timed out waiting for `{method}` reply over WebSocket."),
                 )
+                .with_fix("Check server status before retrying if the action modifies state.")
             })?
             .map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("ws_disconnected"),
-                    format!("remote WebSocket disconnected while awaiting `{method}`"),
+                    Some(rule::DAEMON_DISCONNECTED),
+                    format!("Remote WebSocket disconnected while awaiting `{method}`."),
                 )
+                .with_fix("Check server status before retrying if the action modifies state.")
             })?
     }
 
@@ -373,20 +391,22 @@ async fn open_ws_stream(
     surface_header: &'static str,
     connector: Option<Connector>,
 ) -> Result<WsStream, ProtocolError> {
-    let mut req = ws_url.into_client_request().map_err(|e| {
+    let mut req = ws_url.into_client_request().map_err(|_| {
         ProtocolError::invalid(
             "invalid_ws_url",
-            format!("cannot build WebSocket request for `{ws_url}`: {e}"),
+            format!("WebSocket URL `{ws_url}` is not valid."),
         )
+        .with_fix("Verify the configured server URL.")
     })?;
     let headers = req.headers_mut();
     if !bearer_token.is_empty() {
         let auth_val =
-            http::HeaderValue::from_str(&format!("Bearer {bearer_token}")).map_err(|e| {
+            http::HeaderValue::from_str(&format!("Bearer {bearer_token}")).map_err(|_| {
                 ProtocolError::invalid(
                     "invalid_bearer_token",
-                    format!("invalid Authorization header value: {e}"),
+                    "Authorization bearer token contains invalid characters.",
                 )
+                .with_fix("Sign in again with `yunta login` or verify `YUNTA_TOKEN`.")
             })?;
         headers.insert(http::header::AUTHORIZATION, auth_val);
     }
@@ -402,11 +422,12 @@ async fn open_ws_stream(
     .map_err(|_| {
         ProtocolError::new(
             ErrorCode::Unavailable,
-            Some("ws_connect_timeout"),
-            format!("timed out connecting WebSocket `{ws_url}` after {RPC_TIMEOUT_SECS}s"),
+            Some(rule::REQUEST_TIMEOUT),
+            format!("Timed out connecting WebSocket `{ws_url}` after {RPC_TIMEOUT_SECS}s."),
         )
+        .with_fix("Check network connectivity and server availability.")
     })?
-    .map_err(map_ws_connect_error)?;
+    .map_err(|err| map_ws_connect_error(ws_url, err))?;
     Ok(stream)
 }
 
@@ -414,38 +435,42 @@ async fn run_initialize_handshake(
     stream: &mut WsStream,
     init_req: &RpcRequest,
 ) -> Result<InitializeResult, ProtocolError> {
-    let text = serde_json::to_string(init_req)
-        .map_err(|e| ProtocolError::invalid("serialize_request", e.to_string()))?;
+    let text = serde_json::to_string(init_req).map_err(|_| {
+        ProtocolError::invalid("serialize_request", "Failed to encode JSON-RPC request.")
+    })?;
     stream
         .send(WsMessage::Text(text.into()))
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("ws_send"),
-                format!("failed to send `initialize` over WebSocket: {e}"),
+                Some(rule::DAEMON_CLOSED),
+                "Failed to send `initialize` over WebSocket.",
             )
+            .with_fix("Verify the remote server is reachable and retry.")
         })?;
     let deadline = Duration::from_secs(RPC_TIMEOUT_SECS);
     tokio::time::timeout(deadline, async {
         while let Some(frame) = stream.next().await {
-            let msg = frame.map_err(|e| {
+            let msg = frame.map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("ws_recv"),
-                    format!("WebSocket closed during `initialize`: {e}"),
+                    Some(rule::DAEMON_DISCONNECTED),
+                    "WebSocket connection closed during `initialize`.",
                 )
+                .with_fix("Reconnect to the remote server.")
             })?;
             let payload = match msg {
                 WsMessage::Text(t) => t.as_bytes().to_vec(),
                 WsMessage::Binary(b) => b.to_vec(),
                 WsMessage::Ping(p) => {
-                    stream.send(WsMessage::Pong(p)).await.map_err(|e| {
+                    stream.send(WsMessage::Pong(p)).await.map_err(|_| {
                         ProtocolError::new(
                             ErrorCode::Unavailable,
-                            Some("ws_send"),
-                            format!("failed to send WebSocket pong during `initialize`: {e}"),
+                            Some(rule::DAEMON_DISCONNECTED),
+                            "WebSocket connection interrupted during `initialize`.",
                         )
+                        .with_fix("Reconnect to the remote server.")
                     })?;
                     continue;
                 }
@@ -453,34 +478,41 @@ async fn run_initialize_handshake(
                 WsMessage::Close(_) => {
                     return Err(ProtocolError::new(
                         ErrorCode::Unavailable,
-                        Some("ws_closed"),
-                        "server closed WebSocket during `initialize`",
-                    ));
+                        Some(rule::DAEMON_DISCONNECTED),
+                        "Remote server closed the WebSocket during `initialize`.",
+                    )
+                    .with_fix("Reconnect to the remote server."));
                 }
                 WsMessage::Frame(_) => continue,
             };
             if let RpcFrame::Response(resp) = parse_frame(&payload)? {
                 if resp.id == init_req.id {
                     let val = ClientCore::unwrap_response(resp)?;
-                    return serde_json::from_value(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    return serde_json::from_value(val).map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode"),
+                            "Remote server returned an invalid initialize response.",
+                        )
                     });
                 }
             }
         }
         Err(ProtocolError::new(
             ErrorCode::Unavailable,
-            Some("ws_eof"),
-            "WebSocket ended before `initialize` response",
-        ))
+            Some(rule::DAEMON_DISCONNECTED),
+            "WebSocket ended before `initialize` response.",
+        )
+        .with_fix("Reconnect to the remote server."))
     })
     .await
     .map_err(|_| {
         ProtocolError::new(
             ErrorCode::Unavailable,
-            Some("rpc_timeout"),
-            "timed out waiting for `initialize` over WebSocket",
+            Some(rule::REQUEST_TIMEOUT),
+            "Timed out waiting for `initialize` over WebSocket.",
         )
+        .with_fix("Check network connectivity and retry.")
     })?
 }
 
@@ -615,8 +647,8 @@ async fn replay_subscriptions(
             let mut core = shared.core.lock().map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Internal,
-                    Some("lock_poisoned"),
-                    "WebSocket core lock poisoned",
+                    Some(rule::INTERNAL),
+                    "Remote client state became unavailable after an unexpected internal failure.",
                 )
             })?;
             core.build_raw_request(
@@ -628,16 +660,17 @@ async fn replay_subscriptions(
                 .unwrap_or_default(),
             )
         };
-        let text = serde_json::to_string(&req)
-            .map_err(|e| ProtocolError::invalid("serialize_request", e.to_string()))?;
+        let text = serde_json::to_string(&req).map_err(|_| {
+            ProtocolError::invalid("serialize_request", "Failed to encode JSON-RPC request.")
+        })?;
         stream
             .send(WsMessage::Text(text.into()))
             .await
-            .map_err(|e| {
+            .map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("ws_resubscribe"),
-                    format!("failed to re-subscribe `{topic}`: {e}"),
+                    Some(rule::DAEMON_DISCONNECTED),
+                    format!("Failed to re-subscribe `{topic}` over WebSocket."),
                 )
             })?;
         // Await and validate the matching `subscribe` response before proceeding so
@@ -645,22 +678,22 @@ async fn replay_subscriptions(
         let req_id = req.id.clone();
         tokio::time::timeout(Duration::from_secs(RPC_TIMEOUT_SECS), async {
             while let Some(frame_res) = stream.next().await {
-                let msg = frame_res.map_err(|e| {
+                let msg = frame_res.map_err(|_| {
                     ProtocolError::new(
                         ErrorCode::Unavailable,
-                        Some("ws_resubscribe"),
-                        format!("WebSocket error waiting for re-subscribe `{topic}`: {e}"),
+                        Some(rule::DAEMON_DISCONNECTED),
+                        format!("WebSocket interrupted while re-subscribing `{topic}`."),
                     )
                 })?;
                 let payload = match msg {
                     WsMessage::Text(t) => t.as_bytes().to_vec(),
                     WsMessage::Binary(b) => b.to_vec(),
                     WsMessage::Ping(p) => {
-                        stream.send(WsMessage::Pong(p)).await.map_err(|e| {
+                        stream.send(WsMessage::Pong(p)).await.map_err(|_| {
                             ProtocolError::new(
                                 ErrorCode::Unavailable,
-                                Some("ws_send"),
-                                format!("failed to send pong during re-subscribe: {e}"),
+                                Some(rule::DAEMON_DISCONNECTED),
+                                "WebSocket interrupted while re-subscribing.",
                             )
                         })?;
                         continue;
@@ -669,8 +702,8 @@ async fn replay_subscriptions(
                     WsMessage::Close(_) => {
                         return Err(ProtocolError::new(
                             ErrorCode::Unavailable,
-                            Some("ws_closed"),
-                            format!("server closed WebSocket while re-subscribing `{topic}`"),
+                            Some(rule::DAEMON_DISCONNECTED),
+                            format!("Server closed WebSocket while re-subscribing `{topic}`."),
                         ));
                     }
                 };
@@ -707,16 +740,16 @@ async fn replay_subscriptions(
             }
             Err(ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("ws_eof"),
-                format!("WebSocket ended before re-subscribe confirmation for `{topic}`"),
+                Some(rule::DAEMON_DISCONNECTED),
+                format!("WebSocket ended before re-subscribe confirmation for `{topic}`."),
             ))
         })
         .await
         .map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("rpc_timeout"),
-                format!("timed out waiting for re-subscribe confirmation for `{topic}`"),
+                Some(rule::REQUEST_TIMEOUT),
+                format!("Timed out waiting for re-subscribe confirmation for `{topic}`."),
             )
         })??;
     }
@@ -758,21 +791,25 @@ async fn drive_connected_stream(
                 }
                 let text = match serde_json::to_string(&call.req) {
                     Ok(s) => s,
-                    Err(e) => {
+                    Err(_) => {
                         // best-effort: caller may have timed out and dropped its oneshot receiver.
-                        let _ = call.reply.send(Err(ProtocolError::invalid("serialize_request", e.to_string())));
+                        let _ = call.reply.send(Err(ProtocolError::invalid(
+                            "serialize_request",
+                            "Failed to encode JSON-RPC request.",
+                        )));
                         continue;
                     }
                 };
                 pending.insert(call.req.id.clone(), call.reply);
-                if let Err(e) = sink.send(WsMessage::Text(text.into())).await {
+                if sink.send(WsMessage::Text(text.into())).await.is_err() {
                     if let Some(tx) = pending.remove(&call.req.id) {
                         // best-effort: caller may have timed out and dropped its oneshot receiver.
                         let _ = tx.send(Err(ProtocolError::new(
                             ErrorCode::Unavailable,
-                            Some("ws_send"),
-                            format!("failed to send WebSocket request: {e}"),
-                        )));
+                            Some(rule::DAEMON_DISCONNECTED),
+                            "Failed to send request over remote WebSocket.",
+                        )
+                        .with_fix("Check server status before retrying if the action modifies state.")));
                     }
                     break;
                 }
@@ -815,8 +852,11 @@ async fn drive_connected_stream(
         // best-effort: caller may have already timed out before disconnect.
         let _ = tx.send(Err(ProtocolError::new(
             ErrorCode::Unavailable,
-            Some("ws_disconnected"),
-            "remote WebSocket connection interrupted",
+            Some(rule::DAEMON_DISCONNECTED),
+            "Remote WebSocket connection interrupted before receiving a reply.",
+        )
+        .with_fix(
+            "Check server status before retrying if the action modifies state.",
         )));
     }
     stop_permanently
@@ -858,11 +898,12 @@ fn record_observed_revision(shared: &WssShared, notif: &RpcNotification) {
 }
 
 pub(crate) fn build_ws_url(base_url: &str) -> Result<String, ProtocolError> {
-    let mut parsed = url::Url::parse(base_url).map_err(|e| {
+    let mut parsed = url::Url::parse(base_url).map_err(|_| {
         ProtocolError::invalid(
             "invalid_server_url",
-            format!("invalid server URL `{base_url}`: {e}"),
+            format!("Server URL `{base_url}` is not valid."),
         )
+        .with_fix("Use an `https://` or `http://` server URL.")
     })?;
     let ws_scheme = match parsed.scheme() {
         "https" => "wss",
@@ -870,14 +911,15 @@ pub(crate) fn build_ws_url(base_url: &str) -> Result<String, ProtocolError> {
         other => {
             return Err(ProtocolError::invalid(
                 "unsupported_scheme",
-                format!("unsupported WebSocket base scheme `{other}`"),
-            ));
+                format!("Unsupported WebSocket base scheme `{other}`."),
+            )
+            .with_fix("Use an `https://` or `http://` server URL."));
         }
     };
     parsed.set_scheme(ws_scheme).map_err(|()| {
         ProtocolError::invalid(
             "invalid_ws_url",
-            "failed to convert URL scheme to WebSocket",
+            "Failed to convert server URL scheme to WebSocket.",
         )
     })?;
     let trimmed_path = parsed.path().trim_end_matches('/');
@@ -903,20 +945,21 @@ pub(crate) fn build_rustls_client_config(
         ca_bundle.extra_roots().iter().cloned(),
         Arc::clone(&provider),
     )
-    .map_err(|e| {
+    .map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("tls_init"),
-            format!("failed to load the platform's TLS roots: {e}"),
+            "Failed to load the platform TLS trust store.",
         )
+        .with_fix("Verify your system TLS certificates and `YUNTA_CA_CERT` file.")
     })?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| {
+        .map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("tls_init"),
-                format!("failed to configure TLS 1.3: {e}"),
+                "Failed to configure TLS 1.3 for WebSocket client.",
             )
         })?
         .dangerous()
@@ -925,30 +968,34 @@ pub(crate) fn build_rustls_client_config(
     let cfg = if let Some(id_pem) = client_identity_pem {
         let mut certs = Vec::new();
         for cert in CertificateDer::pem_slice_iter(id_pem) {
-            certs.push(cert.map_err(|e| {
+            certs.push(cert.map_err(|_| {
                 ProtocolError::invalid(
-                    "invalid_client_identity",
-                    format!("invalid mTLS client certificate PEM: {e}"),
+                    rule::INVALID_CLIENT_IDENTITY,
+                    "Client TLS identity PEM contains malformed certificate data.",
                 )
+                .with_fix("Verify `YUNTA_CLIENT_IDENTITY_PEM` contains valid PEM certificates.")
             })?);
         }
         if certs.is_empty() {
             return Err(ProtocolError::invalid(
-                "invalid_client_identity",
-                "mTLS client identity PEM contains no certificates",
-            ));
+                rule::INVALID_CLIENT_IDENTITY,
+                "Client TLS identity PEM contains no certificates.",
+            )
+            .with_fix("Provide a PEM file with a client certificate and private key."));
         }
-        let key = PrivateKeyDer::from_pem_slice(id_pem).map_err(|e| {
+        let key = PrivateKeyDer::from_pem_slice(id_pem).map_err(|_| {
             ProtocolError::invalid(
-                "invalid_client_identity",
-                format!("invalid mTLS client private key PEM: {e}"),
+                rule::INVALID_CLIENT_IDENTITY,
+                "Client TLS identity PEM contains a missing or invalid private key.",
             )
+            .with_fix("Verify `YUNTA_CLIENT_IDENTITY_PEM` includes a valid PEM private key.")
         })?;
-        builder.with_client_auth_cert(certs, key).map_err(|e| {
+        builder.with_client_auth_cert(certs, key).map_err(|_| {
             ProtocolError::invalid(
-                "invalid_client_identity",
-                format!("mTLS client certificate and private key mismatch: {e}"),
+                rule::INVALID_CLIENT_IDENTITY,
+                "Client TLS certificate and private key do not match.",
             )
+            .with_fix("Ensure the certificate and key in `YUNTA_CLIENT_IDENTITY_PEM` match.")
         })?
     } else {
         builder.with_no_client_auth()
@@ -957,28 +1004,127 @@ pub(crate) fn build_rustls_client_config(
     Ok(Arc::new(cfg))
 }
 
-fn map_ws_connect_error(err: tokio_tungstenite::tungstenite::Error) -> ProtocolError {
-    if let tokio_tungstenite::tungstenite::Error::Http(resp) = &err {
-        let code = match resp.status().as_u16() {
-            401 => ErrorCode::Unauthenticated,
-            403 => ErrorCode::Forbidden,
-            400 => ErrorCode::Invalid,
-            _ => ErrorCode::Unavailable,
-        };
-        return ProtocolError::new(
-            code,
-            Some("ws_http_status"),
-            format!(
-                "remote WebSocket upgrade refused with HTTP {}",
-                resp.status()
-            ),
-        );
+fn map_ws_connect_error(target: &str, err: tokio_tungstenite::tungstenite::Error) -> ProtocolError {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    if let Some(tls) = rustls_error_in(&err) {
+        return tls_error_to_protocol(target, tls);
     }
-    ProtocolError::new(
-        ErrorCode::Unavailable,
-        Some("ws_connect"),
-        format!("cannot connect WebSocket to remote server: {err}"),
-    )
+
+    match &err {
+        WsError::Http(resp) => {
+            let status = resp.status().as_u16();
+            if let Some(mut proto) = resp
+                .body()
+                .as_deref()
+                .and_then(try_parse_protocol_error_body)
+            {
+                if status == 429 && proto.retry_after_ms.is_none() {
+                    if let Some(ms) = parse_retry_after_ms(resp.headers(), jiff::Timestamp::now()) {
+                        proto = proto.with_retry_after_ms(ms);
+                    }
+                }
+                return proto;
+            }
+            match status {
+                401 => ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some(rule::WS_HTTP_STATUS),
+                    "WebSocket authentication failed or your session token expired (HTTP 401).",
+                )
+                .with_fix("Sign in again with `yunta login` or set a valid `YUNTA_TOKEN`."),
+                403 => ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some(rule::WS_HTTP_STATUS),
+                    "WebSocket access denied by the remote server (HTTP 403).",
+                )
+                .with_fix(
+                    "Verify your account permissions or token scope, or sign in again with `yunta login`.",
+                ),
+                429 => {
+                    let retry_after_ms =
+                        parse_retry_after_ms(resp.headers(), jiff::Timestamp::now());
+                    let base = ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some(rule::RATE_LIMITED),
+                        "Remote server rate limit exceeded during WebSocket connect (HTTP 429).",
+                    );
+                    if let Some(ms) = retry_after_ms {
+                        base.with_retry_after_ms(ms)
+                            .with_fix(format!("Wait {} before retrying.", format_retry_wait(ms)))
+                    } else {
+                        base.with_fix("Wait briefly before retrying.")
+                    }
+                }
+                408 | 504 => ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::REQUEST_TIMEOUT),
+                    format!("Remote WebSocket handshake timed out (HTTP {status})."),
+                )
+                .with_fix("Retry the connection, or check network connectivity and server load."),
+                502 | 503 => ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::SERVER_UNREACHABLE),
+                    format!("Remote server is temporarily unavailable (HTTP {status})."),
+                )
+                .with_fix("Retry in a moment, or verify the remote server and proxy are running."),
+                400 => ProtocolError::new(
+                    ErrorCode::Invalid,
+                    Some(rule::WS_HTTP_STATUS),
+                    "Remote server rejected the WebSocket upgrade request (HTTP 400).",
+                ),
+                _ => ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::WS_HTTP_STATUS),
+                    format!("Remote WebSocket upgrade failed with HTTP {status}."),
+                ),
+            }
+        }
+        WsError::Tls(_) => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(rule::TLS_UNTRUSTED),
+            format!("TLS handshake failed while connecting WebSocket to `{target}`."),
+        )
+        .with_fix(format!(
+            "Verify the server's TLS certificate or set `{CA_CERT_ENV}` to the server's root CA PEM file."
+        )),
+        WsError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::REQUEST_TIMEOUT),
+                format!("Timed out connecting WebSocket to `{target}`."),
+            )
+            .with_fix("Check network connectivity and retry."),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable => {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::NETWORK_UNREACHABLE),
+                    format!("Network is unreachable while connecting WebSocket to `{target}`."),
+                )
+                .with_fix("Check your network connection and server address.")
+            }
+            kind => ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::WS_CONNECT),
+                format!(
+                    "Could not connect WebSocket to `{target}` ({}).",
+                    crate::io_kind_description(kind)
+                ),
+            )
+            .with_fix("Verify the remote server is running and reachable."),
+        },
+        WsError::Url(_) => ProtocolError::invalid(
+            "invalid_ws_url",
+            format!("WebSocket URL `{target}` is not valid."),
+        )
+        .with_fix("Verify the configured server URL."),
+        _ => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(rule::WS_CONNECT),
+            format!("WebSocket handshake with `{target}` failed."),
+        )
+        .with_fix("Verify the remote server supports WebSocket connections and retry."),
+    }
 }
 
 #[cfg(test)]
@@ -1012,5 +1158,148 @@ mod tests {
             build_rustls_client_config(&ClientCaBundle::default(), Some(b"not-an-identity"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn map_ws_connect_error_classifies_http_tls_timeout_and_connect_cleanly() {
+        use tokio_tungstenite::tungstenite::error::TlsError;
+        use tokio_tungstenite::tungstenite::Error as WsError;
+
+        let target = "wss://yunta.internal/ws";
+
+        // 1. 401 -> Unauthenticated + yunta login / YUNTA_TOKEN.
+        let resp_401 = http::Response::builder().status(401).body(None).unwrap();
+        let err_401 = map_ws_connect_error(target, WsError::Http(Box::new(resp_401)));
+        assert_eq!(err_401.code, ErrorCode::Unauthenticated);
+        assert_eq!(err_401.rule.as_deref(), Some(rule::WS_HTTP_STATUS));
+        let fix_401 = err_401.fix.as_deref().unwrap();
+        assert!(fix_401.contains("yunta login") && fix_401.contains("YUNTA_TOKEN"));
+
+        // 2. 403 -> Forbidden.
+        let resp_403 = http::Response::builder().status(403).body(None).unwrap();
+        let err_403 = map_ws_connect_error(target, WsError::Http(Box::new(resp_403)));
+        assert_eq!(err_403.code, ErrorCode::Forbidden);
+        assert_eq!(err_403.rule.as_deref(), Some(rule::WS_HTTP_STATUS));
+
+        // 3. 429 with Retry-After -> RATE_LIMITED + retry_after_ms.
+        let resp_429 = http::Response::builder()
+            .status(429)
+            .header(http::header::RETRY_AFTER, "12")
+            .body(None)
+            .unwrap();
+        let err_429 = map_ws_connect_error(target, WsError::Http(Box::new(resp_429)));
+        assert_eq!(err_429.code, ErrorCode::Unavailable);
+        assert_eq!(err_429.rule.as_deref(), Some(rule::RATE_LIMITED));
+        assert_eq!(err_429.retry_after_ms, Some(12_000));
+
+        // 4. Structured ProtocolError JSON in upgrade rejection body is preserved.
+        let proto = ProtocolError::refused(rule::FEATURE_DISABLED, "WebSocket disabled.")
+            .with_fix("Enable remote WebSocket support.");
+        let resp_proto = http::Response::builder()
+            .status(403)
+            .body(Some(serde_json::to_vec(&proto).unwrap()))
+            .unwrap();
+        let err_proto = map_ws_connect_error(target, WsError::Http(Box::new(resp_proto)));
+        assert_eq!(err_proto.code, ErrorCode::Refused);
+        assert_eq!(err_proto.rule.as_deref(), Some(rule::FEATURE_DISABLED));
+        assert_eq!(err_proto.problem, "WebSocket disabled.");
+
+        // 5. TLS -> TLS_UNTRUSTED advising YUNTA_CA_CERT without raw rustls text.
+        let err_tls = map_ws_connect_error(
+            target,
+            WsError::Tls(TlsError::Rustls(Box::new(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ))),
+        );
+        assert_eq!(err_tls.code, ErrorCode::Unavailable);
+        assert_eq!(err_tls.rule.as_deref(), Some(rule::TLS_UNTRUSTED));
+        assert!(crate::reached_no_daemon(&err_tls));
+        assert!(err_tls.fix.as_deref().unwrap().contains("YUNTA_CA_CERT"));
+        assert!(!err_tls.problem.contains("UnknownIssuer"));
+
+        // 6. Timeout and network/connect IO errors without raw OS or tungstenite strings.
+        let err_to = map_ws_connect_error(
+            target,
+            WsError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        );
+        assert_eq!(err_to.rule.as_deref(), Some(rule::REQUEST_TIMEOUT));
+
+        let err_conn = map_ws_connect_error(
+            target,
+            WsError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        );
+        assert_eq!(err_conn.rule.as_deref(), Some(rule::WS_CONNECT));
+        assert!(crate::reached_no_daemon(&err_conn));
+        assert!(!err_conn.problem.contains("os error"));
+
+        let err_net = map_ws_connect_error(
+            target,
+            WsError::Io(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable)),
+        );
+        assert_eq!(err_net.rule.as_deref(), Some(rule::NETWORK_UNREACHABLE));
+
+        let err_drop = map_ws_connect_error(target, WsError::ConnectionClosed);
+        assert_eq!(err_drop.rule.as_deref(), Some(rule::WS_CONNECT));
+        assert!(!err_drop.problem.contains("tungstenite"));
+    }
+
+    #[tokio::test]
+    async fn wss_connect_against_http_401_and_429_listeners_classifies_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            // Connection 1: 401
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+            // Connection 2: 429 with Retry-After
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let err_401 = WssClient::connect(
+            &endpoint,
+            "bad-token",
+            "yunta-test",
+            "0.1.0",
+            RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("401 must fail");
+        assert_eq!(err_401.code, ErrorCode::Unauthenticated);
+        assert_eq!(err_401.rule.as_deref(), Some(rule::WS_HTTP_STATUS));
+
+        let err_429 = WssClient::connect(
+            &endpoint,
+            "token",
+            "yunta-test",
+            "0.1.0",
+            RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("429 must fail");
+        assert_eq!(err_429.code, ErrorCode::Unavailable);
+        assert_eq!(err_429.rule.as_deref(), Some(rule::RATE_LIMITED));
+        assert_eq!(err_429.retry_after_ms, Some(9_000));
+
+        let _ = server_task.await;
     }
 }

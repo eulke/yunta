@@ -51,8 +51,11 @@ impl RunningBridge {
         address: SocketAddr,
         routes: Router,
     ) -> Result<(), ProtocolError> {
-        let cannot =
-            |error| ProtocolError::internal(format!("cannot listen at {address}: {error}"));
+        let cannot = |error| {
+            tracing::warn!(%address, %error, "bridge listener failed to bind");
+            ProtocolError::internal(format!("Could not listen at `{address}`."))
+                .with_fix("Verify the listen address and port are available.")
+        };
         let listener = TcpListener::bind(address).await.map_err(cannot)?;
         let address = listener.local_addr().map_err(cannot)?;
 

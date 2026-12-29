@@ -65,11 +65,13 @@ pub fn prepare_practice(
 ) -> Result<(PathBuf, RunArgs), CliOutput> {
     let directory = args.directory.unwrap_or_else(practice_root);
     let fail = |e: io::Error| {
+        tracing::warn!(directory = %directory.display(), error = %e, "cannot prepare practice directory");
         render_error_output(
             &ProtocolError::internal(format!(
-                "Cannot prepare practice in {}. {e}",
+                "Cannot prepare practice in {}.",
                 directory.display()
-            )),
+            ))
+            .with_fix("Check directory permissions and try again."),
             flags,
             stream,
         )
@@ -120,11 +122,9 @@ pub fn prepare_practice(
             render_error_output(
                 &ProtocolError::invalid(
                     "practice_directory_exists",
-                    format!(
-                        "{} already exists. Choose a new path with --directory.",
-                        root.display()
-                    ),
-                ),
+                    format!("`{}` already exists.", root.display()),
+                )
+                .with_fix("Choose a new path with `--directory`."),
                 flags,
                 stream,
             )

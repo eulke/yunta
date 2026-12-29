@@ -99,8 +99,9 @@ pub(super) fn ambiguous_routing_rule() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
         Some("ambiguous_routing_rule"),
-        "Multiple workspace routing rules match this request. Specify an explicit destination or narrow the rule conditions.",
+        "Multiple workspace routing rules match this request.",
     )
+    .with_fix("Specify an explicit destination or narrow the rule conditions.")
 }
 
 /// Asks whose of `workspaces` a request is.
@@ -121,10 +122,12 @@ fn which_one<'a>(rule: &str, kind: &str, ids: impl IntoIterator<Item = &'a str>)
     let ids: BTreeSet<&str> = ids.into_iter().collect();
     let named: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
     let named = named.join(", ");
-    let fix = format!("Several {kind} fit this request: {named}. Say which one it is for.");
+    let problem = format!("Several {kind} fit this request: {named}.");
     let mut data = serde_json::Map::new();
     data.insert(kind.to_owned(), json!(ids));
-    ProtocolError::invalid(rule, fix).with_data(Value::Object(data))
+    ProtocolError::invalid(rule, problem)
+        .with_fix("Say which one it is for.")
+        .with_data(Value::Object(data))
 }
 
 /// `error` for whoever can repeat it where anybody reads. The teams and the projects that a question
@@ -135,16 +138,15 @@ pub(super) fn in_public(error: ProtocolError) -> ProtocolError {
         Some(rule::PROJECT_REQUIRED) => "projects",
         _ => return error,
     };
-    error.with_fix(format!(
-        "Several {kind} fit this request. Say which one it is for."
-    ))
+    error.with_problem(format!("Several {kind} fit this request."))
 }
 
 pub(super) fn workflow_required() -> ProtocolError {
     ProtocolError::invalid(
         rule::WORKFLOW_REQUIRED,
-        "Nothing says which workflow to run. Name one in the request, or in a rule of the workspace.",
+        "Nothing says which workflow to run.",
     )
+    .with_fix("Name one in the request, or in a rule of the workspace.")
 }
 
 pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {

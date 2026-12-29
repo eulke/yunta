@@ -2,13 +2,21 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  type ErrorComponentProps,
   Link,
   Outlet,
   redirect,
+  useRouter,
 } from "@tanstack/react-router";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { AppShell } from "../components/AppShell";
-import { EmptyState, LoadingSkeleton } from "../components/StateNotice";
+import {
+  EmptyState,
+  ErrorFallback,
+  isChunkLoadError,
+  LoadingSkeleton,
+  tryChunkReloadRecovery,
+} from "../components/StateNotice";
 import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
 import type { HealthSearchParams } from "../features/health/HealthPage";
 import { InboxPage } from "../features/inbox/InboxPage";
@@ -515,9 +523,33 @@ const routeTree = rootRoute.addChildren([
   initiativesRedirectRoute,
 ]);
 
+function RouteErrorComponent({ error, reset }: ErrorComponentProps) {
+  const routerInstance = useRouter();
+  const [reloading, setReloading] = useState(false);
+
+  useEffect(() => {
+    if (isChunkLoadError(error) && tryChunkReloadRecovery()) {
+      setReloading(true);
+    }
+  }, [error]);
+
+  return (
+    <ErrorFallback
+      error={error}
+      reloading={reloading}
+      insideRouter
+      onRetry={() => {
+        reset();
+        void routerInstance.invalidate();
+      }}
+    />
+  );
+}
+
 export const router = createRouter({
   routeTree,
   defaultPreload: "intent",
+  defaultErrorComponent: RouteErrorComponent,
   parseSearch: parsePlainSearch,
   stringifySearch: stringifyPlainSearch,
 });

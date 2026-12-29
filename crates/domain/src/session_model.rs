@@ -78,6 +78,13 @@ impl From<&SessionFailureCause> for RelayCause {
             SessionFailureCause::DisallowedModel { .. } => Self::NotAllowed,
             SessionFailureCause::Died
             | SessionFailureCause::Silent
+            | SessionFailureCause::StartupTimeout
+            | SessionFailureCause::ProcessSpawnFailed
+            | SessionFailureCause::SandboxRefused { .. }
+            | SessionFailureCause::PolicyRefused { .. }
+            | SessionFailureCause::TurnTruncated
+            | SessionFailureCause::PromptRenderFailed { .. }
+            | SessionFailureCause::ProcessExited { .. }
             | SessionFailureCause::RefusedFinal { .. }
             | SessionFailureCause::Unreachable
             | SessionFailureCause::ContextExhausted

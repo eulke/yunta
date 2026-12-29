@@ -26,7 +26,7 @@ import { ConfirmModal } from "./ConfirmModal";
 import { MoreMenu, SectionLinks } from "./Navigation";
 import { type ProjectChoices, ProjectChoicesContext } from "./projectChoices";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
-import { ReadOnlyBanner } from "./StateNotice";
+import { ErrorBanner, ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
 
 const LazyCommandPalette = lazy(async () => {
@@ -46,7 +46,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({
     select: (s) => s.matches.at(-1)?.pathname ?? s.location.pathname,
   });
-  const { connectionState, authError, clearAuthError } = useRealtime();
+  const { connectionState, authError, wsError, clearAuthError, reconnectRealtime } = useRealtime();
   const initQuery = useInitialize();
   const daemonStatusQuery = useDaemonStatus(initQuery.isSuccess && !authError);
   const maintenanceReason =
@@ -376,7 +376,11 @@ export function AppShell({ children }: { children: ReactNode }) {
       ) : null}
 
       {/* The window of a run says by itself what a person can still do without the daemon. */}
-      {initQuery.data && connectionState === "reconnecting" && !isRunRoute ? (
+      {initQuery.data && wsError && connectionState !== "connected" ? (
+        <div className="mx-auto w-full max-w-5xl px-4 pt-3 md:px-6">
+          <ErrorBanner error={wsError} onRetry={reconnectRealtime} />
+        </div>
+      ) : initQuery.data && connectionState === "reconnecting" && !isRunRoute ? (
         <div
           role="status"
           className="border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-1.5 text-center text-caption text-tone-warning-fg"
@@ -416,9 +420,24 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div
         className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))]"} ${isFocusRoute || isRunRoute ? "" : "lg:pb-8"} ${isRunRoute ? "min-h-0 lg:pb-0" : ""} ${fillsWindow ? "flex flex-col max-[560px]:pb-0" : ""}`}
       >
-        <SetupReturnTarget.Provider value={setSetupTarget}>
-          <ProjectChoicesContext value={projectChoices}>{children}</ProjectChoicesContext>
-        </SetupReturnTarget.Provider>
+        {initQuery.isError ? (
+          <main className="mx-auto w-full max-w-2xl px-4 py-10 space-y-4">
+            <div className="space-y-1">
+              <h1 className="text-title2 text-ink-primary">Workspace unavailable</h1>
+              <p className="text-body text-ink-muted">
+                Yunta could not initialize this session with the daemon.
+              </p>
+            </div>
+            <ErrorBanner
+              error={initQuery.error}
+              onRetry={() => void initQuery.refetch({ cancelRefetch: false })}
+            />
+          </main>
+        ) : (
+          <SetupReturnTarget.Provider value={setSetupTarget}>
+            <ProjectChoicesContext value={projectChoices}>{children}</ProjectChoicesContext>
+          </SetupReturnTarget.Provider>
+        )}
       </div>
 
       {!isFocusRoute ? (

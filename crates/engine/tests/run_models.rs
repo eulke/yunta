@@ -693,7 +693,7 @@ async fn a_model_in_a_list_is_checked_as_a_runner_is() {
         let model = model.as_ref().map(ToString::to_string);
         assert_eq!(model.as_deref(), stands_for, "{next}");
         let refused = engine.start_run(&request("build", &[]), alice()).await;
-        let refused = refused.err().and_then(|refusal| refusal.rule);
+        let refused = refused.err().and_then(|refusal| refusal.into_inner().rule);
         assert_eq!(refused.as_deref(), stops, "{next}: {report:#?}");
         assert_eq!(report.ok(), stops.is_none(), "{next}: {report:#?}");
         assert_eq!(report.warnings, Vec::from_iter(warns), "{next}");
@@ -2208,7 +2208,7 @@ async fn a_model_sent_after_another_resume_hears_that_the_run_goes_on() {
         let checked = engine.launches_of_a_resume(&one_for_both).unwrap_err();
         let recorded = engine.commit_resume(&one_for_both, alice());
         assert_eq!(recorded.unwrap_err(), checked);
-        checked.rule.unwrap()
+        checked.into_inner().rule.unwrap().into_string()
     };
     assert_eq!(why(), "reviewers_share_model");
     let plain = to_resume(&stopped, None, None);
@@ -2277,7 +2277,7 @@ async fn a_failure_that_waits_takes_the_model_with_its_answer() {
             .expect_err(model);
         assert_eq!(refused.rule.as_deref(), Some("failure_waits"), "{model}");
         assert_eq!(
-            refused.fix,
+            refused.problem,
             "build failed and waits for an answer. Answer it with retry and the model."
         );
         assert_eq!(events(&engine, &run), before, "{model}");
@@ -2452,7 +2452,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
             (None, false),
         ] {
             let again = engine.resolve_decision(&send(model), alice()).await;
-            let rule = again.err().and_then(|refused| refused.rule);
+            let rule = again.err().and_then(|refused| refused.into_inner().rule);
             let expected = (!same).then_some("decision_already_resolved");
             assert_eq!(rule.as_deref(), expected, "{model:?}");
         }
@@ -2476,7 +2476,7 @@ async fn reviewers_that_must_differ_never_share_a_model() {
     assert_eq!(issues, [said]);
     let refused = engine.start_run(&same, alice()).await.unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("reviewers_share_model"));
-    assert!(refused.fix.starts_with(said), "{refused:?}");
+    assert!(refused.problem.starts_with(said), "{refused:?}");
     assert!(engine.list_runs().unwrap().is_empty());
 }
 
@@ -3028,12 +3028,15 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     let engine = project.engine_before_codex_lists(quota_spent(1));
     let run = start(&engine, "build", &[]).await;
     let before = events(&engine, &run);
-    let astra = "Codex has not listed its models, so the newest GPT Astra is not known. Pick a \
-                 version, or look for new models and try again.";
+    let astra = (
+        "Codex has not listed its models, so the newest GPT Astra is not known.".to_string(),
+        "Pick a version, or look for new models and try again.".to_string(),
+    );
     let refused = |answered: Result<RunView, ProtocolError>| {
         let refusal = answered.map(|run| ran(&run)).unwrap_err();
         assert_eq!(refusal.rule.as_deref(), Some("models_not_listed"));
-        refusal.fix
+        let refusal = refusal.into_inner();
+        (refusal.problem, refusal.fix.unwrap_or_default())
     };
 
     project.configure(&RUNNERS.replace(
@@ -3055,8 +3058,10 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     let said = refused(resume(&engine, &stopped, Some("codex"), None).await);
     assert_eq!(
         said,
-        "Codex has not listed its models, so its default is not known. Pick a version, or look \
-         for new models and try again."
+        (
+            "Codex has not listed its models, so its default is not known.".to_string(),
+            "Pick a version, or look for new models and try again.".to_string(),
+        )
     );
     assert_eq!(events(&engine, &run), before);
 }
@@ -3151,12 +3156,12 @@ async fn a_rebind_a_start_would_refuse_is_withheld() {
         let of_a_start = started.map(|run| ran(&run)).unwrap_err();
         assert_eq!(of_a_start.rule.as_deref(), Some(rule));
         let withheld = rebind_withheld(&engine, &run);
-        assert_eq!(withheld.as_ref(), Some(&of_a_start.fix), "{is}");
+        assert_eq!(withheld.as_ref(), Some(&of_a_start.problem), "{is}");
         let refused = answer(&engine, &run, "rebind", None).await;
         let refused = refused.map(|run| ran(&run)).unwrap_err();
         assert_eq!(
-            (&refused.rule, &refused.fix),
-            (&of_a_start.rule, &of_a_start.fix),
+            (&refused.rule, &refused.problem, &refused.fix),
+            (&of_a_start.rule, &of_a_start.problem, &of_a_start.fix),
             "{is}"
         );
         assert_eq!(events(&engine, &run), before);
@@ -3205,7 +3210,8 @@ async fn a_level_written_wrong_in_a_list_is_refused_as_in_a_pick() {
         let started = engine.start_run(&request("build", &[]), alice()).await;
         let started = started.map(|run| ran(&run)).unwrap_err();
         assert_eq!(started.rule.as_deref(), Some("effort_not_offered"));
-        assert_eq!(started.fix, format!("{message} {levels}"));
+        assert_eq!(started.problem, message);
+        assert_eq!(started.fix.as_deref(), Some(levels));
     }
 
     project.configure(
@@ -3915,7 +3921,7 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("runner_for_reviewers"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "review has several reviewers, each with its own runner. Pick a model for one of them, as \
          review@reviewer=codex/gpt-6.3-astra."
     );
@@ -3938,7 +3944,7 @@ async fn a_runner_with_no_step_to_take_is_refused() {
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("runner_without_step"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "This run left no step halfway, so spare has none to take. Pick a model for a step to \
          come, as <step>=codex/gpt-6.3-astra."
     );

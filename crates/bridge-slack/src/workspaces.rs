@@ -219,7 +219,9 @@ pub(super) fn refusal_text(
 ) -> Option<String> {
     let text = which_place(command, refusal).or_else(|| {
         match (refusal.rule.as_deref()?, asked_in) {
-            (rule::ACCOUNT_NOT_LINKED, _) => Some(refusal.fix.clone()),
+            (rule::ACCOUNT_NOT_LINKED, _) => {
+                Some(yunta_bridge::render::views::present_error(refusal).inline_text())
+            }
             (rule::WORKFLOW_REQUIRED, _) => Some(
                 "Nothing says which workflow to run. Name one after `/yunta run`. `/yunta workflows` lists them."
                     .into(),
@@ -523,7 +525,7 @@ pub(super) async fn handle_command(
             return match state.bridge.has_workspaces().await {
                 Ok(true) => Some(private(&format!(
                     "{} Use /yunta status <work-id> here for what you asked for.",
-                    runs_of_teams().fix
+                    yunta_bridge::render::views::present_error(&runs_of_teams()).inline_text()
                 ))),
                 Ok(false) => None,
                 Err(_) => Some(unavailable()),

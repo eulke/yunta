@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::{save_checked_layer, DaemonConnection, DesktopTransport};
+use crate::errors::{decode_protocol_error, present_protocol_inline, task_failed_message};
 use crate::plans_and_prices::{PlansAndPrices, Question};
 use crate::preview;
 use crate::workspace::ConfigScope;
@@ -119,7 +120,9 @@ impl DaemonConnection {
         let answer = self.ask::<T, _>(method, params);
         let store = self.store.clone();
         cx.spawn(async move |_, cx| {
-            let answer = answer.await.map_err(|error| error.to_string());
+            let answer = answer
+                .await
+                .map_err(|error| present_protocol_inline(&error));
             cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     let stayed =
@@ -172,8 +175,8 @@ impl DaemonConnection {
         });
         cx.spawn(async move |conn, cx| {
             let answer = match call.await {
-                Ok(answer) => answer.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(answer) => answer.map_err(|error| present_protocol_inline(&error)),
+                Err(error) => Err(task_failed_message("saving the price", &error)),
             };
             cx.update(|cx| {
                 // The connection lives as long as the app.
@@ -209,20 +212,24 @@ async fn save_edit(
     edit: ConfigEdit,
 ) -> Result<(), ProtocolError> {
     let scope = ConfigScope::Person.api_scope().to_owned();
-    let not_that = |error: &dyn std::fmt::Display| {
-        ProtocolError::new(ErrorCode::Internal, Some("decode"), error.to_string())
-    };
-    let params = ConfigGetParams {
-        scope: Some(scope.clone()),
-        project: None,
-    };
     let file = transport
-        .invoke_for_generation(generation, Method::ConfigGet, json!(params))
+        .invoke_for_generation(
+            generation,
+            Method::ConfigGet,
+            json!(ConfigGetParams {
+                scope: Some(scope.clone()),
+                project: None,
+            }),
+        )
         .await?;
-    let file = match serde_json::from_value(file).map_err(|error| not_that(&error))? {
+    let file = match serde_json::from_value(file).map_err(|error| decode_protocol_error(&error))? {
         ConfigGetResult::Source(file) => file,
         ConfigGetResult::Resolved(_) => {
-            return Err(not_that(&"The daemon did not return your configuration."))
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode"),
+                "The daemon did not return your configuration.",
+            ))
         }
     };
     let params = ConfigEditParams {
@@ -234,7 +241,8 @@ async fn save_edit(
     let edited = transport
         .invoke_for_generation(generation, Method::ConfigEdit, json!(params))
         .await?;
-    let edited: ConfigForm = serde_json::from_value(edited).map_err(|error| not_that(&error))?;
+    let edited: ConfigForm =
+        serde_json::from_value(edited).map_err(|error| decode_protocol_error(&error))?;
     let layer = ConfigSaveParams {
         scope,
         source: edited.source,

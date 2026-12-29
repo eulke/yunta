@@ -2,9 +2,10 @@
 //! knowledge, continuous learning, merge queue, initiatives, adoption, and deployments.
 
 use serde_json::{json, Value};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 
-use super::{CliOutput, CommandCtx};
+use super::{unreadable_file_error, CliOutput, CommandCtx};
 use crate::cli::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
     LearningAction, MergeQueueAction, WorkAction, WorkspaceAction,
@@ -38,10 +39,9 @@ pub(super) async fn handle_work(ctx: &CommandCtx<'_>, action: WorkAction) -> Cli
             let mut parsed_inputs = std::collections::BTreeMap::new();
             for raw in inputs {
                 let Some((k, v)) = raw.split_once('=') else {
-                    return CliOutput::err(
-                        format!(
-                            "yunta work submit: invalid --input `{raw}` (expected KEY=VALUE)\n"
-                        ),
+                    return ctx.render_usage_error(
+                        "invalid_input",
+                        &format!("Invalid `--input` `{raw}`: expected `KEY=VALUE`."),
                         2,
                     );
                 };
@@ -98,15 +98,23 @@ pub(super) async fn handle_workspace(ctx: &CommandCtx<'_>, action: WorkspaceActi
         WorkspaceAction::Save { file } => {
             let raw = match tokio::fs::read(&file).await {
                 Ok(bytes) => bytes,
+                Err(e) => return ctx.render_error_with_code(&unreadable_file_error(&file, &e), 1),
+            };
+            let workspace = match serde_json::from_slice::<yunta_domain::workspaces::Workspace>(
+                &raw,
+            ) {
+                Ok(w) => w,
                 Err(e) => {
-                    return CliOutput::err(format!("Cannot read {}. {e}\n", file.display()), 1)
+                    tracing::warn!(path = %file.display(), error = %e, "invalid workspace JSON");
+                    return ctx.render_error(
+                        &ProtocolError::invalid(
+                            "invalid_workspace_json",
+                            format!("Invalid workspace JSON in `{}`.", file.display()),
+                        )
+                        .with_fix("Fix the workspace definition and try again."),
+                    );
                 }
             };
-            let workspace =
-                match serde_json::from_slice::<yunta_domain::workspaces::Workspace>(&raw) {
-                    Ok(w) => w,
-                    Err(e) => return CliOutput::err(format!("Invalid workspace. {e}\n"), 2),
-                };
             ctx.exec(Method::WorkspaceSave, json!({"workspace":workspace}))
                 .await
         }
@@ -160,21 +168,19 @@ pub(super) async fn handle_ingest(ctx: &CommandCtx<'_>, action: IngestAction) ->
             let raw = match tokio::fs::read_to_string(&envelope).await {
                 Ok(s) => s,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!(
-                            "yunta ingest submit: cannot read `{}`: {err}\n",
-                            envelope.display()
-                        ),
-                        1,
-                    );
+                    return ctx.render_error_with_code(&unreadable_file_error(&envelope, &err), 1);
                 }
             };
             let parsed: Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!("yunta ingest submit: invalid JSON: {err}\n"),
-                        2,
+                    tracing::warn!(path = %envelope.display(), error = %err, "invalid ingestion JSON");
+                    return ctx.render_error(
+                        &ProtocolError::invalid(
+                            "invalid_ingest_json",
+                            format!("Invalid JSON in `{}`.", envelope.display()),
+                        )
+                        .with_fix("Fix the JSON envelope and try again."),
                     );
                 }
             };
@@ -344,25 +350,22 @@ pub(super) async fn handle_initiative(ctx: &CommandCtx<'_>, action: InitiativeAc
             ref workspace,
         } => {
             let is_define = matches!(action, InitiativeAction::Define { .. });
-            let label = if is_define { "define" } else { "check" };
             let raw = match tokio::fs::read_to_string(spec).await {
                 Ok(s) => s,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!(
-                            "yunta initiative {label}: cannot read `{}`: {err}\n",
-                            spec.display()
-                        ),
-                        1,
-                    );
+                    return ctx.render_error_with_code(&unreadable_file_error(spec, &err), 1);
                 }
             };
             let parsed: Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!("yunta initiative {label}: invalid JSON spec: {err}\n"),
-                        2,
+                    tracing::warn!(path = %spec.display(), error = %err, "invalid initiative JSON");
+                    return ctx.render_error(
+                        &ProtocolError::invalid(
+                            "invalid_initiative_json",
+                            format!("Invalid JSON spec in `{}`.", spec.display()),
+                        )
+                        .with_fix("Fix the initiative JSON spec and try again."),
                     );
                 }
             };

@@ -6,8 +6,10 @@
 //
 // Reached by: `crates/testkit/data/new_run_script.json`, `crates/protocol/src/views.rs`.
 
-import { describe, expect, it } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
 import type { ProjectChoice } from "../../components/projectChoices";
+import { YuntaWebClient, yuntaClient } from "../../protocol/client";
 import type {
   ExecutionFallback,
   PreflightReport,
@@ -27,6 +29,7 @@ import {
   shownDock,
   shownSection,
 } from "../models/pickerScript";
+import { Draft } from "./draft";
 import type { LimitPicker, OnLine } from "./limit";
 import {
   type Action,
@@ -231,15 +234,21 @@ class Screen {
         const { step: _step, ...sent } = step;
         const run = requestOf(sent);
         const call = this.sent.shift();
-        return expect(call).toEqual(
-          step.step === "preflight_sent"
-            ? {
-                kind: "preflight",
-                question: expect.any(Number),
-                params: { ...run, mode: "readiness" },
-              }
-            : { kind: "start", params: { ...run, return_after_commit: true } },
-        );
+        if (step.step === "preflight_sent") {
+          return expect(call).toEqual({
+            kind: "preflight",
+            question: expect.any(Number),
+            params: { ...run, mode: "readiness" },
+          });
+        }
+        expect(call).toEqual({
+          kind: "start",
+          params: { ...run, return_after_commit: true, idempotency_key: expect.any(String) },
+        });
+        if (call?.kind === "start") {
+          expect(call.params.idempotency_key?.length).toBeGreaterThan(0);
+        }
+        return;
       }
       case "models_listed":
         return this.listModels(step.changes);
@@ -672,7 +681,7 @@ describe("a correction", () => {
     expect(model.notice()).toBeNull();
     expect(sentBy(start)?.kind).toBe("start");
     expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, idempotency_key: "key-0" });
-    model.startFailed({ fix: "try again later" });
+    model.startFailed({ code: "unavailable", problem: "try again later" });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
     expect(sentBy(again)?.params).toEqual(sentBy(start)?.params);
   });
@@ -684,7 +693,7 @@ describe("a correction", () => {
     answerTo(model, model.act({ kind: "start" }));
     const repeat = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
     expect(sentBy(repeat)?.params).toMatchObject({ base: STOPPED.base_sha });
-    model.startFailed({ fix: "try again later" });
+    model.startFailed({ code: "unavailable", problem: "try again later" });
     const title = model.title();
     expect(titleText(title)).toBe("Run a correction in payments-api from the same commit");
     expect(title.fromChanged).toBe(true);
@@ -715,7 +724,7 @@ describe("a correction", () => {
       const start = answerTo(model, asks, "def5678");
       expect(sentBy(start)?.params).toMatchObject({ follows: STOPPED.id, base: "def5678" });
       expect(model.notice()).toBeNull();
-      model.startFailed({ fix: "try again later" });
+      model.startFailed({ code: "unavailable", problem: "try again later" });
       expect(titleText(model.title())).toBe("Run a correction in payments-api from main");
     }
   });
@@ -736,7 +745,8 @@ describe("a correction", () => {
     const model = correction();
     const asks = model.act({ kind: "start" });
     const failed = model.checkFailed(questionOf(asks).question, {
-      fix: "the daemon is shutting down",
+      code: "unavailable",
+      problem: "the daemon is shutting down",
     });
     expect(model.notice()?.says).toEqual([{ lead: "The daemon is shutting down.", text: "" }]);
     const wayOut: WayOut = { at: "here", remedy: { kind: "try_again" } };
@@ -841,7 +851,7 @@ describe("a run that follows another one", () => {
     const keyOf = (text: string) => {
       model.act({ kind: "type", field: { kind: "text" }, text });
       const start = sentBy(model.act({ kind: "start" }));
-      model.startFailed({ fix: "The connection dropped." });
+      model.startFailed({ code: "unavailable", problem: "The connection dropped." });
       return start?.params.idempotency_key;
     };
     const first = keyOf("Round credits too");
@@ -1402,7 +1412,10 @@ describe("what the daemon answers", () => {
     const model = opened(NewRun.of(TARGET));
     model.act({ kind: "type", field: TEXT, text: "Fix it" });
     model.act({ kind: "start" });
-    const failed = model.startFailed({ fix: "the daemon is shutting down" });
+    const failed = model.startFailed({
+      code: "unavailable",
+      problem: "the daemon is shutting down",
+    });
     expect(model.notice()?.says).toEqual([{ lead: "The daemon is shutting down.", text: "" }]);
     expect(failed.focus).toEqual({
       kind: "way_out",
@@ -1416,11 +1429,11 @@ describe("what the daemon answers", () => {
   it.each([
     ["commands.test is missing", "commands.test is missing."],
     ["workflow: not a name", "Workflow: not a name."],
-  ])("reads %s as a sentence that keeps a name of the code as it is", (fix, said) => {
+  ])("reads %s as a sentence that keeps a name of the code as it is", (problem, said) => {
     const model = opened(NewRun.of(TARGET));
     model.act({ kind: "type", field: TEXT, text: "Fix it" });
     model.act({ kind: "start" });
-    model.startFailed({ fix });
+    model.startFailed({ code: "invalid", problem });
     expect(model.notice()?.says).toEqual([{ lead: said, text: "" }]);
   });
 
@@ -1428,7 +1441,7 @@ describe("what the daemon answers", () => {
     const model = opened(NewRun.of(TARGET));
     model.act({ kind: "type", field: TEXT, text: "Fix it" });
     model.act({ kind: "start" });
-    model.startFailed({ fix: "the daemon is in maintenance" });
+    model.startFailed({ code: "unavailable", problem: "the daemon is in maintenance" });
     expect(model.notice()).not.toBeNull();
     const again = model.act({ kind: "take", remedy: { kind: "check_again" } });
     expect(sentBy(again)?.kind).toBe("preflight");
@@ -1476,10 +1489,213 @@ describe("what the daemon answers", () => {
     const first = model.act({ kind: "open" });
     expect(sentBy(model.act({ kind: "leave_field" }))).toBeNull();
     const silent = model.checkFailed(questionOf(first).question, {
-      fix: "the daemon is shutting down",
+      code: "unavailable",
+      problem: "the daemon is shutting down",
     });
     expect(silent).toEqual({ send: [], focus: null });
     expect(model.notice()).toBeNull();
     expect(sentBy(model.act({ kind: "leave_field" }))?.kind).toBe("preflight");
   });
+
+  it("retains per-intent idempotency key on draft starts and resets on edit or completion", () => {
+    const model = opened(NewRun.of(TARGET));
+    model.act({ kind: "pick_workflow", workflow: "tidy" });
+    model.act({ kind: "type", field: TEXT, text: "Fix the crash" });
+    model.act({ kind: "leave_field" });
+    const first = sentBy(model.act({ kind: "start" }));
+    const firstKey = first?.params.idempotency_key;
+    expect(firstKey).toBeTruthy();
+
+    // Retrying the same failed intent reuses the exact same key.
+    model.startFailed({
+      code: "unavailable",
+      rule: "daemon_unreachable",
+      problem: "Local daemon is not running.",
+      fix: "Start it with `yunta daemon start`.",
+    });
+    expect(model.notice()?.says).toEqual([
+      {
+        lead: "Local daemon is not running.",
+        text: "Start it with `yunta daemon start`.",
+      },
+    ]);
+    expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual(["Try again"]);
+    const retried = sentBy(model.act({ kind: "take", remedy: { kind: "try_again" } }));
+    expect(retried?.params.idempotency_key).toBe(firstKey);
+
+    // Editing the request away and back resets the intent so a fresh key is minted.
+    model.startFailed({ code: "internal", problem: "retry" });
+    model.act({ kind: "type", field: TEXT, text: "Fix another crash" });
+    model.act({ kind: "leave_field" });
+    model.act({ kind: "type", field: TEXT, text: "Fix the crash" });
+    model.act({ kind: "leave_field" });
+    const edited = sentBy(model.act({ kind: "start" }));
+    expect(edited?.params.idempotency_key).not.toBe(firstKey);
+    expect(edited?.params.idempotency_key).toBeTruthy();
+
+    // Completing a run resets the retained key even if the next run has an identical request.
+    model.started();
+    model.act({ kind: "open" });
+    model.act({ kind: "pick_workflow", workflow: "check" });
+    const check1 = sentBy(model.act({ kind: "start" }));
+    model.started();
+    model.act({ kind: "open" });
+    const check2 = sentBy(model.act({ kind: "start" }));
+    expect(check1?.params.idempotency_key).not.toBe(check2?.params.idempotency_key);
+  });
+
+  it("distinguishes lost response after send from pre-send and preflight errors", () => {
+    for (const lostRule of ["daemon_disconnected", "request_timeout", "http_body"]) {
+      const model = opened(NewRun.of(TARGET));
+      model.act({ kind: "pick_workflow", workflow: "tidy" });
+      model.act({ kind: "type", field: TEXT, text: "Fix the crash" });
+      model.act({ kind: "leave_field" });
+      const first = sentBy(model.act({ kind: "start" }));
+      model.startFailed({
+        code: "unavailable",
+        rule: lostRule,
+        problem: "Connection dropped.",
+        fault_id: "flt_lost_1",
+        data: { secret: "hidden" },
+      });
+      expect(model.notice()?.says).toEqual([
+        {
+          lead: "Yunta lost the connection before confirming whether the run started.",
+          text: "Check runs.",
+        },
+      ]);
+      expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual(["Try again"]);
+      const presented = model.failedError();
+      expect(presented?.technical).toEqual({
+        code: "unavailable",
+        rule: lostRule,
+        faultId: "flt_lost_1",
+      });
+      expect(JSON.stringify(presented)).not.toContain("hidden");
+
+      const retry = sentBy(model.act({ kind: "take", remedy: { kind: "try_again" } }));
+      expect(retry?.params.idempotency_key).toBe(first?.params.idempotency_key);
+    }
+
+    for (const preSendRule of [
+      "daemon_unreachable",
+      "daemon_start_timeout",
+      "server_unreachable",
+      "tls_untrusted",
+      "network_unreachable",
+      "daemon_closed",
+    ]) {
+      const model = opened(NewRun.of(TARGET));
+      model.act({ kind: "pick_workflow", workflow: "tidy" });
+      model.act({ kind: "type", field: TEXT, text: "Fix the crash" });
+      model.act({ kind: "leave_field" });
+      sentBy(model.act({ kind: "start" }));
+      model.startFailed({
+        code: "unavailable",
+        rule: preSendRule,
+        problem: "could not reach daemon",
+        fix: "check daemon status",
+      });
+      expect(model.notice()?.says).toEqual([
+        {
+          lead: "Could not reach daemon.",
+          text: "Check daemon status.",
+        },
+      ]);
+      expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual(["Try again"]);
+    }
+
+    // A preflight check failure during a correction never claims a run may have started.
+    const model = correction();
+    const asks = model.act({ kind: "start" });
+    model.checkFailed(questionOf(asks).question, {
+      code: "unavailable",
+      rule: "daemon_disconnected",
+      problem: "connection dropped during preflight",
+    });
+    expect(model.notice()?.says).toEqual([
+      { lead: "Connection dropped during preflight.", text: "" },
+    ]);
+    expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual(["Try again"]);
+  });
+
+  it.each([
+    [
+      "connection closed before headers",
+      () => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+    ["missing JSON-RPC result", () => new Response('{"jsonrpc":"2.0","id":1}')],
+    ["invalid JSON-RPC payload", () => new Response("[]")],
+    ["HTTP 408 timeout", () => new Response("Request Timeout", { status: 408 })],
+    [
+      "HTTP 504 gateway timeout",
+      () => new Response("<html>Gateway Timeout</html>", { status: 504 }),
+    ],
+    ["truncated HTTP 200 body", () => new Response('{"jsonrpc":"2.0","id":1', { status: 200 })],
+  ])(
+    "treats real YuntaWebClient %s on run.start as lost response and retains idempotency_key",
+    async (_label, makeResponse) => {
+      const sentKeys: string[] = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (rpc.method === "run.start") {
+          const key = rpc.params?.idempotency_key;
+          if (typeof key === "string") {
+            sentKeys.push(key);
+          }
+          return makeResponse();
+        }
+        const result =
+          rpc.method === "run.preflight"
+            ? reportOf(rpc.params as unknown as RunRequest, "readiness", {})
+            : rpc.method === "provider.models"
+              ? scriptLists({})
+              : rpc.method === "workflow.usage"
+                ? (scriptUsage(String(rpc.params?.workflow ?? "")) ?? { runs: [], steps: [] })
+                : {};
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+      const client = new YuntaWebClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+      const callSpy = vi
+        .spyOn(yuntaClient, "call")
+        .mockImplementation((method, params, options) => client.call(method, params, options));
+
+      try {
+        const model = opened(NewRun.of(TARGET));
+        const draft = new Draft(model, "alice", new QueryClient());
+        draft.act({ kind: "pick_workflow", workflow: "tidy" });
+        draft.act({ kind: "type", field: TEXT, text: "Fix the crash" });
+        draft.act({ kind: "leave_field" });
+        draft.act({ kind: "start" });
+
+        await vi.waitFor(() => {
+          expect(model.notice()?.says).toEqual([
+            {
+              lead: "Yunta lost the connection before confirming whether the run started.",
+              text: "Check runs.",
+            },
+          ]);
+        });
+        expect(sentKeys).toHaveLength(1);
+        const [firstKey] = sentKeys;
+        expect(firstKey).toBeTruthy();
+
+        draft.act({ kind: "take", remedy: { kind: "try_again" } });
+        await vi.waitFor(() => {
+          expect(sentKeys).toEqual([firstKey, firstKey]);
+        });
+      } finally {
+        callSpy.mockRestore();
+      }
+    },
+  );
 });

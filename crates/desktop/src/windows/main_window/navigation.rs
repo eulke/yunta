@@ -13,7 +13,9 @@ use crate::views::components::{badge, icon_button, Icon};
 use crate::views::signs::{Card, WithCard};
 use crate::views::usage_meter::{usage_meter, MeterSize};
 use crate::windows::tearoff::execute_canonical_tear_off;
-use crate::workspace::{ConnectionState, DesktopStore, FactorySection, TabKind, WindowOrigin};
+use crate::workspace::{
+    ConnectionState, DaemonProblem, DesktopStore, FactorySection, TabKind, WindowOrigin,
+};
 
 fn key(key: &str, t: &DesktopTheme) -> Div {
     let modifier = if cfg!(target_os = "macos") {
@@ -365,7 +367,7 @@ impl MainWindow {
         let s = self.store.read(cx);
         let t = &s.theme;
         let daemon = &s.active_daemon.label;
-        let (color, label) = match s.connection_state {
+        let (color, label) = match &s.connection_state {
             ConnectionState::Connected => (
                 t.tone_success_fg(),
                 s.latency_ms
@@ -373,8 +375,14 @@ impl MainWindow {
             ),
             ConnectionState::Preview => (t.tone_success_fg(), "Local preview".into()),
             ConnectionState::Connecting => (t.tone_info_fg(), format!("{daemon} · Connecting…")),
-            ConnectionState::Disconnected(_) => {
-                (t.tone_danger_fg(), format!("{daemon} · Disconnected"))
+            ConnectionState::Disconnected(problem) => {
+                let color = match problem {
+                    DaemonProblem::Unauthenticated(_) | DaemonProblem::Maintenance(_) => {
+                        t.tone_warning_fg()
+                    }
+                    _ => t.tone_danger_fg(),
+                };
+                (color, problem.connection_status_label(daemon))
             }
         };
         let zoom = t.zoom_percent_label();
@@ -442,20 +450,46 @@ impl MainWindow {
             .when_some(s.status_notice.as_ref(), |row, n| {
                 row.child(
                     div()
-                        .id("status-notice")
-                        .debug_selector(|| "status-notice".to_string())
-                        .role(gpui::Role::Status)
-                        .aria_label(n.message.clone())
+                        .flex()
+                        .items_center()
+                        .gap(t.scaled(6.))
                         .min_w_0()
-                        .whitespace_normal()
-                        .line_clamp(NOTICE_LINES)
-                        .text_ellipsis()
-                        .text_color(if n.is_error {
-                            t.tone_danger_fg()
-                        } else {
-                            t.ink_body()
-                        })
-                        .child(n.message.clone()),
+                        .child(
+                            div()
+                                .id("status-notice")
+                                .debug_selector(|| "status-notice".to_string())
+                                .role(gpui::Role::Status)
+                                .aria_label(n.message.clone())
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_clamp(NOTICE_LINES)
+                                .text_ellipsis()
+                                .text_color(if n.is_error {
+                                    t.tone_danger_fg()
+                                } else {
+                                    t.ink_body()
+                                })
+                                .child(n.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("status-notice-dismiss")
+                                .debug_selector(|| "status-notice-dismiss".to_string())
+                                .role(gpui::Role::Button)
+                                .aria_label("Dismiss status notice")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(t.scaled(4.))
+                                .rounded(t.scaled(4.))
+                                .hover(|st| st.bg(t.control_highlight()))
+                                .child(Icon::Close.draw(t, 12., t.ink_muted()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.update(cx, |s, cx| {
+                                        s.status_notice = None;
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
                 )
             })
             .when_some(

@@ -17,8 +17,8 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{LimitsConfig, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion};
 use yunta_domain::event::{
-    Actor, Event, EventBody, Failure, NoteKey, SessionFailureCause as DomainSessionFailureCause,
-    TaskCloser,
+    Actor, Event, EventBody, Failure, InfraCause, NoteKey,
+    SessionFailureCause as DomainSessionFailureCause, TaskCloser,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, OutputName, RunId, Seq, StepId, StepKind, TaskId};
@@ -84,7 +84,10 @@ pub async fn execute_run_tasks(
             if state.effective_level == Some(0) && state.config.workspace.test_paths.is_empty() {
                 return Err(ProtocolError::refused(
                     "adoption_level_0_test_paths_required",
-                    "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                    "adoption level 0 requires non-empty `workspace.test_paths`",
+                )
+                .with_fix(
+                    "Configure `workspace.test_paths` in `.yunta/config.yaml` before running.",
                 ));
             }
             None
@@ -196,7 +199,7 @@ pub async fn execute_run_tasks(
                             node,
                             visit,
                             failure: Failure::Session {
-                                cause: DomainSessionFailureCause::RefusedFinal { detail },
+                                cause: DomainSessionFailureCause::PromptRenderFailed { detail },
                             },
                         },
                     )?;
@@ -595,8 +598,9 @@ pub(super) fn materialize_proofs(
             {
                 return Err(ProtocolError::refused(
                     "protected",
-                    format!("restore the accepted proof at {}", file.path),
-                ));
+                    format!("accepted proof file `{}` was modified", file.path),
+                )
+                .with_fix(format!("Restore the accepted proof at `{}`.", file.path)));
             }
         }
         let parent = target
@@ -756,13 +760,17 @@ pub(super) async fn work_on_step(
                 match evaluation {
                     Ok(outcome) if outcome.exit_code.is_none() => {
                         return Ok(WorkEnd::Failed(Failure::Infra {
-                            detail: format!("{crit_id} on base: {}", outcome.distilled),
+                            cause: InfraCause::CheckUnavailable {
+                                detail: format!("{crit_id} on base: {}", outcome.distilled),
+                            },
                             retries: 0,
                         }));
                     }
                     Err(detail) => {
                         return Ok(WorkEnd::Failed(Failure::Infra {
-                            detail: format!("{crit_id} on base: {detail}"),
+                            cause: InfraCause::CheckUnavailable {
+                                detail: format!("{crit_id} on base: {detail}"),
+                            },
                             retries: 0,
                         }))
                     }
@@ -851,7 +859,7 @@ pub(super) async fn work_on_step(
         Ok(body) => body,
         Err(detail) => {
             return Ok(WorkEnd::Failed(Failure::Session {
-                cause: DomainSessionFailureCause::RefusedFinal { detail },
+                cause: DomainSessionFailureCause::PromptRenderFailed { detail },
             }));
         }
     };
@@ -905,8 +913,9 @@ pub(super) async fn work_on_step(
     if state.effective_level == Some(0) && state.config.workspace.test_paths.is_empty() {
         return Err(ProtocolError::refused(
             "adoption_level_0_test_paths_required",
-            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-        ));
+            "adoption level 0 requires non-empty `workspace.test_paths`",
+        )
+        .with_fix("Configure `workspace.test_paths` in `.yunta/config.yaml` before running."));
     }
     let assigned = Assignment {
         state,

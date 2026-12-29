@@ -127,8 +127,14 @@ impl ScheduleStore {
         else {
             return Ok(None);
         };
-        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
+            tracing::error!(error = %e, "failed decoding stored schedule");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed decoding stored schedule",
+            )
+        })?;
         if let Some(meta_proj) = entry
             .project
             .as_deref()
@@ -220,8 +226,14 @@ impl ScheduleStore {
             last_fired_ms: None,
             project: Some(resolved_project.to_string()),
         };
-        let spec_json = serde_json::to_string(&entry)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let spec_json = serde_json::to_string(&entry).map_err(|e| {
+            tracing::error!(error = %e, "failed encoding schedule");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed encoding schedule",
+            )
+        })?;
         let Some(persisted_json) = self
             .store
             .upsert_schedule_scoped(&entry.name, resolved_project, allowed_project, &spec_json)
@@ -241,8 +253,14 @@ impl ScheduleStore {
                 ),
             ));
         };
-        let mut persisted: ScheduleEntry = serde_json::from_str(&persisted_json)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let mut persisted: ScheduleEntry = serde_json::from_str(&persisted_json).map_err(|e| {
+            tracing::error!(error = %e, "failed decoding persisted schedule");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed decoding persisted schedule",
+            )
+        })?;
         persisted.project = Some(resolved_project.to_string());
         Ok(persisted)
     }
@@ -345,8 +363,14 @@ impl ScheduleStore {
                 generation,
             } => (project_id, spec_json, generation),
         };
-        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
+            tracing::error!(error = %e, "failed decoding stored schedule");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed decoding stored schedule",
+            )
+        })?;
         entry.project = Some(project_id);
         Ok(Some((entry, generation)))
     }
@@ -366,7 +390,12 @@ impl ScheduleStore {
         let parse_entry =
             |project_id: String, raw_json: String| -> Result<ScheduleEntry, ProtocolError> {
                 let mut entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+                    tracing::error!(error = %e, "failed decoding stored schedule");
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("serde"),
+                        "failed decoding stored schedule",
+                    )
                 })?;
                 entry.project = Some(project_id);
                 Ok(entry)
@@ -533,8 +562,11 @@ impl ScheduleStore {
             project_root,
             ".yunta/schedules.yaml",
         )?;
-        let parsed = parse_yaml(&raw)
-            .map_err(|e| ProtocolError::invalid("invalid_schedules_yaml", e.to_string()))?;
+        let parsed = parse_yaml(&raw).map_err(|e| {
+            let mut out = yunta_engine::engine::yaml_error_to_protocol(e);
+            out.rule = Some("invalid_schedules_yaml".into());
+            out
+        })?;
         let specs = parse_schedules_yaml_node(&parsed)?;
         let mut count = 0usize;
         for spec in specs {

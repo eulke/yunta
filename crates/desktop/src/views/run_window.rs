@@ -520,6 +520,14 @@ impl RunWindowView {
                     connection.read_run_evidence_again(&run, cx);
                 });
             }
+            Does::RetryThread => {
+                if self.store.read(cx).online() {
+                    self.act(Action::Open, cx);
+                } else {
+                    self.connection
+                        .update(cx, |connection, cx| connection.refresh_all(cx));
+                }
+            }
             Does::EarlierEvents => {
                 let run = self.run.clone();
                 self.connection.update(cx, |connection, cx| {
@@ -700,9 +708,16 @@ impl RunWindowView {
                 })
                 .await;
             if let Err((path, error)) = wrote {
+                eprintln!(
+                    "yunta-desktop: failed to write receipt file {}: {error}",
+                    path.display()
+                );
                 store.update(cx, |s, cx| {
                     s.status_notice = Some(StatusNotice {
-                        message: format!("Could not write {}: {error}", path.display()),
+                        message: format!(
+                            "Could not write receipt file to {}. Check permissions and disk space.",
+                            path.display()
+                        ),
                         is_error: true,
                     });
                     cx.notify();

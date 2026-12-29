@@ -58,7 +58,9 @@ impl<T> Latest<T> {
                 self.read = Some(read);
                 self.error = None;
             }
-            Err(error) => self.error = Some(error.fix),
+            Err(error) => {
+                self.error = Some(yunta_render::views::present_error(&error).inline_text())
+            }
         }
         (refresh == Refresh::Never && self.error.is_none()).then(|| self.ask(Refresh::WhenOld))
     }

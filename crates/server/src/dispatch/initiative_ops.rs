@@ -359,7 +359,7 @@ impl Dispatcher {
                 Err(err) => {
                     errors.push(format!(
                         "stage `{}` cannot resolve an authorized consumer workspace for `{}`: {}",
-                        stage.id, stage.project_id, err.fix
+                        stage.id, stage.project_id, err.problem
                     ));
                     continue;
                 }

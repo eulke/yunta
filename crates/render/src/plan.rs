@@ -48,7 +48,7 @@ use crate::blocks::{
 use crate::method_views::truncate_preview;
 use crate::method_views::usage::{grant_choices, plan_fit_blocks};
 use crate::model_picker::ModelChoice;
-use crate::views::{decision_kind_label, error_title};
+use crate::views::{decision_kind_label, error_code_label, present_error};
 
 /// The lines of a piece of a change its step shows, and more only for a note past them.
 const LINES_OF_A_CHANGE: usize = 20;
@@ -652,21 +652,36 @@ pub fn lines_after_command(
     }
 }
 
-/// `refused [parallel_runs]: /yunta resume`, then `fix: wait for an active run ...`: the words of
-/// [`render_error`](crate::views::render_error), and for a start its issues, each with its fix.
+/// `refused: /yunta resume`, then the problem and optional fix from [`present_error`], or each
+/// preflight issue with its fix when a start is refused. Never shows raw `[rule]` tags or prefixes
+/// symptoms with `fix:`.
 fn refused_lines(command: &str, refused: &ProtocolError) -> Vec<String> {
     let named = truncate_preview(command, NAMED_COMMAND_CHARS);
-    let title = format!("{}: {named}", error_title(refused));
-    let why: Vec<String> = match PreflightReport::of_refusal(refused) {
-        Some(report) => {
-            let issues = report.issues.into_iter();
-            issues
-                .flat_map(|issue| [Some(issue.message), fix_line(&issue.fix)])
-                .flatten()
-                .collect()
-        }
-        None => fix_line(&refused.fix).into_iter().collect(),
+    let kind = error_code_label(refused.code);
+    let title = if named.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind}: {named}")
     };
+    let presented = present_error(refused);
+    let mut why: Vec<String> = match PreflightReport::of_refusal(refused) {
+        Some(report) if !report.issues.is_empty() => report
+            .issues
+            .into_iter()
+            .flat_map(|issue| [Some(issue.message), fix_line(&issue.fix)])
+            .flatten()
+            .collect(),
+        _ => {
+            let mut body = vec![presented.problem];
+            if let Some(fix) = presented.fix.as_deref().and_then(fix_line) {
+                body.push(fix);
+            }
+            body
+        }
+    };
+    if let Some(fault_id) = &presented.technical.fault_id {
+        why.push(format!("Fault ID: {fault_id}"));
+    }
     let lines = why.iter().flat_map(|said| said.lines()).map(str::trim);
     let lines = lines.filter(|line| !line.is_empty()).map(str::to_owned);
     std::iter::once(title).chain(lines).collect()
@@ -1201,29 +1216,70 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_its_command_and_says_each_line_of_its_fix() {
-        let busy = ProtocolError::refused("parallel_runs", "wait for an active run to finish");
+    fn a_refusal_names_its_command_and_says_each_line_of_its_problem_and_fix() {
+        let busy = ProtocolError::refused("parallel_runs", "All parallel run slots are busy.")
+            .with_fix("Wait for an active run to finish.");
         assert_eq!(
             told("/yunta resume", &busy),
             [
-                "refused [parallel_runs]: /yunta resume",
-                "fix: wait for an active run to finish",
+                "refused: /yunta resume",
+                "All parallel run slots are busy.",
+                "fix: Wait for an active run to finish.",
             ]
         );
 
-        let usage = "unexpected argument '--now' found\n\n  Usage: /yunta stop\n";
-        let unread = ProtocolError::new(ErrorCode::Invalid, Some("command_parse"), usage);
+        let without_fix = ProtocolError::new(
+            ErrorCode::Invalid,
+            Some("command_parse"),
+            "Unexpected argument `--now` for `/yunta stop`.",
+        )
+        .with_fix("Usage: /yunta stop [--run <id>]\nExample: /yunta stop");
         assert_eq!(
-            told("/yunta stop --now", &unread),
+            told("/yunta stop --now", &without_fix),
             [
-                "invalid [command_parse]: /yunta stop --now",
-                "fix: unexpected argument '--now' found",
-                "Usage: /yunta stop",
+                "invalid: /yunta stop --now",
+                "Unexpected argument `--now` for `/yunta stop`.",
+                "fix: Usage: /yunta stop [--run <id>]",
+                "Example: /yunta stop",
             ]
         );
+
+        let symptom_only = ProtocolError::new(
+            ErrorCode::NotFound,
+            Some("run_not_found"),
+            "No Yunta run belongs to `acme/app#42`.",
+        );
+        let lines = told("/yunta stop", &symptom_only);
+        assert_eq!(
+            lines,
+            [
+                "not found: /yunta stop",
+                "No Yunta run belongs to `acme/app#42`.",
+            ]
+        );
+        assert!(!lines.iter().any(|l| l.contains("run_not_found")));
+        assert!(!lines.iter().any(|l| l.starts_with("fix:")));
 
         let bare = ProtocolError::new(ErrorCode::Conflict, None, "");
-        assert_eq!(told("/yunta stop", &bare), ["conflict: /yunta stop"]);
+        assert_eq!(
+            told("/yunta stop", &bare),
+            [
+                "conflict: /yunta stop",
+                "The state changed before this action finished.",
+            ]
+        );
+
+        let internal =
+            ProtocolError::internal("An internal daemon error occurred.").with_fault_id("flt_42");
+        assert_eq!(
+            told("/yunta stop", &internal),
+            [
+                "internal: /yunta stop",
+                "An internal daemon error occurred.",
+                "fix: Inspect daemon logs or run `yunta doctor`.",
+                "Fault ID: flt_42",
+            ]
+        );
     }
 
     #[test]
@@ -1232,11 +1288,17 @@ mod tests {
         let fits = format!("/yunta say {}", "a".repeat(109));
         assert_eq!(
             told(&fits, &refused),
-            [format!("refused [parallel_runs]: {fits}")]
+            [
+                format!("refused: {fits}"),
+                "Yunta refused this action.".to_owned(),
+            ]
         );
         assert_eq!(
             told(&format!("{fits}b"), &refused),
-            [format!("refused [parallel_runs]: {fits}...")]
+            [
+                format!("refused: {fits}..."),
+                "Yunta refused this action.".to_owned(),
+            ]
         );
     }
 
@@ -1267,7 +1329,7 @@ mod tests {
         assert_eq!(
             told("/yunta run fix", &report.refusal().unwrap()),
             [
-                "refused [preflight_blocked]: /yunta run fix",
+                "refused: /yunta run fix",
                 "no commit is named `nope`",
                 "fix: name a branch",
                 "the workflow asks for `request`",

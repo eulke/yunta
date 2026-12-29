@@ -993,6 +993,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let out_pf = format_method_output(
         Method::RunPreflight,
@@ -2146,7 +2147,7 @@ async fn a_preflight_that_reaches_no_daemon_ends_yunta_run_there() {
     assert_eq!(methods(&tx), vec![Method::RunPreflight]);
     assert_ne!(out.exit_code, 0);
     assert_eq!(
-        out.stderr.matches(&unreached.fix).count(),
+        out.stderr.matches(&unreached.problem).count(),
         1,
         "the error prints once: {}",
         out.stderr
@@ -2193,6 +2194,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let always_flags = GlobalFlags {
         color: ColorWhen::Always,
@@ -2287,8 +2289,12 @@ async fn open_prints_token_query_param_matching_server() {
         "http://127.0.0.1:54321/?t=web-tok-100&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
     );
     assert!(
-        out_warn.stderr.contains("cargo xtask web") && out_warn.stderr.contains("YUNTA_WEB_DIST"),
-        "expected actionable bundle warning on stderr, got: {}",
+        out_warn
+            .stderr
+            .contains("web UI bundle is unavailable on this daemon")
+            && !out_warn.stderr.contains("cargo xtask web")
+            && !out_warn.stderr.contains("YUNTA_WEB_DIST"),
+        "expected clean user-facing bundle warning on stderr, got: {}",
         out_warn.stderr
     );
     let out_json_ok = run_cli_with_context(
@@ -3362,6 +3368,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
         server: None,
         token: None,
         no_tui: false,
+        verbose: false,
     };
     let report_of = |kinds: Vec<PreflightIssueKind>| {
         let issues: Vec<PreflightIssue> = kinds
@@ -5979,4 +5986,305 @@ async fn the_link_of_an_account_is_sent_as_it_was_written() {
         assert_eq!(out.exit_code, 0, "{args:?}: {out:?}");
         assert_eq!(tx.recorded(), [(method, sent)], "{args:?}");
     }
+}
+
+/// Scripts can show the invalid command or argument separately from the usage hint.
+/// Reached by: `crates/cli/src/commands/mod.rs`, `crates/cli/src/help.rs`
+#[tokio::test]
+async fn json_usage_errors_separate_the_offending_input_from_the_fix() {
+    let transport = RecordingTransport::new(Value::Null);
+    for (args, input, hint) in [
+        (
+            &["--json", "not-a-real-subcommand"][..],
+            "not-a-real-subcommand",
+            "yunta",
+        ),
+        (
+            &["--json", "--no-such-option"],
+            "--no-such-option",
+            "yunta --help",
+        ),
+        (&["--json", "--color", "bad"], "--color", "never"),
+        (&["--json", "run"], "WORKFLOW", "yunta run"),
+    ] {
+        let output = run_cli_with_context(&argv(args), &transport, StreamContext::non_tty()).await;
+        assert_eq!(output.exit_code, 2);
+        assert!(output.stdout.is_empty());
+        let error: ProtocolError = serde_json::from_str(&output.stderr).unwrap();
+        assert_eq!(error.rule.as_deref(), Some("cli_usage"));
+        assert!(error.problem.contains(input), "{}", error.problem);
+        assert!(!error.problem.contains('\n'), "{}", error.problem);
+        assert!(
+            error.fix.as_deref().is_some_and(|fix| fix.contains(hint)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn render_error_output_formats_cleanly_supports_verbose_and_never_leaks_data() {
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::{PreflightIssue, PreflightIssueKind, PreflightReport};
+
+    let base_flags = GlobalFlags {
+        json: false,
+        tsv: false,
+        color: ColorWhen::Never,
+        glyphs: None,
+        socket: None,
+        server: None,
+        token: None,
+        no_tui: false,
+        verbose: false,
+    };
+
+    let err = ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some("rate_limited"),
+        "The provider rate limit was reached.",
+    )
+    .with_fix("Wait briefly before retrying.")
+    .with_fault_id("flt_deadbeef")
+    .with_retry_after_ms(2_500)
+    .with_data(json!({ "offeredPlaces": ["secret-internal-workspace"] }));
+
+    let default_out = render_error_output(&err, &base_flags, StreamContext::non_tty());
+    assert_eq!(default_out.exit_code, 1);
+    assert!(default_out.stdout.is_empty());
+    assert!(default_out
+        .stderr
+        .contains("The provider rate limit was reached."));
+    assert!(default_out
+        .stderr
+        .contains("fix: Wait briefly before retrying."));
+    assert!(default_out.stderr.contains("Fault ID: flt_deadbeef"));
+    assert!(!default_out.stderr.contains("[rate_limited]"));
+    assert!(!default_out.stderr.contains("code:"));
+    assert!(!default_out.stderr.contains("retry_after_ms:"));
+    assert!(!default_out.stderr.contains("secret-internal-workspace"));
+
+    let verbose_flags = GlobalFlags {
+        verbose: true,
+        ..base_flags.clone()
+    };
+    let verbose_out = render_error_output(&err, &verbose_flags, StreamContext::non_tty());
+    assert_eq!(verbose_out.exit_code, 1);
+    assert!(verbose_out.stderr.contains("code: unavailable"));
+    assert!(verbose_out.stderr.contains("rule: rate_limited"));
+    assert!(verbose_out.stderr.contains("fault_id: flt_deadbeef"));
+    assert!(verbose_out.stderr.contains("retry_after_ms: 2500"));
+    assert!(!verbose_out.stderr.contains("secret-internal-workspace"));
+
+    let json_flags = GlobalFlags {
+        json: true,
+        ..base_flags.clone()
+    };
+    let json_out = render_error_output(&err, &json_flags, StreamContext::non_tty());
+    assert_eq!(json_out.exit_code, 1);
+    let parsed: Value = serde_json::from_str(&json_out.stderr).expect("valid error JSON");
+    assert_eq!(parsed["code"], "unavailable");
+    assert_eq!(parsed["rule"], "rate_limited");
+    assert_eq!(parsed["fault_id"], "flt_deadbeef");
+    assert_eq!(parsed["retry_after_ms"], 2_500);
+
+    let conflict =
+        ProtocolError::conflict("revision_conflict", json!("rev 4"), "The workflow changed.");
+    assert_eq!(
+        render_error_output(&conflict, &base_flags, StreamContext::non_tty()).exit_code,
+        2
+    );
+
+    let report = PreflightReport {
+        outline: Default::default(),
+        execution: Default::default(),
+        target: None,
+        mode: PreflightMode::Launch,
+        workflow: "yunta/fix".into(),
+        base_sha: None,
+        follows: None,
+        warnings: Vec::new(),
+        issues: vec![PreflightIssue {
+            kind: PreflightIssueKind::WorkflowNotFound {
+                workflow: "yunta/fix".into(),
+            },
+            message: "Workflow `yunta/fix` was not found.".into(),
+            fix: "Check the workflow name.".into(),
+            remediation: None,
+        }],
+        project_initialized: true,
+        inputs: Vec::new(),
+    };
+    let refusal = report.refusal().expect("blocked preflight refusal");
+    let refusal_verbose = render_error_output(&refusal, &verbose_flags, StreamContext::non_tty());
+    assert_eq!(refusal_verbose.exit_code, 2);
+    assert!(refusal_verbose.stderr.contains("code: invalid"));
+    assert!(refusal_verbose.stderr.contains("rule: preflight_blocked"));
+}
+
+#[tokio::test]
+async fn migrated_cli_commands_render_json_and_verbose_errors_uniformly() {
+    let cases: &[(&[&str], u8, &str)] = &[
+        (&["doctor", "--box"], 2, "missing_box_command"),
+        (
+            &[
+                "work",
+                "submit",
+                "--key",
+                "k1",
+                "--workflow",
+                "wf",
+                "ws",
+                "req",
+                "--input",
+                "missing_equals",
+            ],
+            2,
+            "invalid_input",
+        ),
+        (
+            &["config", "save", "/nonexistent/yunta-config.yaml"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["policy", "save", "/nonexistent/yunta-policy.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["workspace", "save", "/nonexistent/yunta-ws.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &[
+                "organization",
+                "save",
+                "--file",
+                "/nonexistent/yunta-org.json",
+            ],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["team", "save", "--file", "/nonexistent/yunta-team.json"],
+            1,
+            "file_not_found",
+        ),
+        (
+            &["check", "./definitely-missing-wf.yaml"],
+            2,
+            "workflow_file_not_found",
+        ),
+    ];
+
+    for (args, expected_exit, expected_rule) in cases {
+        let tx = RecordingTransport::new(json!({}));
+
+        let text_out = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(text_out.exit_code, *expected_exit, "{args:?}: {text_out:?}");
+        assert!(text_out.stdout.is_empty(), "{args:?}: {text_out:?}");
+        assert!(!text_out.stderr.contains("code:"), "{args:?}: {text_out:?}");
+        assert!(
+            !text_out.stderr.contains("error[not-found]"),
+            "{args:?}: {text_out:?}"
+        );
+
+        let json_args = [&["--json"][..], *args].concat();
+        let json_out = run_cli_with_context(&argv(&json_args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            json_out.exit_code, *expected_exit,
+            "{json_args:?}: {json_out:?}"
+        );
+        assert!(json_out.stdout.is_empty(), "{json_args:?}: {json_out:?}");
+        let parsed: Value = serde_json::from_str(&json_out.stderr).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON stderr for {json_args:?}: {e}\n{}",
+                json_out.stderr
+            )
+        });
+        assert_eq!(parsed["rule"], *expected_rule, "{json_args:?}: {parsed}");
+
+        let verbose_args = [&["--verbose"][..], *args].concat();
+        let verbose_out =
+            run_cli_with_context(&argv(&verbose_args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            verbose_out.exit_code, *expected_exit,
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+        assert!(
+            verbose_out.stderr.contains("code:"),
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+        assert!(
+            verbose_out
+                .stderr
+                .contains(&format!("rule: {expected_rule}")),
+            "{verbose_args:?}: {verbose_out:?}"
+        );
+    }
+
+    // Remote `ProtocolError` with `--verbose` displays allowlisted technical metadata while
+    // keeping default mode clean and excluding `data`.
+    let rpc_err = ProtocolError::new(
+        ErrorCode::Forbidden,
+        Some("policy_denied"),
+        "This role cannot start a run.",
+    )
+    .with_fix("Ask an administrator for runner access.")
+    .with_data(json!({ "offeredPlaces": ["hidden-ws"] }));
+    let tx_default = RecordingTransport::with_responses(vec![Err(rpc_err.clone())]);
+    let out_default = run_cli_with_context(
+        &argv(&["stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_default,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_default.exit_code, 1);
+    assert!(!out_default.stderr.contains("code:"));
+    assert!(!out_default.stderr.contains("hidden-ws"));
+
+    let tx_verbose = RecordingTransport::with_responses(vec![Err(rpc_err)]);
+    let out_verbose = run_cli_with_context(
+        &argv(&["--verbose", "stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_verbose,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_verbose.exit_code, 1);
+    assert!(out_verbose.stderr.contains("code: forbidden"));
+    assert!(out_verbose.stderr.contains("rule: policy_denied"));
+    assert!(!out_verbose.stderr.contains("hidden-ws"));
+
+    // Direct handler fallback (`PackAction::Update` without source) also honors `--json` & `--verbose`.
+    let json_flags = GlobalFlags {
+        json: true,
+        tsv: false,
+        color: ColorWhen::Never,
+        glyphs: None,
+        socket: None,
+        server: None,
+        token: None,
+        no_tui: false,
+        verbose: false,
+    };
+    let tx_pack = RecordingTransport::new(json!({}));
+    let ctx_pack = CommandCtx {
+        flags: &json_flags,
+        stream: StreamContext::non_tty(),
+        transport: &tx_pack,
+    };
+    let pack_out = ops::handle_pack(
+        &ctx_pack,
+        crate::cli::PackAction::Update {
+            source: None,
+            from: None,
+            global: false,
+            yes: false,
+        },
+    )
+    .await;
+    assert_eq!(pack_out.exit_code, 2);
+    let pack_json: Value = serde_json::from_str(&pack_out.stderr).expect("pack update JSON err");
+    assert_eq!(pack_json["rule"], "missing_pack_source");
 }

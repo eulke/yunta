@@ -88,8 +88,9 @@ async fn not_over(person: &Person) -> Result<Vec<RunView>, ProtocolError> {
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("too_many_runs"),
-            format!("more than {NOT_OVER} runs are not over, so the ones of a channel cannot be told; name the run with `--run`"),
-        ));
+            format!("More than {NOT_OVER} runs are active, so channel runs cannot be listed automatically."),
+        )
+        .with_fix("Name the run explicitly with `--run <id>`."));
     }
     Ok(page.items)
 }

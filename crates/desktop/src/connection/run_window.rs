@@ -35,6 +35,7 @@ use yunta_render::new_run;
 use yunta_render::run_window::{Action, Call, Focus, Opens, Reaction, RunWindow};
 
 use super::{DaemonConnection, WindowOrigin};
+use crate::errors::{decode_protocol_error, task_failed_protocol_error};
 use crate::preview;
 use crate::run_window::{
     Evidence, EvidenceRead, Goal, Pointed, RecordSection, RunPlace, RunScreen,
@@ -958,15 +959,11 @@ impl DaemonConnection {
                         (transport.invoke_for_generation(generation, method, params)).await
                     });
                     let _ends = EndsWithItsReader(call.abort_handle());
-                    call.await.map_err(|error| {
-                        let words = format!("{} task failed: {error}", method.name());
-                        ProtocolError::new(ErrorCode::Internal, None, words)
-                    })??
+                    call.await
+                        .map_err(|error| task_failed_protocol_error(method.name(), &error))??
                 }
             };
-            serde_json::from_value::<T>(value).map_err(|error| {
-                ProtocolError::new(ErrorCode::Internal, Some("decode"), error.to_string())
-            })
+            serde_json::from_value::<T>(value).map_err(|error| decode_protocol_error(&error))
         }
     }
 

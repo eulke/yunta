@@ -68,6 +68,7 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 - **Choose who takes over** opens **Settings** in the main window, also from a run in a window of its own. To return, choose the run in the sidebar. The window is as you left it, with the same rows open.
 - **⋯ › Copy link** is there when you are connected to a server. A local daemon has no address to share.
 - If a start over is refused, choose **Set it up in New run** to open the full form with your words. **Continue correction** in **Inbox** returns to that form.
+- Typed connection banners (`Offline`, `Unauthenticated`, `Forbidden`, `Incompatible`, `Maintenance`, and `RequestFailed`) surface recovery actions directly, and bottom status notices dismiss explicitly. Thread load failures in a run window offer **Retry**, and terminal failures show an actionable fallback.
 
 Press **Cmd+Shift+O** to move the active tab to its own window. Closing that window returns the tab. What you wrote stays.
 
@@ -120,7 +121,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it, with your plans and [what each model costs](costs-and-limits.md#where-the-price-comes-from). There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
-- The run takes the place of the screen as soon as the daemon accepts the request, with its box ready to write to its agent. You can leave the screen or switch daemons meanwhile.
+- The run opens as soon as the daemon accepts the request, ready for you to write to its agent. You can leave the screen or switch daemons meanwhile. If the connection drops, check your runs on the original daemon before retrying. Retrying the same draft reuses its request key. A different daemon or a restart can give you a second run.
 - A start checks everything again, and can find what the screen had not said, such as a model its provider does not list. The run says it over the box.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 

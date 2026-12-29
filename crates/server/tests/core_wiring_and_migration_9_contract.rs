@@ -1341,6 +1341,8 @@ fn sign_ed25519_jwt(kp: &Ed25519KeyPair, kid: &str, claims: &Value) -> String {
     format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
 }
 
+/// Rate-limited HTTP calls carry the delay the policy applies to the next request.
+/// Reached by: `crates/server/src/http.rs`, `crates/server/src/policy.rs`
 #[tokio::test]
 async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract() {
     let tmp = TempDir::new().unwrap();
@@ -2095,6 +2097,10 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
             .await
             .unwrap();
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            let error: yunta_protocol::error::ProtocolError = resp.json().await.unwrap();
+            assert_eq!(error.rule.as_deref(), Some("rate_limited"));
+            assert!(matches!(error.retry_after_ms, Some(1..=60_000)));
+            assert!(error.fix.is_some());
             saw_429 = true;
             break;
         }

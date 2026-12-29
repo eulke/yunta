@@ -78,7 +78,11 @@ pub enum TuiError {
 impl std::fmt::Display for TuiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "terminal error: {err}"),
+            Self::Io(err) => write!(
+                f,
+                "terminal error ({})",
+                crate::editor::describe_io_error(err)
+            ),
         }
     }
 }
@@ -726,7 +730,7 @@ async fn resync_after_lag_inner(
             let _ = mail.send(News::ConnectionChanged {
                 connected: false,
                 resyncing: false,
-                detail: Some(err.fix.clone()),
+                detail: Some(yunta_render::views::present_error(&err).problem),
             });
             // best-effort: receiver may close during shutdown.
             let _ = mail.send(News::Error(err));
@@ -799,14 +803,17 @@ async fn resync_after_lag_inner(
                 }
                 match serde_json::from_value::<RunView>(val) {
                     Ok(run) => question.answered(mail, News::RunUpdated(run)),
-                    Err(err) => {
+                    Err(_err) => {
                         all_ok = false;
                         // best-effort: report decode failure and keep resyncing active.
-                        let _ = mail.send(News::Error(ProtocolError::new(
-                            ErrorCode::Internal,
-                            Some("decode_response"),
-                            format!("failed to decode watched run during resync: {err}"),
-                        )));
+                        let _ = mail.send(News::Error(
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("decode_response"),
+                                "Could not read the watched run while resyncing.",
+                            )
+                            .with_fix("Press r to refresh."),
+                        ));
                     }
                 }
             }
@@ -927,12 +934,15 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             let graph: yunta_protocol::views::WorkflowGraphView = match serde_json::from_value(val)
             {
                 Ok(g) => g,
-                Err(err) => {
-                    return News::Error(ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("decode_response"),
-                        format!("failed to decode workflow graph: {err}"),
-                    ));
+                Err(_err) => {
+                    return News::Error(
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            "Could not read the workflow graph from the daemon.",
+                        )
+                        .with_fix("Press r to reload."),
+                    );
                 }
             };
             let rev_after = fetch_run_revision(transport, rid).await;
@@ -1025,17 +1035,17 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 error: err,
             },
             (Effect::GetMetricsSummary, ErrorCode::Forbidden | ErrorCode::Refused) => {
-                News::MetricsPolicyDisabled(err.fix)
+                News::MetricsPolicyDisabled(yunta_render::views::present_error(&err).inline_text())
             }
             (Effect::SaveWorkflow { name, .. }, ErrorCode::Conflict) => {
                 News::WorkflowSaveConflict {
                     name: name.clone(),
-                    message: err.fix,
+                    message: yunta_render::views::present_error(&err).problem,
                 }
             }
             (Effect::SaveConfig { scope, .. }, ErrorCode::Conflict) => News::ConfigSaveConflict {
                 scope: *scope,
-                message: err.fix,
+                message: yunta_render::views::present_error(&err).problem,
             },
             (Effect::CheckWorkflow { name, .. } | Effect::SaveWorkflow { name, .. }, _) => {
                 News::EditorSaveFailed {
@@ -1425,7 +1435,10 @@ fn save_here(name: &str, contents: &str) -> String {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             format!("{name} is already in this folder. Move it, then save again.")
         }
-        Err(error) => format!("Could not save {name} in this folder: {error}"),
+        Err(error) => format!(
+            "Could not save {name} in this folder: {}. Check folder permissions and disk space.",
+            crate::editor::describe_io_error(&error)
+        ),
     }
 }
 
