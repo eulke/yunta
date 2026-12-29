@@ -466,30 +466,53 @@ impl WorktreeManager {
             // Checkout can complete before TaskStarted reaches the log. Reuse only
             // a verified detached checkout without tracked, untracked or ignored edits.
             let tree = self.resume_task_tree(run_id, &safe_task, head_sha)?;
-            if self
-                .git
-                .run(
-                    &tree,
-                    &[
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
-                        "--ignored",
-                        "--ignore-submodules=none",
-                    ],
-                )?
-                .stdout
-                .is_empty()
-            {
-                return Ok(tree);
-            }
-            return Err(WorkspaceError::InvalidInput(
-                "task worktree already exists, preserve it for recovery".into(),
-            ));
+            self.refuse_edited(&tree)?;
+            return Ok(tree);
         }
         self.git
             .add_worktree(&self.repo_root, &tree_path, head_sha)?;
         Ok(tree_path)
+    }
+
+    /// Takes to `head_sha` the tree of a task that nobody began to work on: its checkout completed
+    /// before the log said that the task started, and the head of the run moved on since. Not for
+    /// a tree a session worked in, which [`Self::resume_task_tree`] opens where it was.
+    pub fn move_unused_task_tree(
+        &self,
+        run_id: &str,
+        label: &str,
+        head_sha: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        crate::git::validate_git_rev_arg(head_sha)?;
+        let at = self
+            .git
+            .rev_parse(&self.task_tree_path(run_id, label), "HEAD")?;
+        let tree = self.resume_task_tree(run_id, label, &at)?;
+        self.refuse_edited(&tree)?;
+        self.git.run(
+            &tree,
+            &["checkout", "--no-overwrite-ignore", "--detach", head_sha],
+        )?;
+        Ok(tree)
+    }
+
+    fn refuse_edited(&self, tree: &Path) -> Result<(), WorkspaceError> {
+        let status = self.git.run(
+            tree,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        if status.stdout.is_empty() {
+            return Ok(());
+        }
+        Err(WorkspaceError::InvalidInput(
+            "task worktree already exists, preserve it for recovery".into(),
+        ))
     }
 
     /// Prepares a clean judgment worktree checked out at `commit`, measuring clone duration.
@@ -1665,8 +1688,16 @@ pub(crate) mod tests {
             task_tree
         );
         assert!(wm.prepare_task_tree("r1", "t1", &base).is_err());
+        assert_eq!(
+            wm.move_unused_task_tree("r1", "t1", &base).unwrap(),
+            task_tree
+        );
+        assert_eq!(wm.git().rev_parse(&task_tree, "HEAD").unwrap(), base);
+        assert!(wm.move_unused_task_tree("r1", "t2", &base).is_err());
+        wm.move_unused_task_tree("r1", "t1", &eff_base).unwrap();
         std::fs::write(task_tree.join("feature.rs"), "pub fn f() {}\n").unwrap();
         assert!(wm.prepare_task_tree("r1", "t1", &eff_base).is_err());
+        assert!(wm.move_unused_task_tree("r1", "t1", &base).is_err());
         let marker_path = task_tree.join("AGENTS.md");
         std::fs::write(&marker_path, "").unwrap();
         #[cfg(unix)]

@@ -18,6 +18,7 @@ import { CopyValue } from "./CopyValue";
 import { evidenceCited } from "./evidence/evidence";
 import { Status } from "./Header";
 import { PlainText } from "./PlainText";
+import { cardPartAt } from "./places";
 import { keepFocus } from "./presses";
 import { useRunScreen } from "./runScreen";
 import { type ChatAct, type ChatCost, type ExchangeView, SIDE_CHAT_INTRO } from "./runWindow";
@@ -70,7 +71,7 @@ function RunStrip() {
   const header = useWindow(live).header(useClock(live));
   return header ? (
     <p className="run-strip">
-      <Status standing={header.standing} calm={header.calm} />
+      <Status {...header} />
     </p>
   ) : null;
 }
@@ -206,7 +207,7 @@ function FinishedAloud({ answer }: { answer: string | null }) {
 
 /** Where an answer comes from. Each goes to its entry of the thread or opens its evidence. */
 function Cites({ cites }: { cites: readonly RunReference[] }) {
-  const { open, goTo } = useRunScreen();
+  const { live, open, goTo, goToPart } = useRunScreen();
   return (
     <div className="run-cites">
       {cites.map(({ label, to }) => (
@@ -216,6 +217,12 @@ function Cites({ cites }: { cites: readonly RunReference[] }) {
           onClick={() => {
             if (to.kind === "entry") {
               goTo(to.id);
+              return;
+            }
+            if (to.kind === "choice") {
+              const { choice: id, document } = to;
+              const part = cardPartAt(live.model.thread, { place: "choices", of: document });
+              if (part) goToPart(part.entry, part.block, { part: { kind: "choice", id } });
               return;
             }
             const cited = evidenceCited(to);

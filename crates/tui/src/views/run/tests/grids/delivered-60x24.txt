@@ -2,7 +2,7 @@
  Cap webhook retry backoff at 30 seconds and cover the att…
  Delivered  Pull request #1 is open                   $0.26
  ✓ review ── ✓ tests ↻ 2 ── ✓ ship ── ✓ pr
-─────────────────────────────────────────── 44 more above ──
+─────────────────────────────────────────── 83 more above ──
  ±  docs/webhooks.md                                  +1 −1
  ±  src/attempt.rs                                    +1 −1
  ±  src/retry.rs                                      +6 −1

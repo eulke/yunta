@@ -186,7 +186,8 @@ impl RunWindowView {
 
     /// Tab goes from the rows of the thread to the answers written in them, by the same ids.
     fn hold_the_answers(&mut self, cx: &App) {
-        let answers: Vec<_> = (self.thread.rows().iter())
+        let rows = self.questions.iter().filter_map(|at| self.thread.row(*at));
+        let answers: Vec<_> = rows
             .filter_map(|row| {
                 let Piece::Question {
                     decision,
@@ -243,7 +244,7 @@ impl RunWindowView {
             }
             WritingBox::ReadOnly(_) => {}
         }
-        for row in self.thread.rows() {
+        for row in self.questions.iter().filter_map(|at| self.thread.row(*at)) {
             let Piece::Question { decision, row } = &*row.piece else {
                 continue;
             };

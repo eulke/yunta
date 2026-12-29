@@ -31,12 +31,14 @@ import {
 } from "../../components/StateNotice";
 import { UsageMeter } from "../../components/UsageMeter";
 import { Button } from "../../components/ui";
-import { breakdownOf, failedOf, TASKS, totalOf } from "../../lib/breakdown";
+import { breakdownOf, failedOf, STEPS, totalOf } from "../../lib/breakdown";
 import {
   decodeUlidTimestampMs,
   formatBytes,
   formatRelativeAge,
   formatStopReason,
+  goesOnByItself,
+  isLive,
   shortRunId,
 } from "../../lib/format";
 import { answererOf, markWord, wordOf } from "../../lib/marks";
@@ -53,7 +55,6 @@ import {
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { capital } from "../models/words";
-import { tasksOf } from "../runs/recordWords";
 import {
   checksFailed,
   focusStep,
@@ -65,6 +66,7 @@ import {
   runGroup,
   runGroupSays,
   runStands,
+  tasksOf,
 } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
@@ -163,7 +165,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       .filter((run) => {
         if (statusFilter === "active" && (run.status === "closed" || run.status === "finished"))
           return false;
-        if (statusFilter === "running" && run.status !== "running") return false;
+        if (statusFilter === "running" && !goesOnByItself(run.status)) return false;
         if (statusFilter === "finished" && run.status !== "finished" && run.status !== "closed")
           return false;
         if (statusFilter === "waiting" && !WAITING.includes(runGroup(run))) return false;
@@ -413,7 +415,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                 description={
                   queryText || workflowFilter || statusFilter !== "all"
                     ? "Try clearing your search or status filter."
-                    : "Start a run to watch tasks, judgments, and human gates here."
+                    : "Start a run to watch steps, judgments, and human gates here."
                 }
               />
             ) : (
@@ -724,7 +726,7 @@ function RunListRow({
         </ItemComp>
       ) : null}
 
-      {canRun && (run.status === "waiting" || run.status === "running") ? (
+      {canRun && isLive(run.status) ? (
         <ItemComp
           onSelect={onStop}
           className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
@@ -768,8 +770,7 @@ function RunListRow({
         </ItemComp>
       ) : null}
 
-      {canRun &&
-      (run.status === "waiting" || run.status === "running" || run.status === "stopped") ? (
+      {canRun && (isLive(run.status) || run.status === "stopped") ? (
         <>
           <ItemComp
             onSelect={onSync}
@@ -867,7 +868,7 @@ function RunListRow({
                 {totalOf(tasks) > 0 ? (
                   <>
                     {" "}
-                    · <Filled counts={tasks} noun={TASKS} named />
+                    · <Filled counts={tasks} noun={STEPS} named />
                   </>
                 ) : null}
               </p>

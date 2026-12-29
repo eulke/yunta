@@ -27,6 +27,7 @@ use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::meter::Meter;
 use yunta_domain::model::{at_effort, name_of, same_model, ExactModel, Model, ModelFamily};
+use yunta_domain::plan::card::{PlanCard, PlanStepState};
 use yunta_domain::relay::{conversations, Conversation};
 use yunta_domain::spend::{
     tokens_reading, Billing, CostSource, Measure, Spend, SpendLimit, Usd, Used,
@@ -49,6 +50,7 @@ use crate::blocks::{
     table_block, titled_doc,
 };
 use crate::mark::{tone_of, who_answers_a_task};
+use crate::method_views::format_utc_timestamp_ms;
 use crate::method_views::usage::{
     amount_cell, amount_of, amounts_heading, cost_in_words, models_bars, models_table, moment,
     named_meter, prices_are_hidden, source_word, steps_bars, together, window_in_words,
@@ -303,6 +305,7 @@ pub fn what_it_does(run: &RunView) -> String {
                 .unwrap_or_else(|| format!("Waiting for an answer about {}", held.node)),
             None => "Waiting".to_owned(),
         },
+        RunStatus::Held => "Resumes later".to_owned(),
         RunStatus::Stopped => match (&run.limit_reached, &run.stop_reason) {
             (Some(limit), _) => &limit.title,
             (None, Some(StopReason::Person)) => "Stopped by a person",
@@ -398,6 +401,10 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         format!("{} of {all_steps} done", steps.done()),
     );
 
+    if let Some(at) = run.resumes_at {
+        let at = format_utc_timestamp_ms(at.as_millis());
+        doc = doc.with(prose(format!("Resumes {at}")));
+    }
     if let Some(req) = &run.request {
         doc = doc.with(prose(req));
     }
@@ -409,8 +416,9 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         kv_code("head", &run.head_commit),
         kv("revision", run.revision.to_string()),
     ];
-    if !run.tasks.is_empty() {
-        facts.push(kv("tasks", tasks_of(run).done_says(None)));
+    let plan = tasks_of(run);
+    if plan.total() > 0 {
+        facts.push(kv("steps of the plan", plan.done_says(None)));
     }
     if let Some(target) = &run.target {
         append_target_facts(
@@ -487,7 +495,7 @@ fn run_status(run: &RunView, in_full: bool) -> Document {
         .collect();
     let amounts = amounts_heading(&run.usage.meter);
     if !conversations.is_empty() {
-        let mut columns = vec![col_left("Task or role"), col_left("Model")];
+        let mut columns = vec![col_left("Step or role"), col_left("Model")];
         if in_full {
             columns.push(col_right(amounts));
         }
@@ -585,10 +593,24 @@ pub fn checks_came_to(passed: usize, failed: usize) -> String {
     }
 }
 
+/// The steps of the run's plans, without the ones a person left out.
 #[must_use]
 pub fn tasks_of(run: &RunView) -> Breakdown {
-    let states = run.tasks.iter().map(|task| task.state);
-    Breakdown::read_by(|state| who_answers_a_task(Some(run), *state), states)
+    count_of(Some(run), run.tasks.iter().map(|task| task.state))
+}
+
+/// How much of a plan is built, for a screen that draws it beside the title of its card. `None`
+/// where the card says something else there: nobody builds the plan yet, all of it is built, or a
+/// person left every step out.
+#[must_use]
+pub fn built_so_far(run: Option<&RunView>, card: &PlanCard) -> Option<Breakdown> {
+    let built = count_of(run, card.steps().map(|line| line.state));
+    (card.standing.is_counted() && built.total() > 0).then_some(built)
+}
+
+fn count_of(run: Option<&RunView>, steps: impl Iterator<Item = PlanStepState>) -> Breakdown {
+    let steps = steps.filter(|state| state.mark() != Mark::NotNeeded);
+    Breakdown::read_by(|state| who_answers_a_task(run, *state), steps)
 }
 
 /// The reports that the reviewers owe on the commit the run is at.
@@ -650,7 +672,7 @@ impl RunGroup {
             (RunStatus::Finished | RunStatus::Closed, _) => Self::Over,
             (_, Some(Answerer::Reader)) | (RunStatus::Waiting, None) => Self::NeedsYou,
             (RunStatus::Waiting, Some(_)) => Self::WaitingForApprover,
-            (RunStatus::Running, _) => Self::Running,
+            (RunStatus::Running | RunStatus::Held, _) => Self::Running,
         }
     }
 
@@ -1827,10 +1849,10 @@ pub fn render_receipt_pr_document(
             })
             .collect();
         doc = doc.with(section(
-            "Task Verification (base -> proof -> head -> delivered)",
+            "Step Verification (base -> proof -> head -> delivered)",
             vec![table_block(
                 vec![
-                    col_left("Task"),
+                    col_left("Step"),
                     col_left("Base"),
                     col_left("Proof"),
                     col_left("Head"),
@@ -2568,12 +2590,14 @@ pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
-        DecisionKind::Scope => "scope",
+        DecisionKind::OutsidePlan => "outside plan",
         DecisionKind::Contest => "contest",
         DecisionKind::JudgeChange => "judge change",
         DecisionKind::Failure => "failure",
         DecisionKind::Cap => "limit",
         DecisionKind::Reopen => "reopen",
+        DecisionKind::StartStep => "start step",
+        DecisionKind::StepDone => "step done",
     }
 }
 
@@ -2793,6 +2817,7 @@ mod tests {
             workflow: "ship".into(),
             project: None,
             stopped_on: None,
+            resumes_at: None,
             status: RunStatus::Running,
             stop_reason: None,
             limit_reached: None,

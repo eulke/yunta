@@ -6,16 +6,24 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { ChecksState, RunThread, ThreadEntry } from "../../protocol/generated";
+import type {
+  ChecksState,
+  PlanStanding,
+  RunThread,
+  ThreadEntry,
+  ThreadEntryBody,
+} from "../../protocol/generated";
 import { heldOpen, rowsKept } from "./rowsKept";
 
-/** A visit to the checks, whatever its name says. */
+/** A visit to the checks, whatever its name says, or a round of a plan. */
 interface Row {
   readonly id: string;
   readonly state?: ChecksState;
   readonly sign?: number;
   readonly inside?: readonly Row[];
   readonly over?: boolean;
+  /** How the plan of a round stands. */
+  readonly plan?: PlanStanding;
 }
 
 interface Case {
@@ -40,23 +48,27 @@ const CASES: readonly Case[] = JSON.parse(
 );
 
 function entries(rows: readonly Row[]): ThreadEntry[] {
-  return rows.map(({ id, state = "failed", sign, inside = [], over = false }) => ({
-    id,
-    at: 0,
-    body: {
-      kind: "checks",
-      commit: "",
-      label: "",
-      state,
-      passed: 0,
-      failed: 0,
-      visit: 1,
-      failures: [],
-      sign: sign === undefined ? null : { total: sign, title: "", parts: [] },
-      inside: entries(inside),
-      over,
-    },
-  }));
+  return rows.map((row) => ({ id: row.id, at: 0, body: bodyOf(row) }));
+}
+
+function bodyOf({ state = "failed", sign, inside = [], over = false, plan }: Row): ThreadEntryBody {
+  if (plan) {
+    const card = { title: "", standing: plan, blocks: [] };
+    return { kind: "plan", node: "plan", document: "", round: 1, card };
+  }
+  return {
+    kind: "checks",
+    commit: "",
+    label: "",
+    state,
+    passed: 0,
+    failed: 0,
+    visit: 1,
+    failures: [],
+    sign: sign === undefined ? null : { total: sign, title: "", parts: [] },
+    inside: entries(inside),
+    over,
+  };
 }
 
 const thread = (revision: number, rows: readonly Row[]): RunThread => ({

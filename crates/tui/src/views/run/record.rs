@@ -13,7 +13,7 @@ use yunta_render::run_window::record::{
     accepted_says, at_event, by_session, decision_came, details_facts, diagnostic_of,
     receipt_covers, show_all, step_says, steps_facts, steps_in_order, task_says, visits_of, Fact,
     FactValue, ReceiptStanding, NOTHING_USED, NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING,
-    RECEIPT_COMES, RECORD, SESSIONS_SHOWN, TASKS, VERIFYING,
+    PLAN_STEPS, RECEIPT_COMES, RECORD, SESSIONS_SHOWN, VERIFYING,
 };
 use yunta_render::run_window::{reading_says, unread_says, WritingBox};
 use yunta_render::usage::{
@@ -30,8 +30,8 @@ use super::writing_box::line_tone;
 use crate::state::run::evidence::{ItemAct, Recorded, Section};
 use crate::state::run::laid::Stop;
 
-/// The cells of the names of what a section lists: the longest is `Review reports`.
-const NAMES: usize = 17;
+/// The cells of the names of what a section lists: the longest is `Steps of the plan`.
+const NAMES: usize = 19;
 
 /// The widest a row with a bar gets: in a longer one the eye loses the name on its way to the
 /// figure.
@@ -178,7 +178,7 @@ impl Tells<'_> {
     fn event(&mut self, event: &Recorded, step: Option<&str>) {
         let theme = self.pen.theme;
         let name = event.seq.to_string();
-        let open = self.open.unfolded.contains(&name);
+        let open = self.open.is_unfolded(&name, false);
         let left = (self.pen.row())
             .say(format!("{name:<EVENT_NUMBER$}"), theme.muted())
             .say(self.pen.clean(&event.title), theme.body());
@@ -195,7 +195,7 @@ impl Tells<'_> {
                 .into_iter()
                 .map(|row| row.line),
         );
-        self.press(rows, ItemAct::Fold(name));
+        self.press(rows, ItemAct::Fold { name, open: !open });
         if open {
             let json = pen.verbatim(&event.json, theme.body());
             let json = super::pen::indented(EVENT_NUMBER, json);
@@ -270,7 +270,7 @@ impl Tells<'_> {
         self.act("Save it in this folder", ItemAct::SaveReceipt);
         let accepted = receipt.accepted_without_evidence.iter();
         let accepted: Vec<String> = accepted.map(accepted_says).collect();
-        self.list("Accepted without evidence", &accepted, None);
+        self.list("Accepted without evidence", &accepted);
         self.audited(run);
         self.heading("Its digest and its JSON");
         let theme = self.pen.theme;
@@ -282,8 +282,8 @@ impl Tells<'_> {
     /// What the run changed and what it was refused, as the audit saw it.
     fn audited(&mut self, run: &RunView) {
         if let Some(target) = &run.target {
-            self.list("Paths it audited", &target.changed_paths, None);
-            self.list("Attempts it rejected", &target.rejected_paths, None);
+            self.list("Paths it audited", &target.changed_paths);
+            self.list("Attempts it rejected", &target.rejected_paths);
         }
     }
 
@@ -378,8 +378,8 @@ impl Tells<'_> {
                 continue;
             }
             let name = format!("step {}", step.node);
-            let open = self.open.unfolded.contains(&name);
-            self.press(vec![line], ItemAct::Fold(name));
+            let open = self.open.is_unfolded(&name, false);
+            self.press(vec![line], ItemAct::Fold { name, open: !open });
             for visit in step.bar.parts.iter().filter(|_| open) {
                 self.inside(&visit.says);
             }
@@ -396,7 +396,7 @@ impl Tells<'_> {
         }
         self.heading(BY_SESSION);
         self.quiet(OUTPUT_COUNTS_REASONING);
-        let every = self.open.unfolded.contains(EVERY_SESSION);
+        let every = self.open.is_unfolded(EVERY_SESSION, false);
         let shown = if every {
             sessions.len()
         } else {
@@ -409,15 +409,16 @@ impl Tells<'_> {
             let right = self.pen.row().say(cost, theme.tone(Tone::Strong));
             let row = self.pen.between(left, right).line;
             let name = format!("session {}", spent.session.id);
-            let open = self.open.unfolded.contains(&name);
-            self.press(vec![row], ItemAct::Fold(name));
+            let open = self.open.is_unfolded(&name, false);
+            self.press(vec![row], ItemAct::Fold { name, open: !open });
             for line in spent.lines().iter().filter(|_| open) {
                 self.inside(line);
             }
         }
         if let Some(all) = show_all(sessions.len()) {
             let words = if every { "Show fewer" } else { &all };
-            self.act(words, ItemAct::Fold(EVERY_SESSION.to_string()));
+            let name = EVERY_SESSION.to_string();
+            self.act(words, ItemAct::Fold { name, open: !every });
         }
     }
 
@@ -449,7 +450,11 @@ impl Tells<'_> {
         let tasks = tasks_of(run);
         if tasks.total() > 0 {
             self.space();
-            let title = self.pen.row().say(TASKS, self.pen.theme.primary()).gap(1);
+            let title = self
+                .pen
+                .row()
+                .say(PLAN_STEPS, self.pen.theme.primary())
+                .gap(1);
             self.still(self.pen.end(title.then(self.pen.filled(&tasks))).line);
         }
         for task in &run.tasks {
@@ -529,8 +534,8 @@ impl Tells<'_> {
         };
         self.act("Copy run id", copy);
         if let Some(target) = &run.target {
-            self.list("Protected paths", &target.protected_paths, None);
-            self.list("Delivery conditions", &target.delivery_conditions, None);
+            self.list("Protected paths", &target.protected_paths);
+            self.list("Delivery conditions", &target.delivery_conditions);
         }
         self.audited(run);
     }

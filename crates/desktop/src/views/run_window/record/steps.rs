@@ -7,13 +7,13 @@ use yunta_protocol::thread::VisitLine;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    at_event, decision_came, step_says, steps_facts, steps_in_order, task_says, visits_of, TASKS,
+    at_event, decision_came, step_says, steps_facts, steps_in_order, task_says, visits_of,
+    PLAN_STEPS,
 };
 use yunta_render::run_window::{Action, LineTone};
 use yunta_render::views::tasks_of;
 
 use super::{named, on_the_clock};
-use crate::views::run_window::evidence::entries;
 use crate::views::run_window::paint::relay::heard;
 use crate::views::run_window::paint::{FILLED, VISITED};
 use crate::views::run_window::piece::{
@@ -35,10 +35,10 @@ pub(super) fn steps(tell: &mut Telling, run: &RunView) {
     if !run.tasks.is_empty() {
         let stands = Stands::Filled {
             of: tasks_of(run),
-            things: signs::TASKS,
+            things: signs::STEPS,
         };
         let title = Piece::Heading {
-            words: TASKS.into(),
+            words: PLAN_STEPS.into(),
             stands: Some(stands),
         };
         let title = tell.row("tasks", SECTION, title);
@@ -115,7 +115,7 @@ fn one_visit(visit: &VisitLine) -> VisitOfStep {
 }
 
 fn one_decision(tell: &mut Telling, step: &str, decision: &DecisionSummaryView, events: &[Event]) {
-    let label = decision_came(decision, entries(tell.screen));
+    let label = decision_came(decision, tell.screen.entries());
     let resolved = events.iter().find(|event| {
         matches!(&event.body, EventBody::DecisionResolved { decision: at, .. } if *at == decision.id)
     });

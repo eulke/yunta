@@ -1,0 +1,30 @@
+36 columns
+
+Today  3 tries
+├─────────────────┼────────────────┤
+After the first of the changes  11
+tries  steps 1 and 2
+├──┼───┼──┼───┼───┼──┼───┼──┼───┼──┤
+After all of them  201 tries
+steps 1, 2, 3 and 4
+├┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┤
+If nobody answers  401 tries, and
+then an email to who set the address
+up  step 5
+├┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┤
+Monday   Tuesday  Wednesday   Friday
+                           Thursday
+
+80 columns
+
+Today  3 tries
+├───────────────────────────────────────┼──────────────────────────────────────┤
+After the first of the changes  11 tries  steps 1 and 2
+├───────┼───────┼───────┼───────┼───────┼───────┼───────┼───────┼───────┼──────┤
+After all of them  201 tries  steps 1, 2, 3 and 4
+├┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┤
+If nobody answers  401 tries, and then an email to who set the address up
+step 5
+├┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┼┤
+Monday              Tuesday             Wednesday           Thursday      Friday
+

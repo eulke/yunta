@@ -1,6 +1,7 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::event::{CapKind, LimitStop};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::outside_plan::names_that_open;
+use yunta_domain::path_pattern::Places;
 use yunta_domain::prices::Speed;
 use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::quota::QuotaReading;
@@ -23,9 +26,7 @@ use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
 use crate::launch::{ProviderLaunch, ResolvedProvider};
-use crate::skills::{
-    compile_protected_globs, compile_writable_globs, verify_write_target_full, SkillSpec,
-};
+use crate::skills::{compile_protected_globs, verify_write_target, SkillSpec};
 
 /// Error returned by a provider driver when opening or driving a session.
 #[derive(Debug, Error)]
@@ -339,35 +340,46 @@ pub struct DefaultPolicyBroker {
     written_files: Mutex<Vec<PathBuf>>,
 }
 
-/// What a session writes, which grows with each request for more scope that is granted to it.
+/// What a session writes, as the end of the session judges it.
 struct Writable {
-    patterns: Vec<String>,
-    globs: GlobSet,
+    scope: Places,
+    /// The settings of a person's tools that the scope names.
     settings: OpenedSettings,
+    /// The files and directories it was let into since, by their names.
+    let_in: BTreeSet<String>,
 }
 
 impl Writable {
-    fn new(patterns: Vec<String>) -> Result<Self, ProviderError> {
-        Ok(Self {
-            globs: compile_writable_globs(&patterns)?,
-            settings: OpenedSettings::by(&patterns),
-            patterns,
-        })
+    fn is_let_into(&self, file: &str) -> bool {
+        names_that_open(file).any(|name| self.let_in.contains(name))
+    }
+
+    fn holds(&self, file: &str) -> bool {
+        self.scope.hold_named(file) || self.is_let_into(file)
+    }
+
+    fn leaves_closed(&self, file: &str) -> bool {
+        self.settings.leave_closed(file) && !self.is_let_into(file)
     }
 }
 
 impl DefaultPolicyBroker {
-    /// Constructs a broker allowing writes matching `writable_patterns` inside `tree`
+    /// Constructs a broker allowing writes in the places of `scope` inside `tree`
     /// while excluding `protected`.
+    #[must_use]
     pub fn new(
         tree: PathBuf,
-        writable_patterns: &[String],
+        scope: &[String],
         protected: Vec<PathBuf>,
         allow_commands: bool,
-    ) -> Result<Self, ProviderError> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             tree,
-            writable: Mutex::new(Writable::new(writable_patterns.to_vec())?),
+            writable: Mutex::new(Writable {
+                scope: Places::read(scope),
+                settings: OpenedSettings::by(scope),
+                let_in: BTreeSet::new(),
+            }),
             protected,
             protected_globs: None,
             judge_globs: None,
@@ -376,7 +388,7 @@ impl DefaultPolicyBroker {
             allow_commands,
             command_policy: yunta_domain::shell::CompiledCommandPolicy::default(),
             written_files: Mutex::new(Vec::new()),
-        })
+        }
     }
 
     /// Lets tools read inside `roots` and nowhere else. The box cannot say so: it has to show the
@@ -418,15 +430,22 @@ impl DefaultPolicyBroker {
         Ok(self)
     }
 
-    /// Dynamically expands allowed write patterns when `request_scope` is granted mid-session.
-    pub fn add_writable_patterns(&self, extra: &[String]) -> Result<(), ProviderError> {
+    /// Lets the session write the files and directories with these `names` too, if `record` says
+    /// that it is on record. Nothing between the two can fail, so none on record stays closed.
+    pub fn let_into(
+        &self,
+        names: &[String],
+        record: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, ProviderError> {
         let mut writable = self
             .writable
             .lock()
             .map_err(|_| ProviderError::Protocol("policy pattern lock poisoned".to_string()))?;
-        let patterns = writable.patterns.iter().chain(extra).cloned().collect();
-        *writable = Writable::new(patterns)?;
-        Ok(())
+        let is_recorded = record().map_err(ProviderError::Protocol)?;
+        if is_recorded {
+            writable.let_in.extend(names.iter().cloned());
+        }
+        Ok(is_recorded)
     }
 
     /// Returns a snapshot of every file path recorded via [`PolicyBroker::on_file_written`].
@@ -475,10 +494,10 @@ impl PolicyBroker for DefaultPolicyBroker {
                 reason: "policy broker lock poisoned".to_string(),
             };
         };
-        let target = verify_write_target_full(
+        let target = verify_write_target(
             &self.tree,
             path,
-            &writable.globs,
+            |file| writable.holds(file),
             &self.protected,
             self.protected_globs.as_ref(),
             self.judge_globs.as_ref(),
@@ -493,9 +512,9 @@ impl PolicyBroker for DefaultPolicyBroker {
         let target = target.to_string_lossy();
         let refused = if is_rule_of_a_run(&target) {
             "is a protected path"
-        } else if writable.settings.leave_closed(&target) {
-            "starts programs on the person's computer. When your work is about it, ask for it with \
-             `request_scope`"
+        } else if writable.leaves_closed(&target) {
+            "starts programs on the person's computer. When your work is about it, say why with \
+             `go_outside_plan`"
         } else {
             return PermissionDecision::Allow;
         };
@@ -782,8 +801,7 @@ mod tests {
     fn a_broker_opens_the_settings_of_tools_with_the_scope_that_names_them() {
         let dir = tempfile::tempdir().expect("a folder");
         let wide = ["**".to_string()];
-        let broker = DefaultPolicyBroker::new(dir.path().to_path_buf(), &wide, Vec::new(), true)
-            .expect("broker");
+        let broker = DefaultPolicyBroker::new(dir.path().to_path_buf(), &wide, Vec::new(), true);
         let writes = |path: &str| {
             let answer = broker.authorize_write(Path::new(path));
             answer == PermissionDecision::Allow
@@ -797,17 +815,67 @@ mod tests {
             assert!(!writes(closed), "{closed}");
         }
         let granted = ["web/.vscode/launch.json".to_string()];
-        broker.add_writable_patterns(&granted).expect("a pattern");
+        assert!(!broker.let_into(&granted, || Ok(false)).expect("a pattern"));
+        assert!(!writes("web/.vscode/launch.json"), "it is not on record");
+        assert!(broker.let_into(&granted, || Ok(true)).expect("a pattern"));
         assert!(writes("web/.vscode/launch.json"));
         for closed in ["web/.vscode/tasks.json", ".vscode/launch.json"] {
             assert!(!writes(closed), "{closed}");
         }
     }
 
+    /// What a scope opens here is what the end of the session lets stay.
+    ///
+    /// Reached by: `crates/domain/src/path_pattern.rs`
+    #[test]
+    fn a_broker_opens_all_that_is_in_a_folder_of_the_scope() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let tree = dir.path().to_path_buf();
+        for (place, file) in [
+            ("docs", "docs/deep/a.md"),
+            ("docs/", "docs/deep/a.md"),
+            ("./docs/**", "docs/deep/a.md"),
+            ("app/[id]", "app/[id]/page.tsx"),
+            ("app/[id]/**", "app/[id]/page.tsx"),
+            ("app/**/*.tsx", "app/[id]/page.tsx"),
+        ] {
+            let scope = [place.to_string()];
+            let broker = DefaultPolicyBroker::new(tree.clone(), &scope, Vec::new(), true);
+            let writes = |file: &str| {
+                let answer = broker.authorize_write(Path::new(file));
+                answer == PermissionDecision::Allow
+            };
+            assert!(writes(file), "{file} in {place}");
+            assert!(!writes("docs2/a.md"), "{place}");
+        }
+    }
+
+    /// A step asks for files and folders by their names, there or not.
+    ///
+    /// Reached by: `crates/domain/src/outside_plan/request.rs`
+    #[test]
+    fn a_broker_lets_a_session_into_what_the_names_of_a_request_say() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let broker = DefaultPolicyBroker::new(dir.path().to_path_buf(), &[], Vec::new(), true);
+        let page = "app/[id]/page.tsx";
+        let named = [page, "docs/", "new"].map(ToString::to_string);
+        assert!(broker.let_into(&named, || Ok(true)).expect("on record"));
+        for (file, is_open) in [
+            (page, true),
+            ("app/i/page.tsx", false),
+            ("docs/deep/a.md", true),
+            ("docs/.envrc", false),
+            ("new", true),
+            ("new/a.rs", false),
+        ] {
+            let answer = broker.authorize_write(Path::new(file));
+            assert_eq!(answer == PermissionDecision::Allow, is_open, "{file}");
+        }
+    }
+
     #[test]
     fn policy_broker_enforces_commands_allow_and_deny_with_deny_precedence() {
         let broker = DefaultPolicyBroker::new(PathBuf::from("/tmp"), &[], Vec::new(), true)
-            .expect("broker")
             .with_command_policy(
                 &["cargo test".to_string(), "git *".to_string()],
                 &["git push*".to_string(), "rm -rf".to_string()],

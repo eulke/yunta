@@ -478,12 +478,27 @@ pub struct Visits {
     /// What each agent works on, while its step is under way.
     agents: BTreeMap<SessionId, VisitTarget>,
     /// Whose agent waits for the answer to each of these decisions.
-    askers: BTreeMap<DecisionId, VisitTarget>,
+    askers: BTreeMap<DecisionId, Asker>,
     /// What each check of a task said of its work, in the visit its step is in.
     #[serde_as(as = "Vec<(_, _)>")]
     task_checks: BTreeMap<VisitTarget, BTreeMap<String, bool>>,
     /// Where each delivery check was judged last.
     judged: BTreeMap<NodePath, Judged>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Asker {
+    works_on: VisitTarget,
+    /// Whether its step starts again with the answer. Not for a question about one task of a plan,
+    /// while which the others go on: its own agent goes on with the answer in the same visit.
+    holds_the_step: bool,
+}
+
+impl Asker {
+    /// Whether `step` waits with it.
+    fn holds(&self, step: &NodePath) -> bool {
+        self.holds_the_step && self.works_on.node() == step
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,13 +558,13 @@ impl Visits {
     #[must_use]
     pub fn waits_for(&self, target: &VisitTarget) -> Option<&DecisionId> {
         let mut askers = self.askers.iter();
-        askers.find_map(|(decision, asker)| (asker == target).then_some(decision))
+        askers.find_map(|(decision, asker)| (asker.works_on == *target).then_some(decision))
     }
 
     /// What the agent that asked `decision` works on, which is not always where the decision is.
     #[must_use]
     pub fn asker(&self, decision: &DecisionId) -> Option<&VisitTarget> {
-        self.askers.get(decision)
+        self.askers.get(decision).map(|asker| &asker.works_on)
     }
 
     /// Whether nobody works on a task that somebody started: its own visit is over, or the one of
@@ -782,24 +797,37 @@ impl Visits {
     }
 
     /// The agent of `session` stops until somebody answers `decision`. A decision to reopen a gate
-    /// is at the gate, so the step that asked is the one of the session.
-    pub(crate) fn asks(&mut self, decision: &DecisionId, session: &SessionId) {
-        if let Some(asker) = self.agents.get(session) {
-            self.askers.insert(decision.clone(), asker.clone());
+    /// is at the gate, so the step that asked is the one of the session. `holds_the_step` tells that
+    /// the step starts again with the answer.
+    pub(crate) fn asks(
+        &mut self,
+        decision: &DecisionId,
+        session: &SessionId,
+        holds_the_step: bool,
+    ) {
+        if let Some(works_on) = self.agents.get(session) {
+            let asker = Asker {
+                works_on: works_on.clone(),
+                holds_the_step,
+            };
+            self.askers.insert(decision.clone(), asker);
         }
     }
 
-    /// Any answer to an agent ends its visit, because the step starts again with it. The other
-    /// agents of the step go on until they end by themselves or the step starts.
+    /// The answer to an agent that held its step ends the visit of both, because the step starts
+    /// again with it. The other agents of the step go on until they end by themselves or the step
+    /// starts.
     pub(crate) fn answered(&mut self, decision: &DecisionId, at: LogPoint) {
-        let Some(asker) = self.askers.remove(decision) else {
+        let answered = self.askers.remove(decision);
+        let Some(asker) = answered.filter(|asker| asker.holds_the_step) else {
             return;
         };
+        let asker = asker.works_on;
         let step = VisitTarget::step(asker.node());
-        if !self.asks_something(|other| *other == asker) {
+        if !self.asks_something(|other| other.works_on == asker) {
             self.ends(&asker, StepOutcome::Asked, at);
         }
-        if !self.asks_something(|other| other.node() == asker.node()) {
+        if !self.asks_something(|other| other.holds(asker.node())) {
             self.ends(&step, StepOutcome::Asked, at);
             self.coming.insert(step, VisitReason::Answered);
         }
@@ -825,12 +853,12 @@ impl Visits {
     /// A stop, a fault or a restart left the run halfway: every visit under way ends, but not one
     /// of the steps that go on with it, nor the one of an agent that waits for an answer.
     pub(crate) fn run_stops(&mut self, at: LogPoint, go_on: &BTreeSet<NodePath>) {
-        let askers: Vec<VisitTarget> = self.askers.values().cloned().collect();
+        let askers: Vec<Asker> = self.askers.values().cloned().collect();
         self.stops_where(at, |target| match target {
             VisitTarget::Step { node } => {
-                !go_on.contains(node) && !askers.iter().any(|asker| asker.node() == node)
+                !go_on.contains(node) && !askers.iter().any(|asker| asker.holds(node))
             }
-            _ => !askers.contains(target),
+            _ => !askers.iter().any(|asker| asker.works_on == *target),
         });
     }
 
@@ -1022,7 +1050,7 @@ impl Visits {
         }
     }
 
-    fn asks_something(&self, is_asker: impl Fn(&VisitTarget) -> bool) -> bool {
+    fn asks_something(&self, is_asker: impl Fn(&Asker) -> bool) -> bool {
         self.askers.values().any(is_asker)
     }
 
@@ -1113,7 +1141,8 @@ pub(crate) fn path_of_point(point: &str) -> NodePath {
 mod tests {
     use super::*;
     use crate::event::{
-        Actor, CapKind, DecisionKind, LimitStop, RouteRule, RoutingDecision, Surface,
+        Actor, CapKind, DecisionKind, LimitStop, RouteRule, RoutingDecision, Surface, TaskCloser,
+        TaskRef,
     };
     use crate::fold::{fold, RunState};
     use crate::grant::cap_stop;
@@ -1245,6 +1274,26 @@ mod tests {
         }
 
         fn opens(&mut self, kind: DecisionKind, node: &str, session: Option<u128>) -> DecisionId {
+            self.asks(kind, node, None, session)
+        }
+
+        /// The agent that builds `task` asks about it, and the others of `node` go on.
+        fn opens_about(&mut self, node: &str, task: &str, session: u128) -> DecisionId {
+            let about = TaskRef {
+                node: NodePath::parse(node).unwrap(),
+                task: TaskId::parse(task).unwrap(),
+                plan: Seq::FIRST,
+            };
+            self.asks(DecisionKind::OutsidePlan, node, Some(about), Some(session))
+        }
+
+        fn asks(
+            &mut self,
+            kind: DecisionKind,
+            node: &str,
+            about: Option<TaskRef>,
+            session: Option<u128>,
+        ) -> DecisionId {
             let decision = DecisionId::from_parts(1, u128::from(self.events));
             self.log(EventBody::DecisionOpened {
                 decision: decision.clone(),
@@ -1256,6 +1305,7 @@ mod tests {
                 parked_session: session.map(|number| SessionId::from_parts(1, number)),
                 discarded_auto: None,
                 allowed_approvers: None,
+                about,
             });
             decision
         }
@@ -1270,6 +1320,7 @@ mod tests {
                     text: None,
                     how: DecisionResolutionHow::Person,
                     checked_revision: None,
+                    outside_plan: None,
                 },
             );
         }
@@ -1375,7 +1426,21 @@ mod tests {
                 plan_origin: None,
                 spec_digest: None,
                 spec_origin: None,
+                closed_by: TaskCloser::Engine,
             });
+        }
+
+        /// Every task left of the plan `node` builds waits for a person or a day.
+        fn rests(&mut self, node: &str) {
+            let node = NodePath::parse(node).unwrap();
+            let visit = self.state.nodes[&node].visits;
+            self.log(EventBody::TasksRested { node, visit });
+        }
+
+        fn takes_up(&mut self, node: &str) {
+            let node = NodePath::parse(node).unwrap();
+            let visit = self.state.nodes[&node].visits;
+            self.log(EventBody::TasksTakenUp { node, visit });
         }
 
         fn judges(&mut self, point: &str, commit: &str, checks: &[(&str, bool)]) {
@@ -1684,10 +1749,10 @@ mod tests {
     /// agent asks to reopen is asked at the gate, and the visit that ends is the one of the agent.
     #[test]
     fn whatever_an_agent_asks_its_visit_ends_as_asked() {
-        use DecisionKind::{Contest, JudgeChange, Questions, Reopen, Scope};
+        use DecisionKind::{Contest, JudgeChange, OutsidePlan, Questions, Reopen};
         for (kind, at) in [
             (Questions, "build"),
-            (Scope, "build"),
+            (OutsidePlan, "build"),
             (Contest, "build"),
             (JudgeChange, "build"),
             (Reopen, "approve-plan"),
@@ -1715,9 +1780,9 @@ mod tests {
         let run = Run::told(|run| {
             run.starts("build");
             run.opens_an_agent(1, "build", None);
-            let scope = run.opens(DecisionKind::Scope, "build", Some(1));
+            let file = run.opens(DecisionKind::OutsidePlan, "build", Some(1));
             let contest = run.opens(DecisionKind::Contest, "build", Some(1));
-            run.answers(scope, "grant");
+            run.answers(file, "allow");
             assert_eq!(run.lines(&step("build")), ["1st · running"]);
             run.answers(contest, "uphold");
         });
@@ -2102,16 +2167,19 @@ mod tests {
         );
     }
 
+    /// A gate that the agent of a task asks to reopen holds the step, and the step starts again
+    /// with the answer.
     #[test]
-    fn a_task_that_asks_leaves_the_others_at_work() {
+    fn a_task_that_holds_its_step_leaves_the_others_at_work() {
         let run = Run::told(|run| {
+            run.does("approve-plan");
             run.starts("build");
             for (session, id) in [(1, "api"), (2, "web")] {
                 run.starts_task("build", id);
                 run.opens_an_agent(session, "build", Some(id));
             }
-            let asked = run.opens(DecisionKind::Questions, "build", Some(1));
-            run.answers(asked, "answer");
+            let asked = run.opens(DecisionKind::Reopen, "approve-plan", Some(1));
+            run.answers(asked, "keep");
             assert_eq!(run.lines(&task("build", "web")), ["1st · running"]);
             run.passes_task("build", "web");
             run.starts("build");
@@ -2126,6 +2194,82 @@ mod tests {
             run.lines(&step("build")),
             ["1st · asked", "2nd · running · with an answer"]
         );
+    }
+
+    /// The other tasks go on meanwhile and the agent that asked goes on with the answer, so a step
+    /// that asked about each of its tasks was visited once.
+    #[test]
+    fn a_question_about_one_task_ends_no_visit() {
+        let run = Run::told(|run| {
+            run.starts("build");
+            for (session, id) in [(1, "api"), (2, "web")] {
+                run.starts_task("build", id);
+                run.opens_an_agent(session, "build", Some(id));
+            }
+            let asked = run.opens_about("build", "api", 1);
+            let visits = &run.state.visits;
+            assert_eq!(visits.waits_for(&task("build", "api")), Some(&asked));
+            assert_eq!(visits.waits_for(&task("build", "web")), None);
+            run.passes_task("build", "web");
+            run.answers(asked, "allow");
+            run.passes_task("build", "api");
+            run.finishes("build");
+        });
+        for target in [step("build"), task("build", "api"), task("build", "web")] {
+            assert_eq!(run.lines(&target), ["1st · done"], "{target:?}");
+        }
+    }
+
+    /// Nobody works at it, so a stop finds nothing to cut.
+    #[test]
+    fn a_step_whose_tasks_all_wait_goes_on_after_a_stop_in_the_same_visit() {
+        let run = Run::told(|run| {
+            run.starts("build");
+            run.starts_task("build", "api");
+            run.opens_an_agent(1, "build", Some("api"));
+            let asked = run.opens_about("build", "api", 1);
+            run.rests("build");
+            run.stops();
+            run.resumes(Actor::person("ana", Surface::Web));
+            run.answers(asked, "allow");
+            run.takes_up("build");
+            run.passes_task("build", "api");
+            run.finishes("build");
+        });
+        for target in [step("build"), task("build", "api")] {
+            assert_eq!(run.lines(&target), ["1st · done"], "{target:?}");
+        }
+    }
+
+    /// The question goes on without the step, and does not make it look at work.
+    #[test]
+    fn a_stop_cuts_the_step_that_asks_about_one_task_and_works_on_another() {
+        let run = Run::told(|run| {
+            run.starts("build");
+            for (session, id) in [(1, "api"), (2, "web")] {
+                run.starts_task("build", id);
+                run.opens_an_agent(session, "build", Some(id));
+            }
+            let asked = run.opens_about("build", "api", 1);
+            run.stops();
+            let cut = ["1st · stopped"];
+            assert_eq!(run.lines(&step("build")), cut);
+            assert_eq!(run.lines(&task("build", "web")), cut);
+            assert_eq!(run.lines(&task("build", "api")), ["1st · running"]);
+            run.resumes(Actor::person("ana", Surface::Web));
+            run.starts("build");
+            run.answers(asked, "allow");
+            for id in ["api", "web"] {
+                run.starts_task("build", id);
+                run.passes_task("build", id);
+            }
+            run.finishes("build");
+        });
+        for target in [step("build"), task("build", "api"), task("build", "web")] {
+            let lines = ["1st · stopped", "2nd · done · the run resumed"];
+            assert_eq!(run.lines(&target), lines, "{target:?}");
+        }
+        assert!(run.signs().is_empty());
     }
 
     /// The store keeps a snapshot of the state and goes on from it.

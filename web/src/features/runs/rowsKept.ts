@@ -43,10 +43,10 @@ export function heldOpen(
 /**
  * Whether what `body` tells shows what it has inside when nobody touched it: somebody works in it
  * now, or it failed and what it did says why. Not one that is over, which a later visit made part of
- * the past. A plan shows its tasks until another round replaces it.
+ * the past. A plan shows its card until another round replaces it.
  */
 export function opensByItself(body: ThreadEntryBody): boolean {
-  if (body.kind === "plan") return body.standing !== "replaced";
+  if (body.kind === "plan") return body.card.standing !== "replaced";
   if (!isVisit(body) || body.over) return false;
   const { mark } = stands(body);
   return mark === "running" || mark === "failed" || mark === "failed_needs_you";

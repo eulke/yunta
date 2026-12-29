@@ -5,7 +5,7 @@
 //! everybody else.
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::document::{FindingSeverity, Part, Passage, TasksDocument};
+use yunta_domain::document::{FindingSeverity, Part, Passage};
 use yunta_domain::event::{
     Actor, ActorKind, CriterionJudgment, DecisionKind, DecisionResolutionHow, Failure,
     SessionFailureCause,
@@ -13,6 +13,8 @@ use yunta_domain::event::{
 use yunta_domain::grant::at_cap;
 use yunta_domain::model::{capital, ExactModel, ModelPick};
 use yunta_domain::outline::{self, step_name};
+use yunta_domain::outside_plan::OutsideAnswer;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::spend::Prices;
 
 use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
@@ -105,6 +107,18 @@ fn some_of(items: &[String]) -> String {
         [one, two] => format!("{one}, {two}"),
         [one, two, rest @ ..] => format!("{one}, {two} and {} more", rest.len()),
     }
+}
+
+/// What each answer about `files` came to. `Allow all in this run` says it whole by itself.
+pub(super) fn once_answered_about(files: &[String]) -> Vec<(&'static str, String)> {
+    let files = some_of(files);
+    vec![
+        (OutsideAnswer::Allow.as_str(), format!("Allowed {files}")),
+        (
+            OutsideAnswer::Without.as_str(),
+            format!("Did without {files}"),
+        ),
+    ]
 }
 
 /// The first sentence of what an agent said, on one line and without the marks of its Markdown.
@@ -264,6 +278,9 @@ pub(super) fn failure(failure: &Failure, remote: bool, prices: Prices) -> String
                 counted(unanswered.len(), "note", "notes")
             )
         }
+        Failure::TestsOwed { paths } => {
+            format!("Said nothing of {} that changed", some_of(paths))
+        }
         Failure::Merge {
             conflicts,
             broken_criteria,
@@ -379,6 +396,8 @@ pub(super) fn answered_by(
             let did = match kind {
                 DecisionKind::Questions => "answered",
                 DecisionKind::Gate if !sends_back => "signed",
+                // Of something that happened already, nobody chooses.
+                DecisionKind::StepDone => "said so",
                 _ => "chose it",
             };
             format!("{} {did}", reads.name(actor))
@@ -394,8 +413,8 @@ pub(super) fn answered_by(
     }
 }
 
-/// Where a note is, as a person says it: `src/retry.rs:8`, `task cap`, `the plan`.
-pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&TasksDocument>) -> String {
+/// Where a note is, as a person says it: `src/retry.rs:8`, `step cap`, `the plan`.
+pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&PlanDocument>) -> String {
     let lines = passage.map_or_else(String::new, |passage| {
         if passage.start == passage.end {
             format!(":{}", passage.start)
@@ -410,18 +429,27 @@ pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&TasksDo
     match part {
         Part::Decision => "the decision".to_owned(),
         Part::Plan => "the plan".to_owned(),
-        Part::Task { task } => format!("task {task}"),
+        Part::Claim => "what the plan claims".to_owned(),
+        Part::Why => "why the plan is needed".to_owned(),
+        Part::Picture => "the picture".to_owned(),
+        Part::LookFirst => nth("warning"),
+        Part::Outcomes => nth("outcome"),
+        Part::How => "how it works".to_owned(),
+        Part::Money => "the money".to_owned(),
+        Part::Step { step } => format!("step {step}"),
         Part::Change { path, .. } | Part::ProofFile { path, .. } | Part::ChangedFile { path } => {
             format!("{path}{lines}")
         }
         Part::Shape { name } => format!("{name}{lines}"),
-        Part::Proof { task } => format!("the proof of {task}"),
+        Part::Proof { step } => format!("the proof of {step}"),
         Part::Choices => "the choices".to_owned(),
         Part::Choice { id } => plan
             .and_then(|plan| plan.choices.iter().find(|choice| choice.id == *id))
             .map_or_else(|| format!("choice {id}"), |choice| choice.question.clone()),
-        Part::OutOfScope => "what is left out".to_owned(),
+        Part::LeftOut => "what is left out".to_owned(),
         Part::Risks => nth("risk"),
+        Part::Same => "what stays the same".to_owned(),
+        Part::Unchecked => "what nobody checked".to_owned(),
         Part::Findings => "the findings".to_owned(),
         Part::Finding { id } => format!("finding {id}"),
         Part::Shown { index } => format!("document {index}"),
@@ -548,6 +576,24 @@ mod tests {
         let sends_back = |kind| answered_by(Person, kind, true, &ana, None, Reads(None));
         assert_eq!(sends_back(DecisionKind::Gate), "ana chose it");
         assert_eq!(sends_back(DecisionKind::Questions), "ana answered");
+        assert_eq!(sends_back(DecisionKind::StepDone), "ana said so");
+    }
+
+    #[test]
+    fn an_answer_about_files_says_which() {
+        let files = ["docs/limits.md", "docs/api.md", "README.md", "ci/test.sh"].map(String::from);
+        for (many, allowed, without) in [
+            (1, "Allowed docs/limits.md", "Did without docs/limits.md"),
+            (
+                4,
+                "Allowed docs/limits.md, docs/api.md and 2 more",
+                "Did without docs/limits.md, docs/api.md and 2 more",
+            ),
+        ] {
+            let says = [("allow", allowed), ("without", without)];
+            let says = says.map(|(option, said)| (option, said.to_owned()));
+            assert_eq!(once_answered_about(&files[..many]), says);
+        }
     }
 
     #[test]

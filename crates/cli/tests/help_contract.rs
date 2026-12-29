@@ -169,6 +169,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
 #[test]
 fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_parity() {
     use std::path::PathBuf;
+    use yunta_domain::id::Timestamp;
     use yunta_protocol::methods::{Method, Role};
     use yunta_protocol::views::{
         AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
@@ -430,8 +431,12 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (Method::ProviderModels, &models_val),
         (Method::RunPreflight, &preflight_val),
     ] {
-        let doc = yunta_render::method_views::render_method_typed(method, val)
-            .unwrap_or_else(|| panic!("yunta-render missing typed renderer for {}", method.name()));
+        let doc = yunta_render::method_views::render_method_typed(
+            method,
+            val,
+            yunta_render::plan::card::Reading::at(Timestamp::example()),
+        )
+        .unwrap_or_else(|| panic!("yunta-render missing typed renderer for {}", method.name()));
         let rendered = term.draw(&doc);
         assert!(
             !rendered.trim().is_empty() && !rendered.trim_start().starts_with('{'),

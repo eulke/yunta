@@ -38,7 +38,7 @@ In **Fields**, pick a category or search for a setting, runner name, or model ID
 
 - In **Runners**, [choose the model of each runner](#choose-the-model-of-each-runner) and what takes over when it cannot run.
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
-- In **Limits**, the first lines say what a run, a session, the steps after the tasks and the side chat may use. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
+- In **Limits**, the first lines say what a run, a session and the side chat may use, and what a plan leaves for what comes after it. Each has a cost and tokens, and an empty field is no limit ([how limits work](costs-and-limits.md#set-a-limit)). For the others, check what zero means and enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
 - In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
 - **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
@@ -95,12 +95,12 @@ In **Runs**, choose **Running** for work in progress or **History** for complete
 
 A run reads as one thread. Your request comes first, and each step is a row under it. The step at work is open and shows what its agent says and the commands it runs. A step that failed is open too. Press any other row to open it.
 
-![A run waiting at its plan: the steps under the title, the plan card with its tasks, and the box with the two answers and where each one leads.](../assets/decision.png)
+![A run waiting at its plan: the steps under the title, the plan with what it brings, its picture and its four facts, and the box with what your yes starts, the two answers and where each one leads.](../assets/decision.png)
 
-- The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
+- The line under the title says what the run is doing and whether it needs you. When it waits for a day, it says when it goes on, in your time. Press a step in the line below it to go to its row.
 - The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line. So does a message or an answer you send.
 - The header says what the run cost so far, of its limit when it has one. Press it to see each model, what is still in progress, your plans, and **Raise the limit**. Each step has its cost beside its time.
-- Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
+- Press a step of the plan, a file or a finding to open it beside the thread, or over it in a narrow window.
 - Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
 - When a tool fails, the agent can still recover. The row of the step says how the step ended.
 
@@ -108,7 +108,7 @@ The words of the agents stay with the run, so an earlier visit to a step still o
 
 ### What each sign means
 
-Every step, check, task and run has one sign for how it stands. The sign is the same in the line of steps, the thread, the lists, the map and the counts. A solid sign waits for a person's answer, and every other sign is an outline.
+Every run, step of the workflow, step of a plan and check has one sign for how it stands. The sign is the same in the line of steps, the thread, the plan, the lists, the map and the counts. A solid sign waits for a person's answer, and every other sign is an outline.
 
 | Sign | State |
 | --- | --- |
@@ -124,7 +124,8 @@ Every step, check, task and run has one sign for how it stands. The sign is the 
 Two more signs belong to a visit that is over. **←** says that a decision sent its work back. **?** in a ring says that its agent asked something and the next visit has the answer.
 
 - A step that has not started shows the icon of its kind in the line of steps, such as the diamond of a gate.
-- A count says its total first and then only what is wrong or waits: **7 tools · ✕ 1 failed**. The tasks and the checks fill up instead: **✓ 2/3** says that two of three are done. Point at a count, reach it with **Tab** or tap it to read every part.
+- A step of a plan shows its number until it ends, and then its sign. The arc turns around the number while somebody works on it, and the number is on a solid ground while the step needs you.
+- A count says its total first and then only what is wrong or waits: **7 tools · ✕ 1 failed**. The steps of a plan and the checks fill up instead: **✓ 2/3** says that two of three are done. Point at a count, reach it with **Tab** or tap it to read every part.
 - What goes on now has color. What is over is grey, such as a check that failed before a repair.
 
 ### When a run comes back to a step
@@ -134,6 +135,52 @@ An arrow and a number beside the name of a step, such as **↻ 4**, say that the
 Open the row of the step and press that line to list the earlier visits, with the repair that followed each one. Each opens what it printed or what its agent said. When somebody answered in between, the earlier rows stay in their place in the thread, closed and grey. A visit that comes while you read above the last line has a row of its own, so nothing you read moves. The rows join again once you are back there and the run goes on.
 
 `limits.visits` counts the visits to all the steps of the run. [Grant more](#answer-a-failure-or-a-limit) when the run reaches it.
+
+### Read a plan
+
+A plan is one card in the thread, in the order a person asks about it. The card is the same on the web, in Desktop and in the terminal, and `yunta read <run-id> --plan` and your assistant say it in the same words.
+
+1. What is true when it is done, and why, with what the agent read to say so.
+2. A picture of the change, such as the words before and after, the screens, the days or a route.
+3. Four facts: how long it takes, what it costs, what it touches and how far it can be undone.
+4. **Look at this first**, with what only you can weigh and the tests from before the run that the plan changes.
+5. What changes, how it works, the steps, what was chosen for you, what could go wrong and the limits. A part with nothing to say is not there.
+
+- Press a step to read what it does, the lines it changes and how it is checked. A link in the card opens the step, the choice or the evidence it names.
+- The bars beside the steps say when each one happens. Bars that start together are built at the same time. A dark bar decides when the plan ends, a light one has time to spare, and a diamond is a moment that needs you.
+- **Time and cost** come from the last 20 runs of the same workflow that built their plan, from the third one on. Until then the agent estimates them, and they say **estimated**. A plan with dates always keeps the ones its author gave. They inform you, and nothing stops when they pass. A plan that spends money on something, such as a trip, says that cost, and what its agents cost beside it.
+- **Touches** opens the list of every file and place the plan names, with the step that goes there. Once the plan is built, the list says what came of each file: added, changed, removed or not changed.
+- **Undo** says how far there is a way back. A line across the steps marks where going back starts to cost something or stops being possible. You are asked right before the first step that cannot be undone.
+- **Limits** says what stays the same, what was left out and what nobody checked.
+
+When you send a plan back, the next one opens with **What your note changed**. The old words stay beside the new ones, struck through.
+
+While its steps are built, the card is **Plan in progress**, with how many are done beside its title, and shows where each one is. When they are done it stays as the receipt. It opens with **What differs from the plan you approved**, when something does, and compares the time and the cost with the ones it had planned. If the run ends before, the card is **Plan stopped** and says which steps stopped and which ones did not start.
+
+### When a step needs something outside the plan
+
+A step works on its own. When it needs a file its plan does not name, it takes it, goes on and says so. The file stands under the step, and in **What differs from the plan you approved**, with the reason the step gave and a link to the change. A test that was there before the run comes first, with what it expected, what it expects now and what the review thinks of it. When the run asks whether to deliver, it says how many of these files there are, and the text of the pull request lists them.
+
+You can be asked first instead. **More → Settings › Permissions** has the same four options for you and for the project. An organization can set its own in [its layer](../reference/cli-and-config.md#configuration-layers-and-merge-order), and the strictest one wins. When you approve a plan, press the underlined words in the box, such as **on its own**, to choose one for that plan alone.
+
+| Option | What a step does |
+| --- | --- |
+| **Go on and say so** | Takes the file and tells you. Yunta comes with this one. |
+| **Ask first in some cases** | Asks before it touches the places you list, or once it is past the number of files you give. It goes on in the rest. |
+| **Always ask first** | Waits for your answer, except in the places you list. Steps that do not depend on it go on. |
+| **Stay inside the plan** | Does without the file and says so. |
+
+The question says which file, why, and which steps go on meanwhile. Choose **Allow it**, **Allow all in this run** or **Do without it**. What you write with the answer goes to that step.
+
+Whatever you pick, no step can change the proofs of the plan or what your project lists in `judges`, and a person decides what cannot be undone. A step also asks you for one of the [settings of your tools](../explanation/security-and-sessions.md#the-settings-of-your-tools), such as `.vscode` or `.claude`, unless a place you list says its name or the step has to stay inside the plan.
+
+### When the plan needs a person
+
+A plan can have a step you decide, a step somebody else does, or a day to wait for. Before you approve it, the box names the steps that will ask you something. The run does everything else in the meantime.
+
+- **A step that asks first** opens a question with what happens when you say yes. Choose **Leave it out** to go on without it. The steps that wait for it are left out too, and the question names them.
+- **A step somebody else does** asks whether it is done. No answer means not yet.
+- **A day to wait for** needs nobody. The run says until when it waits, and goes on by itself when the day comes, also if the daemon was closed.
 
 ### When another model answers
 
@@ -158,11 +205,11 @@ The box at the bottom names the agent it writes to, such as **To cap · builder*
 
 When a run needs an answer, the box holds the question, what to know before you answer it, and one button for each option. The arrow in a button names the step that the answer leads to.
 
-1. Read what the question is about. The plan and the changes are cards in the thread, and each task or file opens beside it.
+1. Read what the question is about. The [plan](#read-a-plan) and the changes are cards in the thread, and each step or file opens beside it.
 2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
 3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
 4. Choose an option. The box shows what follows from it: the step the run goes to, how many more times you can send the work back, where each note goes, and what you have not opened. Notes from other people go with your answer too, and each one says who wrote it.
-5. Read to the end and confirm. When some tasks already ran and the rest may not fit in what the run has left, the box says so. It is an estimate from the average of the tasks that ran. If you left something unopened, open it or check that you go on without it.
+5. Read to the end and confirm. When some steps of the plan already ran and the rest may not fit in what the run has left, the box says so. It is an estimate from the average of the steps that ran. If you left something unopened, open it or check that you go on without it.
 
 If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer, and what you had written stays at its end as not sent.
 

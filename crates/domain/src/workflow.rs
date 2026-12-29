@@ -17,6 +17,7 @@ use crate::id::{
 };
 use crate::limit_keys::{refuse_renamed, LimitKeys, Place};
 use crate::network::NetworkSpec;
+use crate::outside_plan::OutsidePlan;
 use crate::spend::SpendLimit;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -53,6 +54,7 @@ pub struct WorkflowDefaults {
     pub runner: Option<RunnerName>,
     pub ask: Option<AskPolicy>,
     pub loads: Option<LoadsPolicy>,
+    pub outside_plan: Option<OutsidePlan>,
     pub on_failure: IndexMap<String, (SourceSpan, FailureRoute)>,
 }
 
@@ -269,6 +271,15 @@ impl Node {
         }
     }
 
+    /// Whether agents look at what the run changed and write nothing, so they answer for each
+    /// test it changed. An agent that edits reads the changes to go on with them.
+    #[must_use]
+    pub fn is_a_review(&self) -> bool {
+        matches!(&self.kind, NodeKind::Agent(agent)
+            if agent.permissions != PermissionsMode::Edit
+                && agent.context.iter().any(|read| read.kind == ReadKind::Changes))
+    }
+
     /// Whether a visit of this node runs a provider session, so its runner's definition decides
     /// how the visit launches.
     pub fn runs_session(&self) -> bool {
@@ -370,6 +381,7 @@ pub struct AgentNode {
     pub criteria: Vec<NodeCriterion>,
     pub attempts: u32,
     pub ask: Option<AskPolicy>,
+    pub outside_plan: Option<OutsidePlan>,
     pub loads: Option<LoadsPolicy>,
     pub network: Option<NetworkSpec>,
     pub secrets: Vec<SecretName>,
@@ -431,6 +443,7 @@ pub struct TasksNode {
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
     pub context: Vec<ReadSpec>,
+    pub outside_plan: Option<OutsidePlan>,
     pub loads: Option<LoadsPolicy>,
     pub network: Option<NetworkSpec>,
     pub secrets: Vec<SecretName>,
@@ -467,6 +480,15 @@ pub struct GateNode {
     pub expires: Option<DurationSpec>,
     pub on_expiry: Option<(SourceSpan, OptionId)>,
     pub approvers: Vec<String>,
+}
+
+impl GateNode {
+    /// What its author wrote for it to ask, when they wrote anything.
+    #[must_use]
+    pub fn says(&self) -> Option<&str> {
+        let message = self.message.as_deref()?.trim();
+        (!message.is_empty()).then_some(message)
+    }
 }
 
 /// `call` node fields.
@@ -641,7 +663,11 @@ fn parse_input(node: &YamlNode) -> Result<WorkflowInput, YamlError> {
 
 fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
     let map = node.as_mapping("defaults")?;
-    reject_unknown_keys(map, &["runner", "ask", "loads", "on_failure"], "defaults")?;
+    reject_unknown_keys(
+        map,
+        &["runner", "ask", "loads", "outside_plan", "on_failure"],
+        "defaults",
+    )?;
     let runner = match map.get("runner") {
         Some((_, r)) => Some(
             RunnerName::parse(r.as_str("defaults.runner")?)
@@ -665,8 +691,16 @@ fn parse_defaults(node: &YamlNode) -> Result<WorkflowDefaults, YamlError> {
         runner,
         ask,
         loads,
+        outside_plan: parse_outside_plan(map)?,
         on_failure,
     })
+}
+
+fn parse_outside_plan(
+    map: &IndexMap<String, (SourceSpan, YamlNode)>,
+) -> Result<Option<OutsidePlan>, YamlError> {
+    let said = map.get("outside_plan");
+    said.map(|(_, said)| OutsidePlan::read(said)).transpose()
 }
 
 fn parse_on_failure(
@@ -757,6 +791,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "criteria",
             "attempts",
             "ask",
+            "outside_plan",
             "loads",
             "network",
             "secrets",
@@ -805,6 +840,7 @@ pub fn node_keys(kind: &str) -> &'static [&'static str] {
             "prompt",
             "skills",
             "context",
+            "outside_plan",
             "loads",
             "network",
             "secrets",
@@ -1142,6 +1178,7 @@ fn parse_agent_node(
         criteria,
         attempts,
         ask,
+        outside_plan: parse_outside_plan(map)?,
         loads,
         network,
         secrets,
@@ -1359,6 +1396,7 @@ fn parse_tasks_node(
         prompt,
         skills,
         context,
+        outside_plan: parse_outside_plan(map)?,
         loads,
         network,
         secrets,

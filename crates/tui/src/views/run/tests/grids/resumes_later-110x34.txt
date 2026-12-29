@@ -1,0 +1,34 @@
+ yunta / Runs / T43PPM                                                                              Connected
+      Give the attempts of each webhook a log of their own
+      Resumes tomorrow at 10:01                                            $0.09   r Record  a Side chat
+      ● change ── ◆ ship
+───────────────────────────────────────────────────────────────────────────────────────────── 14 more above ──
+           src/log.rs                                                    │
+      2 ✓  Look for a delivery in the new log                           █│
+           The support team · 1 min · after 1                            │
+      3 ✓  Say in the guide where the attempts are                      █│
+           docs/webhooks.md · after 1                                    │
+      ◆    You let go of the old log  after a day with both · in 1 d     ──────────────────────────◆
+      4    Stop writing to the old log                                   │                         ░
+           src/log.rs · after 2 and 3                                    │
+      5    Delete the old log                                            │                         ░
+           docs/webhooks.md · after 4                                    │
+      ◆    You approve the changes                                       │                         ◆
+
+      Time                     Cost                     Touches                  Undo
+      1 min                    $0.06                    2 files                  All of it
+      of about 24 h
+
+      How it works
+      Both logs get every attempt for a day. The support team reads the new one, and then the old one
+      can go.
+
+      Stays the same: everything the steps do not name. No choices were made for you. No risks found.
+
+      Read 1 source  Where this comes from
+
+      › They found it, with every attempt.
+        Step 2 is done · you said so
+
+      No agent is working now.
+  Tab Next  a Side chat  r Record  Esc Back  ? Keys

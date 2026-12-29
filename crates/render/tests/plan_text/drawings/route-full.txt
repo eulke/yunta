@@ -1,0 +1,117 @@
+36 columns
+
+Monday 12   City → Airport → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · Airport
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Tuesday 13   City → Cacheuta hot
+springs → Potrerillos lake → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · Potrerillos
+           lake
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Wednesday 14   City → Chacras de
+Coria → Luján de Cuyo → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · Luján de
+           Cuyo
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Thursday 15   City → Lavalle →
+Villavicencio → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road ·
+           Villavicencio
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Friday 16   City → Tupungato → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · Tupungato
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Saturday 17   City → Uspallata →
+City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · Uspallata
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+Sunday 18   City → Maipú → San
+Martín → City
+9:00       Breakfast where everybody
+           sleeps · City
+10:30      On the road · San Martín
+Afternoon  Talk about the first
+           month, in two groups ·
+           City
+20:30      Dinner for nine · City
+
+80 columns
+
+Monday 12   City → Airport → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Airport
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Tuesday 13   City → Cacheuta hot springs → Potrerillos lake → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Potrerillos lake
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Wednesday 14   City → Chacras de Coria → Luján de Cuyo → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Luján de Cuyo
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Thursday 15   City → Lavalle → Villavicencio → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Villavicencio
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Friday 16   City → Tupungato → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Tupungato
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Saturday 17   City → Uspallata → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · Uspallata
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+
+Sunday 18   City → Maipú → San Martín → City
+9:00       Breakfast where everybody sleeps · City
+10:30      On the road · San Martín
+Afternoon  Talk about the first month, in two groups · City
+20:30      Dinner for nine · City
+

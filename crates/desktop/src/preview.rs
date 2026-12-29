@@ -5,8 +5,10 @@
 //! tab, switcher preview, and confirmation flow without a live daemon. The palette has a run in
 //! each state its window can be in: see [`run_window`].
 
+pub(crate) mod leeway;
 pub(crate) mod models;
 pub(crate) mod new_run;
+mod plans;
 mod relays;
 pub(crate) mod run_window;
 mod stopped;
@@ -18,8 +20,8 @@ use serde_json::json;
 use yunta_domain::bridges::{AccountLink, KnownBridge};
 use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
-    QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
+    FindingSeverity, PackManifest, Part, Passage, QuestionItem, QuestionType, QuestionsDocument,
+    TaskCriterion,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
@@ -34,6 +36,10 @@ use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
 use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, SessionStanding, StepStanding};
+use yunta_domain::plan::card::PlanStepState;
+use yunta_domain::plan::{
+    How, LeftOut, Limits, PlanChoice, PlanDocument, PlanOption, PlanStep, PlannedChange, Risk,
+};
 use yunta_domain::routing::{AutomationRule, WorkspaceWorkflowEntry};
 use yunta_domain::session_model::RelayCause;
 use yunta_domain::spend::Usd;
@@ -43,7 +49,6 @@ use yunta_domain::workspaces::{
     WorkRunSummary, WorkStatus, Workspace,
 };
 use yunta_protocol::methods::MergeQueueStatusView;
-use yunta_protocol::thread::TaskState;
 use yunta_protocol::usage::{PlanFitView, UsageView};
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
@@ -195,6 +200,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         limit_reached: None,
@@ -276,13 +282,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
             TaskView {
                 id: task_retry.as_str().to_string(),
                 title: "Clamp exponential retry backoff with saturating_pow".to_string(),
-                state: TaskState::Proposed,
+                state: PlanStepState::Proposed,
                 commit: None,
             },
             TaskView {
                 id: task_webhook.as_str().to_string(),
                 title: "Deduplicate Stripe webhooks by stripe_event_id".to_string(),
-                state: TaskState::Proposed,
+                state: PlanStepState::Proposed,
                 commit: None,
             },
         ],
@@ -373,6 +379,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Running,
         stop_reason: None,
         limit_reached: None,
@@ -416,7 +423,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         tasks: vec![TaskView {
             id: "rate-limit-metrics".to_string(),
             title: "Emit histogram buckets per tenant quota".to_string(),
-            state: TaskState::Running,
+            state: PlanStepState::Running,
             commit: None,
         }],
         decisions: Vec::new(),
@@ -440,28 +447,50 @@ pub fn build_preview_dataset() -> PreviewDataset {
     usage::of_sessions(&mut running_run, &[1_675, 556], usage::dollars(25));
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());
-    let plan_doc = TasksDocument {
-        summary: "Prevent duplicate payment charges under timeout retries and repeated webhook deliveries.".to_string(),
-        description: Some("Replaces unchecked exponentiation with saturating backoff capped at 30s and deduplicates inbound webhook events by stripe_event_id.".to_string()),
-        design: Some("Backoff math stays pure in src/retry.rs; webhook idempotency uses an atomic upsert guard before dispatching ledger mutations.".to_string()),
+    let plan_doc = PlanDocument {
+        claim: "Prevent duplicate payment charges under timeout retries and repeated webhook deliveries.".to_string(),
+        how: Some(How {
+            text: Some("Replaces unchecked exponentiation with saturating backoff capped at 30s and deduplicates inbound webhook events by stripe_event_id. Backoff math stays pure in src/retry.rs; webhook idempotency uses an atomic upsert guard before dispatching ledger mutations.".to_string()),
+            ..How::default()
+        }),
         choices: vec![PlanChoice {
             id: choice_id,
             question: "What maximum retry backoff ceiling should apply?".to_string(),
-            choice: "30 seconds".to_string(),
-            alternatives: vec!["15 seconds".to_string(), "60 seconds".to_string()],
-            why: "Balances upstream Stripe recovery against checkout latency SLO.".to_string(),
+            picked: option(
+                "30 seconds",
+                "Balances upstream Stripe recovery against checkout latency SLO.",
+            ),
+            others: vec![
+                option("15 seconds", "Stripe takes longer than that to come back."),
+                option("60 seconds", "A checkout does not wait that long."),
+            ],
+            compared_on: Vec::new(),
+            steps: vec![task_retry.clone()],
             answers: Vec::new(),
         }],
-        shapes: Vec::new(),
-        out_of_scope: vec!["Async dead-letter replay UI".to_string()],
-        risks: vec!["Older clients retrying without Idempotency-Key header remain pass-through.".to_string()],
-        tasks: vec![
-            TaskItem {
+        limits: Limits {
+            same: vec!["The first retries.".to_string()],
+            left_out: vec![LeftOut {
+                what: "Async dead-letter replay UI".to_string(),
+                why: "Nobody asked for it.".to_string(),
+                unprotected: false,
+            }],
+            unchecked: Vec::new(),
+        },
+        risks: vec![Risk {
+            what: "Older clients retrying without Idempotency-Key header remain pass-through."
+                .to_string(),
+            shows: "A charge appears twice in the ledger.".to_string(),
+            then: "Refund it and ask the client for the header.".to_string(),
+            steps: vec![task_webhook.clone()],
+        }],
+        steps: vec![
+            PlanStep {
                 id: task_retry.clone(),
                 title: "Clamp exponential retry backoff".to_string(),
+                does: "Takes the smaller of the doubled wait and one constant.".to_string(),
                 scope: vec!["src/retry.rs".to_string(), "tests/retry_backoff.rs".to_string()],
-                depends_on: Vec::new(),
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/retry.rs".to_string(),
                     what: "Replace 2u64.pow(attempt) with saturating_pow capped at MAX_BACKOFF_SECS".to_string(),
                     code: None,
@@ -473,17 +502,15 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     guard: false,
                     environment: None,
                 }],
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..PlanStep::example()
             },
-            TaskItem {
+            PlanStep {
                 id: task_webhook.clone(),
                 title: "Deduplicate Stripe webhooks".to_string(),
+                does: "Settles each Stripe event once.".to_string(),
                 scope: vec!["src/webhooks.rs".to_string(), "tests/retry_backoff.rs".to_string()],
                 depends_on: vec![task_retry.clone()],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/webhooks.rs".to_string(),
                     what: "Insert stripe_event_id deduplication check inside transaction".to_string(),
                     code: None,
@@ -495,12 +522,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     guard: false,
                     environment: None,
                 }],
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..PlanStep::example()
             },
         ],
+        picture: None,
+        look_first: Vec::new(),
+        outcomes: Vec::new(),
+        ..PlanDocument::example()
     };
 
     let q_backoff = TaskId::parse("backoff-cap").unwrap_or_else(|_| TaskId::example());
@@ -554,8 +582,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
     );
 
     let mut part_changes = BTreeMap::new();
-    part_changes.insert("task:webhook-dedupe".to_string(), PartDiffState::Changed);
-    part_changes.insert("summary".to_string(), PartDiffState::Stands);
+    part_changes.insert("step:webhook-dedupe".to_string(), PartDiffState::Changed);
+    part_changes.insert("claim".to_string(), PartDiffState::Stands);
 
     let mut diff_files = BTreeMap::new();
     diff_files.insert(
@@ -609,6 +637,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         node: node_gate,
         open: true,
         question: "Build idempotent payment retries without duplicate charges?".to_string(),
+        detail: None,
         menu: vec![
             DecisionMenuEntry {
                 option: opt_approve.clone(),
@@ -616,6 +645,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 not_offered_reason: None,
                 label: "Approve plan".to_string(),
                 grant: None,
+                leaves_undone: None,
                 to_node: Some(node_impl.clone()),
                 next_round: None,
                 max_rounds: None,
@@ -623,7 +653,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 next_task_count: Some(2),
                 settles_findings: BTreeMap::new(),
                 note_routing: vec![NoteDestination {
-                    part: Part::Task { task: task_retry },
+                    part: Part::Step { step: task_retry },
                     passage: Some(Passage { start: 42, end: 43 }),
                     target_kind: "task_session".to_string(),
                     target_name: Some("implement".to_string()),
@@ -637,6 +667,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 not_offered_reason: None,
                 label: "Adjust plan".to_string(),
                 grant: None,
+                leaves_undone: None,
                 to_node: Some(node_plan),
                 next_round: Some(3),
                 max_rounds: Some(3),
@@ -655,6 +686,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     .to_string(),
         }),
         plan: Some(plan_doc),
+        card: None,
+        approval: None,
         questions: Some(questions_doc),
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
@@ -712,12 +745,12 @@ pub fn build_preview_dataset() -> PreviewDataset {
         config_drift: None,
         stopped_on: None,
         may_not_fit: waiting_run.usage.meter.clone().map(|meter| PlanFitView {
-            line: "$9.40 left. At the average so far, the 2 tasks that did not start may use \
+            line: "$9.40 left. At the average so far, the 2 steps that did not start may use \
                    about $11.20."
                 .to_string(),
             meter,
             expected: 11_200_000,
-            tasks: 2,
+            steps: 2,
         }),
     };
 
@@ -787,7 +820,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let sample_workflow_yaml = "\
 # Fragua engineering workflow with human plan gate
 version: 1
-description: Plan, gate review, task implementation, and independent verification.
+description: Plan, gate review, implementation, and independent verification.
 defaults:
   runner: builder
   on_failure: { \"*\": ask }
@@ -806,12 +839,12 @@ nodes:
     options:
       - { id: approve, label: Approve & Proceed, to: implement }
       - { id: adjust, label: Request Adjustment, to: plan, max: 3 }
-  # Execute approved tasks with pre-written proofs
+  # Builds the approved steps with pre-written proofs
   implement:
     kind: tasks
     after: [plan-gate]
     plan: nodes.plan.tasks
-    prompt: Execute each approved task with its proofs.
+    prompt: Build each approved step with its proofs.
   # Independent verification suite
   verify:
     kind: command
@@ -1162,8 +1195,7 @@ nodes:
             WorkspaceWorkflowEntry {
                 project: "payments-api".to_string(),
                 workflow: "fragua".to_string(),
-                description: "Plan, gate review, task implementation, and verification."
-                    .to_string(),
+                description: "Plan, gate review, implementation, and verification.".to_string(),
                 access: Access::Approve,
                 can_run: true,
             },
@@ -1436,6 +1468,14 @@ nodes:
         packs,
         providers: models::statuses(),
         migration_plan,
+    }
+}
+
+fn option(name: &str, says: &str) -> PlanOption {
+    PlanOption {
+        name: name.to_string(),
+        says: says.to_string(),
+        values: Vec::new(),
     }
 }
 

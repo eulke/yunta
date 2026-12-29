@@ -11,11 +11,13 @@
 //!
 //! A quoted place is a chip over the text only at a gate, whose notes have a place of their own.
 //! Everywhere else it is the first line of the text, where the person sees what they send. A gate
-//! that the pull request answers takes none.
+//! that the pull request answers takes none. The parts of a plan have the same names in every
+//! round, so a place counts only with its plan: one of a round that another replaced is no place
+//! of the gate that waits, and goes in the text with its round.
 
 use yunta_domain::document::{Part, Passage};
-use yunta_domain::id::Digest;
-use yunta_protocol::methods::{DecisionResolveParams, RunRequest, RunStartResult};
+use yunta_domain::plan::card::PlanStanding;
+use yunta_protocol::methods::{DecisionResolveParams, PartNote, RunRequest, RunStartResult};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::DecisionDeadline;
 use yunta_protocol::usage::PlanFitView;
@@ -58,21 +60,39 @@ impl Quoted {
         place_label(&self.part, self.passage)
     }
 
-    /// What it reads as inside a text: `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`.
-    fn as_line(&self) -> String {
-        let first = self.words.trim().lines().next().unwrap_or_default().trim();
-        format!("> {}  {first}", self.place())
-            .trim_end()
-            .to_string()
-    }
-
     fn under(&self, words: &str) -> String {
-        format!("{}\n{words}", self.as_line())
+        self.under_the_name(&self.place(), words)
     }
 
-    /// A gate takes a note on it. A line that is no longer in the file has no number there.
-    const fn has_a_place_in_a_note(&self) -> bool {
-        !self.removed
+    /// `words` under a line that says what they are about, where `name` says which place it is:
+    /// `> src/retry.rs:8  .min(MAX_RETRY_DELAY_MS)`.
+    fn under_the_name(&self, name: &str, words: &str) -> String {
+        let first = self.words.trim().lines().next().unwrap_or_default().trim();
+        let line = format!("> {name}  {first}");
+        format!("{}\n{words}", line.trim_end())
+    }
+
+    pub(super) fn is_at(&self, part: &Part, passage: Option<Passage>) -> bool {
+        self.part == *part && self.passage == passage
+    }
+
+    fn is_where(&self, other: &Self) -> bool {
+        self.is_at(&other.part, other.passage)
+    }
+
+    /// Everything the reader `said` of this place, in the one note an answer has room for.
+    fn note(&self, said: [Option<&str>; 2]) -> PartNote {
+        let mut words: Vec<&str> = Vec::new();
+        for said in said.into_iter().flatten() {
+            if !words.contains(&said) {
+                words.push(said);
+            }
+        }
+        PartNote {
+            part: self.part.clone(),
+            passage: self.passage,
+            text: words.join("\n"),
+        }
     }
 
     /// The same place, as a question of the side chat names it.
@@ -82,12 +102,12 @@ impl Quoted {
             self.document.clone().map(|plan| target(plan, id.clone()))
         };
         let to = match inner(&self.part) {
-            Part::Task { task }
-            | Part::Change { task, .. }
-            | Part::Proof { task }
-            | Part::ProofFile { task, .. } => of_plan(
+            Part::Step { step }
+            | Part::Change { step, .. }
+            | Part::Proof { step }
+            | Part::ProofFile { step, .. } => of_plan(
                 |document, task| ReferenceTarget::Task { document, task },
-                task,
+                step,
             ),
             Part::Choice { id } => of_plan(
                 |document, choice| ReferenceTarget::Choice { document, choice },
@@ -131,7 +151,7 @@ pub(super) fn inner(part: &Part) -> &Part {
     }
 }
 
-/// A place as a person reads it: `src/retry.rs:8`, `task cap`, `the plan`, `risks 2`.
+/// A place as a person reads it: `src/retry.rs:8`, `step cap`, `the plan`, `risks 2`.
 pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
     let lines = |between: &str| match passage {
         Some(at) if at.start == at.end => format!("{between}{}", at.start),
@@ -146,13 +166,22 @@ pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
             let name = match named {
                 Part::Decision => "the whole decision".to_string(),
                 Part::Plan => "the plan".to_string(),
-                Part::Task { task } => format!("task {task}"),
-                Part::Proof { task } => format!("proof of {task}"),
+                Part::Claim => "the claim".to_string(),
+                Part::Why => "the reason".to_string(),
+                Part::Picture => "the picture".to_string(),
+                Part::LookFirst => "look first".to_string(),
+                Part::Outcomes => "outcomes".to_string(),
+                Part::How => "how it works".to_string(),
+                Part::Money => "the money".to_string(),
+                Part::Step { step } => format!("step {step}"),
+                Part::Proof { step } => format!("proof of {step}"),
                 Part::Shape { name } => format!("shape {name}"),
                 Part::Choices => "the choices".to_string(),
                 Part::Choice { id } => format!("choice {id}"),
-                Part::OutOfScope => "out of scope".to_string(),
                 Part::Risks => "risks".to_string(),
+                Part::Same => "what stays the same".to_string(),
+                Part::LeftOut => "left out".to_string(),
+                Part::Unchecked => "not checked".to_string(),
                 Part::Findings => "the findings".to_string(),
                 Part::Finding { id } => format!("finding {id}"),
                 Part::Shown { index } => format!("section {index}"),
@@ -173,6 +202,8 @@ pub(super) struct Draft {
     pub(super) addressed: String,
     pub(super) text: String,
     pub(super) quote: Option<Quoted>,
+    /// Notes left with the links of a plan's card, one for each place. They go with an answer.
+    pub(super) marked: Vec<(Quoted, String)>,
     /// Notes on other places, put aside when the person quoted another one. Nobody else has them.
     pub(super) aside: Vec<(Quoted, String)>,
 }
@@ -185,12 +216,13 @@ impl Draft {
             addressed: addressed(to),
             text: String::new(),
             quote: None,
+            marked: Vec::new(),
             aside: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.quote.is_none()
+        self.text.trim().is_empty() && self.quote.is_none() && self.marked.is_empty()
     }
 
     pub(super) fn append(&mut self, words: &str) {
@@ -202,21 +234,27 @@ impl Draft {
         };
     }
 
-    /// Whether `answer` carries what is in the box: the text, or the note on the place it quotes.
-    pub(super) fn went_with(&self, answer: &DecisionResolveParams) -> bool {
-        let words = self.text.trim();
-        let Some(quoted) = &self.quote else {
-            return answer.text.as_deref() == Some(words);
+    /// Lets go of what `answer` carries: the text, or the note on the place it quotes, and the
+    /// notes left on a card. What an answer says of a place can be several notes.
+    pub(super) fn let_go_of(&mut self, answer: &DecisionResolveParams) {
+        let went = |place: &Quoted, words: &str| {
+            let mut notes = answer.notes.iter();
+            notes.any(|note| place.is_at(&note.part, note.passage) && note.text.contains(words))
         };
-        let mut notes = answer.notes.iter();
-        notes.any(|note| {
-            note.part == quoted.part && note.passage == quoted.passage && note.text == words
-        })
+        let words = self.text.trim();
+        let is_gone = match &self.quote {
+            Some(quoted) => went(quoted, words),
+            None => answer.text.as_deref() == Some(words),
+        };
+        if is_gone {
+            self.text.clear();
+            self.quote = None;
+        }
+        self.marked.retain(|(place, words)| !went(place, words));
     }
 
-    pub(super) fn clear(&mut self) {
-        self.text.clear();
-        self.quote = None;
+    pub(super) fn unmark(&mut self, part: &Part, passage: Option<Passage>) {
+        self.marked.retain(|(place, _)| !place.is_at(part, passage));
     }
 
     /// Everything it holds in one text, each note under the place it is about. Empty when the
@@ -227,8 +265,9 @@ impl Draft {
             Some(quoted) if !words.is_empty() => quoted.under(words),
             _ => words.to_string(),
         };
-        let aside = self.aside.iter().map(|(quoted, words)| quoted.under(words));
-        let notes = std::iter::once(in_the_box).chain(aside);
+        let others = self.marked.iter().chain(&self.aside);
+        let others = others.map(|(quoted, words)| quoted.under(words));
+        let notes = std::iter::once(in_the_box).chain(others);
         let notes: Vec<String> = notes.filter(|note| !note.is_empty()).collect();
         notes.join("\n")
     }
@@ -451,7 +490,7 @@ impl Granted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFit {
     pub title: &'static str,
-    /// `$9.40 left. At the average so far, the 4 tasks that did not start may use about $11.20.`
+    /// `$9.40 left. At the average so far, the 4 steps that did not start may use about $11.20.`
     pub line: String,
     /// What the run used of that limit.
     pub meter: Meter,
@@ -501,7 +540,7 @@ pub struct Writing {
     pub asks: Asks,
     /// What the last act did, and why a start was refused.
     pub done: Vec<TonedLine>,
-    /// In bold: the question of a decision, `This run is stopped.`
+    /// In bold: the question of a decision, what the yes to a plan starts, `This run is stopped.`
     pub heading: Option<String>,
     pub details: Vec<TonedLine>,
     pub unchecked_inputs: BTreeMap<String, String>,
@@ -509,6 +548,8 @@ pub struct Writing {
     pub which: Option<(String, DecisionId)>,
     pub may_not_fit: Option<PlanFit>,
     pub amount: Option<AmountField>,
+    /// Right under the heading, before the details.
+    pub leeway: Option<LeewayField>,
     pub notes: Vec<KeptNote>,
     /// The chip above the text.
     pub quote: Option<String>,
@@ -543,6 +584,8 @@ impl Writing {
 pub struct Quoting {
     to: AddresseeKind,
     held: Option<String>,
+    /// The plan the place it holds is of.
+    of: Option<Digest>,
 }
 
 impl Quoting {
@@ -550,7 +593,8 @@ impl Quoting {
     /// once the box holds it.
     #[must_use]
     pub fn words(&self, place: &Quoted) -> String {
-        let held = self.held.as_ref() == Some(&place.place());
+        let of_that_plan = place.document.is_none() || place.document == self.of;
+        let held = of_that_plan && self.held.as_ref() == Some(&place.place());
         let does = if held { "Quoted" } else { "Quote" };
         let where_to = match &self.to {
             AddresseeKind::Decision { .. } => "note",
@@ -558,6 +602,26 @@ impl Quoting {
             AddresseeKind::NextRun { .. } => "request",
         };
         format!("{does} in {where_to}")
+    }
+}
+
+/// How the box stands with the note a link of a plan's card leaves there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteOn {
+    /// A press leaves it.
+    Offered,
+    /// A press takes it out.
+    Held,
+}
+
+impl NoteOn {
+    /// What the link says, where `label` is what it offers.
+    #[must_use]
+    pub const fn says(self, label: &str) -> &str {
+        match self {
+            Self::Offered => label,
+            Self::Held => "In your note",
+        }
     }
 }
 
@@ -618,7 +682,7 @@ impl RunWindow {
         if !is_ahead && run.decisions.iter().any(|decision| decision.open) {
             return AN_APPROVER_ANSWERS;
         }
-        let goes_on = is_ahead || matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        let goes_on = is_ahead || run.status.is_live();
         if goes_on && self.role.can_invoke(Method::SessionSteer) {
             NOBODY_WORKS
         } else {
@@ -641,6 +705,7 @@ impl RunWindow {
             which: None,
             may_not_fit: None,
             amount: None,
+            leeway: None,
             notes: Vec::new(),
             quote: draft.and_then(|draft| draft.quote.as_ref().map(Quoted::place)),
             keeps_note: draft.is_some_and(|draft| {
@@ -666,7 +731,9 @@ impl RunWindow {
                     Some(DecisionKind::Questions) => Asks::Questions,
                     _ => Asks::Decision,
                 };
-                writing.heading = Some(self.question_of(decision));
+                let approval = self.approval_of(decision);
+                let starts = approval.map(|approval| approval.starts.clone());
+                writing.heading = starts.or_else(|| Some(self.question_of(decision)));
                 writing.details = self.decision_details(decision, now);
                 let view = self.desks.get(decision).and_then(|desk| desk.view.as_ref());
                 writing.unchecked_inputs = view
@@ -676,6 +743,7 @@ impl RunWindow {
                 let fit = view.and_then(|view| view.may_not_fit.as_ref());
                 writing.may_not_fit = fit.map(PlanFit::of);
                 writing.amount = self.amount_field(decision);
+                writing.leeway = self.leeway_field(decision);
                 writing.notes = self.kept_notes(decision);
             }
             AddresseeKind::NextRun { .. } if run.status == RunStatus::Stopped => {
@@ -852,9 +920,11 @@ impl RunWindow {
     pub fn quoting(&self) -> Option<Quoting> {
         let to = &self.addressee().filter(|to| !to.external)?.to;
         let held = self.draft(to).and_then(|draft| draft.quote.as_ref());
+        let decision = self.decision_in_the_box().filter(|_| held.is_some());
         Some(Quoting {
             to: to.clone(),
             held: held.map(Quoted::place),
+            of: decision.and_then(|decision| self.plan_of(decision).cloned()),
         })
     }
 
@@ -864,25 +934,29 @@ impl RunWindow {
         if self.addressee().is_none_or(|to| to.external) || !self.back_to_the_box() {
             return Reaction::default();
         }
-        let as_note = self.box_takes_notes() && quoted.has_a_place_in_a_note();
+        let as_note = self.box_takes_a_note_on(&quoted);
+        let name = match self.round_replaced(&quoted) {
+            Some(round) => format!("round {round}, {}", quoted.place()),
+            None => quoted.place(),
+        };
         let Some(draft) = self.draft_in_the_box() else {
             return Reaction::default();
         };
         if as_note {
-            let same = |held: &Quoted| held.part == quoted.part && held.passage == quoted.passage;
-            if let Some(held) = draft.quote.take_if(|held| !same(held)) {
+            if let Some(held) = draft.quote.take_if(|held| !held.is_where(&quoted)) {
                 let words = std::mem::take(&mut draft.text);
                 if !words.trim().is_empty() {
                     draft.aside.push((held, words));
                 }
             }
-            if let Some(at) = draft.aside.iter().position(|(held, _)| same(held)) {
+            let is_there = |(held, _): &(Quoted, String)| held.is_where(&quoted);
+            if let Some(at) = draft.aside.iter().position(is_there) {
                 let (_, words) = draft.aside.remove(at);
                 draft.append(&words);
             }
             draft.quote = Some(quoted);
         } else {
-            draft.text = quoted.under(&draft.text);
+            draft.text = quoted.under_the_name(&name, &draft.text);
         }
         Reaction::focus(Focus::Text)
     }
@@ -896,10 +970,129 @@ impl RunWindow {
         Reaction::focus(Focus::Text)
     }
 
-    /// Whether what is in the box is a gate, the one kind of decision whose notes have a place.
-    fn box_takes_notes(&self) -> bool {
-        let decision = self.decision_in_the_box();
-        decision.is_some_and(|at| self.kind_of(at) == Some(DecisionKind::Gate))
+    /// Whether the box holds the note `text` on `place`, for the link of a plan's card that leaves
+    /// it there. `None` where nobody takes a note on that plan.
+    #[must_use]
+    pub fn note_on(&self, place: &Quoted, text: &str) -> Option<NoteOn> {
+        let decision = self.decision_on(place)?;
+        let held = self.is_written_on(&decision, place, text)
+            || self.row_with(&decision, place, text).is_some();
+        Some(if held { NoteOn::Held } else { NoteOn::Offered })
+    }
+
+    /// Leaves the note `text` on `place` for the answer to the plan's gate, or takes it out when
+    /// it is there. The box turns to that gate.
+    pub(super) fn leave_note(&mut self, place: Quoted, text: String) -> Reaction {
+        let Some(decision) = self.decision_on(&place).filter(|_| self.back_to_the_box()) else {
+            return Reaction::default();
+        };
+        let written = self.is_written_on(&decision, &place, &text);
+        let row = self.row_with(&decision, &place, &text);
+        self.chosen = Some(key(&AddresseeKind::Decision { decision }));
+        let shows = self.the_box_shows();
+        if let Some(row) = row.filter(|_| !written) {
+            return shows.and(self.remove_note(&row));
+        }
+        let Some(draft) = self.draft_in_the_box() else {
+            return shows;
+        };
+        if written {
+            let left = draft.text.split('\n').filter(|line| *line != text);
+            draft.text = left.collect::<Vec<_>>().join("\n");
+            if draft.text.trim().is_empty() {
+                draft.quote = None;
+            }
+        } else {
+            draft.unmark(&place.part, place.passage);
+            draft.marked.push((place, text));
+        }
+        shows
+    }
+
+    /// The gate that takes notes on the plan `place` is of, while the reader can answer it.
+    fn decision_on(&self, place: &Quoted) -> Option<DecisionId> {
+        let mut plans = self.entries().iter().rev();
+        let decision = plans.find_map(|entry| match &entry.body {
+            ThreadEntryBody::Plan {
+                document, decision, ..
+            } if place.document.as_ref() == Some(document) => Some(decision),
+            _ => None,
+        });
+        let decision = decision?.as_ref()?;
+        let mut answers = self.addressees().iter().filter(|to| !to.external);
+        let is_it = |to: &Addressee| matches!(&to.to, AddresseeKind::Decision { decision: at } if at == decision);
+        let takes_notes = self.kind_of(decision) == Some(DecisionKind::Gate);
+        (takes_notes && answers.any(is_it)).then(|| decision.clone())
+    }
+
+    /// The note the person writes in the box is on `place`, and has `text` on a line of its own.
+    fn is_written_on(&self, decision: &DecisionId, place: &Quoted, text: &str) -> bool {
+        let at = AddresseeKind::Decision {
+            decision: decision.clone(),
+        };
+        self.draft(&at).is_some_and(|draft| {
+            let quoted = draft.quote.as_ref();
+            quoted.is_some_and(|quoted| quoted.is_where(place))
+                && draft.text.split('\n').any(|line| line == text)
+        })
+    }
+
+    /// The row above the text with the reader's own note `text` on `place`.
+    fn row_with(&self, decision: &DecisionId, place: &Quoted, text: &str) -> Option<KeptNote> {
+        let mut rows = self.kept_notes(decision).into_iter();
+        rows.find(|row| row.editable() && place.is_at(&row.part, row.passage) && row.words == text)
+    }
+
+    /// Whether what is in the box is a gate, the one kind of decision whose notes have a place, and
+    /// `quoted` is a place of what it shows. A line that is no longer in the file has no number
+    /// there.
+    fn box_takes_a_note_on(&self, quoted: &Quoted) -> bool {
+        self.decision_in_the_box().is_some_and(|at| {
+            self.kind_of(at) == Some(DecisionKind::Gate)
+                && !quoted.removed
+                && self.is_about(at, quoted.document.as_ref())
+        })
+    }
+
+    /// Whether a place `of` a plan is one `decision` shows. A place of no plan, as a changed file or
+    /// a finding, is of every decision that has its name.
+    pub(super) fn is_about(&self, decision: &DecisionId, of: Option<&Digest>) -> bool {
+        of.is_none() || self.plan_of(decision) == of
+    }
+
+    /// The plan `decision` is about: the one whose gate it is or, for any other decision, the last
+    /// one the run has.
+    #[must_use]
+    pub fn plan_of(&self, decision: &DecisionId) -> Option<&Digest> {
+        let plans = || {
+            let entries = self.entries().iter().rev();
+            entries.filter_map(|entry| match &entry.body {
+                ThreadEntryBody::Plan {
+                    document, decision, ..
+                } => Some((document, decision.as_ref())),
+                _ => None,
+            })
+        };
+        let its_own = plans().find(|(_, gate)| *gate == Some(decision));
+        let (document, _) = its_own.or_else(|| plans().next())?;
+        Some(document)
+    }
+
+    /// The round of the plan `quoted` is of, when another one replaced it.
+    fn round_replaced(&self, quoted: &Quoted) -> Option<u32> {
+        let of = quoted.document.as_ref()?;
+        let mut plans = self.entries().iter().rev();
+        plans.find_map(|entry| match &entry.body {
+            ThreadEntryBody::Plan {
+                document,
+                round,
+                card,
+                ..
+            } if document == of => {
+                Some((card.standing == PlanStanding::Replaced).then_some(*round))
+            }
+            _ => None,
+        })?
     }
 
     pub(super) fn kind_of(&self, decision: &DecisionId) -> Option<DecisionKind> {
@@ -908,12 +1101,14 @@ impl RunWindow {
         Some(summary.kind)
     }
 
-    /// The words an answer to `decision` takes with it: a text, or a note on the quoted place.
+    /// The words an answer to `decision` takes with it: a text or a note on the quoted place, and
+    /// what the links of a plan's card left. A note takes the place of the one the daemon has
+    /// there, so one the person did not write anew carries that one's words too.
     pub(super) fn words_for(
         &self,
         decision: &DecisionId,
         entry: &DecisionMenuEntry,
-    ) -> (Option<String>, Vec<yunta_protocol::methods::PartNote>) {
+    ) -> (Option<String>, Vec<PartNote>) {
         let at = AddresseeKind::Decision {
             decision: decision.clone(),
         };
@@ -921,17 +1116,28 @@ impl RunWindow {
             return (None, Vec::new());
         };
         let text = Some(draft.text.trim()).filter(|text| !text.is_empty());
-        let Some(quoted) = &draft.quote else {
-            return (text.map(str::to_string), Vec::new());
+        let quoted = draft.quote.as_ref();
+        let is_quoted = |place: &Quoted| quoted.is_some_and(|quoted| quoted.is_where(place));
+        let marked = draft.marked.iter().map(|(place, left)| {
+            let left = Some(left.as_str());
+            if is_quoted(place) {
+                return place.note([left, text]);
+            }
+            let mut kept = self.notes_held(decision).filter(|note| note.mine);
+            let before = kept.find(|note| place.is_at(&note.part, note.passage));
+            place.note([before.map(|note| note.text.as_str()), left])
+        });
+        let mut notes: Vec<PartNote> = marked.collect();
+        let Some(quoted) = quoted else {
+            return (text.map(str::to_string), notes);
         };
         let sends_back = entry.to_node.is_some();
         let words = text.or(sends_back.then_some(SEE_THE_PLACE));
-        let note = words.map(|text| yunta_protocol::methods::PartNote {
-            part: quoted.part.clone(),
-            passage: quoted.passage,
-            text: text.to_string(),
-        });
-        (None, note.into_iter().collect())
+        let is_marked = draft.marked.iter().any(|(place, _)| is_quoted(place));
+        if words.is_some() && !is_marked {
+            notes.push(quoted.note([words, None]));
+        }
+        (None, notes)
     }
 
     // Its buttons.

@@ -303,11 +303,7 @@ fn a_dropped_connection_says_so_and_loses_nothing() {
     watched.is_silent = true;
     watched.tell(link(false, false));
     let seen = watched.at.look();
-    let offline = watched
-        .screen()
-        .window
-        .header(watched.at.app.now)
-        .expect("the run was read");
+    let offline = watched.screen().header().expect("the run was read");
     let says = &offline.lines.first().expect("the link has a line").text;
     assert_eq!(seen.says(&seen.over_the_keys(), says), Ok(()));
     assert_eq!(seen.says(&seen.the_box(), "Mind the overflow"), Ok(()));

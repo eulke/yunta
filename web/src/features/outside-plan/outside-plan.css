@@ -1,0 +1,202 @@
+/* How far a run can go by itself, where a person picks it: Settings, Studio and the box where a
+   plan is approved. */
+.ways {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-width: 0;
+}
+.way {
+  min-width: 0;
+  border: 1px solid var(--s-border-subtle);
+  border-radius: 8px;
+}
+.way[data-picked="true"] {
+  border-color: var(--s-tone-accent-fg);
+  background: var(--s-tone-accent-bg);
+}
+@media (hover: hover) {
+  .way:not([data-picked="true"], [data-blocked="true"]):hover {
+    border-color: var(--s-border-strong);
+  }
+}
+.way:has(> label > input:focus-visible) {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.way > label {
+  display: flex;
+  gap: 10px;
+  padding: 9px 12px 10px;
+  font-size: 14px;
+  line-height: 21px;
+  cursor: pointer;
+}
+.way[data-blocked="true"] > label {
+  cursor: not-allowed;
+}
+.cases input {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 7px;
+  background: var(--s-surface-base);
+  color: var(--s-ink-primary);
+}
+.cases li > input {
+  font-family: var(--s-font-mono);
+  font-size: 12.5px;
+}
+.way > label > input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2.5px 0 0;
+  appearance: none;
+  border: 1.5px solid var(--s-border-strong);
+  border-radius: 50%;
+  background: var(--s-surface-base);
+}
+.cases > .case-files > input {
+  flex: 0 0 60px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.way > label > input:checked {
+  border: 5px solid var(--s-ctrl-primary-bg);
+  background: #fff;
+}
+.way[data-blocked="true"] > label > input {
+  border-color: var(--s-border-default);
+}
+.way > label > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.way b {
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.way[data-picked="true"] b {
+  font-weight: 600;
+}
+.way[data-blocked="true"] b {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.way em {
+  margin-left: 8px;
+  font-size: 12.5px;
+  font-style: normal;
+  color: var(--s-ink-muted);
+}
+.way small {
+  display: block;
+  font-size: 13px;
+  line-height: 18px;
+  text-wrap: pretty;
+  color: var(--s-ink-muted);
+}
+.way .way-why {
+  margin-top: 2px;
+  color: var(--s-tone-warning-fg);
+}
+/* Everybody is told why. It is on screen for whoever is on it, and not under each one at once. */
+.way:not(:has(> label > input:focus)) .way-why {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+/* The browser paints them itself where a person picked the colours. */
+@media (forced-colors: active) {
+  .way > label > input {
+    appearance: auto;
+  }
+}
+
+.cases {
+  display: grid;
+  gap: 7px;
+  justify-items: start;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--s-ink-body);
+}
+.way > .cases {
+  padding: 2px 12px 12px 38px;
+}
+.way > .way-problem {
+  padding: 0 12px 12px 38px;
+}
+.cases > ul {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+}
+.cases li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
+  gap: 4px;
+}
+.cases input::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+.cases input[aria-invalid="true"] {
+  border-color: var(--s-tone-danger-border);
+}
+.cases :is(input, li > button):focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.cases li > button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+}
+.cases li > button:hover {
+  background: var(--s-ctrl-highlight);
+  color: var(--s-ink-primary);
+}
+.cases svg {
+  width: 14px;
+  height: 14px;
+}
+.cases > .case-files {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: inherit;
+  font-weight: inherit;
+}
+.cases > .case-files > * {
+  margin: 0;
+}
+@media (width < 520px), (pointer: coarse) {
+  .cases li {
+    grid-template-columns: minmax(0, 1fr) 44px;
+  }
+  .cases input,
+  .cases li > button {
+    min-height: 44px;
+  }
+  /* Safari zooms the page into a field whose text is smaller. */
+  .cases input,
+  .cases li > input {
+    font-size: 16px;
+  }
+}
+
+/* The whole option shows a person on it. */
+.ways > .way > label > input:focus-visible {
+  outline: none;
+}

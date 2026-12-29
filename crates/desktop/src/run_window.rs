@@ -20,6 +20,7 @@
 //! The calls themselves are `connection::run_window`'s, and the paint is `views::run_window`'s.
 
 mod evidence;
+pub(crate) mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
@@ -39,8 +40,9 @@ use crate::workspace::{
     ConnectionState, DesktopStore, EditorTab, OperationalState, TabKind, WindowOrigin,
 };
 
-pub use evidence::{Evidence, Paper, Pointed, RecordSection};
+pub use evidence::{Evidence, Paper, PlanPage, Pointed, RecordSection};
 pub(crate) use evidence::{EvidenceRead, Shelf};
+pub use plan::CardPart;
 
 /// What a row calls the list of the ones it holds, among its own parts.
 pub(crate) const VISITS: &str = "visits";
@@ -62,6 +64,8 @@ pub enum Goal {
     Answered(Focus),
     /// What lies beside the thread, at the line pointed at.
     Evidence,
+    /// A part of a plan's card, which the thread brings.
+    Card(CardPart),
 }
 
 /// Where the person is in the thread, as it was painted last.
@@ -93,6 +97,8 @@ pub struct RunScreen {
     pub(crate) shelf: Shelf,
     /// The place of a decision to open once the thread says which plan it is of.
     opens_place: Option<(DecisionId, String)>,
+    /// The part of a plan's card that place is, until the person is sent there.
+    goes_to_part: Option<CardPart>,
     goal: Option<(u64, Goal)>,
     /// The last time the thread was sent to its end, by the same count as the goals.
     to_the_end: Option<u64>,
@@ -107,7 +113,7 @@ pub struct RunScreen {
 pub(crate) struct Attended {
     pub(crate) place: RunPlace,
     pub(crate) reactions: Vec<Reaction>,
-    pub(crate) reads: Vec<EvidenceRead>,
+    pub(crate) read: Option<EvidenceRead>,
     /// The daemon answers again.
     pub(crate) catches_up: bool,
 }
@@ -139,6 +145,7 @@ impl RunScreen {
             pointed: None,
             shelf: Shelf::default(),
             opens_place: None,
+            goes_to_part: None,
             goal: None,
             to_the_end: None,
             reading: Reading::default(),
@@ -181,7 +188,7 @@ impl RunScreen {
         self.evidence.as_ref()
     }
 
-    /// The line, the task or the choice the person chose in the evidence.
+    /// The lines the person chose in the evidence.
     #[must_use]
     pub const fn pointed(&self) -> Option<&Pointed> {
         self.pointed.as_ref()
@@ -222,7 +229,7 @@ impl RunScreen {
         self.is_row_open(&visits_of(&holder.id), false)
     }
 
-    fn entries(&self) -> &[ThreadEntry] {
+    pub(crate) fn entries(&self) -> &[ThreadEntry] {
         (self.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
     }
 
@@ -309,10 +316,13 @@ impl RunScreen {
             ThreadEntryBody::Step { sessions, .. } => Some(sessions),
             _ => None,
         });
-        let of_task = (self.evidence.iter())
-            .flat_map(|evidence| evidence.task_in(self.entries()))
-            .map(|task| &task.sessions);
-        of_rows.chain(of_task).flatten().cloned().collect()
+        let mut on_show: BTreeSet<SessionId> = of_rows.flatten().cloned().collect();
+        if let Some(evidence @ Evidence::Step { step, .. }) = &self.evidence {
+            let plan = evidence.plan_in(self.entries());
+            let work = plan.map(|plan| plan::work_on(self.entries(), plan.entry, step));
+            on_show.extend(work.unwrap_or_default().sessions);
+        }
+        on_show
     }
 
     fn listen(&mut self, now: Timestamp) -> Vec<Reaction> {
@@ -382,7 +392,9 @@ impl RunScreen {
     fn open_the_place_asked_for(&mut self, now: Timestamp) -> Option<Reaction> {
         let (decision, place) = self.opens_place.as_ref()?;
         self.window.thread()?;
-        let evidence = Evidence::of_place(decision, place, self.entries());
+        let of = self.window.plan_of(decision);
+        let evidence = Evidence::of_place(decision, of, place);
+        self.goes_to_part = plan::card_part_of(self.entries(), of, place);
         self.opens_place = None;
         let evidence = evidence?;
         self.show(evidence, None, now)
@@ -394,15 +406,13 @@ impl RunScreen {
         at: Option<Pointed>,
         now: Timestamp,
     ) -> Option<Reaction> {
-        let parts = evidence.parts();
+        let part = evidence.part();
+        let document = evidence.document().cloned();
         self.evidence = Some(evidence);
         self.pointed = at;
         self.changed();
-        let marks = parts.into_iter().map(|part| {
-            let opened = Action::Opened(part);
-            self.window.act(opened, now)
-        });
-        marks.reduce(Reaction::and)
+        let part = part?;
+        Some(self.window.act(Action::Opened { part, document }, now))
     }
 }
 
@@ -595,11 +605,14 @@ impl DesktopStore {
             }
         }
         reactions.retain(|reaction| *reaction != Reaction::default());
-        let reads = screen.evidence_to_read();
+        let read = screen.evidence_to_read();
+        if let Some(part) = screen.goes_to_part.take() {
+            self.send_to(&place, Goal::Card(part));
+        }
         Some(Attended {
             place,
             reactions,
-            reads,
+            read,
             catches_up,
         })
     }

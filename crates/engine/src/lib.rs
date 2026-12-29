@@ -12,7 +12,7 @@
 //! - `rag`: Control-Plane-only federated `kind: rag` broker with anti-SSRF validation, redaction, and crash-safe deterministic replay.
 //! - `learning`: Automatic learning signal capture, bounded `learning-proposer` synthesis, real Git branch commits, and Draft PR opening.
 //! - `merge_queue`: PR-only merge queue coordinator, `RejudgmentReceipt` persistence/verification, and guarded `merge_repair`.
-//! - `changes`: What a run changed against its base, file by file, from git or from what a gate stored.
+//! - `changes`: What a run changed against its base, file by file, from git or from what a gate stored, and which of those files its log keeps.
 //! - `cli_answers`: What the CLIs of this machine answer without a turn of a model, how one is asked and how long an answer serves.
 //! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
 //! - `environments`: Per-run ephemeral environment lifecycle, confined `seed_command`, and virgin delivery environments.
@@ -29,12 +29,18 @@
 //! - `reach`: The workflows a run reaches through its calls, the sessions their steps open and what each can launch with.
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], and receipt verification.
+//! - `outside`: What one session may do with the files its plan does not name, for the tool it asks with and for its closing.
 //! - `follow`: Where a run that follows an earlier one starts: the project's base, or the change that run leaves.
 //! - `grants`: What people may add to a limit of a run: the amounts they are offered, whether one may be granted, and what it leaves.
 //! - `limit_stops`: Which limits stopped the steps of a run, as its lists say it.
 //! - `pull_request`: What became of a pull request after its run ended, by the forge's last word.
 //! - `recent`: What the views of a run read again and again, kept in memory up to a size.
+//! - `run_wake`: Tells whoever waits for a run that its log may hold something new, written here or by another daemon.
+//! - `gap`: Named places between a read and the write that follows, where a test stands to have a race happen every time.
 //! - `thread`: A run told from top to bottom, for `run.thread`: its rows, its words, and what is kept of them.
+//! - `left_out`: What a run did not do as its plans say, for whoever decides on the change it made.
+//! - `owed_tests`: What a review owes for the tests that were there before the run: an answer for each one that changed.
+//! - `working_time`: How long a run has been at work, with the time it waited or was stopped left out, and what the times of a plan count from.
 //! - `next_steps`: What a run goes on with after each answer to one of its gates.
 //! - `tasks_at_work`: How the tasks of a plan go while a step builds it, for `thread` and `projection`.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
@@ -59,11 +65,13 @@ pub mod environments;
 pub mod exec_loop;
 mod execution;
 pub mod follow;
+pub mod gap;
 mod grants;
 pub mod knowledge;
 pub mod launch_check;
 mod launches;
 pub mod learning;
+mod left_out;
 pub mod limit_stops;
 mod live_models;
 pub mod merge_queue;
@@ -73,6 +81,8 @@ mod model_prices;
 mod model_views;
 mod next_steps;
 pub mod notes;
+pub mod outside;
+mod owed_tests;
 pub mod packs;
 mod past_usage;
 pub mod prices;
@@ -84,6 +94,7 @@ pub mod rag;
 mod reach;
 mod recent;
 pub mod refusal;
+mod run_wake;
 mod session_links;
 pub mod side_chat;
 mod target;
@@ -94,3 +105,4 @@ pub mod trust;
 mod turn_spend;
 mod voice;
 pub mod workflows;
+mod working_time;

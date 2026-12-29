@@ -10,7 +10,7 @@ In the [backoff workflow](../guides/writing-workflows.md), the `fix` agent has `
 | --- | --- | --- |
 | **The OS sandbox** | Every process of the agent writes only in the worktree of the run, except in its protected paths. It does not know the `scope`. | At each write |
 | **The policy broker** | The file tools of the agent write only in the `scope`. It does not see what a command writes. | Before each write |
-| **The audit** | All the changes of the step are in the `scope`, whatever made them. Otherwise the step does not pass: the agent reverts them, or asks for more with `request_scope`. | When the step ends |
+| **The audit** | All the changes of the step are in the `scope`, whatever made them. Otherwise the step does not pass: the agent puts them back, or says why it needs them with `go_outside_plan`. | When the step ends |
 
 So a command of the agent can change a file in `tests/`, and that change never leaves the step. Yunta runs `retry-tests` after it, in a separate process with a box of its own.
 
@@ -21,9 +21,9 @@ version: 1
 judges: ["tests/**"]
 ```
 
-- **`judges`** are the files that judge the work. Only a plan with a task about one of them opens it, after you approve that file.
+- **`judges`** are the files that judge the work. Only a plan with a step about one of them opens it, after you approve that file.
 - **`permissions.paths.deny`** closes any other path, and a plan that asks for it is refused.
-- **`.git`, `.yunta/`, `AGENTS.md` and `CLAUDE.md`** are always closed, and so are the [settings of your tools](#the-settings-of-your-tools) that the `scope` does not name.
+- **`.git`, `.yunta/`, `AGENTS.md` and `CLAUDE.md`** are always closed, and so are the [settings of your tools](#the-settings-of-your-tools) that the `scope` does not name. An `AGENTS.md` or a `CLAUDE.md` beneath the root is closed to a plan and to what a step asks for. The `scope` of a step of your workflow opens it.
 
 ## Confinement model
 
@@ -44,8 +44,8 @@ Every confined session receives a declarative confinement specification enforced
 An editor runs the tasks of the folder it opens, a coding agent starts its hooks and its servers, and a shell loads its variables. What a step writes in those files runs later as you, outside any box and before you read the change. So a wide `scope` such as `**` or `tree` does not include them:
 
 - **What is closed:** the settings of editors, coding agents, shells and Git, such as `.vscode/`, `.claude/`, `.mcp.json`, `.envrc` or `.gitmodules`, in any directory of the project and in any letter case. A run shows those at the root of your project among its protected paths.
-- **How a step gets one:** a pattern of its `scope` says the name, and opens what it matches. `scope: ["src/**", ".vscode/**"]` opens the one at the root, and not `web/.vscode/`. In braces, each choice counts by itself: `{.vscode,src}/**` does not open `src/.vscode/`. A task about one of them does so.
-- **What an agent does when it meets one:** it asks with `request_scope`, and the request waits for you. With `permissions.scope_requests.mode: rules`, a pattern of `allow` that says the name answers for you.
+- **How a step gets one:** a pattern of its `scope` says the name, and opens what it matches. `scope: ["src/**", ".vscode/**"]` opens the one at the root, and not `web/.vscode/`. In braces, each choice counts by itself: `{.vscode,src}/**` does not open `src/.vscode/`. A step of a plan about one of them does so.
+- **What an agent does when it meets one:** it asks with `go_outside_plan`, and the request waits for you. A place that says the name in `permissions.outside_plan: { go_on_in: [.vscode/**] }` answers for you.
 - **Who holds it:** the box, for those at the root of the project, and an audit for the rest, when the step ends and again after its checks. On Linux the box holds the ones your project has, and the audit finds a new one.
 - **What stays in reach:** one below the root that Git ignores. It never reaches your branch, and it is in the worktree of the run while that exists, so look before you open that directory in an editor.
 

@@ -1,7 +1,7 @@
 import { MessageCircleQuestion, Quote } from "lucide-react";
 import { useMemo } from "react";
 import { partKey } from "../../../lib/format";
-import type { Part, Passage } from "../../../protocol/generated";
+import type { Part } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
 import type { KeptNote, Quoted } from "../runWindow";
 import { useOfWindow, useWindow } from "../useLiveRun";
@@ -26,20 +26,20 @@ export function PlaceActs({ place }: { place: Quoted }) {
   );
 }
 
-/** The notes on `part`. The same list until one of them changes. */
-export function useNotesOn(part: Part): readonly KeptNote[] {
+/** The notes on `part` of the plan `document`. The same list until one of them changes. */
+export function useNotesOn(part: Part, document: string | null): readonly KeptNote[] {
   const { live } = useRunScreen();
   const at = partKey(part);
   const said = useOfWindow(live, (model) =>
-    JSON.stringify(model.notes().filter((note) => partKey(note.part) === at)),
+    JSON.stringify(model.notes(document).filter((note) => partKey(note.part) === at)),
   );
   return useMemo(() => JSON.parse(said) as KeptNote[], [said]);
 }
 
-/** The notes on the whole of `part`, or on one passage of it. */
-export function NotesOn({ part, passage = null }: { part: Part; passage?: Passage | null }) {
-  return useNotesOn(part)
-    .filter((note) => note.passage?.end === passage?.end)
+/** The notes on the whole of `part`. */
+export function NotesOn({ part, document }: { part: Part; document: string | null }) {
+  return useNotesOn(part, document)
+    .filter(({ passage }) => passage === null)
     .map((note) => <Note key={note.words} note={note} />);
 }
 

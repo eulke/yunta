@@ -26,7 +26,7 @@ mod unix_cli_runtime_contract {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use tempfile::TempDir;
     use yunta_domain::event::{Actor, Surface};
     use yunta_domain::id::{RunId, Timestamp};
@@ -540,6 +540,7 @@ nodes:
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             })
             .unwrap();
@@ -1067,6 +1068,91 @@ nodes:
         daemon.stop().await;
     }
 
+    /// What a step does with a file outside its plan is written, read and refused in one text:
+    /// `config set` keeps the comments of the file and writes the shortest form, `config get`
+    /// gives it back, `config options` lists each way with its value and what it does, a looser
+    /// choice than the organization's is refused with whose it is, and `check` points at the value of
+    /// a workflow that says something else.
+    ///
+    /// Reached by: `crates/domain/src/outside_plan.rs`, `crates/domain/src/settings.rs`,
+    /// `crates/domain/src/workflow.rs`, `crates/mcp/src/config.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_choice_outside_the_plan_is_written_read_and_refused_from_the_command_line() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let floor = "version: 1\npermissions: { outside_plan: { ask_in: [migrations/**] } }\n";
+        std::fs::write(data.join("org-config.yaml"), floor).unwrap();
+        let config = "# ours\nversion: 1\nproject: { base: main }\npermissions:\n  read: { mode: open } # all of it\n";
+        let (daemon, _engine, proj) = setup_daemon_with_config(tmp.path(), config).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let envs = [("NO_COLOR", "1")];
+        let says = |out: &std::process::Output| {
+            let both = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+            String::from_utf8(both).unwrap()
+        };
+        let source = || std::fs::read_to_string(proj.join(".yunta/config.yaml")).unwrap();
+        let set = |value: &'static str| {
+            let (sock, proj) = (sock.clone(), proj.clone());
+            async move {
+                let args = ["--json", "config", "set", "permissions.outside_plan", value];
+                run_bin_async(&sock, &proj, &args, &envs).await
+            }
+        };
+
+        let written = set("{ask_after_files: 4, ask_in: [migrations/**]}").await;
+        assert_eq!(written.status.code(), Some(0), "{}", says(&written));
+        let shortest = "{ ask_in: [migrations/**], ask_after_files: 4 }";
+        assert_eq!(source(), format!("{config}  outside_plan: {shortest}\n"));
+        let args = ["--json", "config", "get", "permissions.outside_plan"];
+        let read = run_bin_async(&sock, &proj, &args, &envs).await;
+        let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+        let both = json!({ "ask_in": ["migrations/**"], "ask_after_files": 4 });
+        assert_eq!(read["value"], both);
+        assert_eq!(
+            read["effective"], shortest,
+            "it holds what the organization asks"
+        );
+
+        let args = ["config", "options", "permissions.outside_plan"];
+        let listed = says(&run_bin_async(&sock, &proj, &args, &envs).await);
+        for line in [
+            "For every run of this project.",
+            "Set here",
+            &format!(
+                "{shortest} · Ask first in some cases (now) · It goes on in the rest."
+            ),
+            "never · Stay inside the plan · The step does without it and says so.",
+            "Go on and say so · Blocked · Your organization picked “Ask first in some cases”. Here \
+             you can only be stricter.",
+        ] {
+            assert!(listed.contains(line), "{line}\n{listed}");
+        }
+
+        for (value, reason) in [
+            (
+                "go_on",
+                "Your organization picked “Ask first in some cases”. Here you can only be stricter.",
+            ),
+            ("{ask_in: [../x]}", "`../x` leaves the project"),
+        ] {
+            let before = source();
+            let refused = set(value).await;
+            assert_ne!(refused.status.code(), Some(0), "{value}");
+            let told = says(&refused);
+            assert!(told.contains(reason), "{value}: {told}");
+            assert_eq!(source(), before);
+        }
+
+        let wrong = GATED_WF.replacen("defaults:\n", "defaults:\n  outside_plan: sometimes\n", 1);
+        std::fs::write(proj.join(".yunta/workflows/gated.yaml"), &wrong).unwrap();
+        let args = ["--json", "check", "gated"];
+        let checked = run_bin_async(&sock, &proj, &args, &envs).await;
+        assert_ne!(checked.status.code(), Some(0));
+        let at_the_value = "line 4:17: `outside_plan` has no choice `sometimes`";
+        assert!(says(&checked).contains(at_the_value), "{}", says(&checked));
+    }
+
     /// `yunta grant` takes the amount in the notation the configuration takes for the cap's
     /// limit and says what it granted in those words; a bare number of milliseconds is refused
     /// for wall time, and the cap reads in every spelling `CapKind` takes while help and refusals
@@ -1303,7 +1389,7 @@ nodes:
                     "plan",
                     "Valid first note",
                     "--note",
-                    "task:nonexistent",
+                    "step:nonexistent",
                     "Invalid anchor on second note",
                 ],
                 &[],

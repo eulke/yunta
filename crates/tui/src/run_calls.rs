@@ -10,8 +10,7 @@
 
 use serde_json::{json, Value};
 use yunta_protocol::methods::{
-    DecisionGetParams, Method, ProviderModelsParams, RunChangesParams, RunEventsParams,
-    RunIdParams, RunPlanParams,
+    Method, ProviderModelsParams, RunChangesParams, RunEventsParams, RunIdParams, RunPlanParams,
 };
 use yunta_render::run_window::Call;
 
@@ -23,8 +22,6 @@ pub enum RunCall {
     Plan(RunPlanParams),
     /// What the run changed: every file with its counts, or one with its lines.
     Changes(RunChangesParams),
-    /// A decision as it stood, for the round before the one on display.
-    Round(DecisionGetParams),
     Receipt(RunIdParams),
     /// Whether the receipt says what the history of the run says.
     Verify(RunIdParams),
@@ -63,7 +60,6 @@ impl RunCall {
             },
             Self::Plan(_) => Method::RunPlan,
             Self::Changes(_) => Method::RunChanges,
-            Self::Round(_) => Method::DecisionGet,
             Self::Receipt(_) => Method::RunReceipt,
             Self::Verify(_) => Method::RunVerify,
             Self::Events(_) => Method::RunEvents,
@@ -114,7 +110,6 @@ impl RunCall {
             },
             Self::Plan(params) => value(params),
             Self::Changes(params) => value(params),
-            Self::Round(params) => value(params),
             Self::Receipt(params) | Self::Verify(params) => value(params),
             Self::Events(params) => value(params),
         }

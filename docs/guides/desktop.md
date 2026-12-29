@@ -55,7 +55,7 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 A run opens in one window, with the same thread, box and side chat as [in the browser](web.md#follow-a-run), and the same [signs](web.md#what-each-sign-means) for how each thing stands. It opens at what it asks. **Stop**, **Resume** and **Delete** on a row of **Runs** open the run and ask there.
 
 1. Press **Cmd+I** or choose **Inbox** from the tray. Use **↑** and **↓** to select a case and **Enter** to open its run. Desktop alerts, where supported, open the run only when you select them.
-2. Read what the run asks. A task, a file or a finding opens beside the thread, or over it in a narrow window.
+2. Read what the run asks. A step of the [plan](web.md#read-a-plan), a file or a finding opens beside the thread, or over it in a narrow window.
 3. Choose a line and then **Quote in note** to comment on it. **Shift+click** takes in the lines between.
 4. Choose an option. The confirmation takes the place of the box. Read it to its last line and choose its button, or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
 5. Press **Cmd+Shift+I** to return to the tab you left.
@@ -153,6 +153,8 @@ Under **Runners**, each row says what a runner uses, the version it stands for a
 - Open **If it can't run** to choose who takes over, in order: other runners, or a model of any provider. **Another model** opens the models, with a search. Pick one to add it at the end of the list, at the [level of the runner](../reference/language.md#fallbacks-and-picks). From two on, the arrows of a row move it. They take over when a provider refuses the account, out of quota for example, and when a request is flagged. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
 - A row says when a newer version than its fixed one is out.
+
+Under **Permissions**, choose what a step does [when it needs something outside its plan](web.md#when-a-step-needs-something-outside-the-plan).
 
 Under **Commands**, enter a script with its line breaks. Select an environment and add secret names only. To run a command as a guard, add its name under **Guards**. For a provider or local MCP server, enter the executable separately and use **Add argument** once for each argument, including arguments that contain spaces. A provider's override executable takes precedence over its CLI or ACP program.
 

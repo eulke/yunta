@@ -1,0 +1,24 @@
+ yunta / Runs / W2QSSR                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Delivered  The change is on branch 00000020          $0.16
+ ✓ plan ── ✓ implement
+─────────────────────────────────────────── 59 more above ──
+ ±  docs/limits.md                                    +1 −0
+ ±  docs/webhooks.md                                  +1 −1
+ ±  src/attempt.rs                                    +1 −1
+ ±  src/retry.rs                                      +6 −1
+ ±  tests/doubling.sh                                 +0 −1
+ ±  tests/waits.sh                                    +1 −1
+
+ Delivered                                          Receipt
+ Commit        8b3e2f2
+ Checks        2 passed on this commit
+ Branch        00000020
+ Took          3 m 8 s, 2 decisions by you
+ Cost          $0.16
+
+┌──────────────────────────────────────────────────────────┐
+│ What should change next?                                 │
+│ From this run's branch                 [Start follow-up] │
+└──────────────────────────────────────────────────────────┘
+  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

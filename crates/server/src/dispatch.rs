@@ -825,9 +825,7 @@ impl Dispatcher {
         ));
         let mut project_slots = BTreeMap::new();
         for run in runs {
-            if run.status != RunStatus::Running
-                && !(run.status == RunStatus::Waiting && run.sessions.iter().any(|s| s.active))
-            {
+            if !run.status.is_live() {
                 continue;
             }
             let target_engine = match self.engine_for_run(&run.id) {
@@ -841,6 +839,9 @@ impl Dispatcher {
                     continue;
                 }
             };
+            if !target_engine.was_interrupted(&run.id).unwrap_or(true) {
+                continue;
+            }
             let key = self
                 .resolve_run_spend_project(&run.id)
                 .unwrap_or_else(|| "default".to_string());
@@ -942,13 +943,11 @@ impl Dispatcher {
         self.shared.requests_total()
     }
 
-    /// Returns the count of currently executing (`RunStatus::Running`) runs,
+    /// Returns the count of runs that hold a `parallel_runs` place,
     /// failing closed (`usize::MAX`) if the store cannot be queried.
     #[must_use]
     pub fn live_running_count(&self) -> usize {
-        self.engine
-            .count_active_running_runs()
-            .unwrap_or(usize::MAX)
+        self.engine.count_places_taken().unwrap_or(usize::MAX)
     }
 
     /// Returns `true` when any schedule is registered and active on this daemon.
@@ -1118,7 +1117,7 @@ impl Dispatcher {
     }
 
     /// Records durably in [`yunta_store::backend::ControlStore`] that `actor_id` opened
-    /// canonical decision review `place` (e.g. `overview`, `task:t1`, `file:src/lib.rs`,
+    /// canonical decision review `place` (e.g. `overview`, `step:t1`, `file:src/lib.rs`,
     /// `findings`) so state survives restarts and stays consistent across surfaces and pods.
     fn record_opened_place(
         &self,
@@ -1366,6 +1365,7 @@ impl Dispatcher {
     }
 
     async fn on_pg_pubsub_disruption(&self, reason: &str) {
+        self.engine.wake_all_runs();
         self.reload_policy_from_store_async().await;
         self.invalidate_all_adoption_caches();
         let notif = yunta_protocol::views::SubscriptionEvent::ResyncRequired {
@@ -1764,63 +1764,68 @@ impl Dispatcher {
 
     /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges and optional
     /// local Unix-socket project context.
-    pub async fn handle_with_local_context(
-        &self,
+    ///
+    /// The answer comes boxed: whoever awaits many requests would otherwise keep room on their
+    /// stack for all that each one of them holds.
+    pub fn handle_with_local_context<'a>(
+        &'a self,
         req: RpcRequest,
         surface: Surface,
-        auth: &AuthContext,
-        local_ctx: Option<&LocalProjectContext>,
+        auth: &'a AuthContext,
+        local_ctx: Option<&'a LocalProjectContext>,
         allow_local_project_root: bool,
-    ) -> RpcResponse {
-        self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
-        let now_ms = now_epoch_ms();
-        let RpcRequest {
-            id,
-            method,
-            mut params,
-            ..
-        } = req;
+    ) -> BoxFuture<'a, RpcResponse> {
+        Box::pin(async move {
+            self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
+            let now_ms = now_epoch_ms();
+            let RpcRequest {
+                id,
+                method,
+                mut params,
+                ..
+            } = req;
 
-        let admitted = self.admit(auth, &method, &mut params, now_ms);
-        // From here on the request is the person's. What it may tell of this machine still depends
-        // on who gets the answer, and that is whoever holds the token.
-        let (caller, surface) = match &admitted {
-            Ok(Some(person)) => (person, Surface::Bridge),
-            Ok(None) | Err(_) => (auth, surface),
-        };
-        let allowed = match (&admitted, Method::parse(&method)) {
-            (Err(error), _) => Err(error.clone()),
-            (Ok(Some(person)), Some(method)) => person.authorize(method),
-            (Ok(_), _) => Ok(()),
-        };
-        if let Err(error) = allowed {
-            self.record_audit(now_ms, caller, surface, &method, Some(&error))
-                .await;
-            return RpcResponse::err(id, self.told_to(auth, error));
-        }
+            let admitted = self.admit(auth, &method, &mut params, now_ms);
+            // From here on the request is the person's. What it may tell of this machine still depends
+            // on who gets the answer, and that is whoever holds the token.
+            let (caller, surface) = match &admitted {
+                Ok(Some(person)) => (person, Surface::Bridge),
+                Ok(None) | Err(_) => (auth, surface),
+            };
+            let allowed = match (&admitted, Method::parse(&method)) {
+                (Err(error), _) => Err(error.clone()),
+                (Ok(Some(person)), Some(method)) => person.authorize(method),
+                (Ok(_), _) => Ok(()),
+            };
+            if let Err(error) = allowed {
+                self.record_audit(now_ms, caller, surface, &method, Some(&error))
+                    .await;
+                return RpcResponse::err(id, self.told_to(auth, error));
+            }
 
-        let answered = if method == Method::IngestionSubmit.name() {
-            // It leaves a record in the audit for each place it sends work to.
-            let submitted = self.submit_ingestion(params, surface, caller, local_ctx);
-            self.say(auth, Box::pin(submitted).await)
-        } else {
-            let dispatched = self.dispatch(
-                &method,
-                params,
-                surface,
-                caller,
-                local_ctx,
-                allow_local_project_root,
-            );
-            let answered = self.say(auth, Box::pin(dispatched).await);
-            self.record_audit(now_ms, caller, surface, &method, answered.as_ref().err())
-                .await;
-            answered
-        };
-        match answered {
-            Ok(value) => RpcResponse::ok(id, value),
-            Err(error) => RpcResponse::err(id, self.told_to(auth, error)),
-        }
+            let answered = if method == Method::IngestionSubmit.name() {
+                // It leaves a record in the audit for each place it sends work to.
+                let submitted = self.submit_ingestion(params, surface, caller, local_ctx);
+                self.say(auth, Box::pin(submitted).await)
+            } else {
+                let dispatched = self.dispatch(
+                    &method,
+                    params,
+                    surface,
+                    caller,
+                    local_ctx,
+                    allow_local_project_root,
+                );
+                let answered = self.say(auth, Box::pin(dispatched).await);
+                self.record_audit(now_ms, caller, surface, &method, answered.as_ref().err())
+                    .await;
+                answered
+            };
+            match answered {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(error) => RpcResponse::err(id, self.told_to(auth, error)),
+            }
+        })
     }
 
     /// `answer` as `auth` gets it, with no price when the organization keeps them.
@@ -3045,9 +3050,16 @@ impl Dispatcher {
                     &p.run_id,
                     "read plan of run",
                 )?;
-                let plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let plan = tokio::task::spawn_blocking(move || {
+                    let plan = eng.run_plan(&p.run_id, &p.document, &reader);
+                    eng.learn_from_earlier_runs(&p.run_id);
+                    plan
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
                 let redactor = self.redactor();
-                Ok(plan.and_then(move |plan| redact_json_value(plan, &redactor)))
+                Ok(to_val(plan)?.and_then(move |plan| redact_json_value(plan, &redactor)))
             }
             "run.changes" => {
                 let p: RunChangesParams = parse_params(params)?;
@@ -3194,13 +3206,16 @@ impl Dispatcher {
                     text: p.text,
                     notes: p.notes,
                 };
-                let mut decision = eng.get_decision_for_reader(
-                    &p.run_id,
-                    &p.decision_id,
-                    &draft,
-                    auth.remote,
-                    self.policy.prices(),
-                )?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let read = Arc::clone(&eng);
+                let (run, decision) = (p.run_id.clone(), p.decision_id);
+                let mut decision = tokio::task::spawn_blocking(move || {
+                    let decision = read.get_decision_for_reader(&run, &decision, &draft, &reader);
+                    read.learn_from_earlier_runs(&run);
+                    decision
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -3245,7 +3260,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(self.decision_for_reader(auth, &eng, dec)?)
+                        to_val(self.decision_for_reader(&catalog, auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let eng = self.engine_for_run_authorized(
@@ -3257,7 +3272,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(self.decision_for_reader(auth, &eng, dec)?)
+                        to_val(self.decision_for_reader(&catalog, auth, &eng, dec)?)
                     }
                 }
             }
@@ -4089,7 +4104,7 @@ impl Dispatcher {
             "config.edit" => {
                 use yunta_domain::config::ConfigScope;
                 let p: yunta_protocol::methods::ConfigEditParams = parse_params(params)?;
-                let (scope, (_, engine)) = match p.scope.as_str() {
+                let scope = match p.scope.as_str() {
                     "person" if auth.remote => {
                         return Err(ProtocolError::new(
                             ErrorCode::Forbidden,
@@ -4097,25 +4112,29 @@ impl Dispatcher {
                             "remote servers do not expose personal host configuration",
                         ));
                     }
-                    "person" => (
-                        ConfigScope::Person,
-                        self.resolve_request_project_or_default_engine(auth, local_ctx)?,
-                    ),
-                    "project" => (
-                        ConfigScope::Project,
-                        self.resolve_project_override_engine(
-                            auth,
-                            local_ctx,
-                            p.project.as_deref(),
-                            false,
-                            "preview configuration for project",
-                        )?,
-                    ),
+                    "person" => ConfigScope::Person,
+                    "project" => ConfigScope::Project,
                     _ => {
                         return Err(ProtocolError::invalid(
                             "config_scope",
                             "choose project or person",
                         ))
+                    }
+                };
+                let of_the_project = |project: Option<&str>| {
+                    let action = "preview configuration for project";
+                    self.resolve_project_override_engine(auth, local_ctx, project, false, action)
+                };
+                let (_, engine) = if scope == ConfigScope::Project {
+                    of_the_project(p.project.as_deref())?
+                } else {
+                    // What a person picks for themselves is read with no project there. The one they
+                    // look at only says whether it is stricter, and one that is gone says nothing.
+                    let looked_at = p.project.as_deref().map(|it| of_the_project(Some(it)));
+                    match looked_at {
+                        Some(Err(error)) if error.code != ErrorCode::NotFound => return Err(error),
+                        Some(Ok(there)) => there,
+                        _ => self.resolve_request_project_or_default_engine(auth, local_ctx)?,
                     }
                 };
                 let allow_person = !auth.remote;
@@ -4498,7 +4517,7 @@ impl Dispatcher {
                                 continue;
                             }
                             match run.status {
-                                yunta_domain::event::RunStatus::Running => live += 1,
+                                status if status.goes_on_by_itself() => live += 1,
                                 yunta_domain::event::RunStatus::Waiting => waiting += 1,
                                 _ => {}
                             }
@@ -7285,8 +7304,8 @@ impl Dispatcher {
 
     /// Spawns the daemon's background work: the HTTP webhook delivery worker, and each kind of
     /// round in a task of its own, so one that waits holds up none of the others. The rounds are
-    /// the cron schedules, the deadlines of open gates, the forge's answers, the PR-only merge
-    /// queue and the multi-repository initiatives. All of it is bound cleanly to
+    /// the cron schedules, the deadlines of open gates, the days the steps of a plan wait for, the
+    /// forge's answers, the PR-only merge queue and the multi-repository initiatives. All of it is bound cleanly to
     /// [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`] so Standby Control
     /// Plane replicas never duplicate side effects. The prices of the models are kept fresh by each
     /// daemon for itself, whether it leads or not.
@@ -7317,6 +7336,9 @@ impl Dispatcher {
             }),
             self.spawn_rounds(every, |daemon| async move {
                 daemon.tick_expired_decisions_at(now_epoch_ms()).await;
+            }),
+            self.spawn_rounds(every, |daemon| async move {
+                daemon.tick_due_steps_at(now_epoch_ms()).await;
             }),
             self.spawn_rounds(every, |daemon| async move {
                 daemon.tick_external_forge_gates().await;
@@ -7508,6 +7530,43 @@ impl Dispatcher {
             self.outbox.notify_deliveries();
         }
         expired_total
+    }
+
+    /// Records the time that came for each step of a plan that waited for it, and has its run go on
+    /// in a task of its own. A run with no place yet waits for a later round. Returns how many
+    /// came.
+    pub async fn tick_due_steps_at(&self, now_ms: i64) -> usize {
+        let due = match self.engine.due_tasks(now_ms) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(?error, "Cannot read which steps are due");
+                return 0;
+            }
+        };
+        let mut came = 0usize;
+        let mut runs: BTreeMap<RunId, Arc<yunta_engine::engine::Engine>> = BTreeMap::new();
+        for step in due {
+            let Ok(engine) = self.engine_for_run(&step.run) else {
+                continue;
+            };
+            match engine.commit_due_task(&step) {
+                Ok(true) => {
+                    came = came.saturating_add(1);
+                    runs.insert(step.run, engine);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(run = %step.run, ?error, "Cannot record that a step is due");
+                }
+            }
+        }
+        for (run, engine) in runs {
+            self.after_a_round(&engine, &run, true).await;
+        }
+        if came > 0 {
+            self.outbox.notify_deliveries();
+        }
+        came
     }
 
     /// Polls external forge gates on waiting runs when each owning project's `forge.poll`
@@ -10118,6 +10177,7 @@ mod run_change_tests {
             external_refs: Vec::new(),
             project: None,
             stopped_on: None,
+            resumes_at: None,
             target: None,
         }
     }

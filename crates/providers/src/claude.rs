@@ -1175,10 +1175,12 @@ mod tests {
     #[test]
     fn denies_dangerously_disable_sandbox_and_unknown_tools() {
         let dir = TempDir::new().unwrap();
-        let policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap(),
-        );
+        let policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            dir.path().to_path_buf(),
+            &["src/**".into()],
+            vec![],
+            true,
+        ));
         let bypass = check_claude_tool_policy(
             "Bash",
             &json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
@@ -1208,7 +1210,7 @@ mod tests {
         }
         std::fs::write(login.join("token"), "secret").unwrap();
         std::os::unix::fs::symlink(login.join("token"), tree.join("link")).unwrap();
-        let broker = || DefaultPolicyBroker::new(desk.clone(), &[], vec![], false).unwrap();
+        let broker = || DefaultPolicyBroker::new(desk.clone(), &[], vec![], false);
         let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
         let places = [desk.clone(), tree.clone()];
         let some: Arc<dyn PolicyBroker> = Arc::new(broker().with_reads_only_in(places));
@@ -1314,7 +1316,12 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let make_policy = || -> Arc<dyn PolicyBroker> {
-            Arc::new(DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap())
+            Arc::new(DefaultPolicyBroker::new(
+                tree.clone(),
+                &[],
+                Vec::new(),
+                false,
+            ))
         };
         // A gateway on loopback, and, with `secret`, a token Yunta hands Claude Code in
         // `ANTHROPIC_AUTH_TOKEN`; `args` follow the program in `providers.corp.command`.

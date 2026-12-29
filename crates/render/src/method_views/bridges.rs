@@ -118,10 +118,12 @@ mod tests {
     use serde_json::json;
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
+    use yunta_domain::id::Timestamp;
     use yunta_protocol::methods::Method;
 
     use super::*;
     use crate::method_views::render_method_typed;
+    use crate::plan::card::Reading;
 
     fn plain(doc: &Document) -> String {
         Terminal::new(
@@ -135,7 +137,8 @@ mod tests {
     }
 
     fn drawn(method: Method, answer: &serde_json::Value) -> String {
-        plain(&render_method_typed(method, answer).expect("the answer of the method"))
+        let at = Reading::at(Timestamp::example());
+        plain(&render_method_typed(method, answer, at).expect("the answer of the method"))
     }
 
     /// Whoever writes a rule or links an account finds here how the bridge writes them.

@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { ConfigEdit, ConfigForm } from "../../protocol/generated";
+import type { WrittenWay } from "../outside-plan/written";
 
 export type Change = (...edits: ConfigEdit[]) => void;
 
@@ -14,7 +15,7 @@ export type FieldIssue = {
 type IncompleteInput = {
   path: string[];
   label: string;
-  raw: string | string[];
+  raw: string | string[] | WrittenWay;
   message: string;
   unit?: string | undefined;
 };

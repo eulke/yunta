@@ -843,6 +843,7 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 }
                 let disp_blocking = Arc::clone(disp);
                 let run_id = note.run_id;
+                disp.engine().wake_run(&run_id);
                 if let Ok(Ok(run)) =
                     tokio::task::spawn_blocking(move || disp_blocking.engine().get_run(&run_id))
                         .await

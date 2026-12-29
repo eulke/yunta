@@ -931,12 +931,12 @@ pub fn render_work_list(items: &[WorkItem]) -> Document {
 mod tests {
     use std::collections::BTreeMap;
 
-    use serde_json::json;
+    use serde_json::{json, Value};
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
     use yunta_domain::config::ReadMode;
     use yunta_domain::event::{RunOutcome, RunStatus, RunTarget};
-    use yunta_domain::id::{Digest, ProjectId, RunId};
+    use yunta_domain::id::{Digest, ProjectId, RunId, Timestamp};
     use yunta_domain::ingestion::WorkItemSource;
     use yunta_domain::initiative::{
         InitiativeStageRuntime, InitiativeStageStatus, InitiativeState, InitiativeView,
@@ -952,7 +952,17 @@ mod tests {
     use yunta_protocol::methods::Method;
     use yunta_protocol::views::Page;
 
-    use crate::method_views::{render_initiative, render_method_result, render_method_typed};
+    use crate::method_views::{self, render_initiative};
+    use crate::plan::card::Reading;
+
+    /// No page of a workspace says when it is read.
+    fn render_method_result(method: Method, val: &Value) -> Option<surco_core::Document> {
+        method_views::render_method_result(method, val, Reading::at(Timestamp::example()))
+    }
+
+    fn render_method_typed(method: Method, val: &Value) -> Option<surco_core::Document> {
+        method_views::render_method_typed(method, val, Reading::at(Timestamp::example()))
+    }
 
     fn render_plain(doc: &surco_core::Document, width: u16, glyphs: GlyphSet) -> String {
         Terminal::new(width, Theme::dark(), ColorDepth::Plain, glyphs, false).draw(doc)

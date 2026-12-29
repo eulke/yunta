@@ -111,6 +111,7 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
     runners: Entity<settings::RunnersView>,
+    leeway: Entity<settings::LeewayView>,
     price_form: plans_and_prices::PriceForm,
     last_settings_project: Option<String>,
     work_workflow_input: Entity<TextInput>,
@@ -157,6 +158,11 @@ impl FactoryWorkspaceView {
             .detach();
         // Whether the draft can be saved depends on the runner being added.
         cx.observe(&runners, |_, _, cx| cx.notify()).detach();
+        let leeway = cx.new(|cx| settings::LeewayView::new(store.clone(), cx));
+        cx.subscribe(&leeway, |this, _, edit, cx| this.edit_leeway(edit, cx))
+            .detach();
+        // Whether the draft can be saved depends on an option being finished.
+        cx.observe(&leeway, |_, _, cx| cx.notify()).detach();
         let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
         let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
         cx.subscribe(&catalog_search, |this, _, event, cx| {
@@ -285,6 +291,7 @@ impl FactoryWorkspaceView {
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
                 this.runners.update(cx, |runners, cx| runners.forget(cx));
+                this.leeway.update(cx, |leeway, cx| leeway.forget(cx));
                 this.price_form = plans_and_prices::PriceForm::new(cx);
                 this.last_settings_project = None;
                 this.last_work_workflow.clear();
@@ -331,6 +338,7 @@ impl FactoryWorkspaceView {
             settings_input,
             settings: settings::Panel::new(theme, cx),
             runners,
+            leeway,
             price_form: plans_and_prices::PriceForm::new(cx),
             last_settings_project: None,
             work_workflow_input,
@@ -1123,7 +1131,12 @@ impl FactoryWorkspaceView {
             .child(filter_bar);
         let mut is_empty = true;
         for (group, held) in grouped_runs(runs) {
-            let is_on_show = |run: &&&RunView| status_filter.is_none_or(|of| run.status == of);
+            let is_on_show = |run: &&&RunView| match status_filter {
+                None => true,
+                // One that waits for a day needs nobody either.
+                Some(RunStatus::Running) => run.status.goes_on_by_itself(),
+                Some(of) => run.status == of,
+            };
             let held: Vec<_> = held.iter().filter(is_on_show).copied().collect();
             if held.is_empty() {
                 continue;
@@ -2106,7 +2119,12 @@ impl FactoryWorkspaceView {
         if needs_load {
             self.connection
                 .update(cx, |c, cx| c.load_config_scope(sc, cx));
-        } else if sc == ConfigScope::Project {
+            return;
+        }
+        // The other layers can have moved since this one was read beside them.
+        self.connection
+            .update(cx, |c, cx| c.preview_settings(sc, cx));
+        if sc == ConfigScope::Project {
             let should_preview = {
                 let s = self.store.read(cx);
                 s.is_admin()
@@ -2250,7 +2268,11 @@ impl FactoryWorkspaceView {
                         ));
                     }
                     let has_changes = self.runners.read(cx).can_save(ed.is_dirty(), cx);
+                    // The source of the layer says what it says, whatever a control lacks.
+                    let is_whole =
+                        self.settings.advanced || !self.leeway.read(cx).is_unfinished(cx);
                     let can_save = !ed.read_only
+                        && is_whole
                         && can_edit
                         && has_changes
                         && ed.fields.is_ok()

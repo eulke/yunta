@@ -100,7 +100,7 @@ Write a cost as `$25` or `0.50`, and tokens as `600K`, `40M` or `600,000`. With 
 | Every run of one workflow | **Studio**, with no step selected | `max_cost`, `max_tokens` at the top of the workflow |
 | Each session of one step | **Studio**, on the step | `max_cost`, `max_tokens` in the step |
 | Each session of any step | **Settings → Limits → Each session of an agent** | `limits.cost_per_session`, `limits.tokens_per_session` |
-| What the tasks must leave for the steps after them | **Settings → Limits → Kept for the steps after the tasks** | `limits.downstream_cost`, `limits.downstream_tokens` |
+| What a plan must leave for what comes after it | **Settings → Limits → Kept for after the plan** | `limits.downstream_cost`, `limits.downstream_tokens` |
 | Questions about runs, for each person in 24 hours | **Settings → Limits → Side chat, each day** | `side_chat.cost_per_day`, `side_chat.tokens_per_day` |
 | Each project of an organization, by run, day or month | **Settings → Organization → Limits** | [The organization's policy](organizations.md#limit-what-projects-spend) |
 

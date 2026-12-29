@@ -175,7 +175,7 @@
         "label": "plan",
         "by": "builder · Opus 5.6 · High",
         "state": { "kind": "done" },
-        "summary": "2 tasks, 1 without a proof",
+        "summary": "2 steps, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": []
       }
@@ -188,12 +188,8 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 1,
-        "standing": "proposed",
         "decision": "01J0000000000000000000P1AN",
-        "headline": "2 tasks",
-        "summary": "Caps the delay and stops the overflow.",
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan", "standing": "proposed", "blocks": [] }
       }
     },
     "plan_gate": {
@@ -205,8 +201,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-        "caution": "1 task has no proof.",
+        "detail": "2 steps. review recommends Approve plan: It covers the request.",
+        "caution": "1 step has no proof.",
         "state": { "kind": "open", "on": "gate" }
       }
     },
@@ -219,8 +215,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-        "caution": "1 task has no proof.",
+        "detail": "2 steps. review recommends Approve plan: It covers the request.",
+        "caution": "1 step has no proof.",
         "state": { "kind": "answered", "answer": "Approve plan", "by": "you signed", "notes": [] }
       }
     },
@@ -577,11 +573,11 @@
       "body": {
         "kind": "decision",
         "decision": "01J000000000000000000SC0PE",
-        "decision_kind": "scope",
+        "decision_kind": "outside_plan",
         "node": "build",
-        "question": "Let overflow write src/clock.rs?",
+        "question": "Let step 2 change src/clock.rs?",
         "detail": "It needs the clock of the tests.",
-        "state": { "kind": "open", "on": "scope" }
+        "state": { "kind": "open", "on": "outside_plan" }
       }
     },
     "cap": {
@@ -663,6 +659,19 @@
         "state": { "kind": "open", "on": "gate" }
       }
     },
+    "docs_step": {
+      "id": "decision:docs",
+      "at": 1766570100010,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000D0CS",
+        "decision_kind": "start_step",
+        "node": "build",
+        "question": "Tell the customers?",
+        "detail": "After a day without complaints.",
+        "state": { "kind": "open", "on": "start_step" }
+      }
+    },
     "merged_gate": {
       "id": "decision:merged",
       "at": 1766570100000,
@@ -729,11 +738,12 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 1,
-        "standing": "replaced",
-        "headline": "2 tasks",
-        "summary": "",
-        "tasks": [],
-        "choices": []
+        "card": {
+          "title": "Plan, round 1",
+          "standing": "replaced",
+          "says": "replaced by round 2",
+          "blocks": []
+        }
       }
     },
     "plan_building": {
@@ -744,11 +754,7 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 2,
-        "standing": "building",
-        "headline": "2 tasks",
-        "summary": "",
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan in progress", "standing": "building", "blocks": [] }
       }
     },
     "plan_built": {
@@ -759,11 +765,7 @@
         "node": "plan",
         "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "round": 3,
-        "standing": "built",
-        "headline": "2 tasks",
-        "summary": "",
-        "tasks": [],
-        "choices": []
+        "card": { "title": "Plan done", "standing": "built", "blocks": [] }
       }
     },
     "one_file_changed": {
@@ -989,7 +991,7 @@
         "label": "plan",
         "by": "builder · Fable 5.2 · High",
         "state": { "kind": "done" },
-        "summary": "2 tasks, 1 without a proof",
+        "summary": "2 steps, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": [],
         "cost": "$3.85"
@@ -1006,7 +1008,7 @@
         "label": "plan",
         "by": "builder · Fable 5.2 · High",
         "state": { "kind": "done" },
-        "summary": "2 tasks, 1 without a proof",
+        "summary": "2 steps, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
         "findings": [],
         "cost": "1.41M tokens"
@@ -1137,6 +1139,11 @@
       "label": "Answer review",
       "prompt": "Add a note to your answer…"
     },
+    "docs_step": {
+      "to": { "kind": "decision", "decision": "01J0000000000000000000D0CS" },
+      "label": "Answer docs",
+      "prompt": "Add a note to your answer…"
+    },
     "scope": {
       "to": { "kind": "decision", "decision": "01J000000000000000000SC0PE" },
       "label": "Answer overflow",
@@ -1219,32 +1226,85 @@
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
-      "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
+      "approval": {
+        "starts": "Changes 1 file on a branch.",
+        "how_far": {
+          "before": "It works ",
+          "opens": "on its own",
+          "after": ". It asks you again before it ships, or if it gets stuck."
+        },
+        "yes": ["approve"],
+        "title": "Only for this plan",
+        "options": [
           {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
+            "choice": "go_on",
+            "value": "go_on",
+            "name": "Go on and say so",
+            "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+            "in_force": true,
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own",
+              "after": ". It asks you again before it ships, or if it gets stuck."
+            }
+          },
+          {
+            "choice": "ask",
+            "value": "ask",
+            "name": "Always ask first",
+            "says": "The step waits. Steps that don’t depend on it go on.",
+            "how_far": {
+              "before": "It ",
+              "opens": "asks you before it goes outside the plan",
+              "after": ", before it ships, and if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "never",
+            "value": "never",
+            "name": "Stay inside the plan",
+            "says": "The step does without it and says so.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, inside the plan",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
           }
-        ],
-        "tasks": [
+        ]
+      },
+      "plan": {
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       }
     },
     "plan_noted": {
@@ -1264,7 +1324,7 @@
           "next_task_count": 2,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "task",
               "target_name": "cap",
               "builder_cannot_edit_proof": false
@@ -1281,7 +1341,7 @@
           "max_rounds": 3,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "node",
               "target_name": "plan",
               "builder_cannot_edit_proof": false
@@ -1290,39 +1350,92 @@
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
-      "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
+      "approval": {
+        "starts": "Changes 1 file on a branch.",
+        "how_far": {
+          "before": "It works ",
+          "opens": "on its own",
+          "after": ". It asks you again before it ships, or if it gets stuck."
+        },
+        "yes": ["approve"],
+        "title": "Only for this plan",
+        "options": [
           {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
+            "choice": "go_on",
+            "value": "go_on",
+            "name": "Go on and say so",
+            "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+            "in_force": true,
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own",
+              "after": ". It asks you again before it ships, or if it gets stuck."
+            }
+          },
+          {
+            "choice": "ask",
+            "value": "ask",
+            "name": "Always ask first",
+            "says": "The step waits. Steps that don’t depend on it go on.",
+            "how_far": {
+              "before": "It ",
+              "opens": "asks you before it goes outside the plan",
+              "after": ", before it ships, and if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "never",
+            "value": "never",
+            "name": "Stay inside the plan",
+            "says": "The step does without it and says so.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, inside the plan",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
           }
-        ],
-        "tasks": [
+        ]
+      },
+      "plan": {
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       },
       "notes": [
         {
           "index": 0,
           "author": "ana",
           "mine": true,
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant.",
           "state": "pending"
         }
@@ -1345,7 +1458,7 @@
           "next_task_count": 2,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "task",
               "target_name": "cap",
               "builder_cannot_edit_proof": false
@@ -1361,7 +1474,7 @@
           "next_round": 1,
           "note_routing": [
             {
-              "part": { "kind": "task", "task": "cap" },
+              "part": { "kind": "step", "step": "cap" },
               "target_kind": "node",
               "target_name": "plan",
               "builder_cannot_edit_proof": false
@@ -1370,42 +1483,325 @@
         }
       ],
       "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
-      "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
+      "approval": {
+        "starts": "Changes 1 file on a branch.",
+        "how_far": {
+          "before": "It works ",
+          "opens": "on its own",
+          "after": ". It asks you again before it ships, or if it gets stuck."
+        },
+        "yes": ["approve"],
+        "title": "Only for this plan",
+        "options": [
           {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
+            "choice": "go_on",
+            "value": "go_on",
+            "name": "Go on and say so",
+            "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+            "in_force": true,
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own",
+              "after": ". It asks you again before it ships, or if it gets stuck."
+            }
+          },
+          {
+            "choice": "ask",
+            "value": "ask",
+            "name": "Always ask first",
+            "says": "The step waits. Steps that don’t depend on it go on.",
+            "how_far": {
+              "before": "It ",
+              "opens": "asks you before it goes outside the plan",
+              "after": ", before it ships, and if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "never",
+            "value": "never",
+            "name": "Stay inside the plan",
+            "says": "The step does without it and says so.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, inside the plan",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
           }
-        ],
-        "tasks": [
+        ]
+      },
+      "plan": {
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       },
       "notes": [
         {
           "index": 0,
           "author": "leo",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Keep attempts 0 to 4 as they are.",
           "state": "pending"
         }
       ]
+    },
+    "plan_that_asks": {
+      "id": "01J0000000000000000000P1AN",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "gate",
+      "node": "plan-gate",
+      "open": true,
+      "question": "Approve the plan?",
+      "menu": [
+        {
+          "option": "approve",
+          "offered": true,
+          "recommended": true,
+          "label": "Approve plan",
+          "next_nodes": ["build"],
+          "next_task_count": 2
+        },
+        {
+          "option": "adjust",
+          "offered": true,
+          "recommended": false,
+          "label": "Adjust plan",
+          "to_node": "plan",
+          "next_round": 1,
+          "max_rounds": 3
+        }
+      ],
+      "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
+      "approval": {
+        "starts": "Changes 1 file on a branch.",
+        "how_far": {
+          "before": "It ",
+          "opens": "asks you before it goes outside the plan",
+          "after": ", before it ships, and if it gets stuck."
+        },
+        "yes": ["approve"],
+        "title": "Only for this plan",
+        "options": [
+          {
+            "choice": "go_on",
+            "value": "go_on",
+            "name": "Go on and say so",
+            "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "ask",
+            "value": "ask",
+            "name": "Always ask first",
+            "says": "The step waits. Steps that don’t depend on it go on.",
+            "in_force": true,
+            "how_far": {
+              "before": "It ",
+              "opens": "asks you before it goes outside the plan",
+              "after": ", before it ships, and if it gets stuck."
+            }
+          },
+          {
+            "choice": "never",
+            "value": "never",
+            "name": "Stay inside the plan",
+            "says": "The step does without it and says so.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, inside the plan",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          }
+        ]
+      },
+      "plan": {
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
+          {
+            "id": "cap",
+            "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
+            "scope": ["src/retry.rs"],
+            "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
+          },
+          {
+            "id": "overflow",
+            "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
+            "scope": ["src/retry.rs"],
+            "unproven": "It is not covered."
+          }
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
+      }
+    },
+    "plan_with_a_floor": {
+      "id": "01J0000000000000000000P1AN",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "gate",
+      "node": "plan-gate",
+      "open": true,
+      "question": "Read the limit of the payments service first.",
+      "menu": [
+        {
+          "option": "approve",
+          "offered": true,
+          "recommended": true,
+          "label": "Approve plan",
+          "next_nodes": ["build"],
+          "next_task_count": 2
+        },
+        {
+          "option": "adjust",
+          "offered": true,
+          "recommended": false,
+          "label": "Adjust plan",
+          "to_node": "plan",
+          "next_round": 1,
+          "max_rounds": 3
+        }
+      ],
+      "recommendation": { "by": "review", "option": "approve", "reason": "It covers the request." },
+      "approval": {
+        "starts": "Changes 1 file on a branch.",
+        "how_far": {
+          "before": "It works ",
+          "opens": "on its own, and asks you first in 1 place",
+          "after": ". It asks you again before it ships, or if it gets stuck."
+        },
+        "added": "Read the limit of the payments service first.",
+        "yes": ["approve"],
+        "title": "Only for this plan",
+        "options": [
+          {
+            "choice": "go_on",
+            "value": "go_on",
+            "name": "Go on and say so",
+            "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+            "blocked": "Your organization picked “Ask first in some cases”. Here you can only be stricter.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "ask_in_some_cases",
+            "value": { "ask_in": ["migrations/**"] },
+            "name": "Ask first in some cases",
+            "says": "In migrations/**. It goes on in the rest.",
+            "in_force": true,
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, and asks you first in 1 place",
+              "after": ". It asks you again before it ships, or if it gets stuck."
+            }
+          },
+          {
+            "choice": "ask",
+            "value": "ask",
+            "name": "Always ask first",
+            "says": "The step waits. Steps that don’t depend on it go on.",
+            "how_far": {
+              "before": "It ",
+              "opens": "asks you before it goes outside the plan",
+              "after": ", before it ships, and if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          },
+          {
+            "choice": "never",
+            "value": "never",
+            "name": "Stay inside the plan",
+            "says": "The step does without it and says so.",
+            "how_far": {
+              "before": "It works ",
+              "opens": "on its own, inside the plan",
+              "after": ". It asks you again before it ships, or if it gets stuck.",
+              "only_here": " Only for this plan."
+            }
+          }
+        ]
+      },
+      "plan": {
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
+          {
+            "id": "cap",
+            "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
+            "scope": ["src/retry.rs"],
+            "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
+          },
+          {
+            "id": "overflow",
+            "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
+            "scope": ["src/retry.rs"],
+            "unproven": "It is not covered."
+          }
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
+      }
     },
     "failure": {
       "id": "01J0000000000000000000FA1R",
@@ -1665,13 +2061,19 @@
     "scope": {
       "id": "01J000000000000000000SC0PE",
       "run": "01J00000000000000000RETRY1",
-      "kind": "scope",
+      "kind": "outside_plan",
       "node": "build",
       "open": true,
-      "question": "Let overflow write src/clock.rs?",
+      "question": "Let step 2 change src/clock.rs?",
       "menu": [
         { "option": "allow", "offered": true, "recommended": false, "label": "Allow it" },
-        { "option": "deny", "offered": true, "recommended": false, "label": "Keep it out" }
+        {
+          "option": "allow_run",
+          "offered": true,
+          "recommended": false,
+          "label": "Allow all in this run"
+        },
+        { "option": "without", "offered": true, "recommended": false, "label": "Do without it" }
       ]
     },
     "cap": {
@@ -1929,6 +2331,25 @@
         }
       ]
     },
+    "docs_step": {
+      "id": "01J0000000000000000000D0CS",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "start_step",
+      "node": "build",
+      "open": true,
+      "question": "Tell the customers?",
+      "detail": "After a day without complaints.",
+      "menu": [
+        { "option": "start_it", "offered": true, "recommended": false, "label": "Go ahead" },
+        {
+          "option": "leave_out",
+          "offered": true,
+          "recommended": false,
+          "label": "Leave it out",
+          "leaves_undone": "Steps 3 and 4 stay undone."
+        }
+      ]
+    },
     "merged": {
       "id": "01J000000000000000000MERGE",
       "run": "01J00000000000000000RETRY1",
@@ -1944,43 +2365,54 @@
     "scope_of_the_plan": {
       "id": "01J000000000000000000SC0PE",
       "run": "01J00000000000000000RETRY1",
-      "kind": "scope",
+      "kind": "outside_plan",
       "node": "build",
       "open": true,
-      "question": "Let overflow write src/clock.rs?",
+      "question": "Let step 2 change src/clock.rs?",
       "menu": [
         { "option": "allow", "offered": true, "recommended": false, "label": "Allow it" },
-        { "option": "deny", "offered": true, "recommended": false, "label": "Keep it out" }
+        {
+          "option": "allow_run",
+          "offered": true,
+          "recommended": false,
+          "label": "Allow all in this run"
+        },
+        { "option": "without", "offered": true, "recommended": false, "label": "Do without it" }
       ],
       "plan": {
-        "summary": "Caps the delay and stops the overflow.",
-        "choices": [
-          {
-            "id": "where",
-            "question": "Where does the limit live?",
-            "choice": "In a constant",
-            "alternatives": ["In a setting"],
-            "why": "Nobody asked to change it."
-          }
-        ],
-        "tasks": [
+        "claim": "Caps the delay and stops the overflow.",
+        "why": { "reason": "Each delay doubles with no limit.", "from": ["The request"] },
+        "steps": [
           {
             "id": "cap",
             "title": "Cap the delay at one minute",
+            "does": "Takes the smaller of the doubled delay and one constant.",
+            "takes": "9m",
             "scope": ["src/retry.rs"],
             "criteria": [{ "cmd": "cargo test cap", "proves": "no delay is over a minute" }]
           },
           {
             "id": "overflow",
             "title": "Stop the overflow at attempt 64",
+            "does": "Checks the doubling.",
+            "takes": "8m",
             "scope": ["src/retry.rs"],
-            "criteria": [],
             "unproven": "It is not covered."
           }
-        ]
+        ],
+        "choices": [
+          {
+            "id": "where",
+            "question": "Where does the limit live?",
+            "picked": { "name": "In a constant", "says": "Nobody asked to change it." },
+            "others": [{ "name": "In a setting", "says": "It adds a screen." }]
+          }
+        ],
+        "limits": { "same": ["The first delays."] },
+        "sources": { "read": ["src/retry.rs"] }
       },
       "may_not_fit": {
-        "line": "$9.40 left. At the average so far, the task that did not start may use about $11.20.",
+        "line": "$9.40 left. At the average so far, the step that did not start may use about $11.20.",
         "meter": {
           "spent": { "cost": "4.4", "tokens": 1600000 },
           "in_progress": { "cost": "11.2", "tokens": 4100000 },
@@ -1995,7 +2427,7 @@
           "reader": "$15.60 of $25, $11.20 of it in progress, $9.40 left"
         },
         "expected": 11200000,
-        "tasks": 1
+        "steps": 1
       }
     },
     "refund": {
@@ -2120,6 +2552,48 @@
       "addressees": ["plan_gate"],
       "decisions": ["plan"]
     },
+    "plan_gate_that_asks": {
+      "run": {
+        "revision": 10,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing is written until you answer" },
+      "says": "The plan is ready for you",
+      "entries": ["request", "planned", "plan", "plan_gate"],
+      "addressees": ["plan_gate"],
+      "decisions": ["plan_that_asks"]
+    },
+    "plan_gate_with_a_floor": {
+      "run": {
+        "revision": 12,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing is written until you answer" },
+      "says": "The plan is ready for you",
+      "entries": ["request", "planned", "plan", "plan_gate"],
+      "addressees": ["plan_gate"],
+      "decisions": ["plan_with_a_floor"]
+    },
     "plan_gate_for_another": {
       "run": {
         "revision": 10,
@@ -2214,7 +2688,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved"],
       "addressees": ["nobody_yet"]
     },
@@ -2264,7 +2738,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2288,6 +2762,27 @@
       "outlook": { "text": "Nothing for you right now" },
       "says": "Running the checks",
       "entries": ["request", "planned", "plan_approved", "checks_running"],
+      "addressees": []
+    },
+    "resting": {
+      "run": {
+        "revision": 24,
+        "status": "held",
+        "sessions": [],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Resumes", "at": 1766570300000 },
+      "says": "Resumes later",
+      "entries": ["request", "planned", "plan_approved"],
       "addressees": []
     },
     "building_messaged": {
@@ -2336,7 +2831,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing", "message"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2386,7 +2881,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": [
         "request",
         "planned",
@@ -2457,7 +2952,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_again", "overflowing"],
       "addressees": ["cap_agent_again", "overflow_agent"]
     },
@@ -2508,7 +3003,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_on_opus_4_8", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2561,7 +3056,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_back_on_opus_5_6", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2627,7 +3122,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping_on_sol", "overflowing"],
       "addressees": ["cap_agent_again", "overflow_agent"]
     },
@@ -2694,7 +3189,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": [
         "request",
         "planned",
@@ -2751,7 +3246,7 @@
         ]
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
     },
@@ -2777,9 +3272,54 @@
         }
       },
       "outlook": { "text": "Nothing for you right now" },
-      "says": "Building the plan",
+      "says": "Plan in progress",
       "entries": ["request", "planned", "plan_approved"],
       "addressees": ["nobody_yet"]
+    },
+    "step_asked": {
+      "run": {
+        "revision": 23,
+        "status": "waiting",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "standing": "running",
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000D0CS",
+            "kind": "start_step",
+            "node": "build",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "Step 3 waits for you. Step 2 goes on." },
+      "says": "Step 3 asks you",
+      "entries": ["request", "planned", "plan_approved", "overflowing", "docs_step"],
+      "addressees": ["docs_step", "overflow_agent"],
+      "decisions": ["docs_step"]
     },
     "scope_asked": {
       "run": {
@@ -2826,7 +3366,7 @@
           },
           {
             "id": "01J000000000000000000SC0PE",
-            "kind": "scope",
+            "kind": "outside_plan",
             "node": "build",
             "open": true,
             "note_count": 0,
@@ -2907,7 +3447,7 @@
           },
           {
             "id": "01J000000000000000000SC0PE",
-            "kind": "scope",
+            "kind": "outside_plan",
             "node": "build",
             "open": true,
             "note_count": 0,
@@ -4192,7 +4732,7 @@
           },
           {
             "id": "01J000000000000000000SC0PE",
-            "kind": "scope",
+            "kind": "outside_plan",
             "node": "build",
             "open": true,
             "note_count": 0,
@@ -4205,6 +4745,43 @@
       "entries": ["request", "planned", "plan_approved", "checks_failed", "failure", "scope"],
       "addressees": ["failure", "scope"],
       "decisions": ["failure", "scope"]
+    },
+    "failed_and_step_asked": {
+      "run": {
+        "revision": 29,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "tests",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          },
+          {
+            "id": "01J0000000000000000000D0CS",
+            "kind": "start_step",
+            "node": "build",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The change is safe on the run's branch" },
+      "says": "tests failed",
+      "entries": ["request", "planned", "plan_approved", "checks_failed", "failure", "docs_step"],
+      "addressees": ["failure", "docs_step"],
+      "decisions": ["failure", "docs_step"]
     },
     "ship_gate": {
       "run": {
@@ -5185,7 +5762,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering" },
           "answer": "",
@@ -5203,7 +5780,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering", "reading": "the plan" },
           "answer": "",
@@ -5221,7 +5798,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answering", "reading": "the plan" },
           "answer": "Yes. Both",
@@ -5239,7 +5816,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -5257,7 +5834,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -5276,7 +5853,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -5286,7 +5863,7 @@
         {
           "id": 2,
           "asked_at": 1766570460000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Why two agents at once?",
           "state": { "kind": "answered" },
           "answer": "Neither task needs the other.",
@@ -5305,7 +5882,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -5327,7 +5904,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Ask for a private constant.",
@@ -5346,7 +5923,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "stopped" },
           "answer": "Yes. Both",
@@ -5364,7 +5941,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "stopped" },
           "answer": "Yes. Both",
@@ -5373,7 +5950,7 @@
         {
           "id": 2,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "failed", "reason": "It ran out of time.", "fix": "Ask again." },
           "answer": "",
@@ -5400,7 +5977,7 @@
         {
           "id": 2,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Why two agents at once?",
           "state": { "kind": "answered" },
           "answer": "The tasks do not touch.",
@@ -5417,7 +5994,7 @@
         {
           "id": 1,
           "asked_at": 1766570400000,
-          "moment": "Building the plan",
+          "moment": "Plan in progress",
           "question": "Is it on track?",
           "state": { "kind": "answered" },
           "answer": "Yes. Both agents work.",
@@ -6464,7 +7041,7 @@
         { "step": "open" },
         { "step": "link", "state": "offline" },
         { "step": "press", "button": "Approve plan" },
-        { "step": "box_shows", "heading": "Approve the plan?" },
+        { "step": "box_shows", "heading": "Changes 1 file on a branch." },
         { "step": "nothing_sent" }
       ]
     },
@@ -6509,6 +7086,73 @@
       ]
     },
     {
+      "name": "a_run_that_waits_for_a_day_needs_nobody",
+      "rule": "It goes on by itself when the day comes and says when that is, so it reads as one that goes on and can be stopped.",
+      "at": "resting",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "header_shows",
+          "standing": "Resumes any moment",
+          "calm": ""
+        },
+        { "step": "no_box", "words": "No agent is working now." }
+      ]
+    },
+    {
+      "name": "a_step_asks_while_another_one_is_at_work",
+      "rule": "The run says what goes on beside the question, and what leaving the step out leaves undone.",
+      "at": "step_asked",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "header_shows",
+          "standing": "Needs you",
+          "calm": "Step 3 waits for you. Step 2 goes on."
+        },
+        { "step": "box_shows", "heading": "Tell the customers?" },
+        { "step": "press", "button": "Leave it out" },
+        {
+          "step": "confirmation_shows",
+          "lines": ["Steps 3 and 4 stay undone."]
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000D0CS",
+          "option": "leave_out",
+          "revision": 23
+        }
+      ]
+    },
+    {
+      "name": "a_question_of_the_run_goes_before_one_about_a_step",
+      "rule": "The run cannot go on past its own, so the box has that one first and the other is a row that brings it.",
+      "at": "failed_and_step_asked",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "tests failed. How should the run go on?",
+          "which": "1 of 2 decisions"
+        },
+        {
+          "step": "waiting_shows",
+          "decisions": [
+            { "question": "Tell the customers?", "detail": "After a day without complaints." }
+          ]
+        },
+        { "step": "go_to", "decision": "01J0000000000000000000D0CS" },
+        {
+          "step": "box_shows",
+          "heading": "Tell the customers?",
+          "which": "2 of 2 decisions",
+          "text": ""
+        }
+      ]
+    },
+    {
       "name": "a_reader_who_cannot_write_has_no_box",
       "rule": "One line stands in its place.",
       "at": "plan_gate_for_another",
@@ -6550,8 +7194,8 @@
           "decisions": [
             {
               "question": "Approve the plan?",
-              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-              "caution": "1 task has no proof.",
+              "detail": "2 steps. review recommends Approve plan: It covers the request.",
+              "caution": "1 step has no proof.",
               "answerable": false
             }
           ]
@@ -6692,7 +7336,7 @@
           "step": "waiting_shows",
           "decisions": [
             {
-              "question": "Let overflow write src/clock.rs?",
+              "question": "Let step 2 change src/clock.rs?",
               "detail": "It needs the clock of the tests."
             }
           ]
@@ -6712,7 +7356,7 @@
           "step": "waiting_shows",
           "decisions": [
             {
-              "question": "Let overflow write src/clock.rs?",
+              "question": "Let step 2 change src/clock.rs?",
               "detail": "It needs the clock of the tests."
             }
           ]
@@ -6721,7 +7365,7 @@
     },
     {
       "name": "a_decision_shows_its_question_and_options",
-      "rule": "The box holds the question, what to look at first, and the options with where they lead, the one that goes forward last.",
+      "rule": "The box holds what is asked, what to look at first, and the options with where they lead, the one that goes forward last. A plan asks with what the yes starts, and how far the run goes by itself after it.",
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
@@ -6737,10 +7381,12 @@
           "to": "Answer plan-gate",
           "recipients": [],
           "asks": "decision",
-          "heading": "Approve the plan?",
+          "heading": "Changes 1 file on a branch.",
+          "leeway": "It works on its own. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [],
           "details": [
-            "2 tasks. review recommends Approve plan: It covers the request.",
-            "1 task has no proof."
+            "2 steps. review recommends Approve plan: It covers the request.",
+            "1 step has no proof."
           ],
           "which": "",
           "placeholder": "What should change in the plan?",
@@ -6778,27 +7424,27 @@
         },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64",
           "says": "Quote in note"
         },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64"
         },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "overflow" },
+          "part": { "kind": "step", "step": "overflow" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Stop the overflow at attempt 64",
           "says": "Quoted in note"
         },
         {
           "step": "box_shows",
-          "quote": "task overflow",
+          "quote": "step overflow",
           "text": "",
           "buttons": [
             { "label": "Adjust plan with this note", "to": "plan", "main": true },
@@ -6813,8 +7459,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -6888,7 +7534,7 @@
           ]
         },
         { "step": "back" },
-        { "step": "box_shows", "heading": "Approve the plan?" },
+        { "step": "box_shows", "heading": "Changes 1 file on a branch." },
         { "step": "focus_on", "at": "text" },
         { "step": "nothing_sent" }
       ]
@@ -6905,7 +7551,7 @@
           "lines": ["Goes back to plan."],
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "goes": "leo wrote it. Goes to plan."
             }
@@ -6924,7 +7570,7 @@
         {
           "step": "confirmation_shows",
           "title": "Confirm: Approve plan",
-          "lines": ["Goes on to build (2 tasks)."],
+          "lines": ["Goes on to build (2 steps)."],
           "unopened": [
             "Cap the delay at one minute",
             "Stop the overflow at attempt 64",
@@ -6933,7 +7579,7 @@
           "accepted": false,
           "blocked": "Open the places left, or say that you go on without them."
         },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
         {
           "step": "confirmation_shows",
           "unopened": ["Stop the overflow at attempt 64", "Choices made for you"]
@@ -6951,7 +7597,363 @@
         },
         { "step": "answered", "to": "building" },
         { "step": "box_shows", "to": "To cap · builder" },
-        { "step": "marked_opened", "places": ["overview", "task:cap"] }
+        { "step": "marked_opened", "places": ["overview", "step:cap"] }
+      ]
+    },
+    {
+      "name": "the_ways_a_run_can_go_open_under_what_it_does",
+      "rule": "The words that say how far it goes by itself open them, with the one in force picked, and close them again.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "show_leeway", "open": true },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+              "picked": true
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        },
+        { "step": "show_leeway", "open": false },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": []
+        },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_way_picked_for_a_plan_goes_with_its_yes",
+      "rule": "The line says it and that it holds for this plan alone, which the title of the open list says for it. The confirmation repeats it and the answer carries it.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Always ask first" },
+        {
+          "step": "box_shows",
+          "leeway": "It asks you before it goes outside the plan, before it ships, and if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first."
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on.",
+              "picked": true
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        },
+        { "step": "show_leeway", "open": false },
+        {
+          "step": "box_shows",
+          "leeway": "It asks you before it goes outside the plan, before it ships, and if it gets stuck. Only for this plan.",
+          "leeway_options": []
+        },
+        { "step": "press", "button": "Approve plan" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Goes on to build (2 steps).",
+            "It asks you before it goes outside the plan, before it ships, and if it gets stuck. Only for this plan."
+          ]
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "outside_plan": "ask",
+          "revision": 10
+        },
+        { "step": "answered", "to": "building" },
+        { "step": "box_shows", "to": "To cap · builder", "leeway": "" }
+      ]
+    },
+    {
+      "name": "what_is_in_force_leaves_no_choice_behind",
+      "rule": "Whoever comes back to it picked nothing, so the line, the confirmation and the answer read as if they never looked.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Stay inside the plan" },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own, inside the plan. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first."
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so.",
+              "picked": true
+            }
+          ]
+        },
+        { "step": "pick_leeway", "option": "Go on and say so" },
+        { "step": "show_leeway", "open": false },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": []
+        },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "confirmation_shows", "lines": ["Goes on to build (2 steps)."] },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 10
+        }
+      ]
+    },
+    {
+      "name": "a_way_picked_for_a_plan_goes_with_no_other_answer",
+      "rule": "A plan that goes back comes again as another one, so what was picked for this one stays out.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Always ask first" },
+        { "step": "show_leeway", "open": false },
+        { "step": "press", "button": "Adjust plan" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Goes back to plan. You can send it back 2 more times after this.",
+            "Nothing goes with it. The agent only learns that you sent it back."
+          ]
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "revision": 10
+        }
+      ]
+    },
+    {
+      "name": "a_way_picked_for_a_plan_outlives_a_read",
+      "rule": "A note of somebody else brings the decision again, and what this person picked stays.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Stay inside the plan" },
+        { "step": "run_moves", "to": "plan_gate_noted_by_leo" },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own, inside the plan. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first."
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so.",
+              "picked": true
+            }
+          ]
+        },
+        { "step": "show_leeway", "open": false },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own, inside the plan. It asks you again before it ships, or if it gets stuck. Only for this plan.",
+          "leeway_options": []
+        }
+      ]
+    },
+    {
+      "name": "a_way_nobody_can_pick_says_why",
+      "rule": "What the organization rules out stays in sight with its reason, and pressing it leaves what was picked. A sentence of the workflow goes first among what to know.",
+      "at": "plan_gate_with_a_floor",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "Changes 1 file on a branch.",
+          "leeway": "It works on its own, and asks you first in 1 place. It asks you again before it ships, or if it gets stuck.",
+          "details": [
+            "Read the limit of the payments service first.",
+            "2 steps. review recommends Approve plan: It covers the request.",
+            "1 step has no proof."
+          ]
+        },
+        { "step": "show_leeway", "open": true },
+        {
+          "step": "box_shows",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+              "blocked": "Your organization picked “Ask first in some cases”. Here you can only be stricter."
+            },
+            {
+              "name": "Ask first in some cases",
+              "says": "In migrations/**. It goes on in the rest.",
+              "picked": true
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        },
+        { "step": "pick_leeway", "option": "Always ask first" },
+        { "step": "pick_leeway", "option": "Go on and say so" },
+        {
+          "step": "box_shows",
+          "leeway": "It asks you before it goes outside the plan, before it ships, and if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+              "blocked": "Your organization picked “Ask first in some cases”. Here you can only be stricter."
+            },
+            {
+              "name": "Ask first in some cases",
+              "says": "In migrations/**. It goes on in the rest."
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on.",
+              "picked": true
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_way_ruled_out_since_is_not_picked_any_more",
+      "rule": "What a later read no longer lets a person pick is not what they answer with: the line says again what is in force.",
+      "at": "plan_gate_that_asks",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "leeway": "It asks you before it goes outside the plan, before it ships, and if it gets stuck."
+        },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Go on and say so" },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+              "picked": true
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        },
+        { "step": "run_moves", "to": "plan_gate_with_a_floor" },
+        {
+          "step": "box_shows",
+          "leeway": "It works on its own, and asks you first in 1 place. It asks you again before it ships, or if it gets stuck.",
+          "leeway_options": [
+            {
+              "name": "Go on and say so",
+              "says": "You see it on the step, and again before it ships. Changes to existing tests come first.",
+              "blocked": "Your organization picked “Ask first in some cases”. Here you can only be stricter."
+            },
+            {
+              "name": "Ask first in some cases",
+              "says": "In migrations/**. It goes on in the rest.",
+              "picked": true
+            },
+            {
+              "name": "Always ask first",
+              "says": "The step waits. Steps that don’t depend on it go on."
+            },
+            {
+              "name": "Stay inside the plan",
+              "says": "The step does without it and says so."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ways_that_change_close_the_confirmation_of_a_plan",
+      "rule": "A person signs the way they read. One that changed under the confirmation is read and chosen again.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "show_leeway", "open": true },
+        { "step": "pick_leeway", "option": "Always ask first" },
+        { "step": "show_leeway", "open": false },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "run_moves", "to": "plan_gate_with_a_floor" },
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "done": ["What this answer does changed. Read it and choose again."],
+          "leeway": "It asks you before it goes outside the plan, before it ships, and if it gets stuck. Only for this plan."
+        },
+        { "step": "nothing_sent" }
       ]
     },
     {
@@ -6960,8 +7962,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -6998,12 +8000,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7011,7 +8013,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -7027,7 +8029,7 @@
         {
           "step": "confirmation_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "Arming confirmation…",
@@ -7050,12 +8052,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7063,7 +8065,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -7093,12 +8095,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7106,7 +8108,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -7124,7 +8126,7 @@
         {
           "step": "confirmation_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ],
           "signs": "fragua · RETRY1 · revision 11",
           "blocked": "Arming confirmation…",
@@ -7147,11 +8149,11 @@
       "at": "plan_gate_noted",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "press", "button": "Adjust plan" },
         {
           "step": "confirmation_shows",
@@ -7177,7 +8179,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7185,7 +8187,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "go_to", "decision": "01J00000000000000000REFVND" },
@@ -7213,12 +8215,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7226,7 +8228,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -7256,12 +8258,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7269,7 +8271,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "press", "button": "Adjust plan" },
@@ -7291,12 +8293,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7304,7 +8306,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -7335,12 +8337,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -7348,7 +8350,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "hold_reads" },
@@ -7373,8 +8375,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -7391,9 +8393,9 @@
           "step": "confirmation_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
-              "goes": "leo wrote it. Goes to task cap."
+              "goes": "leo wrote it. Goes to step cap."
             }
           ],
           "signs": "fragua · RETRY1 · revision 11",
@@ -7416,8 +8418,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -7446,8 +8448,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "hold_reads" },
         { "step": "press", "button": "Approve plan" },
@@ -7502,8 +8504,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -7543,8 +8545,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -7595,8 +8597,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7659,8 +8661,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7684,8 +8686,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7712,8 +8714,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7747,8 +8749,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7791,8 +8793,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         { "step": "wait", "ms": 400 },
@@ -7822,8 +8824,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -7860,8 +8862,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -7910,8 +8912,8 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "write", "text": "Prove attempt 64." },
         { "step": "press", "button": "Adjust plan with this note" },
@@ -8139,7 +9141,7 @@
           "step": "waiting_shows",
           "decisions": [
             {
-              "question": "Let overflow write src/clock.rs?",
+              "question": "Let step 2 change src/clock.rs?",
               "detail": "It needs the clock of the tests."
             }
           ]
@@ -8148,9 +9150,14 @@
         { "step": "go_to", "decision": "01J000000000000000000SC0PE" },
         {
           "step": "box_shows",
-          "heading": "Let overflow write src/clock.rs?",
+          "heading": "Let step 2 change src/clock.rs?",
           "which": "2 of 2 decisions",
-          "text": ""
+          "text": "",
+          "buttons": [
+            { "label": "Do without it" },
+            { "label": "Allow all in this run" },
+            { "label": "Allow it", "main": true }
+          ]
         },
         {
           "step": "waiting_shows",
@@ -8165,8 +9172,8 @@
         {
           "step": "confirmation_shows",
           "lines": [
-            "Let overflow write src/clock.rs?",
-            "The agent receives your answer when the task resumes.",
+            "Let step 2 change src/clock.rs?",
+            "The agent receives your answer when the step resumes.",
             "The run still needs 1 more decision."
           ]
         },
@@ -8228,7 +9235,7 @@
         { "step": "write", "text": "Make it a setting." },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8238,7 +9245,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.\n> choice where  In a constant\nMake it a setting.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.\n> choice where  In a constant\nMake it a setting.",
               "says": "Answer plan-gate · Not sent. It was answered before you sent this."
             }
           ]
@@ -8302,7 +9309,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8310,7 +9317,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         {
@@ -8319,7 +9326,7 @@
           "text": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Keeping it…",
               "editable": false
@@ -8327,13 +9334,13 @@
           ]
         },
         { "step": "note_kept", "to": "plan_gate_noted" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] },
-        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "box_shows", "quote": "task cap", "text": "Name the constant." },
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] },
+        { "step": "open_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "box_shows", "quote": "step cap", "text": "Name the constant." },
         { "step": "drop_quote" },
         { "step": "box_shows", "quote": "", "text": "Name the constant." },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "note_sent", "part": { "kind": "step", "step": "cap" }, "text": "" },
         { "step": "note_kept", "to": "plan_gate_without_the_note" },
         { "step": "box_shows", "notes": [] }
       ]
@@ -8350,7 +9357,7 @@
         { "step": "reads_sent", "methods": ["run.get", "run.thread", "decision.get"] },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8358,12 +9365,12 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "note_kept", "to": "plan_gate_noted" },
         { "step": "answer_reads", "as_at": "plan_gate" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] }
       ]
     },
     {
@@ -8374,7 +9381,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8382,18 +9389,18 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
         {
           "step": "box_shows",
           "notes": [
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "open_note", "place": "task cap", "words": "Name the constant." },
-        { "step": "box_shows", "quote": "task cap", "text": "Name the constant.", "notes": [] }
+        { "step": "open_note", "place": "step cap", "words": "Name the constant." },
+        { "step": "box_shows", "quote": "step cap", "text": "Name the constant.", "notes": [] }
       ]
     },
     {
@@ -8404,7 +9411,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8412,7 +9419,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "link", "state": "offline" },
@@ -8420,7 +9427,7 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Not kept. The connection dropped before Yunta answered."
             }
@@ -8428,7 +9435,7 @@
         },
         { "step": "link", "state": "online" },
         { "step": "run_moves", "to": "plan_gate_noted" },
-        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
+        { "step": "box_shows", "notes": [{ "place": "step cap", "words": "Name the constant." }] }
       ]
     },
     {
@@ -8439,7 +9446,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8447,7 +9454,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "run_moves", "to": "building" },
@@ -8455,7 +9462,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Sending"
             }
           ]
@@ -8465,7 +9472,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Not sent. This decision is already answered."
             }
           ]
@@ -8482,7 +9489,7 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
@@ -8497,12 +9504,12 @@
       "at": "plan_gate_noted_by_leo",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8510,14 +9517,14 @@
         { "step": "press", "button": "Adjust plan with this note" },
         {
           "step": "words_read",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }]
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "Name the constant." }]
         },
         {
           "step": "words_would_go",
           "by_option": {
             "adjust": [
               {
-                "part": { "kind": "task", "task": "cap" },
+                "part": { "kind": "step", "step": "cap" },
                 "target_kind": "node",
                 "target_name": "plan",
                 "builder_cannot_edit_proof": false
@@ -8531,11 +9538,11 @@
           "blocked": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "goes": "leo wrote it. Goes to plan."
             },
-            { "place": "task cap", "words": "Name the constant.", "goes": "Goes to plan." }
+            { "place": "step cap", "words": "Name the constant.", "goes": "Goes to plan." }
           ]
         },
         { "step": "confirm" },
@@ -8543,7 +9550,7 @@
           "step": "answer_sent",
           "decision": "01J0000000000000000000P1AN",
           "option": "adjust",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "Name the constant." }],
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "Name the constant." }],
           "revision": 11
         }
       ]
@@ -8554,12 +9561,12 @@
       "at": "plan_gate_noted",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8568,7 +9575,7 @@
         {
           "step": "words_read",
           "notes": [
-            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+            { "part": { "kind": "step", "step": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
           ]
         },
         {
@@ -8576,7 +9583,7 @@
           "by_option": {
             "adjust": [
               {
-                "part": { "kind": "task", "task": "cap" },
+                "part": { "kind": "step", "step": "cap" },
                 "target_kind": "node",
                 "target_name": "plan",
                 "builder_cannot_edit_proof": false
@@ -8590,7 +9597,7 @@
           "blocked": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant MAX_ATTEMPTS.",
               "goes": "Goes to plan."
             }
@@ -8602,7 +9609,7 @@
           "decision": "01J0000000000000000000P1AN",
           "option": "adjust",
           "notes": [
-            { "part": { "kind": "task", "task": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
+            { "part": { "kind": "step", "step": "cap" }, "text": "Name the constant MAX_ATTEMPTS." }
           ],
           "revision": 11
         }
@@ -8616,7 +9623,7 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8624,13 +9631,13 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Name the constant."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8638,7 +9645,7 @@
         { "step": "keep_note" },
         {
           "step": "note_sent",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "text": "Prove attempt 64."
         },
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
@@ -8646,37 +9653,37 @@
           "step": "box_shows",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
             },
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." },
-            { "place": "task cap", "words": "Prove attempt 64.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." },
+            { "place": "step cap", "words": "Prove attempt 64.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "open_note", "place": "task cap", "words": "Prove attempt 64." },
+        { "step": "open_note", "place": "step cap", "words": "Prove attempt 64." },
         {
           "step": "box_shows",
-          "quote": "task cap",
+          "quote": "step cap",
           "text": "Prove attempt 64.",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
             },
-            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+            { "place": "step cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
           ]
         },
-        { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
+        { "step": "remove_note", "place": "step cap", "words": "Name the constant." },
         {
           "step": "box_shows",
           "text": "Prove attempt 64.",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Keep attempts 0 to 4 as they are.",
               "says": "leo wrote it",
               "editable": false
@@ -8736,12 +9743,12 @@
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
@@ -8758,7 +9765,7 @@
           "text": "",
           "notes": [
             {
-              "place": "task cap",
+              "place": "step cap",
               "words": "Name the constant.",
               "says": "Only here. It does not go with your answer."
             }
@@ -8821,7 +9828,7 @@
           "step": "outgoing_shows",
           "messages": [
             {
-              "text": "> task cap  Cap the delay at one minute\nName the constant.",
+              "text": "> step cap  Cap the delay at one minute\nName the constant.",
               "says": "Answer plan-gate · Not sent. You signed without it."
             }
           ]
@@ -8838,18 +9845,18 @@
         { "step": "confirmation_shows", "confirm": "Approve plan" },
         {
           "step": "quote_offers",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute",
           "says": "Quote in note"
         },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
-        { "step": "box_shows", "quote": "task cap", "text": "" },
+        { "step": "box_shows", "quote": "step cap", "text": "" },
         { "step": "nothing_sent" }
       ]
     },
@@ -8861,14 +9868,14 @@
         { "step": "open" },
         {
           "step": "quote",
-          "part": { "kind": "task", "task": "cap" },
+          "part": { "kind": "step", "step": "cap" },
           "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
           "words": "Cap the delay at one minute"
         },
         { "step": "press", "button": "Adjust plan with this note" },
         {
           "step": "words_read",
-          "notes": [{ "part": { "kind": "task", "task": "cap" }, "text": "See the quoted line." }]
+          "notes": [{ "part": { "kind": "step", "step": "cap" }, "text": "See the quoted line." }]
         }
       ]
     },
@@ -11897,21 +12904,21 @@
           "decisions": [
             {
               "question": "Approve the plan?",
-              "detail": "2 tasks. review recommends Approve plan: It covers the request.",
-              "caution": "1 task has no proof."
+              "detail": "2 steps. review recommends Approve plan: It covers the request.",
+              "caution": "1 step has no proof."
             }
           ]
         },
         { "step": "go_to", "decision": "01J0000000000000000000P1AN" },
-        { "step": "box_shows", "to": "Answer plan-gate", "heading": "Approve the plan?" },
-        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
-        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "box_shows", "to": "Answer plan-gate", "heading": "Changes 1 file on a branch." },
+        { "step": "open_place", "part": { "kind": "step", "step": "cap" } },
+        { "step": "open_place", "part": { "kind": "step", "step": "overflow" } },
         { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
         { "step": "press", "button": "Approve plan" },
         {
           "step": "confirmation_shows",
           "lines": [
-            "Goes on to build (2 tasks).",
+            "Goes on to build (2 steps).",
             "The run stays stopped until somebody resumes it."
           ]
         },
@@ -11948,7 +12955,7 @@
     },
     {
       "name": "work_that_may_not_fit_says_so",
-      "rule": "An answer that lets a task go on is given knowing what is left for the others.",
+      "rule": "An answer that lets a step go on is given knowing what is left for the others.",
       "at": "scope_asked_near_the_limit",
       "steps": [
         { "step": "open" },
@@ -11957,7 +12964,7 @@
           "details": ["It needs the clock of the tests."],
           "may_not_fit": {
             "title": "The rest of the plan may not fit in the limit",
-            "line": "$9.40 left. At the average so far, the task that did not start may use about $11.20.",
+            "line": "$9.40 left. At the average so far, the step that did not start may use about $11.20.",
             "amount": "$15.60 of $25",
             "expected": 11200000
           }
@@ -12388,8 +13395,8 @@
           "entry": "plan:1",
           "lines": ["Plan, round 1 · replaced by round 2"]
         },
-        { "step": "entry_says", "entry": "plan:2", "lines": ["Building the plan"] },
-        { "step": "entry_says", "entry": "plan:3", "lines": ["Plan built"] },
+        { "step": "entry_says", "entry": "plan:2", "lines": ["Plan in progress"] },
+        { "step": "entry_says", "entry": "plan:3", "lines": ["Plan done"] },
         { "step": "entry_says", "entry": "changes:1", "lines": ["1 file · +36 −4"] },
         { "step": "entry_says", "entry": "changes:2", "lines": ["2 files · +41 −4"] },
         { "step": "entry_says", "entry": "checks:2", "lines": ["Checks · running"] },
@@ -12797,7 +13804,7 @@
               "answer": "Yes.",
               "offers": ["Copy"]
             },
-            { "kind": "moment", "words": "Building the plan" },
+            { "kind": "moment", "words": "Plan in progress" },
             {
               "kind": "exchange",
               "question": "Why two agents at once?",
@@ -12816,7 +13823,7 @@
               "answer": "Yes.",
               "offers": ["Copy"]
             },
-            { "kind": "moment", "words": "Building the plan" },
+            { "kind": "moment", "words": "Plan in progress" },
             {
               "kind": "exchange",
               "question": "Why two agents at once?",

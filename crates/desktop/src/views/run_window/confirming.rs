@@ -21,6 +21,7 @@ use super::choose::Value;
 use super::piece::Does;
 use super::writing::{faced, lines, place, unchecked, Weight};
 use super::{RunWindowView, NARROW_TALK};
+use crate::run_window::plan::card_part_of;
 use crate::run_window::Evidence;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::picker::{checkbox_row, focus_ring};
@@ -371,23 +372,24 @@ impl RunWindowView {
     /// The places nobody opened. Each opens from here, and the check goes on without them.
     fn unopened(&mut self, asks: &Acknowledge, t: &DesktopTheme, cx: &Context<Self>) -> AnyElement {
         let window = self.screen(cx).map(|screen| &screen.window);
-        let decision = window
-            .and_then(|window| window.decision_in_the_box())
-            .cloned();
-        let heading = TonedLine {
-            tone: LineTone::Caution,
-            text: asks.heading.clone(),
-        };
+        let decision = window.and_then(|window| {
+            let decision = window.decision_in_the_box()?;
+            Some((decision.clone(), window.plan_of(decision).cloned()))
+        });
+        let heading = TonedLine::toned(LineTone::Caution, asks.heading.clone());
         let mut places = Vec::new();
         for (at, left) in asks.places.iter().filter(|place| !place.opened).enumerate() {
             let label = SharedString::from(left.label.clone());
-            let evidence = decision
-                .as_ref()
-                .and_then(|decision| Evidence::of_place(decision, &left.id, self.entries(cx)));
+            let opens = decision.as_ref().and_then(|(decision, of)| {
+                let of = of.as_ref();
+                let shown = Evidence::of_place(decision, of, &left.id)
+                    .map(|evidence| Does::Show(evidence, None));
+                let part = || card_part_of(self.entries(cx), of, &left.id);
+                shown.or_else(|| part().map(Does::GoToPart))
+            });
             let id = SharedString::from(format!("run-unopened-{at}"));
-            places.push(match evidence {
-                Some(evidence) => {
-                    let opens = Does::Show(evidence, None);
+            places.push(match opens {
+                Some(opens) => {
                     let link = self.link(&id, &label, &opens, 13., t, cx);
                     div().flex().child(link).into_any_element()
                 }
@@ -487,10 +489,9 @@ fn whole(parts: impl IntoIterator<Item = AnyElement>) -> impl Iterator<Item = Di
 
 fn going(at: usize, note: &NoteGoing, t: &DesktopTheme) -> AnyElement {
     let id = format!("run-going-{at}");
-    let warning = note.warning.map(|words| TonedLine {
-        tone: LineTone::Caution,
-        text: words.to_string(),
-    });
+    let warning = note
+        .warning
+        .map(|words| TonedLine::toned(LineTone::Caution, words));
     let mut said = vec![note.goes.clone()];
     said.extend(warning);
     div()

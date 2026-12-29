@@ -16,12 +16,14 @@
 use std::borrow::Cow;
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
+use yunta_domain::document::Part;
 use yunta_domain::id::DecisionId;
+use yunta_domain::plan::card::PlanTarget;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::relay::CHOOSE_WHO_TAKES_OVER;
 use yunta_render::run_window::{
-    Action, Button, ChatAct, MenuAct, Press, UsageAct, UsageCard, Writing, WritingBox, ANSWER,
-    OPEN_USAGE, RAISE_THE_LIMIT, READ_AGAIN, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
+    Action, Button, ChatAct, MenuAct, NoteOn, Press, UsageAct, UsageCard, Writing, WritingBox,
+    ANSWER, OPEN_USAGE, RAISE_THE_LIMIT, READ_AGAIN, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
 use super::evidence::{About, Evidence, ItemAct, Section};
@@ -66,8 +68,14 @@ const fn shift(code: KeyCode) -> Chord {
 /// Why an Enter did nothing. A terminal does not tell a key held down from one pressed twice.
 const TOO_SOON: &str = "Enter came too soon after the last one. Press it again.";
 
+/// What the key that starts a question about what the cursor is on says.
+const ASK_ABOUT_THIS: &str = "Ask about this";
+
 /// Opens and closes the card of the header's meter: the sign its amounts start with.
 const USAGE: char = '$';
+
+/// What the key that opens the ways a run can go says. What is picked there holds for no other.
+const CHANGE_FOR_THIS_PLAN: &str = "Change it for this plan";
 
 /// The option of a failure that opens the session that stopped again.
 const RETRY: &str = "retry";
@@ -115,6 +123,8 @@ pub(crate) enum Does {
     Extend(isize),
     Quote,
     AskAbout,
+    /// To the part of a plan's card so many places away.
+    Part(isize),
     OpenFile,
     Beside(isize),
     CloseEvidence,
@@ -125,6 +135,8 @@ pub(crate) enum Does {
     CloseModels,
     /// The next of the amounts to choose from, up for more.
     Amount(isize),
+    /// The way the run can go that is so many places down.
+    Way(isize),
     Usage(UsageAct),
     Leave,
     Inbox,
@@ -155,6 +167,10 @@ impl Does {
                         | Stop::AskAgain(_)
                         | Stop::EndAnswer
                         | Stop::ChatText
+                        | Stop::PlanLink {
+                            to: PlanTarget::Note { .. },
+                            ..
+                        }
                 )
         )
     }
@@ -399,8 +415,7 @@ impl RunScreen {
 
     /// The way to the card of the header's meter, once the run used something or has a limit.
     fn usage_key(&self, table: &mut Table) {
-        let header = self.window.header(self.now);
-        if header.is_some_and(|header| header.meter.is_some()) {
+        if self.header().is_some_and(|header| header.meter.is_some()) {
             let opens = Does::Usage(UsageAct::Open);
             table.list(USAGE.to_string(), &[letter(USAGE)], "Usage", opens);
         }
@@ -424,6 +439,31 @@ impl RunScreen {
         true
     }
 
+    /// The arrows of whoever stands on one of the ways the run can go. Whether they are taken.
+    fn way_keys(&self, table: &mut Table) -> bool {
+        if !matches!(self.on, Some(Stop::Way(_))) {
+            return false;
+        }
+        let ways = [
+            (-ONE, "↑ k", KeyCode::Up, 'k', "Up"),
+            (ONE, "↓ j", KeyCode::Down, 'j', "Down"),
+        ];
+        for (by, name, code, shortcut, word) in ways {
+            if self.way_beside(by).is_some() {
+                table.list(name, &[key(code), letter(shortcut)], word, Does::Way(by));
+            }
+        }
+        true
+    }
+
+    /// `o`, where the box says how far the run goes by itself. `shown` is where the table has it.
+    fn leeway_key(&self, table: &mut Table, shown: Shown) {
+        if let Some(word) = self.word_of(&Stop::Leeway) {
+            let turns = Does::Press(Stop::Leeway);
+            table.add(shown, "o", &[letter('o')], word, turns);
+        }
+    }
+
     fn reading_keys(&self, table: &mut Table) {
         if let Some((stop, word)) = self
             .on
@@ -437,11 +477,21 @@ impl RunScreen {
                 Does::Press(stop.clone()),
             );
         }
+        if matches!(self.on, Some(Stop::Way(_))) {
+            // The keys of each are in the list, which has a line for each.
+            table.add(Shown::RowAlone, "↑↓", &[], "Choose", Does::Way(ONE));
+        }
+        self.place_keys(table);
         if let Some(choice) = self.choice_in_sight() {
             let choose = Does::Press(choice.clone());
             table.row("f", &[letter('f')], CHOOSE_WHO_TAKES_OVER, choose);
         }
         self.option_keys(table, true);
+        // The row says once how to open the ways and how to close them: beside `Enter` and `Esc`
+        // where those do it.
+        let in_the_ways = matches!(self.on, Some(Stop::Way(_) | Stop::Leeway));
+        let shown = if in_the_ways { Shown::List } else { Shown::Row };
+        self.leeway_key(table, shown);
         self.way_on_keys(table);
         if let Some(writing) = self.writing() {
             let messages = matches!(
@@ -460,12 +510,21 @@ impl RunScreen {
                 Does::Previous,
             );
         }
-        Self::what_opens_beside(table);
-        // One thing at a time, the last one opened first.
-        let closes = if self.evidence.is_some() {
+        self.part_keys(table);
+        if self.quoted().is_none() {
+            table.row("a", &[letter('a')], "Side chat", Does::SideChat);
+        }
+        table.row("r", &[letter('r')], "Record", Does::Record);
+        // One thing at a time: what the cursor is in, and then the last one opened first.
+        let ways = (!self.ways().is_empty()).then_some(Does::Press(Stop::Leeway));
+        let closes = if in_the_ways && ways.is_some() {
+            ways
+        } else if self.evidence.is_some() {
             Some(Does::CloseEvidence)
         } else {
-            (self.window.side_chat_is_open()).then_some(Does::CloseChat)
+            (self.window.side_chat_is_open())
+                .then_some(Does::CloseChat)
+                .or(ways)
         };
         let (word, back) = match &closes {
             Some(closes) => ("Close", closes.clone()),
@@ -477,7 +536,7 @@ impl RunScreen {
         } else {
             &self.laid.thread
         };
-        if self.amount_keys(table) {
+        if self.amount_keys(table) || self.way_keys(table) {
             table.pages(Way::of(scrolled), self.page(), Does::Scroll);
         } else {
             table.moves(Way::of(scrolled), self.page(), Does::Scroll);
@@ -496,6 +555,43 @@ impl RunScreen {
         self.act_keys(table);
         table.everywhere();
         table.terminal(closes);
+    }
+
+    /// The ways to write about the place of a plan's card under the cursor.
+    fn place_keys(&self, table: &mut Table) {
+        let Some(place) = self.quoted() else {
+            return;
+        };
+        let opens = matches!(place.part, Part::Step { .. });
+        if let Some(quoting) = self.window.quoting() {
+            // Enter says it already where the place has nothing to open.
+            let shown = if opens { Shown::Row } else { Shown::List };
+            table.add(
+                shown,
+                "n",
+                &[letter('n')],
+                quoting.words(&place),
+                Does::Quote,
+            );
+        }
+        table.row("a", &[letter('a')], ASK_ABOUT_THIS, Does::AskAbout);
+    }
+
+    /// The ways between the parts of the card that is read.
+    fn part_keys(&self, table: &mut Table) {
+        let before = self.part_beside(-ONE).is_some();
+        let after = self.part_beside(ONE).is_some();
+        if before || after {
+            table.add(Shown::RowAlone, "[ ]", &[], "Parts", Does::Part(ONE));
+        }
+        if before {
+            let chords = [letter('['), key(KeyCode::Left)];
+            table.list("[ ←", &chords, "Previous part", Does::Part(-ONE));
+        }
+        if after {
+            let chords = [letter(']'), key(KeyCode::Right)];
+            table.list("] →", &chords, "Next part", Does::Part(ONE));
+        }
     }
 
     /// The way to who takes over that is on the screen, the last one where there are several.
@@ -614,7 +710,7 @@ impl RunScreen {
                 Does::Button(Press::Interrupt),
             );
         }
-        let checkpoint = self.window.header(self.now);
+        let checkpoint = self.header();
         if self.way_on().is_none() && checkpoint.is_some_and(|header| header.offers_checkpoint) {
             table.list(
                 "u",
@@ -745,7 +841,7 @@ impl RunScreen {
             table.row("n", &[letter('n')], quoting.words(&place), Does::Quote);
         }
         if marked {
-            table.row("a", &[letter('a')], "Ask about this", Does::AskAbout);
+            table.row("a", &[letter('a')], ASK_ABOUT_THIS, Does::AskAbout);
         } else {
             table.list("a", &[letter('a')], "Side chat", Does::SideChat);
         }
@@ -759,7 +855,7 @@ impl RunScreen {
             on: open.on < last,
         };
         table.moves(way, page, Does::Line);
-        if matches!(&open.about, About::File { .. } | About::Task { .. }) {
+        if matches!(&open.about, About::File { .. } | About::Step { .. }) {
             if way.back {
                 table.list(
                     "Shift+↑",
@@ -780,6 +876,7 @@ impl RunScreen {
         self.beside_keys(table, &open.about, marked);
         // The box stands beside what is read, with its digits.
         self.option_keys(table, false);
+        self.leeway_key(table, Shown::List);
         if self.file_of_the_evidence().is_some() {
             table.list("e", &[letter('e')], "Open in $EDITOR", Does::OpenFile);
         }
@@ -944,25 +1041,45 @@ impl RunScreen {
                 let fold = Fold::Call(session.clone(), *call);
                 Some(open(self.is_open(&fold, false)))
             }
-            Stop::Choice { entry, choice } => {
-                let fold = Fold::Choice(entry.clone(), choice.clone());
-                Some(open(self.is_open(&fold, false)))
+            Stop::PlanRound(entry) => {
+                let held = self.held_open.contains(entry);
+                Some(open(self.is_open(&Fold::Round(entry.clone()), held)))
             }
+            Stop::PlanPart { .. } => words("Go to it"),
+            Stop::PlanPlace {
+                entry,
+                block,
+                place,
+                nth,
+            } => {
+                if matches!(place.part, Part::Step { .. }) {
+                    return words("Open");
+                }
+                let place = self.quoted_place(entry, block, (place, *nth))?;
+                let quotes = self.window.quoting().map(|it| it.words(&place).into());
+                quotes.or_else(|| words(ASK_ABOUT_THIS))
+            }
+            Stop::PlanLink {
+                entry, block, to, ..
+            } => match to {
+                PlanTarget::Block { .. } => words("Go to it"),
+                PlanTarget::Evidence { .. } => {
+                    let named = self.name_of_the_sources(entry, block);
+                    named.map(Cow::from).or_else(|| words("Open"))
+                }
+                PlanTarget::Note { .. } => match self.note_of_the_link(entry, to)? {
+                    NoteOn::Offered => self.label_of_the_link(entry, block, to).map(Cow::from),
+                    NoteOn::Held => words("Remove"),
+                },
+            },
             Stop::Finding { .. }
-            | Stop::Task { .. }
-            | Stop::RestOfPlan(_)
             | Stop::File { .. }
+            | Stop::Warning(_)
             | Stop::Receipt
             | Stop::OpenNote(_)
             | Stop::Place(_) => words("Open"),
             Stop::SendAgain(_) => words(SEND_AGAIN),
             Stop::TakeBack(_) => words(TAKE_BACK),
-            Stop::RoundBefore(_) => words("Open the round before"),
-            Stop::QuoteChoice { entry, choice } => {
-                let place = self.quoted_choice(entry, choice)?;
-                Some(self.window.quoting()?.words(&place).into())
-            }
-            Stop::AskChoice { .. } => words("Ask about this"),
             Stop::Question { .. } => words("Write the answer"),
             Stop::Value { chosen, .. } => words(if *chosen { "Take it back" } else { "Choose" }),
             Stop::Answer(_) => words(ANSWER),
@@ -971,6 +1088,19 @@ impl RunScreen {
                 words(if ends { "Back to its start" } else { "Read on" })
             }
             Stop::OtherDecision(_) => words("The next decision"),
+            Stop::Leeway => {
+                self.writing()?.leeway.as_ref()?;
+                words(if self.ways().is_empty() {
+                    CHANGE_FOR_THIS_PLAN
+                } else {
+                    "Close"
+                })
+            }
+            Stop::Way(choice) => {
+                let way = self.ways().iter().find(|way| way.choice == *choice)?;
+                let works = !way.picked && way.blocked.is_none();
+                works.then_some(Cow::from("Set"))
+            }
             Stop::RemoveNote(_) | Stop::DropQuote | Stop::DropAbout => words("Remove"),
             Stop::KeepNote => words("Keep note"),
             Stop::Amount | Stop::LimitAmount => words("Change the amount"),
@@ -1003,11 +1133,7 @@ impl RunScreen {
 
     fn item_word(&self, does: &ItemAct) -> Cow<'static, str> {
         match does {
-            ItemAct::Fold(name) => {
-                let open = self.evidence.as_ref();
-                let shown = open.is_some_and(|open| open.unfolded.contains(name));
-                if shown { "Close" } else { "Open" }.into()
-            }
+            ItemAct::Fold { open, .. } => if *open { "Open" } else { "Close" }.into(),
             ItemAct::EventsFurtherBack => "Read further back".into(),
             ItemAct::NextStep => "Another step".into(),
             ItemAct::NextKind => "Another kind".into(),
@@ -1149,6 +1275,7 @@ impl RunScreen {
                     return self.act(Action::Chat(ChatAct::About(quoted)));
                 }
             }
+            Does::Part(by) => self.go_to_the_part_beside(by),
             Does::OpenFile => {
                 if let Some(wants) = self.file_of_the_evidence() {
                     return Turn::wants(wants);
@@ -1171,6 +1298,7 @@ impl RunScreen {
             Does::CloseList => self.picking = None,
             Does::CloseModels => return self.close_the_models(),
             Does::Amount(by) => return self.choose_the_amount_beside(by),
+            Does::Way(by) => self.go_to_the_way_beside(by),
             Does::Usage(act) => return self.act(Action::Usage(act)),
             Does::Leave => return Turn::wants(Wants::Out),
             Does::Inbox => return Turn::wants(Wants::Inbox),

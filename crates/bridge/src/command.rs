@@ -349,10 +349,10 @@ mod tests {
             );
         }
         assert_eq!(
-            command("/yunta note 4-6@task:t1:src/lib.rs tighten error handling").unwrap(),
+            command("/yunta note 4-6@step:t1:src/lib.rs tighten error handling").unwrap(),
             BridgeCommand::Note {
                 part: Part::Change {
-                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    step: yunta_domain::id::TaskId::parse("t1").unwrap(),
                     path: "src/lib.rs".into(),
                 },
                 passage: Some(Passage { start: 4, end: 6 }),
@@ -464,10 +464,10 @@ mod tests {
             }
         );
         assert_eq!(
-            command("/yunta note 4-6@task:t1:src/lib.rs \"\"").unwrap(),
+            command("/yunta note 4-6@step:t1:src/lib.rs \"\"").unwrap(),
             BridgeCommand::Note {
                 part: Part::Change {
-                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    step: yunta_domain::id::TaskId::parse("t1").unwrap(),
                     path: "src/lib.rs".into(),
                 },
                 passage: Some(Passage { start: 4, end: 6 }),

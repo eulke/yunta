@@ -1384,6 +1384,7 @@ nodes:
                     "description" | "title" | "message" => "Review the change",
                     "timeout" | "expires" => "10m",
                     "ask" => "always",
+                    "outside_plan" => r#"{"ask_in": ["migrations/**"], "ask_after_files": 4}"#,
                     "loads" => "run",
                     "on_expiry" => "ok",
                     "external" => "pull_request",

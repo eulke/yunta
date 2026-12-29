@@ -57,6 +57,7 @@ impl Person {
                     notes: Vec::new(),
                     model,
                     expected_revision: None,
+                    outside_plan: None,
                 };
                 self.decide(answer).await
             }

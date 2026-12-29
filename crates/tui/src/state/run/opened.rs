@@ -108,9 +108,10 @@ impl TuiApp {
         let (now, role, link) = (self.now, self.reader_role(), self.link());
         let listed = self.runs.iter().find(|listed| listed.id == *run);
         let screens = &mut self.run_screens;
+        let zone = &self.zone;
         let screen = (screens.opened)
             .entry(run.clone())
-            .or_insert_with(|| RunScreen::new(run.clone(), role, start_key(run)));
+            .or_insert_with(|| RunScreen::new(run.clone(), role, start_key(run), zone.clone()));
         let turn = (screen.read_as(role, now))
             .and(screen.linked(link, now))
             .and(screen.open(listed, now))

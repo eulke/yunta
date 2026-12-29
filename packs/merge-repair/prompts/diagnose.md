@@ -7,7 +7,7 @@ Inspect the conflict or failing integration guard of the pull request of branch 
 1. Inspect the merge conflict markers or failing guard output against `${inputs.guard-baseline-sha}`.
 2. Identify every file involved, which semantic changes came from the PR branch versus the updated base branch, and which guard or inherited criterion regressed.
 3. Propose the smallest possible repair that preserves both the PR's verified behavior (and all inherited criteria) and the updated base branch's invariants.
-4. Never propose weakening, skipping, or deleting a guard or test assertion to restore green.
+4. Never propose weakening, skipping, or deleting a guard or test assertion to restore green. When one of the branches changed a behavior on purpose and a test still expects the old one, name the branch, the test, what it expected, and what it expects now.
 
 ## Required Output
 

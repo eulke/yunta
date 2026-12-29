@@ -1,0 +1,266 @@
+{
+  "claim": "On Friday 15 January, one page says why trials end, or that no reason stands out",
+  "why": {
+    "reason": "Of 1,240 trials last quarter, 1,054 ended without paying. The two ideas on the table cost a month each, and they fix different things.",
+    "from": [
+      "billing, October to December",
+      "Product meeting, 21 December"
+    ]
+  },
+  "picture": {
+    "title": "What each answer would lead to, agreed before asking",
+    "draw": {
+      "kind": "fork",
+      "question": "What did 40% or more of the 1,054 do?",
+      "step": "conclude",
+      "branches": [
+        {
+          "answer": "They never got to their first report",
+          "then": "Make the setup shorter. First idea."
+        },
+        {
+          "answer": "They used little and left at the prices",
+          "then": "Try a smaller plan. Second idea."
+        },
+        {
+          "answer": "They only looked around",
+          "then": "Change nothing in the product."
+        },
+        {
+          "answer": "No reason reaches 40%",
+          "then": "Say so. More conversations would be another plan.",
+          "odd": true
+        },
+        {
+          "answer": "Two reasons do",
+          "then": "The bigger one goes first, and the page shows both.",
+          "odd": true
+        }
+      ]
+    }
+  },
+  "look_first": [
+    {
+      "what": "On Monday, 30 emails go out in your name. They cannot be called back.",
+      "why": "You read the email first. It goes to people who left, once.",
+      "about": "step:email"
+    },
+    {
+      "what": "14 conversations explain a reason. They do not measure it.",
+      "why": "The 40% comes from what the 1,054 did, not from what the 14 say.",
+      "about": "2@risks"
+    }
+  ],
+  "outcomes": [
+    {
+      "what": "Why trials end",
+      "today": "two opinions",
+      "after": "one reason with its share, or none",
+      "checked": "One page, with the numbers and three quotes"
+    },
+    {
+      "what": "What to build next",
+      "today": "two ideas, a month each",
+      "after": "one of them, or neither",
+      "checked": "You decide with that page"
+    }
+  ],
+  "steps": [
+    {
+      "id": "read-data",
+      "title": "Read what the 1,054 did before leaving",
+      "does": "Sorts every ended trial by the last thing it did: connected data, saw a report, invited somebody, looked at prices.",
+      "takes": "2d",
+      "who": "Analyst agent",
+      "leaves": "A table with how many stopped at each point"
+    },
+    {
+      "id": "email",
+      "title": "Email 30 people who left in the last month",
+      "does": "One email, in your name, to 30 people picked by chance. No reminder. The 14 who talk get $40 each, $560 in all.",
+      "takes": "7h",
+      "who": "Research agent",
+      "leaves": "14 conversations on the calendar",
+      "ask_first": {
+        "what": "Read the email and say yes",
+        "when": "at 10",
+        "on": "2027-01-11"
+      },
+      "undo": {
+        "never": "emails cannot be unsent"
+      },
+      "wording": {
+        "title": "The email",
+        "text": "Hello, you tried our product in December and decided not to stay. I would like to understand why. It is a 20 minute call, there is nothing to buy, and we send you a $40 gift card for your time."
+      }
+    },
+    {
+      "id": "talk",
+      "title": "Talk to 14 of them, 20 minutes each",
+      "does": "Asks what they were trying to do and where they stopped. Never asks if they liked it.",
+      "takes": "3d",
+      "depends_on": [
+        "email"
+      ],
+      "not_before": "2027-01-12",
+      "who": "Lucía",
+      "leaves": "Notes of each conversation, without names"
+    },
+    {
+      "id": "conclude",
+      "title": "Put both together and pick the answer",
+      "does": "Counts first, then explains with the conversations.",
+      "takes": "17h",
+      "depends_on": [
+        "read-data",
+        "talk"
+      ],
+      "who": "Analyst agent",
+      "leaves": "One page: the reason, its share, three quotes and what to do next"
+    }
+  ],
+  "starts": "2027-01-11",
+  "date": {
+    "name": "Ready",
+    "on": "2027-01-15"
+  },
+  "money": {
+    "currency": "$",
+    "title": "What the $620 pays for",
+    "rows": [
+      {
+        "what": "14 gift cards of $40",
+        "amount": 560,
+        "steps": [
+          "talk"
+        ]
+      },
+      {
+        "what": "The calls and the agents’ work",
+        "amount": 60,
+        "steps": [
+          "read-data",
+          "email",
+          "talk",
+          "conclude"
+        ]
+      }
+    ],
+    "total": 620,
+    "at_most": 1040
+  },
+  "meanwhile": "No email leaves until you read it.",
+  "outside": [
+    {
+      "what": "People who left in December",
+      "note": "one email each, and 14 of them talk",
+      "touch": "new",
+      "count": 30,
+      "unit": "person",
+      "steps": [
+        "email",
+        "talk"
+      ]
+    },
+    {
+      "what": "Trials of October to December",
+      "note": "read only, no names",
+      "touch": "reads",
+      "steps": [
+        "read-data"
+      ]
+    }
+  ],
+  "choices": [
+    {
+      "id": "people",
+      "question": "Who gets the email?",
+      "picked": {
+        "name": "30 people who left in the last month",
+        "says": "They still remember why."
+      },
+      "others": [
+        {
+          "name": "Anyone who left this quarter",
+          "says": "More people to choose from, and vaguer answers."
+        },
+        {
+          "name": "Customers who stayed",
+          "says": "They would explain why it works, not why it fails."
+        }
+      ],
+      "steps": [
+        "email"
+      ]
+    },
+    {
+      "id": "main-reason",
+      "question": "What counts as the main reason?",
+      "picked": {
+        "name": "40% or more of the 1,054",
+        "says": "Set now, so the result cannot move it."
+      },
+      "others": [
+        {
+          "name": "The one people mention most",
+          "says": "14 people are too few to count."
+        }
+      ],
+      "steps": [
+        "conclude"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "Fewer than 14 people say yes",
+      "shows": "By Tuesday at noon, fewer than 14 have accepted.",
+      "then": "The gift goes up to $70, inside the $1,040. With 8 or more it goes on, and the page says how many.",
+      "steps": [
+        "email",
+        "talk"
+      ]
+    },
+    {
+      "what": "People are polite and blame the price",
+      "shows": "What they say does not match what they did.",
+      "then": "What they did counts more.",
+      "steps": [
+        "talk",
+        "conclude"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "The product. Nothing changes in it this week."
+    ],
+    "left_out": [
+      {
+        "what": "Customers who stayed",
+        "why": "A different question."
+      },
+      {
+        "what": "Permission to record",
+        "why": "It is one more question in the email. Without it there is no audio to go back to, only notes.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That an ended trial is a person who left",
+        "why": "Some may have paid later with another email."
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "billing, October to December",
+      "product usage, by day",
+      "notes of the meeting of 21 December"
+    ],
+    "missed": [
+      "The survey of 2025: its link is dead"
+    ]
+  }
+}

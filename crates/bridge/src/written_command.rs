@@ -177,7 +177,7 @@ impl WrittenCommand {
                     None => held.open,
                 })
             }
-            BridgeCommand::Stop => matches!(run.status, RunStatus::Running | RunStatus::Waiting),
+            BridgeCommand::Stop => run.status.is_live(),
             BridgeCommand::Resume { .. } => run.status == RunStatus::Stopped,
             // Words sent to the wrong run make an agent do the wrong thing, so `say` counts every
             // run that is not over, also those with no agent at work.
@@ -384,7 +384,7 @@ pub(crate) mod tests {
     /// several fit and goes to the newest when none does.
     #[test]
     fn a_command_goes_by_what_the_runs_of_the_item_are_doing() {
-        use RunStatus::{Closed, Finished, Running, Stopped, Waiting};
+        use RunStatus::{Closed, Finished, Held, Running, Stopped, Waiting};
         let (first, second) = (
             DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
             DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap(),
@@ -426,6 +426,10 @@ pub(crate) mod tests {
             let expected: Vec<_> = expected.iter().map(goes_to).collect();
             assert_eq!(answers, expected, "{line}");
         }
+
+        let until_a_day = runs(&[("shop", Held, &[]), ("mobile", Finished, &[])]);
+        let stop = read("/yunta stop");
+        assert_eq!(stop.choose_run(&until_a_day), goes_to(&id(0)));
 
         // A run that holds an answered decision still gets the command that names it.
         let answered = runs(&[

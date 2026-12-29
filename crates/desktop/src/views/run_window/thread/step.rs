@@ -22,6 +22,7 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
         node,
         label,
         by,
+        task,
         state,
         summary,
         ended_at,
@@ -35,7 +36,7 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
     };
     let open = tell.screen.is_entry_open(entry);
     let run = tell.screen.window.run();
-    let word = run.map_or(state.word(), |run| visit_word(run, node, *state));
+    let word = visit_word(run, node, task.as_ref(), *state);
     let who = by.as_deref().unwrap_or_default();
     let says_who = summary.is_empty() || (open && by.is_some());
     let says = if says_who { who } else { summary };

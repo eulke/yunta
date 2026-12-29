@@ -888,6 +888,7 @@ nodes:
                 model: None,
                 expected_revision: None,
                 notes: Vec::new(),
+                outside_plan: None,
             },
             Actor::person("approver", Surface::Cli),
         )
@@ -1163,6 +1164,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
                     model: None,
                     expected_revision: None,
                     notes: Vec::new(),
+                    outside_plan: None,
                 },
                 Actor::person("reviewer", Surface::Cli),
             )

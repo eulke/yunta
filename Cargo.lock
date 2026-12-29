@@ -4539,6 +4539,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7203,11 +7212,13 @@ dependencies = [
  "globset",
  "indexmap 2.15.0",
  "ipnet",
+ "jiff 1.1.1",
  "oci-spec",
  "proptest",
  "quick-xml",
  "regex",
  "regex-lite",
+ "roxmltree",
  "saphyr-parser",
  "schemars 1.2.3",
  "serde",
@@ -7339,6 +7350,7 @@ version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
+ "jiff 1.1.1",
  "rmcp",
  "serde_json",
  "surco-markdown",
@@ -7399,11 +7411,14 @@ name = "yunta-render"
 version = "0.3.0"
 dependencies = [
  "dot-writer",
+ "jiff 1.1.1",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "surco-cli",
  "surco-core",
  "surco-markdown",
+ "surco-term",
  "surco-tokens",
  "yunta-domain",
  "yunta-protocol",
@@ -7572,6 +7587,7 @@ version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
+ "jiff 1.1.1",
  "nix 0.32.0",
  "nucleo-matcher",
  "ratatui",

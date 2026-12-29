@@ -1111,10 +1111,12 @@ impl ProofSteps<'_> {
         let (launch, _private_files) = self
             .networked_launch(self.session, &turn_dir, network)
             .await?;
-        let policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(self.workspace.tree.clone(), &[], Vec::new(), false)
-                .map_err(|e| e.to_string())?,
-        );
+        let policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            self.workspace.tree.clone(),
+            &[],
+            Vec::new(),
+            false,
+        ));
         let driver = (engine.provider_factory())(self.decl.kind);
         let spec = SessionSpec {
             when_flagged: WhenFlagged::CliChooses,

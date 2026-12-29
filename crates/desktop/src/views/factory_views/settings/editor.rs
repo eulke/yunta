@@ -84,7 +84,7 @@ impl Field {
         if let Some(reason) = field
             .rules
             .as_ref()
-            .and_then(|rules| rules.blocked.get(&as_text(&value)))
+            .and_then(|rules| rules.blocked.get(&field.option_of(&value)))
         {
             return Err(reason.clone());
         }

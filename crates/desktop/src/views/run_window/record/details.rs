@@ -1,6 +1,5 @@
 //! Where the run works, what it may touch, and who controls it.
 
-use gpui::SharedString;
 use yunta_domain::id::Timestamp;
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::record::details_facts;
@@ -15,12 +14,9 @@ pub(super) fn details(tell: &mut Telling, run: &RunView) {
     let copy = Does::Copy(run.id.to_string());
     tell.buttons("copy", 10., vec![("Copy run id".into(), copy)]);
     if let Some(target) = &run.target {
-        let paths = |paths: &[String]| -> Vec<SharedString> {
-            paths.iter().map(|path| path.clone().into()).collect()
-        };
-        let protected = paths(&target.protected_paths);
+        let protected = &target.protected_paths;
         tell.items("protected", "Protected paths", protected, true);
-        let conditions = paths(&target.delivery_conditions);
+        let conditions = &target.delivery_conditions;
         tell.items("conditions", "Delivery conditions", conditions, false);
     }
     audited(tell, run);
@@ -36,11 +32,7 @@ pub(super) fn audited(tell: &mut Telling, run: &RunView) {
     let Some(target) = &run.target else {
         return;
     };
-    let said = |paths: &[String]| -> Vec<SharedString> {
-        paths.iter().map(|path| path.clone().into()).collect()
-    };
-    let changed = said(&target.changed_paths);
-    tell.items("audited", "Paths it audited", changed, true);
-    let rejected = said(&target.rejected_paths);
+    tell.items("audited", "Paths it audited", &target.changed_paths, true);
+    let rejected = &target.rejected_paths;
     tell.items("rejected", "Attempts it rejected", rejected, true);
 }

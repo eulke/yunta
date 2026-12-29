@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::document::DocumentKind;
-use yunta_domain::event::{Event, EventBody, Failure, RunStatus};
+use yunta_domain::event::{Event, EventBody, Failure};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{Digest, NodePath, RunId, SessionId};
 use yunta_domain::outline::Stage;
@@ -20,13 +20,13 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{RunView, SessionView, VoiceMessage};
-use yunta_store::traits::EventStore as _;
 
 use super::brief::{took, RunRecord, StandingPlan, StepWords};
 use crate::changes::Unread;
-use crate::engine::{store_error_to_protocol, Engine};
+use crate::engine::Engine;
 use crate::notes::AnswerDraft;
 use crate::thread::RunReader;
+use crate::working_time::WorkingTime;
 
 /// The last 20 finished runs of a workflow: enough for a median, and recent enough to be of the
 /// project as it is.
@@ -43,6 +43,7 @@ pub(super) struct Whereabouts {
     pub(super) events: Vec<Event>,
     pub(super) thread: RunThread,
     pub(super) stage: Stage,
+    pub(super) time: WorkingTime,
 }
 
 impl Engine {
@@ -51,12 +52,13 @@ impl Engine {
         run: &RunId,
         reader: &RunReader,
     ) -> Result<Whereabouts, ProtocolError> {
-        let (thread, stage) = self.thread_at_its_stage(run, reader)?;
+        let (thread, stage, time) = self.thread_at_its_stage(run, reader)?;
         Ok(Whereabouts {
             view: self.get_run(run)?,
             events: self.events_for_run(run)?,
             thread,
             stage,
+            time,
         })
     }
 
@@ -69,6 +71,7 @@ impl Engine {
             mut view,
             mut events,
             mut thread,
+            time,
             ..
         } = self.whereabouts(run, reader)?;
         if reader.prices == Prices::Hidden {
@@ -91,9 +94,8 @@ impl Engine {
             .iter()
             .map(|decision| {
                 let draft = AnswerDraft::default();
-                let (id, remote, prices) = (&decision.id, reader.remote, reader.prices);
-                let shown = self.get_decision_for_reader(run, id, &draft, remote, prices)?;
-                Ok(match prices {
+                let shown = self.get_decision_for_reader(run, &decision.id, &draft, reader)?;
+                Ok(match reader.prices {
                     Prices::Shown => shown,
                     Prices::Hidden => shown.without_prices(),
                 })
@@ -106,10 +108,11 @@ impl Engine {
             .collect::<Result<BTreeMap<SessionId, _>, ProtocolError>>()?;
         Ok(RunRecord {
             steps: self.step_words(run, &view, &events),
-            plan: self.standing_plan(run, &events),
+            plan: self.standing_plan(run, &events, reader),
             usual: self.usual_times(run)?,
             outputs: self.printed(&events),
             now: self.now(),
+            time,
             prices: reader.prices,
             decisions,
             said,
@@ -159,7 +162,12 @@ impl Engine {
     }
 
     /// The last plan a step of the run wrote, whether or not anybody approved it.
-    fn standing_plan(&self, run: &RunId, events: &[Event]) -> Option<StandingPlan> {
+    fn standing_plan(
+        &self,
+        run: &RunId,
+        events: &[Event],
+        reader: &RunReader,
+    ) -> Option<StandingPlan> {
         let written: Vec<(&NodePath, &Digest)> = events
             .iter()
             .filter_map(|event| match &event.body {
@@ -179,7 +187,7 @@ impl Engine {
             node: node.clone(),
             round: u32::try_from(round).unwrap_or(u32::MAX),
             document: document.clone(),
-            plan: self.run_plan(run, document).ok(),
+            plan: self.run_plan(run, document, reader).ok(),
         })
     }
 
@@ -213,26 +221,9 @@ impl Engine {
 
     /// A step that fewer than [`FEWEST_RUNS`] runs finished is left out.
     fn usual_times(&self, run: &RunId) -> Result<BTreeMap<NodePath, i64>, ProtocolError> {
-        let runs = self
-            .store_arc()
-            .list_runs()
-            .map_err(store_error_to_protocol)?;
-        let Some(this) = runs.iter().find(|summary| summary.run == *run) else {
-            return Ok(BTreeMap::new());
-        };
-        let mut alike: Vec<_> = runs
-            .iter()
-            .filter(|other| {
-                other.run != *run
-                    && other.workflow == this.workflow
-                    && other.project == this.project
-                    && other.status == RunStatus::Finished
-            })
-            .collect();
-        alike.sort_by_key(|other| std::cmp::Reverse(other.updated_at));
         let mut taken: BTreeMap<NodePath, Vec<i64>> = BTreeMap::new();
-        for other in alike.into_iter().take(COMPARED_RUNS) {
-            let events = self.events_for_run(&other.run)?;
+        for other in self.finished_like(run)?.iter().take(COMPARED_RUNS) {
+            let events = self.events_for_run(other)?;
             let state = events.iter().fold(RunState::default(), fold);
             for (target, visits) in state.visits.iter() {
                 let VisitTarget::Step { node } = target else {
@@ -281,7 +272,7 @@ fn what_it_does(node: &Node) -> StepWords {
             "It runs a command, with no agent".to_string()
         }
         NodeKind::Tasks(_) => {
-            "Agents build the tasks of the plan, and the engine runs each task's checks before it accepts the task"
+            "Agents build the steps of the plan, and the engine runs the checks of each one before it accepts it"
                 .to_string()
         }
         NodeKind::Gate(_) => "The run waits for a person's answer".to_string(),

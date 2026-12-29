@@ -24,6 +24,7 @@ import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetsAt } from "../../components/QuotaWindows";
+import { partKey } from "../../lib/format";
 import { markOf } from "../../lib/marks";
 import type { ErrorCode, MeterLevel, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
@@ -50,6 +51,7 @@ import {
   RUN_ADDRESS,
   RunDaemon,
   renderRunApp,
+  type Sight,
   settle,
 } from "./runWindowApp";
 import {
@@ -132,6 +134,7 @@ function labelOf(button: HTMLElement): string {
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, model: null, off: null };
 const NOTE = { says: "", editable: true };
+const WAY = { picked: false, blocked: null };
 const PILL = ".run-goes-on > .pill";
 
 function shownButton(button: HTMLElement) {
@@ -153,6 +156,18 @@ function shownButton(button: HTMLElement) {
 function signOf(box: HTMLElement): string {
   const sign = box.querySelector<SVGElement>(".run-asked > svg");
   return sign?.dataset.mark ?? markOf("Asks", "nothing");
+}
+
+function shownWay(way: HTMLElement) {
+  const input = one<HTMLInputElement>("input", way);
+  const why = way.querySelector(".way-why");
+  expect(input.getAttribute("aria-disabled")).toBe(String(why !== null));
+  return {
+    name: words(one("b", way)),
+    says: words(one("small:not(.way-why)", way)),
+    picked: input.checked,
+    blocked: why && words(why),
+  };
 }
 
 /** What there is of each when a step leaves it out, and when the page has none of it. */
@@ -420,6 +435,7 @@ class Driver {
   constructor(
     { at, role }: ScriptCase,
     readonly byHand: boolean,
+    private readonly sight: Sight,
   ) {
     this.daemon = new RunDaemon(at, role);
     this.app = renderRunApp(this.daemon);
@@ -467,6 +483,13 @@ class Driver {
       buttons.find((button) => labelOf(button) === label),
       label,
     );
+  }
+
+  /** Presses the words that open the ways the run can go, unless they are as `open` already. */
+  private async showLeeway(open: boolean) {
+    const opens = one(".run-leeway > [role=button]", this.box());
+    if (opens.getAttribute("aria-expanded") !== String(open)) await this.click(opens);
+    expect(opens.getAttribute("aria-expanded")).toBe(String(open));
   }
 
   private card(): HTMLElement {
@@ -545,15 +568,15 @@ class Driver {
   /** Opens the evidence of `part`, or what the thread shows of it. */
   private async open({ part, passage, removed }: ScriptPlace) {
     switch (part.kind) {
-      case "task":
+      case "step":
         await this.uncover();
-        await this.click(this.inTheThread(part));
+        await this.click(one("button", this.inTheThread(part)));
         return;
       case "choice":
+        // It is read where it stands: having it in front of them is all a person does.
         await this.uncover();
-        if (this.inTheThread(part).getAttribute("aria-expanded") !== "true") {
-          await this.click(this.inTheThread(part));
-        }
+        await this.sight.comes(found(this.inTheThread(part).closest(".plan-block"), "the choices"));
+        await settle();
         return;
       case "changed_file":
         await this.goTo(this.place, {
@@ -578,27 +601,15 @@ class Driver {
     }
   }
 
-  private inTheThread(part: Extract<Part, { kind: "task" | "choice" }>): HTMLElement {
-    const title = {
-      cap: "Cap the delay at one minute",
-      overflow: "Stop the overflow at attempt 64",
-    };
-    const says =
-      part.kind === "task" ? title[part.task as keyof typeof title] : "Where does the cap live?";
-    const rows = all(".run-card button.run-row");
-    return found(
-      rows.find((row) => words(row).includes(says)),
-      says,
-    );
+  private inTheThread(part: Extract<Part, { kind: "step" | "choice" }>): HTMLElement {
+    return one(`.plan-card [data-place="${partKey(part)}"]`);
   }
 
   /** What can be done with the place that is open: `Quote in note`, `Ask about this`. */
   private acts(place: ScriptPlace): HTMLElement[] {
-    const where =
-      place.part.kind === "choice"
-        ? found(this.inTheThread(place.part).nextElementSibling, "the choice")
-        : one(".run-side");
-    const rows = all(".run-acts", where);
+    if (place.part.kind === "choice")
+      return all("button", one(".plan-acts", this.inTheThread(place.part)));
+    const rows = all(".run-acts", one(".run-side"));
     // Under the chosen lines there are some of their own.
     return all("button", found(place.passage ? rows.at(-1) : rows[0], "what can be done"));
   }
@@ -638,18 +649,18 @@ class Driver {
         return this.write(this.text, step.text);
       case "quote": {
         await this.open(step);
-        const quotes = this.acts(step).find((act_) => words(act_).startsWith("Quote in "));
+        const quotes = this.acts(step).find((act_) => labelOf(act_).startsWith("Quote in "));
         // Where nothing can be quoted there is nothing to press.
         return quotes && this.click(quotes);
       }
       case "ask_about": {
         await this.open(step);
-        const asks = this.acts(step).find((act_) => words(act_) === "Ask about this");
+        const asks = this.acts(step).find((act_) => labelOf(act_) === "Ask about this");
         return this.click(found(asks, "Ask about this"));
       }
       case "quote_offers": {
         await this.open(step);
-        const offers = this.acts(step).map(words);
+        const offers = this.acts(step).map(labelOf);
         expect(offers.filter((says) => says.startsWith("Quote"))).toEqual(
           step.says ? [step.says] : [],
         );
@@ -673,6 +684,17 @@ class Driver {
         if (step.amount) await this.user.paste(step.amount);
         else await this.user.keyboard("{Backspace}");
         return settle();
+      }
+      case "show_leeway":
+        return this.showLeeway(step.open);
+      case "pick_leeway": {
+        await this.showLeeway(true);
+        const way = all(".run-ways .way", this.box()).find(
+          (row) => shownWay(row).name === step.option,
+        );
+        await this.click(one("label", found(way, step.option)));
+        // A pick closes them, and the script looks at them still.
+        return this.showLeeway(true);
       }
       case "tap_amount": {
         const amounts = all(".run-amount .run-values > label", this.box());
@@ -1021,8 +1043,16 @@ class Driver {
           notes: params.notes ?? [],
           answers: params.answers ?? {},
           model: params.model ?? undefined,
+          outside_plan: params.outside_plan ?? undefined,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        }).toEqual({
+          text: undefined,
+          notes: [],
+          answers: {},
+          model: undefined,
+          outside_plan: undefined,
+          ...answer,
+        });
         return;
       }
       case "interrupt_sent": {
@@ -1277,6 +1307,8 @@ class Driver {
       recipients,
       done: all(".run-done .run-line", box).map(words),
       heading: words(box.querySelector(".run-asked h2")),
+      leeway: words(box.querySelector(".run-leeway")),
+      leeway_options: all(".run-ways .way", box).map(shownWay),
       details: [...all(".run-asked .run-line", box).map(words), ...passing.filter(reads)],
       unchecked_inputs: shownInputs(box),
       which: words(box.querySelector(".run-asked > .run-link")),
@@ -1294,7 +1326,7 @@ class Driver {
       why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
-    const { asks, buttons, notes, new_limit, may_not_fit, ...rest } = stated;
+    const { asks, buttons, notes, leeway_options: ways, new_limit, may_not_fit, ...rest } = stated;
     // What the box asks says whom the answer is for, so nothing repeats it.
     const isSaid = to === undefined && /^(Answer|Start) /.test(stated.to ?? "");
     if (isSaid) expect(seen.heading).not.toBe("");
@@ -1306,6 +1338,7 @@ class Driver {
         ...(isSaid ? { to: undefined } : {}),
         ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
         ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
+        ...(ways ? { leeway_options: ways.map((way) => ({ ...WAY, ...way })) } : {}),
         ...(new_limit ? { new_limit: { ...NEW_LIMIT, ...new_limit } } : {}),
         ...(may_not_fit ? { may_not_fit: { ...PLAN_FIT, ...may_not_fit } } : {}),
       } as { step: "box_shows" },
@@ -1481,9 +1514,9 @@ afterEach(() => {
 
 describe.each(WAYS)("the window of a run, by its script, on $name", ({ byHand }) => {
   it.each(SCRIPT.cases)("$name", async (scriptCase) => {
-    onScreen({ byHand });
+    const sight = onScreen({ byHand });
     new Layout();
-    const driver = new Driver(scriptCase, byHand);
+    const driver = new Driver(scriptCase, byHand, sight);
     await settle();
     for (const [at, step] of scriptCase.steps.entries()) {
       try {

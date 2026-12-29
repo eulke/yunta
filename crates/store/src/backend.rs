@@ -29,8 +29,8 @@ use crate::server_state::{
 };
 use crate::sqlite::{IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use crate::traits::{
-    ActiveWorkerLeaseRow, BlobStore, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry,
-    PublicEventRow, RunSummary, StoreError, WorkerQueueRow,
+    ActiveWorkerLeaseRow, BlobStore, DueTask, EventStore, ObjectRefOwner, OpenDecisionRow,
+    OutboxEntry, PublicEventRow, RunSummary, StoreError, WorkerQueueRow,
 };
 
 /// Unified Control Plane storage backend (local SQLite or cluster PostgreSQL).
@@ -1742,8 +1742,12 @@ impl EventStore for ControlStore {
         dispatch_store!(self, list_runs())
     }
 
-    fn count_running_runs(&self) -> Result<usize, StoreError> {
-        dispatch_store!(self, count_running_runs())
+    fn count_places_taken(&self) -> Result<usize, StoreError> {
+        dispatch_store!(self, count_places_taken())
+    }
+
+    fn due_tasks(&self, now: Timestamp) -> Result<Vec<DueTask>, StoreError> {
+        dispatch_store!(self, due_tasks(now))
     }
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {

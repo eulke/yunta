@@ -533,7 +533,7 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
             actions.push(("d", "Review"));
         } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
             actions.push(("u", same_model_button(run)));
-        } else if run.status == RunStatus::Running && app.can(Method::RunStop) {
+        } else if run.status.goes_on_by_itself() && app.can(Method::RunStop) {
             actions.push(("x", "Stop"));
         }
         actions

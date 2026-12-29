@@ -1,0 +1,24 @@
+ yunta / Runs / T43PPM                            Connected
+ Give the attempts of each webhook a log of their own
+ Needs you  The run waits for your answer             $0.09
+ ✓ change ── ? ship
+─────────────────────────────────────────── 44 more above ──
+ › They found it, with every attempt.
+   Step 2 is done · you said so
+
+ › Billing still reads the old one. We look again in
+   spring.
+   Steps 4 and 5 were left out · you chose it
+
+ ✓ Checks · 2 checks passed
+
+ Changes 2 files · +7 −0
+ ±  docs/webhooks.md                                  +2 −0
+ ±  src/log.rs                                        +5 −0
+
+┌ ? Ship the change as a pull request? ────────────────────┐
+│   Steps 4 and 5 were left out.                           │
+│ What should change before it ships?                      │
+│      2 [Ask for changes → change]  1 [Ship pull request] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

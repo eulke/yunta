@@ -168,6 +168,7 @@ regex = { version = "1", default-features = false, features = ["std"] }
 regex-lite = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "transport-async-rw"] }
+roxmltree = "0.21"
 rusqlite = { version = "0.43", default-features = false }
 rusqlite_migration = "2"
 rust-embed = { version = "8", features = ["debug-embed", "interpolate-folder-path"] }

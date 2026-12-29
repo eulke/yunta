@@ -10,8 +10,10 @@
 //! - A control is reached with `Tab` until the grid paints the cursor on its words, and pressed
 //!   with `Enter`. An act of the header is pressed by the key `?` lists it under.
 //! - A place is opened from its card, or from the confirmation that names it, and closed again
-//!   with `Esc`. A quote is taken with `n` on the line of the evidence, and `Ask about this` with
-//!   `a`.
+//!   with `Esc`. A choice is read on the card, so to have it in front of them is all a person
+//!   does. A window that opens on them leaves no choices to open, so no confirmation names them
+//!   and the daemon hears of them. A quote is taken with `n` on the line of the evidence or on the
+//!   choice, and `Ask about this` with `a`.
 //! - A `shows` step holds twice: what the painter was given is exactly what the step states, and
 //!   the grid says it where it belongs. The question of the box, its text, its buttons and what
 //!   keeps them off are read at the size of the terminal, for they never scroll. The rest is
@@ -26,10 +28,12 @@
 //! - Live frames that were lost reach a terminal as a connection that reads everything again. The
 //!   reads of the whole window that causes are left out of `reads_sent` too.
 //! - The daemon answers the reads of what a terminal opens beside the thread at once, in every
-//!   case. The thread has the plan's tasks and choices from its decision, and the changed file a
-//!   case quotes, as the daemon would list them.
+//!   case. The thread has the card of the plan its decision holds, and the changed file a case
+//!   quotes, as the daemon would tell them.
 //! - The card of the header's meter opens with `$`, and what it offers is pressed by the key its
 //!   last row names. An amount is chosen with the arrows, from the one the field holds.
+//! - The ways a run can go open and close with `o`, and the arrows go to the one `Enter` sets. Why
+//!   one cannot be picked is read with the cursor on it, in a copy of the terminal.
 //! - The picker of models is opened from the pill, on its cursor, and read from the grid. The
 //!   arrows pick each model they pass, so a pick is made on the way to its row, and it is left
 //!   open: what the box shows under it is read once `Esc` closes it.
@@ -38,11 +42,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use surco_term::GlyphSet;
-use yunta_domain::document::{Part, TasksDocument};
+use yunta_domain::document::Part;
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::meter::Meter;
-use yunta_domain::outline::TaskProof;
+use yunta_domain::plan::telling::{Around, Telling};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::spend::MeterLevel;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
@@ -50,27 +55,27 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
-    ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, TaskState,
-    ThreadEntry, ThreadEntryBody, ThreadTask,
+    ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, ThreadEntry,
+    ThreadEntryBody,
 };
 use yunta_protocol::views::RunView;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::relay::{Along, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, AmountChoice, AmountField, Asks, Call, ChatRow, Confirmation, ExchangeView, Granted,
+    AmountChoice, AmountField, Asks, Call, ChatRow, Confirmation, ExchangeView, Granted, LeewayRow,
     OutgoingMessage, QuestionControl, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageCard,
     Writing, WritingBox, OPEN_USAGE, RAISE_THE_LIMIT, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
     ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatCost,
-    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage,
-    ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan, ShownPlanFit,
-    ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
+    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLeeway, ShownLimit,
+    ShownMessage, ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan,
+    ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
 };
 
-use super::states::checks_words;
+use super::states::{checks_words, plan_words};
 use super::*;
 use crate::intent::{Effect, NewRunId, News};
 use crate::run_calls::RunCall;
@@ -85,6 +90,12 @@ const ACTS: [&str; 9] = ["y", "g", "x", "c", "D", "e", "l", "I", "H"];
 
 /// More calls than one act of the script needs: a window that sends as many never stops.
 const MOST_SENT: usize = 200;
+
+/// How the choices of a plan are named on its card and among the places nobody opened.
+const CHOICES: &str = "Choices made for you";
+
+/// What the daemon calls them.
+const CHOICES_PLACE: &str = "choices";
 
 /// The line of a changed file the script quotes.
 const QUOTED_LINE: usize = 8;
@@ -165,6 +176,7 @@ fn run(script: &RunWindowScript, case: &ScriptCase, size: (u16, u16), theme: &Tu
     let mut driver = Driver::new(script, case, size, theme)?;
     for (at, step) in case.steps.iter().enumerate() {
         let held = driver.take(step).and_then(|()| driver.stands());
+        driver.reads_the_card();
         held.map_err(|why| {
             let grid = driver.at.look().grid();
             format!("step {}, {step:?}: {why}\n{grid}", at + 1)
@@ -173,6 +185,22 @@ fn run(script: &RunWindowScript, case: &ScriptCase, size: (u16, u16), theme: &Tu
     driver
         .nothing_sent()
         .map_err(|why| format!("at the end: {why}"))
+}
+
+/// The key that takes the cursor nearer to the way the run can go of that name: an arrow, from
+/// another one of them.
+fn key_to_the_way(at: &Terminal, name: &str) -> Result<Option<KeyCode>, String> {
+    let screen = at.screen()?;
+    let ways = screen.ways();
+    let place = |is: &dyn Fn(&LeewayRow) -> bool| ways.iter().position(is);
+    let there = place(&|way| way.name == name).ok_or_else(|| format!("no way is {name}"))?;
+    let on = place(&|way| screen.on == Some(Stop::Way(way.choice)));
+    Ok(match on {
+        Some(on) if on == there => None,
+        Some(on) if on > there => Some(KeyCode::Up),
+        Some(_) => Some(KeyCode::Down),
+        None => Some(KeyCode::Tab),
+    })
 }
 
 /// A field a step states. One it leaves out may read anything.
@@ -214,6 +242,8 @@ pub(super) struct Driver<'a> {
     unanswered: VecDeque<Call>,
     waits_for_the_chat: Option<SideChatGetParams>,
     opened: Vec<String>,
+    /// The choices of the plan were on the screen.
+    reads_choices: bool,
     start_key: Option<String>,
     /// The warnings of the start that opens the window, in a case that starts the run.
     began_with: Option<Vec<String>>,
@@ -289,6 +319,7 @@ impl<'a> Driver<'a> {
             unanswered: VecDeque::new(),
             waits_for_the_chat: None,
             opened: Vec::new(),
+            reads_choices: false,
             start_key: None,
             began_with: None,
             gave: Ok(()),
@@ -413,11 +444,22 @@ impl<'a> Driver<'a> {
     /// Answers what the terminal reads beside the thread.
     fn answer_beside(&mut self, call: RunCall) -> Outcome {
         let answer = match &call {
-            RunCall::Plan(_) => Ok(value(RunPlan {
-                plan: plan(self.script, &self.here).ok_or("no plan is there")?,
-                base_criteria: Vec::new(),
-                proof_files: BTreeMap::new(),
-            })),
+            RunCall::Plan(_) => {
+                let plan = plan(self.script, &self.here).ok_or("no plan is there")?;
+                let telling = Telling::alone(&plan);
+                let around = Around {
+                    in_base: &|_| true,
+                    planned_by: None,
+                };
+                let (card, panes) = (telling.card(), telling.panes(around));
+                Ok(value(RunPlan {
+                    card,
+                    panes,
+                    plan,
+                    base_criteria: Vec::new(),
+                    proof_files: BTreeMap::new(),
+                }))
+            }
             RunCall::Changes(_) => Ok(value(a_change())),
             _ => Err(refusal(ErrorCode::NotFound, "The script has none.")),
         };
@@ -563,10 +605,11 @@ impl<'a> Driver<'a> {
         let mut other = other.taller();
         other.press(KeyCode::Char('?'));
         let seen = other.look();
-        let sides = [seen.theme.border_set().vertical_left, " "].concat();
-        let rows = seen.rows.iter().filter_map(|row| {
-            let row = row.trim_matches(|letter| sides.contains(letter));
-            let (key, words) = row.split_once("  ")?;
+        // The thread shows on both sides of the list.
+        let side = seen.theme.border_set().vertical_left;
+        let parts = seen.rows.iter().flat_map(|row| row.split(side));
+        let rows = parts.filter_map(|part| {
+            let (key, words) = part.trim().split_once("  ")?;
             Some((key.to_string(), words.trim().to_string()))
         });
         Ok(rows
@@ -575,6 +618,31 @@ impl<'a> Driver<'a> {
     }
 
     // What a person does.
+
+    /// Opens the ways the run can go with their key, or closes them. The cursor goes with them.
+    fn show_the_ways(&mut self, open: bool) -> Outcome {
+        self.go_to_the_thread()?;
+        if self.at.screen()?.ways().is_empty() == open {
+            self.press(KeyCode::Char('o'))?;
+        }
+        same(&self.at.screen()?.ways().is_empty(), &!open)?;
+        let leeway = self.writing()?.leeway.clone();
+        let leeway = leeway.ok_or("the box does not say how far the run goes")?;
+        let picked = self.at.screen()?.ways().iter().find(|way| way.picked);
+        let words = picked.map_or(leeway.line.opens, |way| way.name.clone());
+        self.stands_on(&words)
+    }
+
+    fn pick_the_way(&mut self, name: &str) -> Outcome {
+        for _ in 0..MOST_KEYS {
+            let Some(key) = key_to_the_way(&self.at, name)? else {
+                break;
+            };
+            self.press(key)?;
+        }
+        self.stands_on(name)?;
+        self.press(KeyCode::Enter)
+    }
 
     /// Closes the picker of models, which has every key while it is open.
     fn leave_the_picker(&mut self) -> Outcome {
@@ -608,7 +676,7 @@ impl<'a> Driver<'a> {
             }
             Step::Quote(place) => self.point_at(place, 'n')?,
             Step::QuoteOffers(offer) => {
-                self.stand_on(&offer.place(), 'n')?;
+                self.stand_on(&offer.place())?;
                 let seen = self.at.look();
                 if offer.says.is_empty() {
                     same(&seen.keys().contains("Quote"), &false)?;
@@ -639,6 +707,8 @@ impl<'a> Driver<'a> {
                 question, answer, ..
             } => self.answer_question(question, answer.as_deref())?,
             Step::SetAmount { amount } => self.set_amount(amount)?,
+            Step::ShowLeeway { open } => self.show_the_ways(*open)?,
+            Step::PickLeeway { option } => self.pick_the_way(option)?,
             Step::Press { button } => {
                 self.leave_the_picker()?;
                 self.go_to_the_run()?;
@@ -956,7 +1026,7 @@ impl<'a> Driver<'a> {
         match part {
             Part::Choice { id } => {
                 self.walk_to_the_choice(id)?;
-                self.press(KeyCode::Enter)
+                self.wait(1)
             }
             part => {
                 self.walk_to_the_card(part)?;
@@ -969,7 +1039,7 @@ impl<'a> Driver<'a> {
     /// Goes to `part` among the places the confirmation says nobody opened.
     fn walk_to_the_unopened(&mut self, part: &Part) -> Outcome {
         let place = match part {
-            Part::Task { task } => format!("task:{task}"),
+            Part::Step { step } => format!("step:{step}"),
             Part::ChangedFile { path } => format!("file:{path}"),
             _ => String::new(),
         };
@@ -979,32 +1049,38 @@ impl<'a> Driver<'a> {
         )
     }
 
+    /// Whoever has the choices of a plan in front of them on its card has read them.
+    fn reads_the_card(&mut self) {
+        let seen = self.at.look();
+        self.reads_choices |= seen.says(&seen.thread(), CHOICES).is_ok();
+    }
+
     fn walk_to_the_choice(&mut self, id: &TaskId) -> Outcome {
-        let is = |stop: &Stop| matches!(stop, Stop::Choice { choice, .. } if choice == id);
-        self.walk("In a constant", &is)
+        let is = |stop: &Stop| match stop {
+            Stop::PlanPlace { place, .. } => place.part == Part::Choice { id: id.clone() },
+            _ => false,
+        };
+        self.walk("", &is)
     }
 
     fn walk_to_the_card(&mut self, part: &Part) -> Outcome {
         let is = |stop: &Stop| match (stop, part) {
-            (Stop::Task { task, .. }, Part::Task { task: sought }) => task == sought,
+            (Stop::PlanPlace { place, .. }, part) => place.part == *part,
             (Stop::File { path, .. }, Part::ChangedFile { path: sought }) => path == sought,
             _ => false,
         };
         self.walk("", &is)
     }
 
-    /// Goes to `place` and presses `key` on it, or the button that does the same on a choice.
+    /// Goes to `place` and presses `key` on it.
     fn point_at(&mut self, place: &ScriptPlace, key: char) -> Outcome {
-        self.stand_on(place, key)?;
-        self.press(match place.part {
-            Part::Choice { .. } => KeyCode::Enter,
-            _ => KeyCode::Char(key),
-        })
+        self.stand_on(place)?;
+        self.press(KeyCode::Char(key))
     }
 
-    /// Goes to `place` in the evidence, or to the button of a choice that does what `key` does. A
-    /// confirmation leads to the places nobody opened and to no other, so there it stays.
-    fn stand_on(&mut self, place: &ScriptPlace, key: char) -> Outcome {
+    /// Goes to `place` in the evidence, or to a choice on its card. A confirmation leads to the
+    /// places nobody opened and to no other, so there it stays.
+    fn stand_on(&mut self, place: &ScriptPlace) -> Outcome {
         if let Some(open) = self.at.screen()?.confirmation() {
             if open.acknowledge.is_none() {
                 return Ok(());
@@ -1015,25 +1091,7 @@ impl<'a> Driver<'a> {
         self.go_to_the_thread()?;
         if let Part::Choice { id } = &place.part {
             self.walk_to_the_choice(id)?;
-            let screen = self.at.screen()?;
-            let on = screen.on.clone();
-            let open = match &on {
-                Some(Stop::Choice { entry, choice }) => {
-                    let fold = crate::state::run::Fold::Choice(entry.clone(), choice.clone());
-                    screen.is_open(&fold, false)
-                }
-                _ => false,
-            };
-            if !open {
-                self.press(KeyCode::Enter)?;
-            }
-            let quotes = key == 'n';
-            let is = |stop: &Stop| match stop {
-                Stop::QuoteChoice { choice, .. } => quotes && choice == id,
-                Stop::AskChoice { choice, .. } => !quotes && choice == id,
-                _ => false,
-            };
-            return self.walk("", &is);
+            return self.stands_on(&place.words);
         }
         self.walk_to_the_card(&place.part)?;
         self.open_at(place)
@@ -1468,6 +1526,7 @@ impl<'a> Driver<'a> {
                         notes: params.notes,
                         answers: params.answers,
                         model: params.model,
+                        outside_plan: params.outside_plan,
                         revision: params.expected_revision.unwrap_or_default(),
                     },
                     answer,
@@ -1554,6 +1613,9 @@ impl<'a> Driver<'a> {
             Step::MarkedOpened { places } => {
                 let mut opened = self.opened.clone();
                 let mut stated = places.clone();
+                if self.reads_choices && !stated.iter().any(|place| place == CHOICES_PLACE) {
+                    opened.retain(|place| place != CHOICES_PLACE);
+                }
                 opened.sort();
                 stated.sort();
                 same(&opened, &stated)
@@ -1663,7 +1725,7 @@ impl<'a> Driver<'a> {
         let covered = screen.laid.covers == Some(screen.keyboard);
         let frame = seen.frame().filter(|_| !covered);
         if let Some(frame) = frame {
-            let thread = frame.start - seen.line() - 1;
+            let thread = frame.start - seen.line - 1;
             if thread < usize::from(super::super::THREAD_ROWS) {
                 return Err(format!("the thread has {thread} rows"));
             }
@@ -1675,16 +1737,14 @@ impl<'a> Driver<'a> {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
             Step::MeterShows(shown) => {
-                let screen = self.at.screen()?;
-                let header = screen.window.header(screen.now).ok_or("no header shows")?;
+                let header = self.at.screen()?.header().ok_or("no header shows")?;
                 let meter = header.meter.ok_or("the header has no meter")?;
                 meter_is(&meter, shown)?;
                 let (here, _) = self.at.the_run();
                 here.says(&here.header(), &amount_says(&meter))
             }
             Step::NoMeter {} => {
-                let screen = self.at.screen()?;
-                let header = screen.window.header(screen.now).ok_or("no header shows")?;
+                let header = self.at.screen()?.header().ok_or("no header shows")?;
                 same(&header.meter, &None)?;
                 // Nothing opens where there is nothing to say.
                 let mut other = self.at.uncovered();
@@ -1804,9 +1864,16 @@ impl<'a> Driver<'a> {
                 same(&entry_lines(&entry.body), lines)?;
                 let (_, whole) = self.at.the_run();
                 let thread = whole.thread();
-                let title = checks_words(&entry.body);
-                let rest = lines.iter().skip(usize::from(!title.is_empty()));
-                whole.says_each(&thread, title.into_iter().chain(rest.cloned()))
+                let (title, rest) = match &entry.body {
+                    ThreadEntryBody::Plan { card, .. } => (plan_words(card), 1),
+                    body => {
+                        let title = checks_words(body);
+                        let is_said = usize::from(!title.is_empty());
+                        (title, is_said)
+                    }
+                };
+                let rest = lines.iter().skip(rest).cloned();
+                whole.says_each(&thread, title.into_iter().chain(rest))
             }
             Step::SessionSays {
                 session,
@@ -1840,15 +1907,15 @@ impl<'a> Driver<'a> {
             lines,
         } = shown;
         let screen = self.at.screen()?;
-        let held = screen.window.header(screen.now).ok_or("no header shows")?;
+        let held = screen.header().ok_or("no header shows")?;
         stated("title", held.title.clone(), title.as_ref())?;
-        let words = held.standing.words().to_string();
+        let words = held.says.clone();
         stated("standing", words, standing.as_ref())?;
         stated("calm", held.calm.clone(), calm.as_ref())?;
         stated("lines", texts(&held.lines), lines.as_ref())?;
         let (here, whole) = self.at.the_run();
         whole.says(&whole.header(), &held.title)?;
-        let standing = format!("{} {}", held.standing.words(), held.calm);
+        let standing = format!("{} {}", held.says, held.calm);
         whole.says(&whole.header(), &standing)?;
         here.says_in_order(
             &here.over_the_keys(),
@@ -1966,6 +2033,8 @@ impl<'a> Driver<'a> {
             asks,
             done,
             heading,
+            leeway,
+            leeway_options,
             details,
             unchecked_inputs,
             which,
@@ -2015,6 +2084,7 @@ impl<'a> Driver<'a> {
         let title = held.heading.clone().unwrap_or_default();
         stays(&title)?;
         stated("heading", title, heading.as_ref())?;
+        self.how_far_shows(&whole, leeway.as_ref(), leeway_options.as_ref())?;
         for (key, value) in &held.unchecked_inputs {
             scrolls(&[&format_operation_input_entry(key, value)])?;
         }
@@ -2110,6 +2180,73 @@ impl<'a> Driver<'a> {
         stated("off", why, off.as_ref())
     }
 
+    /// The box says how far the run goes by itself, and under it the ways it can go while they are
+    /// open. Its words are the ones of the model, with the signs of the terminal among them.
+    fn how_far_shows(
+        &self,
+        whole: &Seen,
+        says: Option<&String>,
+        options: Option<&Vec<ShownLeeway>>,
+    ) -> Outcome {
+        let (theme, all) = (&whole.theme, whole.the_box());
+        let Some(field) = self.writing()?.leeway.clone() else {
+            stated("leeway", String::new(), says)?;
+            return stated("leeway_options", Vec::new(), options);
+        };
+        stated("leeway", field.line.to_string(), says)?;
+        let open = field.options.is_some();
+        let sign = if open {
+            theme.closes_glyph()
+        } else {
+            theme.opens_glyph()
+        };
+        let line = &field.line;
+        let only_here = line.only_here.as_deref().unwrap_or_default();
+        whole.says(
+            &all,
+            &[&line.before, &line.opens, sign, &line.after, only_here].concat(),
+        )?;
+
+        let ways = field.options.iter().flat_map(|options| &options.rows);
+        let ways: Vec<ShownLeeway> = ways
+            .map(|way| ShownLeeway {
+                name: way.name.clone(),
+                says: way.says.clone(),
+                picked: way.picked,
+                blocked: way.blocked.clone(),
+            })
+            .collect();
+        let title = field.options.iter().map(|options| options.title.clone());
+        let painted = ways.iter().map(|way| {
+            let sign = if way.picked {
+                theme.in_force_glyph()
+            } else {
+                theme.not_in_force_glyph()
+            };
+            [sign, &way.name, &way.says].concat()
+        });
+        let words: Vec<String> = title.chain(painted).collect();
+        whole.says_in_order(&all, words.iter().map(String::as_str))?;
+        for way in &ways {
+            let Some(why) = &way.blocked else {
+                continue;
+            };
+            let mut there = self.at.uncovered();
+            for _ in 0..MOST_KEYS {
+                let Some(key) = key_to_the_way(&there, &way.name)? else {
+                    break;
+                };
+                there.press(key);
+            }
+            let seen = there.taller().look();
+            seen.says(
+                &seen.the_box(),
+                &[&way.says, why].map(String::as_str).concat(),
+            )?;
+        }
+        stated("leeway_options", ways, options)
+    }
+
     /// The list of whom to write to has every one of them.
     fn lists_its_recipients(&self) -> Outcome {
         let writing = self.writing()?;
@@ -2193,7 +2330,11 @@ impl<'a> Driver<'a> {
             words.push(asks.words);
             scrolls(words)?;
         }
-        stated("unopened", places, unopened.as_ref())?;
+        let left = unopened.clone().map(|mut left| {
+            left.retain(|place| !self.reads_choices || place != CHOICES);
+            left
+        });
+        stated("unopened", places, left.as_ref())?;
         stated("accepted", taken, accepted.as_ref())?;
         let grants = shown_new_limit(held.granted.as_ref());
         scrolls(vec![&grants.line])?;
@@ -2504,7 +2645,7 @@ fn read_method(call: &Call) -> Option<&'static str> {
 }
 
 /// The plan of the script, which the decision about it holds while it is open.
-fn plan(script: &RunWindowScript, here: &Moment) -> Option<TasksDocument> {
+fn plan(script: &RunWindowScript, here: &Moment) -> Option<PlanDocument> {
     let of = |moment: &Moment| moment.decisions.iter().find_map(|open| open.plan.clone());
     of(here).or_else(|| of(&script.moment("plan_gate").ok()?))
 }
@@ -2514,10 +2655,8 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
     let mut here = script.moment(name)?;
     let plan = plan(script, &here);
     for entry in &mut here.thread.entries {
-        if let (ThreadEntryBody::Plan { tasks, choices, .. }, Some(plan)) = (&mut entry.body, &plan)
-        {
-            *choices = plan.choices.clone();
-            *tasks = plan.tasks.iter().map(proposed).collect();
+        if let (ThreadEntryBody::Plan { card, .. }, Some(plan)) = (&mut entry.body, &plan) {
+            card.blocks = Telling::alone(plan).card().blocks;
         }
     }
     if changed {
@@ -2539,25 +2678,6 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
         here.thread.entries.insert(1, changes);
     }
     Ok(here)
-}
-
-fn proposed(task: &yunta_domain::document::TaskItem) -> ThreadTask {
-    let proof = if task.criteria.is_empty() {
-        TaskProof::Missing
-    } else {
-        TaskProof::FailsToday
-    };
-    ThreadTask {
-        id: task.id.clone(),
-        title: task.title.clone(),
-        paths: task.scope.clone(),
-        state: TaskState::Proposed,
-        proof,
-        commit: None,
-        by: None,
-        change: None,
-        sessions: Vec::new(),
-    }
 }
 
 /// What the run did to the file the script quotes: one line out and the same one in.
@@ -2600,9 +2720,10 @@ pub(super) fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
         ThreadEntryBody::Request { follows, .. } => {
             follows.as_ref().map(follows_say).unwrap_or_default()
         }
-        ThreadEntryBody::Plan {
-            standing, round, ..
-        } => vec![plan_says(*standing, *round)],
+        ThreadEntryBody::Plan { card, .. } => {
+            let says = card.says.as_ref().map(|says| format!(" · {says}"));
+            vec![format!("{}{}", card.title, says.unwrap_or_default())]
+        }
         ThreadEntryBody::Changes { files, .. } => vec![changes_say(files)],
         ThreadEntryBody::Checks {
             label,

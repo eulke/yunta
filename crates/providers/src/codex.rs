@@ -1559,7 +1559,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy: Arc<dyn PolicyBroker> = Arc::new(
             DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap()
                 .with_command_policy(&["cargo test*".into()], &["rm -rf*".into()]),
         );
 
@@ -1755,7 +1754,6 @@ mod tests {
         //    all be denied under both allow+deny AND deny-only policies.
         let deny_only_policy: Arc<dyn PolicyBroker> = Arc::new(
             DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap()
                 .with_command_policy(&[], &["rm -rf*".into()]),
         );
         for (id, cmd) in [
@@ -2035,10 +2033,12 @@ mod tests {
         }
         // Under default empty allow/deny policies, legitimate POSIX shell forms (such as `$1`
         // positional args or `bash -O globstar`) must be allowed consistently with Claude/ACP.
-        let default_policy: Arc<dyn PolicyBroker> = Arc::new(
-            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
-                .unwrap(),
-        );
+        let default_policy: Arc<dyn PolicyBroker> = Arc::new(DefaultPolicyBroker::new(
+            dir.path().to_path_buf(),
+            &["src/**".into()],
+            vec![],
+            true,
+        ));
         for (id, cmd) in [
             (
                 "default-pos-arg",
@@ -2279,9 +2279,12 @@ for line in sys.stdin:
                 reading_tools: Vec::new(),
                 resume_handle: resume,
                 already_counted: Vec::new(),
-                policy: Arc::new(
-                    DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
-                ),
+                policy: Arc::new(DefaultPolicyBroker::new(
+                    tree.clone(),
+                    &[],
+                    Vec::new(),
+                    false,
+                )),
                 redactor: SecretRedactor::new(Vec::new()),
             }
         };
@@ -2475,10 +2478,12 @@ for line in sys.stdin:
                     when_flagged: crate::port::WhenFlagged::CliChooses,
                     resume_handle: None,
                     already_counted: Vec::new(),
-                    policy: Arc::new(
-                        DefaultPolicyBroker::new(self.tree.clone(), &[], Vec::new(), false)
-                            .unwrap(),
-                    ),
+                    policy: Arc::new(DefaultPolicyBroker::new(
+                        self.tree.clone(),
+                        &[],
+                        Vec::new(),
+                        false,
+                    )),
                     redactor: SecretRedactor::new(Vec::new()),
                 })
                 .await

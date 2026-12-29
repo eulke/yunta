@@ -1159,7 +1159,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
 
     // Duplicate/smuggled `%74=leak` alongside `?t=` must fail closed with 400 without consuming the token.
     let path_and_query = format!("{expected_path}?t={}", created.token);
-    let dup_req = format!("{path_and_query}&place=task:auth&lines=12-24&%74=leak");
+    let dup_req = format!("{path_and_query}&place=step:auth&lines=12-24&%74=leak");
     let (dup_status, _, _) = send_req(
         addr,
         &format!("GET {dup_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -1171,7 +1171,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
     );
 
     // Clean deep-link with safe query params (`place` & `lines`) redeems once and preserves them verbatim.
-    let deep_req = format!("{path_and_query}&place=task:auth&lines=12-24");
+    let deep_req = format!("{path_and_query}&place=step:auth&lines=12-24");
     let (status, headers, _) = send_req(
         addr,
         &format!("GET {deep_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -1187,7 +1187,7 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
         .expect("Location header present");
     assert_eq!(
         location,
-        format!("{expected_path}?place=task:auth&lines=12-24"),
+        format!("{expected_path}?place=step:auth&lines=12-24"),
         "GateLink 303 redirect must strip t/token/next while preserving place & lines"
     );
     let cookie = extract_set_cookie(&headers).expect("session cookie minted");

@@ -11,7 +11,8 @@
 //! and [`roll`] keeps each column where the person put it. Nothing is written again until what it
 //! is written from moves, see [`Written`].
 //!
-//! [`header`], [`usage`], [`writing`], [`going_on`] and [`confirming`] paint what does not scroll.
+//! [`header`], [`usage`], [`writing`], [`leeway`], [`going_on`] and [`confirming`] paint what does
+//! not scroll.
 //! [`keys`] holds every key and the way Tab goes, which has to cross rows that are not painted.
 //!
 //! The model asks for the focus with a count that grows, see [`Goal`]. The view moves its focus
@@ -25,9 +26,13 @@ mod fields;
 mod going_on;
 mod header;
 mod keys;
+mod leeway;
 mod paint;
 mod pane;
 mod piece;
+mod plan;
+mod pointing;
+mod reading;
 mod record;
 mod relays;
 mod roll;
@@ -50,6 +55,7 @@ use gpui::{
     FocusHandle, FontWeight, Pixels, Render, Role, ScrollHandle, SharedString, Stateful, Task,
     Window,
 };
+use jiff::tz::TimeZone;
 use yunta_domain::id::RunId;
 use yunta_protocol::thread::ThreadEntry;
 use yunta_render::run_window::record::ReceiptStanding;
@@ -69,11 +75,14 @@ use confirming::Signing;
 use fields::{Field, TextField};
 use pane::Around;
 use piece::{Does, Piece};
+use pointing::{Lit, Pointing};
+use reading::{Aim, Cards};
 use record::Narrowed;
 use relays::{Relays, Showed};
-use roll::Roll;
-use text::Selection;
+use roll::{Roll, Row};
+use text::{with_code, Selection, Words};
 use thread::talk::{part_of_a_text, Talks};
+use thread::Cases;
 
 /// Under this much width the evidence and the side chat do not fit beside the thread, in pixels
 /// of the design, before the zoom.
@@ -205,6 +214,7 @@ struct Written {
     revision: u64,
     voices: u64,
     quoting: Option<Quoting>,
+    cases: Cases,
     evidence: Option<Evidence>,
     split: bool,
     narrow: Narrowed,
@@ -249,8 +259,8 @@ pub struct RunWindowView {
     left_by: Option<SharedString>,
     /// A row that opened in place, until it shows whole.
     grown: Option<SharedString>,
-    /// An entry to go to once its rows are written.
-    goes_to: Option<SharedString>,
+    /// Where to go once its rows are written.
+    goes_to: Option<Aim>,
     /// The control the evidence was opened from.
     opener: Option<SharedString>,
     /// The tab of the record that was pressed, until its section shows.
@@ -266,16 +276,22 @@ pub struct RunWindowView {
     zoom: f32,
     talks: Talks,
     codes: evidence::Codes,
+    images: paint::Images,
     lines: record::Lines,
     narrow: Narrowed,
     /// The evidence on show has lines the arrows walk.
     reads_code: bool,
+    /// The name of the evidence on show.
+    page: SharedString,
+    /// The rows of the thread that ask a question.
+    questions: Vec<usize>,
     holds_the_question: Rc<Cell<bool>>,
 
     texts: Vec<TextField>,
     /// How tall the box is while a person writes in it.
     box_height: Rc<Cell<Pixels>>,
     list: Option<OpenList>,
+    leeway: leeway::Leeway,
     rail: header::Rail,
     /// Where the card of what the run used is read.
     usage_scroll: ScrollHandle,
@@ -286,7 +302,11 @@ pub struct RunWindowView {
     grants_show_a_bar: bool,
     selection: Option<Selection>,
 
-    marked: Option<(SharedString, Instant)>,
+    cards: Cards,
+    /// The case of each screen of a plan that a person chose to see.
+    cases: Cases,
+    pointing: Pointing,
+    marked: Option<(Aim, Instant)>,
     arrived: BTreeMap<SharedString, Instant>,
     relays: Relays,
     copied: Option<(String, Instant)>,
@@ -326,6 +346,9 @@ impl RunWindowView {
         let holds = Rc::clone(&holds_the_question);
         chat.list
             .set_scroll_handler(move |_, _, _| holds.set(false));
+        let (thread, cards) = (Roll::new(true), Cards::default());
+        let lets_go = cards.lets_go();
+        (thread.list).set_scroll_handler(move |_, _, _| lets_go());
         Self {
             run,
             origin: around.origin,
@@ -347,7 +370,7 @@ impl RunWindowView {
             goes_to: None,
             opener: None,
             tab: None,
-            thread: Roll::new(true),
+            thread,
             evidence: Roll::new(false),
             chat,
             written: None,
@@ -357,13 +380,17 @@ impl RunWindowView {
             zoom: 1.,
             talks: Talks::default(),
             codes: evidence::Codes::default(),
+            images: paint::Images::default(),
             lines: record::Lines::default(),
             narrow: Narrowed::default(),
             reads_code: false,
+            page: SharedString::default(),
+            questions: Vec::new(),
             holds_the_question,
             texts: Vec::new(),
             box_height: Rc::default(),
             list: None,
+            leeway: leeway::Leeway::default(),
             rail: header::Rail::default(),
             usage_scroll: ScrollHandle::new(),
             models: ModelPanel::new(theme, window, cx),
@@ -371,6 +398,9 @@ impl RunWindowView {
             signing: None,
             grants_show_a_bar: true,
             selection: None,
+            cards,
+            cases: Cases::default(),
+            pointing: Pointing::default(),
             marked: None,
             arrived: BTreeMap::new(),
             relays: Relays::default(),
@@ -393,8 +423,7 @@ impl RunWindowView {
     }
 
     fn entries<'a>(&self, cx: &'a App) -> &'a [ThreadEntry] {
-        let thread = self.screen(cx).and_then(|screen| screen.window.thread());
-        thread.map_or(&[], |thread| thread.entries.as_slice())
+        self.screen(cx).map_or(&[], RunScreen::entries)
     }
 
     const fn roll(&self, side: Side) -> &Roll<Piece> {
@@ -443,21 +472,40 @@ impl RunWindowView {
                 }
                 self.act(action.clone(), cx);
             }
-            Does::Turn { row, open } => self.turn_row(row, *open, cx),
             Does::ShowTheRest { row, first } => {
                 self.turn_row(row, true, cx);
                 self.handle(first, cx).focus(window, cx);
             }
-            Does::Unfold { row, open, part } => {
-                self.turn_row(row, *open, cx);
-                if *open {
-                    self.act(Action::Opened(part.clone()), cx);
+            Does::Turn { row, open } => {
+                if !open && self.went_past(row) {
+                    // It closes over the person, who stays at its line.
+                    self.goes_to = Some(Aim::Entry(row.clone()));
                 }
+                self.turn_row(row, *open, cx);
             }
             Does::Show(evidence, at) => self.show(evidence.clone(), at.clone(), window, cx),
             Does::Section(section) => self.turn_to(*section, cx),
             Does::Point(at) => self.point(at.clone(), cx),
             Does::GoTo(entry) => self.go_to(entry.clone(), cx),
+            Does::GoToPart(part) => self.go_to_part(part.clone(), cx),
+            Does::Place { of, place, asks } => {
+                let mut place = place.clone();
+                if let Some(words) = self.selected_in(of) {
+                    place.words = words;
+                }
+                self.selection = None;
+                if *asks {
+                    self.act(Action::Chat(ChatAct::About(place)), cx);
+                } else {
+                    self.uncover_the_box(cx);
+                    self.act(Action::Quote(place), cx);
+                }
+            }
+            Does::ShowCase { entry, block, case } => {
+                let of = (entry.clone(), block.clone());
+                self.cases.insert(of, case.clone());
+                cx.notify();
+            }
             Does::OpenRun(run) => {
                 let run = run.clone();
                 self.connection.update(cx, |connection, cx| {
@@ -591,17 +639,22 @@ impl RunWindowView {
         }
     }
 
-    /// Takes the person to a row of the thread, open if it is a step, also where another holds it.
-    fn go_to(&mut self, entry: SharedString, cx: &mut Context<Self>) {
+    /// On a narrow window the side chat and the evidence lie over the thread.
+    fn uncover_the_thread(&self, cx: &mut Context<Self>) {
         self.uncover_the_box(cx);
         if self.shares.evidence == Lies::Over {
             self.show_evidence(None, None, cx);
         }
+    }
+
+    /// Takes the person to a row of the thread, open if it is a step, also where another holds it.
+    fn go_to(&mut self, entry: SharedString, cx: &mut Context<Self>) {
+        self.uncover_the_thread(cx);
         let run = self.run.clone();
         self.connection.update(cx, |connection, cx| {
             connection.bring_run_row(&run, &entry, cx);
         });
-        self.goes_to = Some(entry);
+        self.goes_to = Some(Aim::Entry(entry));
         cx.notify();
     }
 
@@ -703,6 +756,7 @@ impl RunWindowView {
             revision: screen.revision(),
             voices: screen.voices_revision(),
             quoting: screen.window.quoting(),
+            cases: self.cases.clone(),
             split: s.diff_mode == DiffViewMode::Split && self.shares.evidence_width() >= SPLIT_FITS,
             narrow: self.narrow.clone(),
             receipt: run.map_or(ReceiptStanding::NotVerified, |run| {
@@ -725,8 +779,14 @@ impl RunWindowView {
             .collect();
         let thread_showed = Showed::of(self.thread.rows());
         let page_showed = (!another_page).then(|| Showed::of(self.evidence.rows()));
-        let rows = thread::rows(screen, written.quoting.as_ref(), &mut self.talks);
+        let quoting = written.quoting.as_ref();
+        let rows = thread::rows(screen, quoting, &mut self.talks, &written.cases);
         self.thread.lay(rows, cx);
+        let rows = self.thread.rows().iter().enumerate();
+        self.questions = rows
+            .filter(|(_, row)| matches!(&*row.piece, Piece::Question { .. }))
+            .map(|(at, _)| at)
+            .collect();
         if !self.starts {
             let now = cx.background_executor().now();
             for row in self.thread.rows() {
@@ -746,11 +806,17 @@ impl RunWindowView {
                     lines: &mut self.lines,
                     narrow: &written.narrow,
                 };
-                evidence::rows(screen, evidence, written.quoting.as_ref(), &mut desk)
+                evidence::rows(screen, evidence, quoting, &mut desk)
             }
             None => Vec::new(),
         };
         self.reads_code = page.iter().any(|row| row.piece.has_lines());
+        let evidence = written.evidence.as_ref();
+        self.page = evidence
+            .map(|evidence| evidence::title(screen, evidence))
+            .unwrap_or_default();
+        self.pointing.beside =
+            evidence.and_then(|evidence| Lit::beside(evidence, screen.entries()));
         self.evidence.lay(page, cx);
         if another_page {
             let pointed = screen.pointed();
@@ -799,8 +865,8 @@ impl RunWindowView {
     }
 
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(entry) = self.goes_to.take() {
-            self.arrive_at(&entry, window, cx);
+        if let Some(aim) = self.goes_to.take() {
+            self.arrive_at(aim, window, cx);
         }
         let end = self.screen(cx).and_then(RunScreen::to_the_end);
         if end.is_some() && end != self.ended {
@@ -823,6 +889,14 @@ impl RunWindowView {
                     None => self.evidence_focus.clone(),
                 }
             }
+            Goal::Card(part) => {
+                let view = cx.entity();
+                // It changes what lies over the thread, which this paint already read.
+                window.defer(cx, move |_, cx| {
+                    view.update(cx, |view, cx| view.go_to_part(part, cx));
+                });
+                return;
+            }
             Goal::Asked(focus) => self.handle_of(&focus, cx),
             Goal::Answered(focus) => {
                 // Nobody who went on with something else loses their place to an answer.
@@ -844,16 +918,23 @@ impl RunWindowView {
         }
     }
 
-    fn arrive_at(&mut self, entry: &SharedString, window: &Window, cx: &mut Context<Self>) {
-        let Some(at) = self.thread.first_of(entry) else {
+    fn arrive_at(&mut self, aim: Aim, window: &Window, cx: &mut Context<Self>) {
+        let at = match &aim {
+            Aim::Entry(entry) => self.thread.first_of(entry),
+            Aim::Part(part) => self.row_of_part(part),
+        };
+        let Some(at) = at else {
             return;
         };
-        self.thread.go_to(at);
-        self.marked = Some((entry.clone(), cx.background_executor().now()));
+        match &aim {
+            Aim::Entry(_) => self.thread.go_to(at),
+            Aim::Part(part) => self.settle_on(part, at),
+        }
         let rows = self.thread.rows().iter().skip(at);
-        let control = (rows.take_while(|row| row.of == *entry))
+        let control = (rows.take_while(|row| aim.holds(row)))
             .find_map(|row| row.controls.first())
             .cloned();
+        self.marked = Some((aim, cx.background_executor().now()));
         let handle = match control {
             Some(control) => self.handle(&control, cx),
             None => self.thread_focus.clone(),
@@ -863,10 +944,10 @@ impl RunWindowView {
 
     // What moves.
 
-    /// How strongly the entry `of` is marked, while it is.
-    fn marked_now(&self, side: Side, of: &SharedString, cx: &App) -> Option<f32> {
-        let (marked, since) = self.marked.as_ref()?;
-        if side != Side::Thread || marked != of {
+    /// How strongly `row` is marked, while it is.
+    fn marked_now(&self, side: Side, row: &Row<Piece>, cx: &App) -> Option<f32> {
+        let (aim, since) = self.marked.as_ref()?;
+        if side != Side::Thread || !aim.is_at(row) {
             return None;
         }
         let gone = (cx.background_executor().now())
@@ -900,7 +981,7 @@ impl RunWindowView {
         let now = cx.background_executor().now();
         self.arrived
             .retain(|_, since| now.duration_since(*since) < ARRIVAL);
-        let marks = |(_, since): &(SharedString, Instant)| now.duration_since(*since) < MARK;
+        let marks = |(_, since): &(Aim, Instant)| now.duration_since(*since) < MARK;
         if !self.marked.as_ref().is_some_and(marks) {
             self.marked = None;
         }
@@ -947,6 +1028,7 @@ impl RunWindowView {
             .child(self.roll(side).holds_its_height())
             .child(list(self.roll(side).list.clone(), rows).size_full())
             .children(self.shows_what_grew(side, cx))
+            .children((side == Side::Thread).then(|| self.looks_at_what_shows(cx)))
     }
 
     /// What a relay says opens in its own row, so one at the edge of the column would open out of
@@ -994,11 +1076,13 @@ impl RunWindowView {
             &self.thread_focus,
             cx,
         );
+        let header = self.header_over_the_thread(t, cx);
         let mut middle = div()
             .relative()
             .size_full()
             .min_h_0()
             .child(column)
+            .children(header)
             .child(self.hears_who_came_back(cx));
         if fresh > 0 {
             let words = SharedString::from(format!("{fresh} new"));
@@ -1050,13 +1134,12 @@ impl RunWindowView {
     }
 
     fn evidence_pane(&mut self, t: &DesktopTheme, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.screen(cx).and_then(|screen| {
-            let evidence = screen.evidence()?;
-            Some((evidence::title(screen, evidence), evidence.clone()))
-        });
-        let Some((title, evidence)) = shown else {
+        let shown = self.screen(cx).and_then(RunScreen::evidence).cloned();
+        let Some(evidence) = shown else {
             return div().into_any_element();
         };
+        let title = self.page.clone();
+        let heard = Words::coded(&title).plain;
         let bar = match &evidence {
             Evidence::Record(section) => Some(self.record_bar(*section, t, cx)),
             _ => None,
@@ -1070,14 +1153,14 @@ impl RunWindowView {
             Side::Evidence,
             "run-evidence",
             role,
-            title.clone(),
+            heard.clone(),
             &self.evidence_focus,
             cx,
         );
         div()
             .id("run-side")
             .role(Role::Complementary)
-            .aria_label(title.clone())
+            .aria_label(heard)
             .debug_selector(|| "run-side".to_string())
             .size_full()
             .min_h_0()
@@ -1098,7 +1181,7 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Div {
-        let title = title.into();
+        let (title, painted) = with_code(&title.into(), t);
         let id = SharedString::from(closes);
         let handle = self.handle(&id, cx);
         div()
@@ -1124,7 +1207,7 @@ impl RunWindowView {
                     .line_height(t.scaled(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_primary())
-                    .child(title),
+                    .child(painted),
             )
             .child(
                 div()
@@ -1330,7 +1413,7 @@ impl Render for RunWindowView {
         let shown = self.screen(cx).map(|screen| {
             let now = self.store.read(cx).clock.now();
             (
-                screen.window.header(now),
+                screen.window.header(now, &TimeZone::system()),
                 screen.window.writing_box(now),
                 screen.evidence().is_some(),
                 screen.window.side_chat_is_open(),
@@ -1409,6 +1492,7 @@ impl Render for RunWindowView {
         }
         self.follow(window, cx);
         self.keep_moving(window, cx);
+        self.looks_where_a_person_points(window);
 
         let gone = self.way_gone(&t, cx);
         let covers = self.shares.evidence == Lies::Over;

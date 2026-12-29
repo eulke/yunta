@@ -72,14 +72,26 @@ fn is_range(lines: &str) -> bool {
 #[must_use]
 pub fn place_of(part: &Part) -> String {
     match part {
-        Part::Decision | Part::Plan | Part::Shape { .. } | Part::Shown { .. } => "overview".into(),
-        Part::Task { task }
-        | Part::Change { task, .. }
-        | Part::Proof { task }
-        | Part::ProofFile { task, .. } => format!("task:{task}"),
+        Part::Decision
+        | Part::Plan
+        | Part::Claim
+        | Part::Why
+        | Part::Picture
+        | Part::LookFirst
+        | Part::Outcomes
+        | Part::How
+        | Part::Money
+        | Part::Shape { .. }
+        | Part::Same
+        | Part::Unchecked
+        | Part::Shown { .. } => "overview".into(),
+        Part::Step { step }
+        | Part::Change { step, .. }
+        | Part::Proof { step }
+        | Part::ProofFile { step, .. } => format!("step:{step}"),
         Part::ChangedFile { path } => format!("file:{path}"),
         Part::Choices | Part::Choice { .. } => "choices".into(),
-        Part::OutOfScope => "out_of_scope".into(),
+        Part::LeftOut => "left_out".into(),
         Part::Risks => "risks".into(),
         Part::Findings | Part::Finding { .. } => "findings".into(),
         Part::QualifiedShown { inner, .. } => place_of(inner),
@@ -165,12 +177,12 @@ mod tests {
         let nowhere = Anchor::default();
         assert_eq!(decision(base, &at, &of, &nowhere).unwrap(), review);
         let anchor = Anchor {
-            place: Some("task:auth".into()),
+            place: Some("step:auth".into()),
             lines: Some("12-24".into()),
         };
         assert_eq!(
             decision(base, &at, &of, &anchor).unwrap(),
-            format!("{review}?place=task%3Aauth&lines=12-24")
+            format!("{review}?place=step%3Aauth&lines=12-24")
         );
         for base in ["file:///home/reviewer", "https://user:key@review.example"] {
             assert!(run(base, &at).is_err());

@@ -16,7 +16,9 @@ use yunta_domain::launch::SessionLaunch;
 use yunta_domain::outline::{RouteStop, RouteStopKind, StepStanding};
 use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, VisitState};
+use yunta_protocol::thread::{
+    AddresseeKind, DecisionState, NotInThePlan, ThreadEntry, ThreadEntryBody, VisitState,
+};
 use yunta_protocol::views::{
     NodeRouteView, Page, RunView, SessionAccounting, SessionView, VoiceMessage,
 };
@@ -85,15 +87,19 @@ impl Seen {
 
     /// The run moved, and its thread says one thing more at the end.
     fn something_happens(&mut self, id: &str) -> Outcome {
+        self.goes_on(|daemon| {
+            let entry = line(id, "Something happened");
+            daemon.served().at.thread.entries.push(entry);
+        })
+    }
+
+    /// The run moved, and the daemon has what `changes` leaves it with.
+    pub fn goes_on(&mut self, changes: impl FnOnce(&ScriptDaemon)) -> Outcome {
+        changes(&self.desk.daemon);
         let run = {
             let mut served = self.desk.daemon.served();
             served.at.run.revision += 1;
             served.at.thread.revision += 1;
-            served
-                .at
-                .thread
-                .entries
-                .push(line(id, "Something happened"));
             served.at.run.clone()
         };
         self.desk.daemon.push_run(&run)?;
@@ -101,7 +107,7 @@ impl Seen {
     }
 
     /// Where the row of `entry` starts, and how tall it is.
-    fn row(&mut self, entry: &str) -> Option<(f32, f32)> {
+    pub fn row(&mut self, entry: &str) -> Option<(f32, f32)> {
         let row = self.desk.bounds(&format!("row:{entry}"))?;
         Some((f32::from(row.top()), f32::from(row.size.height)))
     }
@@ -115,18 +121,18 @@ impl Seen {
         top + tall > f32::from(thread.top()) && top + tall <= f32::from(thread.bottom()) + 1.
     }
 
-    fn text(&mut self) -> Painted {
+    pub fn text(&mut self) -> Painted {
         self.desk
             .find(|at| at.role == "MultilineTextInput" && at.is_under("run-box"))
             .expect("the box has a text")
     }
 
-    fn sent(&self) -> Vec<Sent> {
+    pub fn sent(&self) -> Vec<Sent> {
         self.desk.daemon.served().sent.drain(..).collect()
     }
 }
 
-fn line(id: &str, text: &str) -> ThreadEntry {
+pub fn line(id: &str, text: &str) -> ThreadEntry {
     serde_json::from_value(json!({
         "id": id,
         "at": 1_766_569_500_000_i64,
@@ -542,27 +548,27 @@ fn the_space_bar_presses_or_scrolls_and_never_both() -> Outcome {
 #[test]
 fn evidence_lies_beside_the_thread_or_over_it() -> Outcome {
     let mut seen = Seen::at("plan_gate", TALL)?;
-    let task = seen
+    let step = seen
         .desk
-        .find(|at| at.id.ends_with("/task:cap") && at.is_under("run-thread"))
-        .expect("the plan has its tasks")
+        .find(|at| at.id.ends_with("/step:cap#open") && at.is_under("run-thread"))
+        .expect("the plan has its steps")
         .id;
-    seen.desk.click(&task)?;
+    seen.desk.click(&step)?;
     let thread = seen.desk.bounds("run-thread").expect("the thread stays");
-    let evidence = seen.desk.bounds("run-evidence").expect("the task shows");
+    let evidence = seen.desk.bounds("run-evidence").expect("the step shows");
     assert!(thread.right() <= evidence.left(), "one beside the other");
     seen.desk.press("escape")?;
     assert!(!seen.desk.shows("run-evidence"));
-    assert_eq!(seen.desk.focused()?.id, task);
+    assert_eq!(seen.desk.focused()?.id, step);
 
     seen.desk.is_this_big(850., TALL)?;
-    seen.desk.click(&task)?;
+    seen.desk.click(&step)?;
     assert!(seen.desk.shows("run-evidence"));
     assert!(!seen.desk.shows("run-thread"), "the evidence covers it");
     assert!(seen.desk.shows("run-box"), "the answer stays at hand");
     seen.desk.click("run-close-evidence")?;
     assert!(seen.desk.shows("run-thread"));
-    assert_eq!(seen.desk.focused()?.id, task);
+    assert_eq!(seen.desk.focused()?.id, step);
     Ok(())
 }
 
@@ -570,7 +576,7 @@ fn evidence_lies_beside_the_thread_or_over_it() -> Outcome {
 /// and what the run asks stays whole, buttons included.
 #[test]
 fn the_smallest_window_shows_whole_what_it_shows() -> Outcome {
-    /// Nine lines: enough to read a task and choose a line of it.
+    /// Nine lines: enough to read a step and choose a line of it.
     const READS: f32 = 190.;
     let mut seen = Seen::at("plan_gate", SMALLEST.1)?;
     seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
@@ -931,8 +937,8 @@ fn the_keys_reach_everything() -> Outcome {
         assert!(reached(id), "Tab never stops at `{id}`: {ids:?}");
     }
     assert!(
-        stops.iter().any(|stop| stop.id.ends_with("/task:cap")),
-        "Tab never stops at a task: {ids:?}"
+        stops.iter().any(|stop| stop.id.ends_with("/step:cap#open")),
+        "Tab never stops at a step: {ids:?}"
     );
     assert!(
         stops.iter().any(Painted::is_text),
@@ -1276,6 +1282,48 @@ fn a_long_notice_wraps_in_the_status_row() -> Outcome {
     let (most, _, tallest) = heights("Claude Code does not list this model. ".repeat(40))?;
     assert_eq!(most, line * 3.);
     assert!(tallest < row * 3.);
+    Ok(())
+}
+
+/// The words that warn of what is not in the plan lead to the first of those files, from the box
+/// and from the row of a question that is not in it.
+///
+/// Reached by: `crates/render/src/run_window/deciding.rs`, `crates/protocol/src/thread.rs`
+#[test]
+fn what_a_question_warns_of_opens_the_first_file() -> Outcome {
+    const WARNS: &str = "Two files were not in the plan. One is an existing test.";
+    const FIRST: &str = "tests/waits.sh";
+    for may_answer in [true, false] {
+        let mut seen = Seen::after("ship_gate", TALL, |daemon| {
+            let mut served = daemon.served();
+            let thread = &mut served.at.thread;
+            thread
+                .addressees
+                .retain(|to| may_answer || !matches!(to.to, AddresseeKind::Decision { .. }));
+            for entry in &mut thread.entries {
+                if let ThreadEntryBody::Decision {
+                    state: DecisionState::Open { .. },
+                    not_in_the_plan,
+                    ..
+                } = &mut entry.body
+                {
+                    *not_in_the_plan = Some(NotInThePlan {
+                        says: WARNS.into(),
+                        opens: FIRST.into(),
+                    });
+                }
+            }
+        })?;
+        let warns = |at: &Painted| at.label == WARNS && at.role == "Link";
+        let warning = seen.desk.find(warns).ok_or("nothing warns")?;
+        assert_eq!(warning.is_under("run-box"), may_answer, "{warning:?}");
+        seen.desk.click(&warning.id)?;
+        let run = seen.run.clone();
+        let open = seen.desk.store.read_with(&seen.desk.cx, |s, _| {
+            s.run_screen(&run).and_then(|it| it.evidence().cloned())
+        });
+        assert_eq!(open, Some(Evidence::File { path: FIRST.into() }));
+    }
     Ok(())
 }
 

@@ -52,6 +52,7 @@ use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
+use yunta_testkit::plans;
 use yunta_testkit::usage::{request_of, turn_of};
 
 const RUNNERS: &str = "version: 1
@@ -267,6 +268,7 @@ async fn answer(
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await
 }
@@ -288,6 +290,7 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
         ]),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await.unwrap()
 }
@@ -306,6 +309,7 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&go, alice()).await.unwrap()
 }
@@ -1446,13 +1450,13 @@ nodes:
   plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
   impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
 "#;
-    let plan = serde_json::json!({
-        "summary": "Write the result",
-        "tasks": [{
+    let plan = plans::filled(serde_json::json!({
+        "claim": "Write the result",
+        "steps": [{
             "id": "t1", "title": "Write it", "scope": ["src/**"],
             "criteria": [{ "cmd": "test -s src/result.txt", "proves": "it is there", "proof": [] }]
-        }]
-    });
+        }],
+    }));
     let project = Project::new(&[("impl", workflow)]);
     for stops_first in [false, true] {
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
@@ -2422,6 +2426,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     let run = engine.resolve_decision(&send(Some("opus")), alice()).await;
     let run = run.unwrap();

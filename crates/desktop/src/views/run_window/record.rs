@@ -10,7 +10,7 @@ mod usage;
 use gpui::SharedString;
 use jiff::tz::TimeZone;
 use yunta_domain::id::Timestamp;
-use yunta_render::run_window::record::{Fact, FactValue, RECORD, TASKS};
+use yunta_render::run_window::record::{Fact, FactValue, PLAN_STEPS, RECORD};
 
 pub(super) use events::{filters, Lines, Narrowed};
 
@@ -52,8 +52,8 @@ fn said_in(at: Timestamp, zone: TimeZone) -> String {
 
 /// What the total of a fact counts.
 fn counted_in(name: &str) -> Things {
-    if name == TASKS {
-        signs::TASKS
+    if name == PLAN_STEPS {
+        signs::STEPS
     } else {
         signs::REVIEW_REPORTS
     }

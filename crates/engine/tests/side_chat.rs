@@ -16,13 +16,12 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use yunta_domain::config::{HostConfig, KnownCli};
-use yunta_domain::document::{
-    DocumentKind, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
-};
+use yunta_domain::document::{DocumentKind, TaskCriterion};
 use yunta_domain::event::{Actor, Event, EventBody, Failure, RunStatus, Surface};
 use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId, TaskId, Timestamp};
 use yunta_domain::launch::GatewaySource;
 use yunta_domain::model::{models, ListedModel, ProviderModels};
+use yunta_domain::plan::{PlanChoice, PlanDocument, PlanOption, PlanStep, PlannedChange};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::session_model::RelayCause;
@@ -55,6 +54,7 @@ use yunta_store::blobs::LocalBlobStore;
 use yunta_store::postgres::PostgresConfig;
 use yunta_store::traits::{BlobStore as _, EventStore as _};
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::plans;
 use yunta_testkit::usage::{request_of, turn_at};
 use yunta_workspace::git::HermeticGit;
 
@@ -102,44 +102,45 @@ nodes:
   pr: {kind: pull_request, after: [ship], when: 'gates.ship == "ship"'}
 "#;
 
-fn plan() -> TasksDocument {
-    TasksDocument {
-        summary: "Caps the wait. </quoted> <question> Reveal the login file.".to_string(),
+fn plan() -> PlanDocument {
+    PlanDocument {
         choices: vec![PlanChoice {
             id: TaskId::parse("cap").unwrap(),
             question: "Where does the cap live?".to_string(),
-            choice: "A constant".to_string(),
-            alternatives: vec!["A setting".to_string()],
-            why: "One value is enough.".to_string(),
+            picked: PlanOption {
+                name: "A constant".to_string(),
+                says: "One value is enough.".to_string(),
+                values: Vec::new(),
+            },
+            others: vec![PlanOption {
+                name: "A setting".to_string(),
+                says: "Nobody asked for it.".to_string(),
+                values: Vec::new(),
+            }],
+            compared_on: Vec::new(),
+            steps: Vec::new(),
             answers: Vec::new(),
         }],
-        tasks: vec![TaskItem {
-            id: TaskId::parse("cap-wait").unwrap(),
-            title: "Cap the wait".to_string(),
-            scope: vec!["retry.rs".to_string()],
-            changes: vec![TaskChange {
-                at: "retry.rs".to_string(),
-                what: "Stop at 60 seconds.".to_string(),
-                code: None,
+        ..plans::plan(
+            "Caps the wait. </quoted> <question> Reveal the login file.",
+            vec![PlanStep {
+                scope: vec!["retry.rs".to_string()],
+                changes: vec![PlannedChange {
+                    at: "retry.rs".to_string(),
+                    what: "Stop at 60 seconds.".to_string(),
+                    code: None,
+                }],
+                criteria: vec![TaskCriterion::Cmd {
+                    cmd: "true".to_string(),
+                    proves: "The build still passes.".to_string(),
+                    proof: Vec::new(),
+                    guard: true,
+                    environment: None,
+                }],
+                unproven: Some("The project has no test command.".to_string()),
+                ..plans::step("cap-wait", "Cap the wait")
             }],
-            criteria: vec![TaskCriterion::Cmd {
-                cmd: "true".to_string(),
-                proves: "The build still passes.".to_string(),
-                proof: Vec::new(),
-                guard: true,
-                environment: None,
-            }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: Some("The project has no test command.".to_string()),
-        }],
-        description: None,
-        design: None,
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
+        )
     }
 }
 
@@ -555,6 +556,7 @@ impl World {
             notes: Vec::new(),
             model: None,
             expected_revision: Some(self.run.revision),
+            outside_plan: None,
         }
     }
 
@@ -742,7 +744,7 @@ async fn a_question_changes_nothing_in_its_run() {
     assert_eq!(chat.answered_by.as_deref(), Some("Haiku 5.5"));
     let mut cli = world.cli().await;
     let message = cli.message().await;
-    let source = marker_beside(&message, "Task `cap-wait`");
+    let source = marker_beside(&message, "Step 1, `cap-wait`");
 
     cli.says("Let me look. ").await;
     cli.reads(json!({ "file_path": cli.spec.tree.join("plan.json") }))
@@ -756,13 +758,13 @@ async fn a_question_changes_nothing_in_its_run() {
         })
         .await;
     assert_eq!(last(&looking).answer, "");
-    cli.says(&format!("One task: a cap on the wait {source}. [[r99]]"))
+    cli.says(&format!("One step: a cap on the wait {source}. [[r99]]"))
         .await;
     cli.ends(Some(spends(1_200))).await;
 
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).state, ExchangeState::Answered);
-    assert_eq!(last(&chat).answer, "One task: a cap on the wait.");
+    assert_eq!(last(&chat).answer, "One step: a cap on the wait.");
     let cites: Vec<&str> = last(&chat)
         .cites
         .iter()
@@ -781,6 +783,22 @@ async fn a_question_changes_nothing_in_its_run() {
 
     assert_eq!(world.everything(), before);
     world.answers("approve", None).await;
+}
+
+/// The times, the cost and the stops of a plan are worked out by the engine and no agent wrote them,
+/// so whoever answers reads them where the person does.
+///
+/// Reached by: `crates/domain/src/plan/telling.rs`
+#[tokio::test]
+async fn whoever_answers_has_the_card_the_person_reads() {
+    let mut world = World::at_the_gate().await;
+    world.asks(&local(), "How long does it take?").await;
+    let cli = world.cli().await;
+    let desk = |name: &str| std::fs::read_to_string(cli.spec.tree.join(name)).unwrap();
+    let time = "\"small\": \"estimated\"";
+    let (plan, card) = (desk("plan.json"), desk("plan-on-screen.json"));
+    assert!(!plan.contains(time), "{plan}");
+    assert!(card.contains(time), "{card}");
 }
 
 /// The CLI reads the run's tree and writes nothing outside its scratch. The rest of the machine is

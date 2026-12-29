@@ -7,11 +7,12 @@
 //!
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
+//! - `columns`: Styled text set in a number of columns, and a document that a terminal prints whole.
 //! - `mark`: The tone of each state, for the screens that take their words from here.
 //! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
-//! - `plan`: A decision and a plan as a page, the line of each option, and what an answer brings before a person gives it.
+//! - `plan`: A decision and a plan as a page, the card of a plan as text with its drawings in characters, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
 //! - `provider_probe`: Where the probe of one provider stands, for the screens that ask for one and wait.
 //! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
@@ -25,6 +26,7 @@
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
 pub(crate) mod blocks;
+pub mod columns;
 pub mod mark;
 pub mod method_views;
 pub mod model_picker;
@@ -46,10 +48,12 @@ pub mod words;
 mod tests {
     use surco_cli::{ColorDepth, GlyphSet, Terminal};
     use surco_tokens::Theme;
-    use yunta_domain::document::Passage;
+    use yunta_domain::document::{Passage, TaskCriterion};
+    use yunta_domain::id::Timestamp;
     use yunta_domain::outline::BaseStatus;
-    use yunta_protocol::views::DecisionView;
+    use yunta_protocol::views::{BaseCriterionView, DecisionView};
 
+    use crate::plan::card::Reading;
     use crate::plan::render_decision;
     use crate::stories::{all_stories, sample_plan_review_decision};
 
@@ -191,7 +195,12 @@ mod tests {
         ] {
             let resolved = serde_json::from_value(result.clone()).unwrap();
             assert_eq!(&applied_lines(&resolved), after);
-            let page = render_method_result(Method::DecisionResolve, &result).unwrap();
+            let page = render_method_result(
+                Method::DecisionResolve,
+                &result,
+                Reading::at(Timestamp::example()),
+            )
+            .unwrap();
             let cells = plain_terminal(140, GlyphSet::Unicode).draw(&page);
             let markdown = surco_markdown::page(&page);
             for line in after {
@@ -216,7 +225,8 @@ mod tests {
                 vec!["1. Grant 7m 30s more (grant)", "2. Stop run (stop)"],
             ),
         ] {
-            let output = plain_terminal(140, GlyphSet::Unicode).draw(&render_decision(view));
+            let output = plain_terminal(140, GlyphSet::Unicode)
+                .draw(&render_decision(view, Reading::at(Timestamp::example())));
             for needle in lines.iter().map(String::as_str).chain(typed) {
                 assert!(output.contains(needle), "missing {needle:?} in:\n{output}");
             }
@@ -253,7 +263,8 @@ mod tests {
                 "warnings": [], "issues": [], "project_initialized": true, "follows": follows,
             });
             for (method, answer) in [(Method::RunGet, run), (Method::RunPreflight, report)] {
-                let page = render_method_result(method, &answer).unwrap();
+                let page = render_method_result(method, &answer, Reading::at(Timestamp::example()))
+                    .unwrap();
                 let shown = plain_terminal(140, GlyphSet::Unicode).draw(&page);
                 assert!(shown.contains(earlier), "{shown}");
                 match told {
@@ -274,24 +285,56 @@ mod tests {
         criterion.criterion_id = "spec:global-flag:t1".into();
         criterion.command = "test -f required".into();
         criterion.proof_files.clear();
-        let doc = render_decision(&view);
+        let doc = render_decision(&view, Reading::at(Timestamp::example()));
         let output = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
         assert!(output.contains("test -f required"));
         assert!(output.contains("spec:global-flag:t1"));
     }
 
+    /// Whoever approves reads what the plan is before the commands that prove it, and each of these
+    /// once: the plan says its own under the step it is about.
+    #[test]
+    fn a_decision_shows_its_plan_before_the_checks_the_plan_does_not_say() {
+        let mut view = sample_plan_review_decision();
+        let step = &mut view.plan.as_mut().unwrap().steps[0];
+        step.criteria = vec![TaskCriterion::Cmd {
+            cmd: "sh tests/flag.sh".into(),
+            proves: "The flag is read".into(),
+            proof: Vec::new(),
+            guard: false,
+            environment: None,
+        }];
+        let ahead = |command: &str| BaseCriterionView {
+            criterion_id: format!("spec:{command}"),
+            command: command.into(),
+            base_status: BaseStatus::Pending,
+            ..view.base_criteria[0].clone()
+        };
+        view.base_criteria = vec![ahead("sh tests/flag.sh"), ahead("sh tests/two_homes.sh")];
+        let doc = render_decision(&view, Reading::at(Timestamp::example()));
+        let page = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
+        assert_eq!(page.matches("sh tests/flag.sh").count(), 1, "{page}");
+        let plan = page.find("Support global pack flag").unwrap();
+        let loose = page.find("Proposed check spec:sh tests/two_homes.sh");
+        assert!(plan < loose.unwrap(), "{page}");
+    }
+
     #[test]
     fn a_check_that_has_not_run_on_the_base_is_not_counted_as_passing_there() {
         let page = |view: &DecisionView| {
-            plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(view))
+            plain_terminal(120, GlyphSet::Unicode)
+                .draw(&render_decision(view, Reading::at(Timestamp::example())))
         };
         let mut view = sample_plan_review_decision();
         let judged = page(&view);
         assert!(judged.contains("red on base"), "{judged}");
         assert!(!judged.contains("not run on the base"), "{judged}");
 
-        for check in &mut view.base_criteria {
-            check.base_status = BaseStatus::Pending;
+        for (nth, check) in view.base_criteria.iter_mut().enumerate() {
+            check.base_status = match nth {
+                0 => BaseStatus::Skipped,
+                _ => BaseStatus::Pending,
+            };
         }
         let ahead = page(&view);
         let count = view.base_criteria.len();
@@ -300,14 +343,29 @@ mod tests {
             "{ahead}"
         );
         assert!(!ahead.contains("0 red on base"), "{ahead}");
+
+        // A test written for a step repeats a command of its plan.
+        let checks = view.base_criteria.clone().into_iter();
+        view.base_criteria.extend(checks.map(|mut check| {
+            check.criterion_id = format!("spec:{}", check.criterion_id);
+            check
+        }));
+        let repeated = page(&view);
+        assert!(
+            repeated.contains(&format!("{count} not run on the base")),
+            "{repeated}"
+        );
     }
 
     #[test]
     fn decision_page_keeps_identical_line_and_item_numbers_in_cells_and_markdown() {
         let decision = sample_plan_review_decision();
-        let doc = render_decision(&decision);
+        let doc = render_decision(&decision, Reading::at(Timestamp::example()));
 
-        let cells_out = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
+        // Wide enough for each sentence in one line.
+        let columns = 200;
+        let fitted = crate::columns::fitted(&doc, usize::from(columns));
+        let cells_out = plain_terminal(columns, GlyphSet::Unicode).draw(&fitted);
         let md_out = surco_markdown::page(&doc);
 
         for needle in [
@@ -317,10 +375,14 @@ mod tests {
             "10",
             "assert_eq!(make_fixture(), 3);",
             "[your note] Also assert zero side effects.",
-            "1. Remote registry mirrors",
-            "2. Signed third-party bundles",
-            "1. Stale lockfile entries when switching branches",
-            "2. Permission denied on read-only home directory",
+            "Remote registry mirrors",
+            "1@left_out",
+            "Signed third-party bundles",
+            "2@left_out",
+            "Stale lockfile entries when switching branches",
+            "1@risks",
+            "Permission denied on read-only home directory",
+            "2@risks",
         ] {
             assert!(
                 cells_out.contains(needle),
@@ -340,7 +402,7 @@ mod tests {
         for proof in view.proof_files.values_mut() {
             *proof = source.to_string();
         }
-        let tasks = view.plan.as_mut().map(|plan| &mut plan.tasks);
+        let tasks = view.plan.as_mut().map(|plan| &mut plan.steps);
         for change in tasks
             .into_iter()
             .flatten()
@@ -351,7 +413,8 @@ mod tests {
         for note in &mut view.notes {
             note.passage = Passage::new(line, line).ok();
         }
-        plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(&view))
+        plain_terminal(120, GlyphSet::Unicode)
+            .draw(&render_decision(&view, Reading::at(Timestamp::example())))
     }
 
     #[test]

@@ -260,6 +260,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
         parked_session: Some(session.clone()),
         discarded_auto: None,
         allowed_approvers: None,
+        about: None,
     });
     for (seq, body) in (1..).zip(bodies) {
         engine
@@ -2129,6 +2130,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         })
         .unwrap();

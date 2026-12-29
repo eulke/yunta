@@ -91,7 +91,7 @@ pub(crate) fn workflows() -> Vec<WorkflowSummaryView> {
         ),
         listed(
             "fragua",
-            "Plan, gate review, task implementation, and independent verification.",
+            "Plan, gate review, implementation, and independent verification.",
             vec![request("What do you want to build")],
         ),
     ]
@@ -612,7 +612,7 @@ fn target(run: &RunRequest) -> RunTargetView {
         writable_paths: if writes { paths(&["**"]) } else { Vec::new() },
         dynamic_scope: false,
         protected_paths: if writes {
-            paths(&[".git", ".yunta", "AGENTS.md", "CLAUDE.md"])
+            paths(&yunta_domain::protected::RULES_OF_A_RUN)
         } else {
             Vec::new()
         },

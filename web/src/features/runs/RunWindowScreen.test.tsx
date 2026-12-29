@@ -17,6 +17,7 @@ import {
   Layout,
   offScreen,
   onScreen,
+  paneIsRead,
   passes,
   ROW,
   RUN_ADDRESS,
@@ -277,16 +278,20 @@ describe("the thread under the person who reads", () => {
   it("keeps the plan they read when another round replaces it, until they follow the end", async () => {
     const app = await open("plan_gate");
     const { thread: told } = app.daemon.at;
-    const card = () => document.querySelector("#entry-plan\\:plan\\:1 .run-card");
+    const isOpen = () =>
+      document.querySelector("#entry-plan\\:plan\\:1 .plan-card[data-line=false]") !== null;
+    expect(isOpen()).toBe(true);
     await scrollTo(ROW);
     told.entries = told.entries.map((row) =>
-      row.body.kind === "plan" ? { ...row, body: { ...row.body, standing: "replaced" } } : row,
+      row.body.kind === "plan"
+        ? { ...row, body: { ...row.body, card: { ...row.body.card, standing: "replaced" } } }
+        : row,
     );
     await arrive(app);
-    expect(card()).toBeTruthy();
+    expect(isOpen()).toBe(true);
     await app.user.click(button("1 new"));
     await arrive(app);
-    expect(card()).toBeNull();
+    expect(isOpen()).toBe(false);
   });
 
   it("closes the step that ends while they follow it", async () => {
@@ -507,7 +512,7 @@ describe("the thread under the person who reads", () => {
 describe("what an address opens", () => {
   it("is the decision it names, in the box and at its place of the thread", async () => {
     await open("failed_and_scope_asked", { at: `${RUN_ADDRESS}/decisions/${SCOPE}` });
-    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Let step 2 change src/clock.rs?" })).toBeTruthy();
     expect(Layout.under("decision:scope")).toBeLessThanOrEqual(GAP);
   });
 
@@ -528,19 +533,23 @@ describe("what an address opens", () => {
     await app.user.type(message(), "Count them too.");
     await act(() => app.router.navigate({ to: `${RUN_ADDRESS}/decisions/${SCOPE}` as never }));
     await settle();
-    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Let step 2 change src/clock.rs?" })).toBeTruthy();
     // What was written for the failure stays with the failure.
     expect(message().value).toBe("");
   });
 
   it.each([
-    ["place=task:cap", "Cap the delay at one minute"],
+    ["place=step:cap", "1. Cap the delay at one minute"],
     ["place=file:src/retry.rs&lines=8", "src/retry.rs"],
-    ["place=choice:where", "Where does the cap live?"],
+    ["place=proofs", "How each change is checked"],
+    ["place=touches", "What it touches"],
+    ["place=cost", "Cost"],
+    ["place=sources", "Where this plan comes from"],
     ["record=usage", "Record"],
     ["record=receipt", "Record"],
   ])("is the evidence %s names", async (search, title) => {
     await open("plan_gate", { at: `${RUN_ADDRESS}?${search}` });
+    await paneIsRead();
     expect(within(evidence() as HTMLElement).getByRole("heading", { level: 2 }).textContent).toBe(
       title,
     );
@@ -550,7 +559,7 @@ describe("what an address opens", () => {
     const app = await open("plan_gate");
     await app.user.click(button(/Cap the delay at one minute/));
     await settle();
-    expect(app.router.state.location.search).toMatchObject({ place: "task:cap" });
+    expect(app.router.state.location.search).toMatchObject({ place: "step:cap" });
     await app.user.click(within(evidence() as HTMLElement).getByRole("button", { name: "Close" }));
     await settle();
     expect(app.router.state.location.search).toEqual({});
@@ -710,6 +719,7 @@ describe("one thing at a time where the page is narrow", () => {
     );
     await app.user.click(button(/Cap the delay at one minute/));
     expect([evidence() !== null, sideChat()]).toEqual([true, null]);
+    await paneIsRead();
     const [quote] = within(evidence() as HTMLElement).getAllByRole("button", { name: /^Quote in/ });
     await app.user.click(quote as HTMLElement);
     expect(evidence()).toBeNull();
@@ -739,14 +749,15 @@ describe("the keys", () => {
     const shown = () => evidence()?.querySelector("h2")?.textContent;
     document.body.focus();
     await keyboard("j");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await keyboard("j");
-    expect(shown()).toBe("Stop the overflow at attempt 64");
+    expect(shown()).toBe("2. Stop the overflow at attempt 64");
     await keyboard("k");
-    expect(shown()).toBe("Cap the delay at one minute");
+    expect(shown()).toBe("1. Cap the delay at one minute");
     await settle();
     await keyboard("n");
-    expect(shown()).toBe("The rest of the plan");
+    // Both steps were opened, so what is left to read is on the card itself.
+    expect(document.activeElement?.id).toBe("plan:plan:1/block:choices");
     await keyboard("[[");
     expect(shown()).toBe("Record");
     await keyboard("[[");
@@ -817,6 +828,61 @@ describe("the keys", () => {
     await app.user.click(within(sideChat() as HTMLElement).getByRole("textbox"));
     await app.user.keyboard("{Escape}");
     expect(sideChat()).toBeNull();
+  });
+});
+
+describe("how far the run goes by itself after the yes", () => {
+  const opens = () => document.querySelector(".run-leeway > [role=button]") as HTMLElement;
+  const ways = () => screen.queryByRole("radiogroup", { name: "Only for this plan" });
+  const way = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
+
+  it("is changed with the keyboard alone, and closes with Escape before what was open", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(button("Record"));
+    opens().focus();
+    await app.user.keyboard("{Enter}");
+    expect(opens().getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(opens());
+    way("Go on and say so").focus();
+    await app.user.keyboard("{ArrowDown}");
+    expect([way("Always ask first").checked, ways() !== null], "a walk is no choice yet").toEqual([
+      true,
+      true,
+    ]);
+    await app.user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(way("Stay inside the plan"));
+    await app.user.keyboard("{Escape}");
+    expect([ways(), evidence() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(opens());
+    expect(opens().textContent).toBe("on its own, inside the plan");
+    await app.user.keyboard(" ");
+    expect(way("Stay inside the plan").checked).toBe(true);
+    await app.user.keyboard(" ");
+    expect(ways()).toBeNull();
+    await app.user.keyboard("{Escape}");
+    expect(evidence()).toBeNull();
+  });
+
+  it("closes at a pick with the pointer, with the person on the words that say it", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(opens());
+    await app.user.click(way("Always ask first"));
+    expect(ways()).toBeNull();
+    expect(document.activeElement).toBe(opens());
+    expect(opens().textContent).toBe("asks you before it goes outside the plan");
+  });
+
+  it("leaves in reach what the organization rules out, with its reason", async () => {
+    const app = await open("plan_gate_with_a_floor");
+    await app.user.click(opens());
+    const out = way("Go on and say so");
+    const why = document.getElementById(out.getAttribute("aria-describedby") ?? "");
+    expect(why?.textContent).toMatch(/Here you can only be stricter\.$/);
+    way("Ask first in some cases").focus();
+    await app.user.keyboard("{ArrowUp}");
+    expect([document.activeElement, out.checked]).toEqual([out, false]);
+    await app.user.click(out);
+    expect([ways() !== null, way("Ask first in some cases").checked]).toEqual([true, true]);
   });
 });
 

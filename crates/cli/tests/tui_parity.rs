@@ -163,7 +163,7 @@ nodes:
                 "decide",
                 &cli_run_id,
                 "--note",
-                "plan",
+                "how",
                 "Looks sharp",
             ]),
             &cli_tx,
@@ -297,6 +297,20 @@ nodes:
                     assert_eq!(n1, n2);
                     assert_eq!(t1, t2);
                     assert_eq!(s1, s2);
+                    assert_eq!(sha1.len(), 40);
+                    assert_eq!(sha2.len(), 40);
+                }
+                (
+                    EventBody::ChangeRecorded {
+                        commit: sha1,
+                        change: c1,
+                    },
+                    EventBody::ChangeRecorded {
+                        commit: sha2,
+                        change: c2,
+                    },
+                ) => {
+                    assert_eq!(c1, c2, "both runs changed the same files");
                     assert_eq!(sha1.len(), 40);
                     assert_eq!(sha2.len(), 40);
                 }

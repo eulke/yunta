@@ -24,11 +24,11 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigCheckParams, ConfigSaveParams, InitiativeIdParams, InitiativeListResult,
-    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
-    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
-    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
+    ConfigCheckParams, ConfigEditParams, ConfigSaveParams, InitiativeIdParams,
+    InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
+    KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
+    LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
+    Method, MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
     ProviderModelsParams, ProviderPricesParams, ProviderProbeParams, ProviderProbeResult,
     ProviderQuotasParams, Refresh, ResumeSubmission, Role, RunDeleteParams, RunGrantParams,
     RunGrantPreviewParams, RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams,
@@ -222,6 +222,8 @@ pub enum Effect {
     },
     PreviewSettings {
         scope: SettingsScope,
+        /// The one a person looks at, beside their own settings.
+        project: Option<String>,
         source: String,
         generation: u64,
     },
@@ -493,9 +495,17 @@ impl Effect {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
             Self::GetConfig { scope, .. } => json!({ "scope": scope }),
-            Self::PreviewSettings { scope, source, .. } => {
-                json!({"scope":scope.as_str(),"source":source,"edits":[]})
-            }
+            Self::PreviewSettings {
+                scope,
+                project,
+                source,
+                ..
+            } => to_json(ConfigEditParams {
+                scope: scope.as_str().to_string(),
+                project: project.clone(),
+                source: source.clone(),
+                edits: Vec::new(),
+            }),
             Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
@@ -1873,6 +1883,7 @@ mod tests {
             },
             Effect::PreviewSettings {
                 scope: SettingsScope::Person,
+                project: Some("shop".into()),
                 source: "version: 1\n".into(),
                 generation: 1,
             },

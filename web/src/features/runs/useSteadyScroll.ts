@@ -19,6 +19,11 @@ interface Held {
   readonly top: number;
 }
 
+/** What changes by itself inside an entry, so that the part a person reads is held and not the top. */
+const PARTS = "[data-held], [data-place]";
+/** What stays over the parts of an entry while they go under it. */
+const COVERS = "[data-covers]";
+
 /**
  * The scroll of a pane whose content changes while a person reads it.
  *
@@ -36,7 +41,11 @@ class SteadyScroll {
   /** The rows that came since the person left the end. */
   fresh = 0;
   private pane: HTMLElement | null = null;
-  private held: Held | null = null;
+  /**
+   * What the person reads: the smallest part of an entry that has parts, then what is around it, for
+   * when that part goes away.
+   */
+  private held: readonly Held[] = [];
   private follows = false;
   /** Every row there was, by its name. */
   private readonly seen = new Set<string>();
@@ -45,7 +54,7 @@ class SteadyScroll {
   /** The line that the person pressed last, while what it opened can still be on its way. */
   private opened: Element | null = null;
   /**
-   * `held` is an entry the thread was taken to. It keeps the place it was given until the person
+   * `held` is what the thread was taken to. It keeps the place it was given until the person
    * scrolls, because the entries around it take their real height only once they are in sight.
    */
   private shows = false;
@@ -88,11 +97,12 @@ class SteadyScroll {
     if (!pane) return;
     const arrived = this.arrived(pane);
     this.note(pane);
-    if ((arrived && this.follows) || !this.held?.element.isConnected) this.shows = false;
+    const held = this.held.find(({ element }) => element.isConnected);
+    if ((arrived && this.follows) || !held) this.shows = false;
     if (this.follows && !this.shows) {
       this.follow(pane, arrived);
-    } else if (this.held?.element.isConnected) {
-      const to = pane.scrollTop + this.movedBy(this.held);
+    } else if (held) {
+      const to = pane.scrollTop + this.movedBy(held);
       if (this.shows) this.goTo(pane, to);
       else this.stay(pane, to);
       if (this.shows) this.follows = this.isAtTheEnd(pane);
@@ -112,18 +122,18 @@ class SteadyScroll {
     this.follows = this.isAtTheEnd(pane);
   }
 
-  /** Goes to `entry`, and holds it. */
-  show(entry: Element): void {
+  /** Goes to `element`, an entry or a part of one with `covered` pixels over it, and holds it. */
+  show(element: Element, covered = 0): void {
     const { pane } = this;
     if (!pane) return;
+    const over = covered + OVER_AN_ENTRY;
     this.endOf(pane);
-    this.goTo(pane, this.topOf(entry, pane) - OVER_AN_ENTRY);
-    const { top } = pane.getBoundingClientRect();
-    this.showing(pane, { element: entry, top: top + OVER_AN_ENTRY });
+    this.goTo(pane, this.topOf(element, pane) - over);
+    this.showing(pane, { element, top: pane.getBoundingClientRect().top + over });
   }
 
   private showing(pane: HTMLElement, held: Held): void {
-    this.held = held;
+    this.held = [held];
     this.shows = true;
     this.opened = null;
     this.follows = this.isAtTheEnd(pane);
@@ -131,10 +141,10 @@ class SteadyScroll {
     this.say(pane);
   }
 
-  /** What the person has in sight, for `putBack`. */
+  /** What the person has in sight, for `putBack`: something that has a name on the page. */
   get inSight(): Held | null {
-    const { held } = this;
-    return held && { element: held.element, top: held.element.getBoundingClientRect().top };
+    const element = this.held.find((held) => held.element.id)?.element;
+    return element ? { element, top: element.getBoundingClientRect().top } : null;
   }
 
   /** Puts `element` at `top` of the screen, where a person left it, and holds it. */
@@ -165,7 +175,7 @@ class SteadyScroll {
   fold(line: Element, opens: boolean, change: () => void): void {
     const { pane } = this;
     const held = { element: line, top: line.getBoundingClientRect().top };
-    this.held = held;
+    this.held = [held];
     this.follows = false;
     this.shows = false;
     change();
@@ -264,7 +274,7 @@ class SteadyScroll {
     return pane.scrollHeight - pane.scrollTop - pane.clientHeight < AT_THE_END;
   }
 
-  /** Remembers the first entry in sight and where it stands. */
+  /** Remembers the first entry in sight, or the first part of it, and where it stands. */
   private hold(pane: HTMLElement): void {
     const { top } = pane.getBoundingClientRect();
     const entries = pane.firstElementChild?.children ?? [];
@@ -277,9 +287,27 @@ class SteadyScroll {
       if (bottom > top) to = middle;
       else from = middle + 1;
     }
-    const element = entries[from];
-    this.held = element ? { element, top: element.getBoundingClientRect().top } : null;
+    const entry = entries[from];
+    if (!entry) {
+      this.held = [];
+      return;
+    }
+    const around = [entry];
+    // An entry that starts in sight is held by its top.
+    if (entry.getBoundingClientRect().top < top) around.unshift(...partsRead(entry, top));
+    this.held = around.map((element) => ({ element, top: element.getBoundingClientRect().top }));
   }
+}
+
+/** The first part of `entry` under `top`, or under what covers its parts: the innermost first. */
+function partsRead(entry: Element, top: number): readonly Element[] {
+  const line = entry.querySelector(COVERS)?.getBoundingClientRect().bottom ?? top;
+  const read: Element[] = [];
+  for (const part of entry.querySelectorAll(PARTS)) {
+    if (read[0] && !read[0].contains(part)) break;
+    if (part.getBoundingClientRect().bottom > line) read.unshift(part);
+  }
+  return read;
 }
 
 /** The names of the rows that `selector` finds in `of`. */

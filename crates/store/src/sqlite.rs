@@ -15,11 +15,11 @@ use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use yunta_domain::bridges::AccountLink;
 use yunta_domain::event::{
-    Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
+    Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, TaskRef,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    BridgeName, DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp,
+    BridgeName, DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, TaskId, Timestamp,
     WorkflowName,
 };
 use yunta_domain::ingestion::{Cooldown, IncidentKey};
@@ -31,8 +31,11 @@ use crate::migrations::{
 };
 use crate::server_state::account_link;
 use crate::spend::{economics_of_runs, RunTurns};
+use crate::standing::{
+    a_step_waits, moves_a_run, needs_the_fold, read_status, HeldColumns, LIVE, MOVES_A_RUN,
+};
 use crate::traits::{
-    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
+    DueTask, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
 };
 
@@ -48,6 +51,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "side_chat",
     "decisions",
     "decision_runs",
+    "held_tasks",
     "run_open_findings",
     "run_starters",
     "run_external_refs",
@@ -77,7 +81,7 @@ fn active_worker_slots(
 /// How many runs go on and how many wait, read from the index of their status. One pass over the
 /// table would read every run that ended as well.
 pub(crate) const LIVE_AND_WAITING_RUNS: &str = "SELECT
-    (SELECT COUNT(*) FROM runs WHERE status = 'running'),
+    (SELECT COUNT(*) FROM runs WHERE status IN ('running', 'held')),
     (SELECT COUNT(*) FROM runs WHERE status = 'waiting')";
 
 pub(crate) const ACTIVE_WORKER_SLOTS: &str = "SELECT rs.project_id, COUNT(*)
@@ -714,13 +718,17 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         use_delivery_in(&tx, delivery_key.as_deref(), at)?;
-        let existing: Option<(String, i64)> = tx
-            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
-            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        let existing: Option<(String, i64, bool)> = tx
+            .prepare_cached("SELECT status, last_seq, holds_place FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
-        let (status_s, last_seq_i) = match existing {
+        let (status_s, last_seq_i, held_a_place) = match existing {
             Some(existing) => existing,
-            None if parallel_runs.is_some() && expected_last_seq == Some(0) => (String::new(), 0),
+            None if parallel_runs.is_some() && expected_last_seq == Some(0) => {
+                (String::new(), 0, false)
+            }
             None => return Ok(None),
         };
         if status_s == "finished" || status_s == "closed" {
@@ -758,7 +766,7 @@ impl SqliteStore {
             next_seq = next_seq.saturating_add(1);
         }
         if let Some(limit) = parallel_runs {
-            check_its_place(&tx, run, &status_s, limit)?;
+            check_its_place(&tx, run, held_a_place, limit)?;
         }
         if let Some(ref wq_row) = enqueue_worker {
             let active_lease: Option<i64> = tx
@@ -795,9 +803,7 @@ impl SqliteStore {
                 ])?;
             }
         }
-        let status_changed = appended
-            .iter()
-            .any(|ev| event_may_change_run_status(&ev.body));
+        let status_changed = appended.iter().any(|ev| moves_a_run(&ev.body));
         let counts = if status_changed {
             Some(count_live_and_waiting_on_conn(&tx)?)
         } else {
@@ -870,7 +876,7 @@ impl SqliteStore {
             )
         });
         if needs_validation {
-            if status_s != "running" && status_s != "waiting" {
+            if !read_status(&status_s).is_live() {
                 return Err(StoreError::RetryAuthorizationConsumed(format!(
                     "cannot consume worker retry authorization for `{status_s}` run `{run}`"
                 )));
@@ -955,9 +961,7 @@ impl SqliteStore {
             appended.push(ev);
             next_seq = next_seq.saturating_add(1);
         }
-        let status_changed = appended
-            .iter()
-            .any(|ev| event_may_change_run_status(&ev.body));
+        let status_changed = appended.iter().any(|ev| moves_a_run(&ev.body));
         let counts = if status_changed {
             Some(count_live_and_waiting_on_conn(&tx)?)
         } else {
@@ -1506,7 +1510,7 @@ impl SqliteStore {
             conn.prepare_cached(
                 "SELECT
                 COUNT(*),
-                COUNT(*) FILTER (WHERE r.status = 'running'),
+                COUNT(*) FILTER (WHERE r.status IN ('running', 'held')),
                 COUNT(*) FILTER (WHERE r.status = 'waiting'),
                 COUNT(*) FILTER (WHERE r.status = 'finished'),
                 COUNT(*) FILTER (WHERE r.outcome = 'delivered'),
@@ -1532,7 +1536,7 @@ impl SqliteStore {
             conn.prepare_cached(
                 "SELECT
                 COUNT(*),
-                COUNT(*) FILTER (WHERE status = 'running'),
+                COUNT(*) FILTER (WHERE status IN ('running', 'held')),
                 COUNT(*) FILTER (WHERE status = 'waiting'),
                 COUNT(*) FILTER (WHERE status = 'finished'),
                 COUNT(*) FILTER (WHERE outcome = 'delivered'),
@@ -2441,7 +2445,7 @@ impl SqliteStore {
         let Some(status) = run_status else {
             return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
         };
-        if status != "running" && status != "waiting" {
+        if !read_status(&status).is_live() {
             return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(status));
         }
         let existing: Option<ExistingLeaseRow> = tx
@@ -2641,7 +2645,7 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw_queue: Vec<CandidateQueueRow> = {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = tx.prepare_cached(&format!(
                 "SELECT wq.run_id,
                         COALESCE(rs.project_id, ''),
                         wq.pool, wq.priority, wq.enqueued_at_ms,
@@ -2652,14 +2656,14 @@ impl SqliteStore {
                  LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
                  LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
                  WHERE wq.pool = ?1
-                   AND r.status IN ('running', 'waiting')
+                   AND r.status IN {LIVE}
                    AND COALESCE(wl.active, 0) = 0
                    AND NOT EXISTS (
                        SELECT 1 FROM decisions d
                        WHERE d.run_id = wq.run_id AND d.kind = 'failure'
                    )
                  ORDER BY wq.enqueued_at_ms ASC, wq.run_id ASC",
-            )?;
+            ))?;
             let rows = stmt.query_map([pool], |r| {
                 Ok(CandidateQueueRow {
                     run_id: r.get(0)?,
@@ -2827,7 +2831,7 @@ impl SqliteStore {
                     .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
                     .query_row([run_id], |r| r.get::<_, String>(0))
                     .optional()?
-                    .is_some_and(|s| s == "running" || s == "waiting");
+                    .is_some_and(|s| read_status(&s).is_live());
                 if run_active {
                     let prio_s = serde_json::to_string(&wq_row.priority)?;
                     tx.prepare_cached(
@@ -2915,10 +2919,10 @@ impl SqliteStore {
         }
         let mut status_changed = false;
         if let Some((status_s, last_seq_i)) = existing {
-            if status_s == "running" || status_s == "waiting" {
+            if read_status(&status_s).is_live() {
                 let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
                 for (actor, body) in events {
-                    if event_may_change_run_status(&body) {
+                    if moves_a_run(&body) {
                         status_changed = true;
                     }
                     let ev = Event {
@@ -3040,7 +3044,7 @@ impl SqliteStore {
             let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
             if status_s != "finished" && status_s != "closed" {
                 for (actor, body) in always_events {
-                    if event_may_change_run_status(&body) {
+                    if moves_a_run(&body) {
                         status_changed = true;
                     }
                     let ev = Event {
@@ -3054,9 +3058,9 @@ impl SqliteStore {
                     next_seq = next_seq.saturating_add(1);
                 }
             }
-            if status_s == "running" || status_s == "waiting" {
+            if read_status(&status_s).is_live() {
                 for (actor, body) in active_only_events {
-                    if event_may_change_run_status(&body) {
+                    if moves_a_run(&body) {
                         status_changed = true;
                     }
                     let ev = Event {
@@ -3152,7 +3156,7 @@ impl SqliteStore {
         let Some((status_s, last_seq_i)) = existing else {
             return Ok(false);
         };
-        if status_s != "running" && status_s != "waiting" {
+        if !read_status(&status_s).is_live() {
             return Ok(false);
         }
         let next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
@@ -3817,20 +3821,8 @@ impl SqliteStore {
     }
 }
 
-fn event_may_change_run_status(body: &EventBody) -> bool {
-    matches!(
-        body,
-        EventBody::RunCreated { .. }
-            | EventBody::RunStopped { .. }
-            | EventBody::RunResumed { .. }
-            | EventBody::RunFinished { .. }
-            | EventBody::RunClosed
-            | EventBody::DecisionOpened { .. }
-            | EventBody::DecisionResolved { .. }
-            | EventBody::EngineFault { .. }
-    )
-}
-
+/// Counts the runs that go on and the ones a person is asked in. One that waits for a day goes on
+/// by itself, so it is no run that needs somebody.
 fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), StoreError> {
     let (running, waiting): (i64, i64) = conn
         .prepare_cached(LIVE_AND_WAITING_RUNS)?
@@ -3841,24 +3833,24 @@ fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), S
     ))
 }
 
-/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
-/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
-/// also when the limit was lowered under the runs that go on.
+/// Refuses what was just written when it gave `run` a place with every one of `parallel_runs`
+/// taken by others. A run that waits, rests or stops needs none, and one that `held_one` before
+/// keeps it, also when the limit was lowered under the runs that go on.
 fn check_its_place(
     tx: &Connection,
     run: &RunId,
-    before: &str,
+    held_one: bool,
     parallel_runs: u32,
 ) -> Result<(), StoreError> {
-    if before == "running" {
+    if held_one {
         return Ok(());
     }
-    let (goes_on, going): (bool, i64) = tx
+    let (holds_one, taken): (bool, i64) = tx
         .prepare_cached(
-            "SELECT COALESCE(MAX(run_id = ?1), 0), COUNT(*) FROM runs WHERE status = 'running'",
+            "SELECT COALESCE(MAX(run_id = ?1), 0), COUNT(*) FROM runs WHERE holds_place",
         )?
         .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if goes_on && going > i64::from(parallel_runs) {
+    if holds_one && taken > i64::from(parallel_runs) {
         return Err(StoreError::ParallelRuns);
     }
     Ok(())
@@ -3891,7 +3883,7 @@ impl EventStore for SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         append_event_in_tx(&tx, event)?;
-        let counts = if event_may_change_run_status(&event.body) {
+        let counts = if moves_a_run(&event.body) {
             Some(count_live_and_waiting_on_conn(&tx)?)
         } else {
             None
@@ -4005,7 +3997,7 @@ impl EventStore for SqliteStore {
                 run: RunId::parse(run_s)?,
                 project: ProjectId::parse(proj_s)?,
                 workflow: WorkflowName::parse(wf_s)?,
-                status: parse_run_status(&status_s),
+                status: read_status(&status_s),
                 outcome: outcome_s.as_deref().and_then(parse_run_outcome),
                 last_seq: u64::try_from(last_seq).unwrap_or(0),
                 created_at: Timestamp::from_millis(created),
@@ -4015,12 +4007,47 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
-    fn count_running_runs(&self) -> Result<usize, StoreError> {
+    fn count_places_taken(&self) -> Result<usize, StoreError> {
         let conn = self.lock()?;
         let count: i64 = conn
-            .prepare_cached("SELECT COUNT(*) FROM runs WHERE status = 'running'")?
+            .prepare_cached("SELECT COUNT(*) FROM runs WHERE holds_place")?
             .query_row([], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    fn due_tasks(&self, now: Timestamp) -> Result<Vec<DueTask>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT h.run_id, h.seq, h.node_path, h.task_id, h.plan_seq, h.until_ms
+             FROM held_tasks h JOIN runs r ON r.run_id = h.run_id
+             WHERE h.until_ms <= ?1 AND r.status IN {LIVE}
+             ORDER BY h.until_ms ASC, h.run_id ASC, h.seq ASC",
+        ))?;
+        let rows = stmt.query_map([now.as_millis()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut due = Vec::new();
+        for row in rows {
+            let (run, held, node, task, plan, until) = row?;
+            due.push(DueTask {
+                run: RunId::parse(run)?,
+                held: Seq::new(held.unsigned_abs())?,
+                task: TaskRef {
+                    node: NodePath::parse(&node)?,
+                    task: TaskId::parse(&task)?,
+                    plan: Seq::new(plan.unsigned_abs())?,
+                },
+                until: Timestamp::from_millis(until),
+            });
+        }
+        Ok(due)
     }
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
@@ -4216,8 +4243,8 @@ pub struct RebuildProjectionsCounts {
 }
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
-/// `decision_runs`, `run_open_findings`, `run_starters`,
-/// `run_external_refs`, `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
+/// `decision_runs`, `run_open_findings`, `run_starters`, `run_external_refs`,
+/// `active_worktrees`, `held_tasks`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
 pub fn rebuild_projections_on_conn(
@@ -4245,6 +4272,7 @@ pub fn rebuild_projections_on_conn(
     tx.execute("DELETE FROM run_snapshots", [])?;
     tx.execute("DELETE FROM decisions", [])?;
     tx.execute("DELETE FROM decision_runs", [])?;
+    tx.execute("DELETE FROM held_tasks", [])?;
     tx.execute("DELETE FROM run_open_findings", [])?;
     tx.execute("DELETE FROM run_starters", [])?;
     tx.execute("DELETE FROM run_external_refs", [])?;
@@ -4351,7 +4379,7 @@ fn apply_prepared_ingest_in_tx(
             append_preserialized_in_tx(tx, ev, ser)?;
         }
         if let EventBody::RunCreated { config, .. } = &item.created.body {
-            check_its_place(tx, &item.created.run, "", config.limits.parallel_runs)?;
+            check_its_place(tx, &item.created.run, false, config.limits.parallel_runs)?;
         }
         if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
             tx.prepare_cached(
@@ -4412,7 +4440,7 @@ fn check_or_record_incident_in_tx(
                AND words = ?5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
-                     AND (r.status IN ('running', 'waiting', 'stopped')
+                     AND (r.status IN ('running', 'waiting', 'held', 'stopped')
                           OR CASE WHEN ?7 IS NULL THEN incidents.cooldown_until_ms > ?6
                                   ELSE r.created_at_ms > ?7 END))
              RETURNING active_run_id,
@@ -4850,7 +4878,77 @@ fn apply_event_to_projections(
             }
         }
     }
+    if moves_a_run(&event.body) {
+        write_how_it_goes_on(tx, event)?;
+    }
     Ok(())
+}
+
+/// Writes whether the run holds a place after `event`. While a step of it waits, the rest and the
+/// status come from the fold too: a question about a step stops nothing, and what works beside it
+/// decides the rest.
+fn write_how_it_goes_on(tx: &Connection, event: &Event) -> Result<(), StoreError> {
+    let run_id = event.run.as_str();
+    let folds = needs_the_fold(&event.body)
+        || tx
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM runs WHERE run_id = ?1 AND step_waits)")?
+            .query_row([run_id], |row| row.get(0))?;
+    if !folds {
+        tx.prepare_cached("UPDATE runs SET holds_place = (status = 'running') WHERE run_id = ?1")?
+            .execute([run_id])?;
+        return Ok(());
+    }
+    let state = fold_what_moves_it(tx, event)?;
+    tx.prepare_cached(
+        "UPDATE runs SET status = ?2, holds_place = ?3, step_waits = ?4 WHERE run_id = ?1",
+    )?
+    .execute(params![
+        run_id,
+        state.status.as_str(),
+        state.holds_place(),
+        a_step_waits(&state)
+    ])?;
+    tx.prepare_cached("DELETE FROM held_tasks WHERE run_id = ?1")?
+        .execute([run_id])?;
+    for held in HeldColumns::of(&state) {
+        tx.prepare_cached(
+            "INSERT INTO held_tasks (run_id, seq, node_path, task_id, plan_seq, until_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            run_id,
+            held.seq,
+            held.node,
+            held.task,
+            held.plan,
+            held.until_ms
+        ])?;
+    }
+    Ok(())
+}
+
+/// The run after `event`, from the events that move one. A rebuild reads events past this one.
+fn fold_what_moves_it(tx: &Connection, event: &Event) -> Result<RunState, StoreError> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT seq, body_json FROM events
+         WHERE run_id = ?1 AND seq <= ?2 AND kind IN ('{}') ORDER BY seq",
+        MOVES_A_RUN.join("', '")
+    ))?;
+    let last = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![event.run.as_str(), last], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut state = RunState::default();
+    for row in rows {
+        let (seq, body) = row?;
+        let moved = Event {
+            seq: Seq::new(seq.unsigned_abs())?,
+            body: deserialize_event_body(&body)?,
+            ..event.clone()
+        };
+        state = fold(state, &moved);
+    }
+    Ok(state)
 }
 
 fn insert_run_object_ref(tx: &Connection, run_id: &str, digest: &Digest) -> Result<(), StoreError> {
@@ -4937,7 +5035,8 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         }
         EventBody::MessageAccepted { text, .. }
         | EventBody::FindingAnswered { answer: text, .. }
-        | EventBody::NoteAnswered { text, .. } => out.push(text),
+        | EventBody::NoteAnswered { text, .. }
+        | EventBody::ChangeRecorded { change: text, .. } => out.push(text),
         EventBody::DecisionNoted { text: Some(d), .. }
         | EventBody::DecisionResolved { text: Some(d), .. }
         | EventBody::PullRequestChanged {
@@ -4987,10 +5086,14 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::CapabilityDegraded { .. }
         | EventBody::ToolRefused { .. }
         | EventBody::TaskStarted { .. }
+        | EventBody::TaskHeld { .. }
+        | EventBody::TaskLeftOut { .. }
+        | EventBody::TasksRested { .. }
+        | EventBody::TasksTakenUp { .. }
         | EventBody::JudgmentStarted { .. }
         | EventBody::ContestResolved { .. }
-        | EventBody::ScopeRequested { .. }
-        | EventBody::ScopeDecided { .. }
+        | EventBody::OutsideAsked { .. }
+        | EventBody::OutsideDecided { .. }
         | EventBody::TreeAudited { .. }
         | EventBody::FindingPosted { .. }
         | EventBody::FindingUpdated { .. }
@@ -5004,6 +5107,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::BranchBound { .. }
         | EventBody::BranchRebound { .. }
         | EventBody::CommitRecorded { .. }
+        | EventBody::TestAnswered { .. }
         | EventBody::WorkerLeased { .. }
         | EventBody::WorkerReleased { .. }
         | EventBody::WorkerLost { .. }
@@ -5021,16 +5125,6 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::Unknown { .. } => {}
     }
     out
-}
-
-fn parse_run_status(s: &str) -> RunStatus {
-    match s {
-        "waiting" => RunStatus::Waiting,
-        "stopped" => RunStatus::Stopped,
-        "finished" => RunStatus::Finished,
-        "closed" => RunStatus::Closed,
-        _ => RunStatus::Running,
-    }
 }
 
 fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
@@ -5060,7 +5154,7 @@ fn use_delivery_in(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<
 mod tests {
     use super::*;
     use yunta_domain::document::DocumentKind;
-    use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
+    use yunta_domain::event::{DecisionOption, DecisionResolutionHow, RunStatus};
     use yunta_domain::id::{OptionId, OutputName};
 
     /// Reached by: `crates/store/src/migrations.rs`
@@ -5229,6 +5323,7 @@ mod tests {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             },
         ];
@@ -5264,6 +5359,7 @@ mod tests {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Person,
+                    outside_plan: None,
                 },
             })
             .unwrap();
@@ -5423,6 +5519,7 @@ mod tests {
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         };
         (Actor::engine(), question)
     }
@@ -5765,6 +5862,7 @@ mod tests {
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                 )],
             )
@@ -5786,6 +5884,7 @@ mod tests {
                         text: None,
                         checked_revision: None,
                         how: DecisionResolutionHow::Person,
+                        outside_plan: None,
                     },
                 )],
             )

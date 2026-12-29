@@ -5,14 +5,24 @@ use std::collections::BTreeSet;
 
 use crate::config::{parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, PriceSource};
 use crate::limit_keys::LimitKeys;
+use crate::outside_plan::{OutsidePlan, OutsidePlanLayers};
 use crate::policy::OrgPolicy;
 use crate::spend::{Measure, Prices, Rate, SpendLimit, Usd};
-use crate::yaml::parse_yaml;
+use crate::yaml::{parse_yaml, YamlError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod controls;
+mod leeway;
+
+pub use leeway::{LeewayChoice, LeewayFiles, LeewayPlaces, LeewaySetting};
+
+/// Where a layer says what a step does with a file its plan does not name.
+const OUTSIDE_PLAN: [&str; 2] = ["permissions", "outside_plan"];
+/// The kind of that field: a [`Choice`](crate::outside_plan::Choice) with the places it holds in,
+/// written as one text.
+pub const OUTSIDE_PLAN_KIND: &str = "outside_plan";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -104,12 +114,36 @@ pub struct ConfigField {
     pub effective: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<FieldRules>,
+    /// The control of a field of [`OUTSIDE_PLAN_KIND`]. Absent on every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leeway: Option<LeewaySetting>,
+}
+
+/// Reads the choice as a surface sends it: its text, or the same already parsed.
+fn outside_plan(value: &Value) -> Result<OutsidePlan, String> {
+    match value {
+        Value::String(text) => text.parse().map_err(|e: YamlError| e.message),
+        other => OutsidePlan::deserialize(other).map_err(|e| e.to_string()),
+    }
 }
 
 impl ConfigField {
     fn is_in_dollars(&self) -> bool {
         let rules = self.rules.as_ref();
         rules.and_then(|rules| rules.quantity) == Some(ConfigQuantity::Money)
+    }
+
+    /// The option `value` picks, as [`FieldRules::blocked`] names it.
+    #[must_use]
+    pub fn option_of(&self, value: &Value) -> String {
+        let picked = (self.kind == OUTSIDE_PLAN_KIND)
+            .then(|| outside_plan(value).ok())
+            .flatten();
+        match (picked, value) {
+            (Some(picked), _) => picked.choice().key().to_string(),
+            (None, Value::String(text)) => text.clone(),
+            (None, other) => other.to_string(),
+        }
     }
 }
 
@@ -120,6 +154,21 @@ impl ConfigForm {
         Self {
             fields: fields_without_dollars(self.fields),
             ..self
+        }
+    }
+
+    /// Keeps what the daemon said of the other layers in `before`, until it answers for this one. A
+    /// form read from a draft knows its layer alone, and would open for a moment what they close.
+    pub fn keep_the_other_layers(&mut self, before: &Self) {
+        let said = before.fields.iter().find_map(|field| field.leeway.as_ref());
+        let held = (self.fields.iter_mut()).find_map(|field| field.leeway.as_mut());
+        let (Some(said), Some(held)) = (said, held) else {
+            return;
+        };
+        held.note.clone_from(&said.note);
+        for way in &mut held.options {
+            let said = said.options.iter().find(|said| said.key == way.key);
+            way.blocked = said.and_then(|said| said.blocked.clone());
         }
     }
 }
@@ -163,25 +212,57 @@ pub fn form(
     edits: &[ConfigEdit],
     effective: Option<&Config>,
 ) -> Result<ConfigForm, String> {
-    let (mut draft, _) = apply(source, scope, edits)?;
+    form_under(
+        source,
+        scope,
+        edits,
+        effective,
+        &OutsidePlanLayers::default(),
+    )
+}
+
+/// The form of a layer over others while one of those does not read. Nobody knows what is in force
+/// then, so no field says a value from above. `standing` is what the ones that read say of files
+/// outside a plan: the strictest wins, so it holds whatever the broken one says.
+pub fn form_over_a_broken_layer(
+    source: &str,
+    scope: ConfigScope,
+    edits: &[ConfigEdit],
+    standing: &OutsidePlanLayers,
+) -> Result<ConfigForm, String> {
+    form_under(source, scope, edits, None, standing)
+}
+
+fn form_under(
+    source: &str,
+    scope: ConfigScope,
+    edits: &[ConfigEdit],
+    effective: Option<&Config>,
+    above: &OutsidePlanLayers,
+) -> Result<ConfigForm, String> {
+    let (mut draft, layer) = apply(source, scope, edits)?;
+    refuse_looser(edits, layer.as_ref(), above)?;
     let priced = priced_models(&draft.values, effective);
     draft.fields = fields(&draft.values, scope, effective, &priced);
+    let beside = above.person.as_ref();
+    set_leeway(&mut draft.fields, scope, layer.as_ref(), above, beside);
     draft.catalog = effective.map(ConfigCatalog::resolved);
     Ok(draft)
 }
 
 /// Uses the same layer resolver as launch. Only presentation fields inherit values.
-/// The caller supplies trusted parents in precedence order, excluding the edited layer.
+/// The caller supplies trusted parents in precedence order, excluding the edited layer. `project` is
+/// what the project picked for files outside a plan, when a person edits their own layer: it inherits
+/// nothing from it, and still says when the project is stricter.
 pub fn layered_form(
     source: &str,
     scope: ConfigScope,
     edits: &[ConfigEdit],
-    parents: Option<Vec<ConfigLayer>>,
+    parents: Vec<ConfigLayer>,
+    project: Option<&OutsidePlan>,
     policy: impl Fn(&mut Config),
 ) -> Result<ConfigForm, String> {
-    let Some(mut layers) = parents else {
-        return form(source, scope, edits, None);
-    };
+    let mut layers = parents;
     let (mut draft, layer) = apply(source, scope, edits)?;
     let priced = priced_models(&draft.values, layers.iter().map(|layer| &layer.config));
     let of = |values: &Value, config: Option<&Config>| fields(values, scope, config, &priced);
@@ -208,6 +289,7 @@ pub fn layered_form(
         parent_fields = next;
     }
     policy(&mut base);
+    refuse_looser(edits, layer.as_ref(), &base.run.permissions.outside_plan)?;
     let inherited = of(&draft.values, Some(&base));
     for (before, after) in parent_fields.iter().zip(&inherited) {
         if before.effective != after.effective {
@@ -218,10 +300,13 @@ pub fn layered_form(
     let parent_count = layers.len();
     layers.extend(layer);
     let mut resolved = resolve_layers(&layers);
-    layers.truncate(parent_count);
+    let own = layers.split_off(parent_count);
     let requested = of(&draft.values, Some(&resolved));
     policy(&mut resolved);
     draft.fields = of(&draft.values, Some(&resolved));
+    let above = &base.run.permissions.outside_plan;
+    let beside = above.person.as_ref().or(project);
+    set_leeway(&mut draft.fields, scope, own.first(), above, beside);
     draft.catalog = Some(ConfigCatalog::resolved(&resolved));
     for ((field, before), (parent, local)) in draft
         .fields
@@ -265,6 +350,46 @@ pub fn layered_form(
         }
     }
     Ok(draft)
+}
+
+/// Gives the field of the choice outside the plan its control, for a layer that says what `own`
+/// says.
+fn set_leeway(
+    fields: &mut [ConfigField],
+    scope: ConfigScope,
+    own: Option<&ConfigLayer>,
+    above: &OutsidePlanLayers,
+    beside: Option<&OutsidePlan>,
+) {
+    let own = own.and_then(|own| own.config.run.permissions.outside_plan.said().next());
+    let own = own.map(|(_, said)| said);
+    let field = fields.iter_mut().find(|field| field.path == OUTSIDE_PLAN);
+    if let Some(field) = field {
+        field.leeway = Some(LeewaySetting::of(scope, own, above, beside));
+    }
+}
+
+/// Refuses `edits` that pick for files outside a plan something looser than what is `above`.
+fn refuse_looser(
+    edits: &[ConfigEdit],
+    layer: Option<&ConfigLayer>,
+    above: &OutsidePlanLayers,
+) -> Result<(), String> {
+    let Some(layer) = layer.filter(|_| edits.iter().any(sets_outside_plan)) else {
+        return Ok(());
+    };
+    let own = &layer.config.run.permissions.outside_plan;
+    let refused = own.said().find_map(|(_, picked)| above.refusal(picked));
+    refused.map_or(Ok(()), Err)
+}
+
+/// Whether an edit writes the choice, a part of it or a group that holds it. An edit of another
+/// setting leaves a choice its parents no longer allow as it is, for a person to mend.
+fn sets_outside_plan(edit: &ConfigEdit) -> bool {
+    match edit {
+        ConfigEdit::Set { path, .. } => path.iter().zip(OUTSIDE_PLAN).all(|(key, own)| key == own),
+        ConfigEdit::Unset { .. } => false,
+    }
 }
 
 fn apply(
@@ -335,6 +460,12 @@ fn patch(
     value: Option<&Value>,
 ) -> Result<String, String> {
     use yaml_edit::YamlFile;
+    let written = match value {
+        Some(value) if path == OUTSIDE_PLAN => Some(outside_plan(value)?),
+        _ => None,
+    };
+    let typed = written.as_ref().map(|written| serde_json::json!(written));
+    let value = typed.as_ref().or(value);
     // A block with no children parses as null. Prune only groups emptied by this reset.
     let error = || {
         format!(
@@ -373,16 +504,25 @@ fn patch(
     };
     let map = parent.as_object_mut().ok_or_else(error)?;
     let next = value.map(|v| {
-        segments
-            .rev()
-            .fold(v.clone(), |child, name| serde_json::json!({(name):child}))
+        let groups: Vec<&String> = segments.rev().collect();
+        let next = groups.iter().fold(
+            v.clone(),
+            |child, name| serde_json::json!({(name.as_str()):child}),
+        );
+        let text = match written {
+            Some(written) => groups.iter().fold(written.to_string(), |child, name| {
+                format!("{{ {name}: {child} }}")
+            }),
+            None => next.to_string(),
+        };
+        (next, text)
     });
-    if map.get(key) == next.as_ref() {
+    if map.get(key) == next.as_ref().map(|(next, _)| next) {
         return Ok(source.to_owned());
     }
-    if let Some(next) = next {
+    if let Some((next, text)) = next {
         // Flow values keep the surrounding mapping's indentation and style.
-        let fragment = YamlFile::parse(&next.to_string()).tree();
+        let fragment = YamlFile::parse(&text).tree();
         let doc = fragment.document().ok_or_else(error)?;
         if let Some(child) = doc.as_mapping() {
             target.set(key, child);
@@ -412,6 +552,9 @@ enum Control {
     Toggle,
     List,
     Select(&'static [&'static str]),
+    /// Its kind is its own and its options stay empty: each option but two carries places, so a
+    /// surface that paints a closed list for any `options` would lose them.
+    OutsidePlan,
 }
 
 /// A limit a person sets on one line: what it may cost beside how many tokens it may use.
@@ -440,13 +583,13 @@ const EACH_SESSION: LimitRow = LimitRow {
     description: "What an agent may use each time it starts to work. Set a cost, tokens, or both: \
                   the session stops at whichever it reaches first. Empty is no limit.",
 };
-const AFTER_THE_TASKS: LimitRow = LimitRow {
+const AFTER_THE_PLAN: LimitRow = LimitRow {
     section: "Limits",
-    name: "Kept for the steps after the tasks",
+    name: "Kept for after the plan",
     within: "limits",
     keys: LimitKeys::DOWNSTREAM,
-    description: "What the tasks leave of the run's limit for the steps after them, such as a \
-                  review. With a cost and tokens, the tasks stop at whichever they reach first. \
+    description: "What a plan leaves of the run's limit for what comes after it, such as a \
+                  review. With a cost and tokens, the plan stops at whichever it reaches first. \
                   Empty keeps nothing.",
 };
 const SIDE_CHAT_EACH_DAY: LimitRow = LimitRow {
@@ -522,7 +665,8 @@ impl FieldList {
             | Control::Adoption
             | Control::Toggle
             | Control::List
-            | Control::Select(_) => None,
+            | Control::Select(_)
+            | Control::OutsidePlan => None,
         };
         let (kind, options) = match control {
             Control::Text | Control::Quantity(_) => ("text", vec![]),
@@ -535,6 +679,7 @@ impl FieldList {
             Control::Number => ("number", vec![]),
             Control::Toggle => ("toggle", vec![]),
             Control::List => ("list", vec![]),
+            Control::OutsidePlan => (OUTSIDE_PLAN_KIND, vec![]),
             Control::Select(choices) => (
                 "select",
                 choices.iter().copied().map(String::from).collect(),
@@ -563,6 +708,7 @@ impl FieldList {
             kind: kind.into(),
             options,
             effective,
+            leeway: None,
         });
     }
 
@@ -753,7 +899,7 @@ fn fields(
     let limits = &run.limits;
     form.limit(&EACH_RUN, &limits.run);
     form.limit(&EACH_SESSION, &limits.session);
-    form.limit(&AFTER_THE_TASKS, &limits.downstream);
+    form.limit(&AFTER_THE_PLAN, &limits.downstream);
     form.limit(&SIDE_CHAT_EACH_DAY, &side_chat.per_day);
     let resolved = json!(limits);
     for (key, label, hint) in [
@@ -868,19 +1014,11 @@ fn fields(
     );
     form.add(
         "Permissions",
-        "permissions.scope_requests.mode",
-        "Scope requests",
-        Select(&["rules", "ask", "deny"]),
-        "Decide how to handle requests for more files.",
-        json!(p.scope_requests_mode),
-    );
-    form.add(
-        "Permissions",
-        "permissions.scope_requests.max_files",
-        "Files per request",
-        Number,
-        "Maximum file count for each request.",
-        json!(p.scope_requests_max_files),
+        "permissions.outside_plan",
+        "When a step needs something outside the plan",
+        Control::OutsidePlan,
+        "What a step does with a file its plan does not name. The strictest layer decides.",
+        json!(p.outside_plan.in_force()),
     );
     for (key, label, hint, entries) in [
         (
@@ -912,12 +1050,6 @@ fn fields(
             "Blocked commands",
             "Block matching commands.",
             &p.commands_deny,
-        ),
-        (
-            "scope_requests.allow",
-            "Extra paths",
-            "Allow requests for matching files.",
-            &p.scope_requests_allow,
         ),
     ] {
         form.add(
@@ -1160,7 +1292,8 @@ mod tests {
                     json!({"provider":"team","fallback":["peer"]}),
                 ),
             ],
-            Some(vec![parent]),
+            vec![parent],
+            None,
             |_| {},
         )
         .unwrap();
@@ -1195,7 +1328,7 @@ mod tests {
     #[test]
     fn controls_distinguish_equal_units_from_restrictions_and_missing_parents() {
         let source = "limits: {session_idle: 10m, artifact_size: 16MiB, parallel_runs: 8}\npermissions: {read: {mode: open}}\nenv: {pass: [SAMPLE]}\n";
-        let draft = layered_form(source, ConfigScope::Project, &[], Some(vec![]), |_| {}).unwrap();
+        let draft = layered_form(source, ConfigScope::Project, &[], vec![], None, |_| {}).unwrap();
         let rules = |path: &str| {
             draft
                 .fields
@@ -1232,16 +1365,16 @@ mod tests {
         assert!(rules("env.pass").impact.is_some());
         assert!(rules("permissions.read.mode").blocked.contains_key("open"));
         assert!(rules("defaults.loads").blocked.contains_key("person"));
-        assert!(rules("permissions.scope_requests.mode")
-            .blocked
-            .contains_key("rules"));
+        assert!(rules("permissions.outside_plan").blocked.is_empty());
         assert_ne!(rules("limits.visits").zero, rules("limits.disk").zero);
-        let unknown = layered_form(source, ConfigScope::Project, &[], None, |_| {}).unwrap();
+        let nothing = OutsidePlanLayers::default();
+        let scope = ConfigScope::Project;
+        let unknown = form_over_a_broken_layer(source, scope, &[], &nothing).unwrap();
         assert!(unknown.catalog.is_none());
         assert!(unknown.fields.iter().all(|f| f.effective.is_none()));
         let trusted = layered_form(
             "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nrunners: {custom: {provider: agent, effort: custom-tier}}\n",
-            ConfigScope::Person, &[], Some(vec![]), |_| {}
+            ConfigScope::Person, &[], vec![], None, |_| {}
         ).unwrap();
         let access = trusted
             .fields
@@ -1265,7 +1398,7 @@ mod tests {
         .unwrap();
         let source = "side_chat: {enabled: true, cost_per_day: $9, tokens_per_day: 2M}\n";
         let field = |scope, path: &str| {
-            layered_form(source, scope, &[], Some(vec![organization.clone()]), |_| {})
+            layered_form(source, scope, &[], vec![organization.clone()], None, |_| {})
                 .unwrap()
                 .fields
                 .into_iter()
@@ -1290,6 +1423,76 @@ mod tests {
         assert!(field(ConfigScope::Project, "side_chat.runner").is_none());
     }
 
+    /// Reached by: `crates/domain/src/outside_plan.rs`
+    #[test]
+    fn a_layer_cannot_pick_a_looser_choice_outside_the_plan_than_the_ones_above_it() {
+        let parent = |scope, said: &str| {
+            parse_config(&format!("permissions: {{ outside_plan: {said} }}\n"), scope).unwrap()
+        };
+        let organization = parent(ConfigScope::Organization, "ask");
+        let machine = parent(ConfigScope::Machine, "never");
+        let person = parent(ConfigScope::Person, "never");
+        let draft = |source: &str, parents: &[&ConfigLayer], edits: &[ConfigEdit]| {
+            let parents = parents.iter().map(|parent| (*parent).clone()).collect();
+            layered_form(source, ConfigScope::Project, edits, parents, None, |_| {})
+        };
+        let field = |form: ConfigForm| {
+            let mut fields = form.fields.into_iter();
+            fields.find(|field| field.path == OUTSIDE_PLAN).unwrap()
+        };
+        let line = "Your organization picked “Always ask first”. Here you can only be stricter.";
+        let pick = |value: Value| [set("permissions.outside_plan", value)];
+
+        let shown = field(draft("", &[&organization, &person], &[]).unwrap());
+        assert_eq!(shown.section, "Permissions");
+        assert_eq!(shown.label, "When a step needs something outside the plan");
+        assert_eq!(shown.kind, OUTSIDE_PLAN_KIND);
+        assert_eq!(shown.effective.as_deref(), Some("never"));
+        let blocked = shown.rules.unwrap().blocked;
+        let told: Vec<_> = blocked
+            .iter()
+            .map(|(key, why)| (key.as_str(), why.as_str()))
+            .collect();
+        // What a person picked for themselves holds nobody else of the project.
+        assert_eq!(told, [("ask_in_some_cases", line), ("go_on", line)]);
+
+        let shown = field(draft("", &[&machine, &organization], &[]).unwrap());
+        let blocked = shown.rules.unwrap().blocked;
+        assert_eq!(blocked.len(), 3);
+        let line_of_the_machine =
+            "Your machine picked “Stay inside the plan”. Here you can only be stricter.";
+        assert!(blocked.values().all(|why| why == line_of_the_machine));
+        assert!(field(draft("", &[&person], &[]).unwrap())
+            .rules
+            .unwrap()
+            .blocked
+            .is_empty());
+
+        for looser in [
+            json!("go_on"),
+            json!("{ask_after_files: 9}"),
+            json!({"go_on_in": ["a"]}),
+        ] {
+            let refused = draft("", &[&organization], &pick(looser.clone()));
+            assert_eq!(refused.unwrap_err(), line, "{looser}");
+        }
+        let group = [set("permissions", json!({"outside_plan": "go_on"}))];
+        assert_eq!(draft("", &[&organization], &group).unwrap_err(), line);
+        assert!(draft("", &[&organization], &pick(json!("never"))).is_ok());
+
+        // A layer written before the one above it was: a person mends another setting first.
+        let old = "permissions: { outside_plan: go_on }\n";
+        let other = [set("limits.visits", json!(9))];
+        let shown = field(draft(old, &[&organization], &other).unwrap());
+        assert_eq!(shown.effective.as_deref(), Some("ask"));
+        assert!(shown.rules.as_ref().unwrap().impact.is_some());
+        assert_eq!(shown.option_of(&json!("go_on")), "go_on");
+        assert_eq!(
+            shown.option_of(&json!({"ask_in": ["a"]})),
+            "ask_in_some_cases"
+        );
+    }
+
     /// One line of a screen: its name, and the label and the text of each of its fields.
     type Row = (String, Vec<(String, Option<String>)>);
 
@@ -1311,7 +1514,7 @@ mod tests {
         let source = "limits: {cost_per_run: 25, tokens_per_run: 40000000, tokens_per_session: \
                       '600,000', downstream_cost: 0.5}\nside_chat: {cost_per_day: $1}\n";
         for scope in [ConfigScope::Project, ConfigScope::Person] {
-            let draft = layered_form(source, scope, &[], Some(vec![]), |_| {}).unwrap();
+            let draft = layered_form(source, scope, &[], vec![], None, |_| {}).unwrap();
             let line = |name: &str, cost: Option<&str>, tokens: Option<&str>| {
                 let says = |label: &str, amount: Option<&str>| {
                     (label.to_string(), amount.map(ToString::to_string))
@@ -1326,7 +1529,7 @@ mod tests {
                 [
                     line("Each run", Some("$25"), Some("40M")),
                     line("Each session of an agent", None, Some("600K")),
-                    line("Kept for the steps after the tasks", Some("$0.50"), None),
+                    line("Kept for after the plan", Some("$0.50"), None),
                     line("Side chat, each day", Some("$1"), None),
                 ]
             );
@@ -1340,7 +1543,7 @@ mod tests {
             set("limits.tokens_per_run", json!("40M")),
             set("side_chat.cost_per_day", json!("0.50")),
         ];
-        let draft = layered_form("", ConfigScope::Person, &edits, Some(vec![]), |_| {}).unwrap();
+        let draft = layered_form("", ConfigScope::Person, &edits, vec![], None, |_| {}).unwrap();
         let config = parse_config(&draft.source, ConfigScope::Person)
             .unwrap()
             .config;
@@ -1396,7 +1599,8 @@ mod tests {
             "limits: {downstream_cost: $1}",
             ConfigScope::Project,
             &[],
-            Some(vec![organization]),
+            vec![organization],
+            None,
             |_| {},
         )
         .unwrap();
@@ -1406,6 +1610,59 @@ mod tests {
             kept.unwrap().rules.unwrap().impact.as_deref(),
             Some("Organization keeps $4. This layer can keep more, not less.")
         );
+    }
+
+    #[test]
+    fn the_choice_outside_the_plan_is_written_in_its_shortest_form_and_a_wrong_one_is_refused() {
+        let source = "# mine\nversion: 1\npermissions:\n  read: { mode: open } # all\n";
+        let write = |source: &str, value: Value| {
+            let edit = [set("permissions.outside_plan", value)];
+            form(source, ConfigScope::Person, &edit, None)
+        };
+        let some = "{ ask_in: [migrations/**], ask_after_files: 4 }";
+        for value in [
+            json!("{ask_after_files: 4,ask_in: [migrations/**]}"),
+            json!({"ask_in": ["migrations/**"], "ask_after_files": 4}),
+        ] {
+            let draft = write(source, value).unwrap();
+            let line = format!("  outside_plan: {some}");
+            assert!(
+                draft.source.lines().any(|own| own == line),
+                "{}",
+                draft.source
+            );
+            assert!(draft.source.starts_with(source), "{}", draft.source);
+            let read = parse_config(&draft.source, ConfigScope::Person)
+                .unwrap()
+                .config;
+            let said = read.run.permissions.outside_plan.person.unwrap();
+            assert_eq!(said.to_string(), some);
+        }
+        let new = write("", json!("{ go_on_in: [] }")).unwrap();
+        assert_eq!(
+            new.values,
+            json!({"version": 1, "permissions": {"outside_plan": "ask"}})
+        );
+        let section = "permissions: { outside_plan: ask }";
+        assert!(
+            new.source.lines().any(|own| own == section),
+            "{}",
+            new.source
+        );
+
+        for (value, reason) in [
+            (json!("sometimes"), "has no choice `sometimes`"),
+            (json!("{ask_in: [../x]}"), "`../x` leaves the project"),
+            (json!({"ask_in": ["../x"]}), "`../x` leaves the project"),
+            (json!(null), "`outside_plan` is empty"),
+        ] {
+            let refused = write(source, value.clone()).unwrap_err();
+            assert!(refused.contains(reason), "{value}: {refused}");
+            assert!(
+                refused.contains("`{ go_on_in: [docs/**] }` or `never`"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
@@ -1473,8 +1730,8 @@ mod tests {
 
         let organization = "limits: {cost_per_run: $25, cost_per_session: $4, downstream_cost: $1}";
         let organization = parse_config(organization, ConfigScope::Organization).unwrap();
-        let parents = Some(vec![organization]);
-        let draft = layered_form(&source, scope, &[], parents, |_| {}).unwrap();
+        let parents = vec![organization];
+        let draft = layered_form(&source, scope, &[], parents, None, |_| {}).unwrap();
         let whole = serde_json::to_string(&draft).unwrap();
         assert!(whole.contains("$25"), "{whole}");
         let draft = draft.without_prices();
@@ -1513,7 +1770,7 @@ mod tests {
             },
             set("prices.source", json!("off")),
         ];
-        let draft = layered_form("", ConfigScope::Person, &edits, Some(vec![]), |_| {}).unwrap();
+        let draft = layered_form("", ConfigScope::Person, &edits, vec![], None, |_| {}).unwrap();
         let source = |draft: &ConfigForm| {
             let mut fields = draft.fields.iter();
             let source = fields.find(|field| field.path == ["prices", "source"]);
@@ -1540,12 +1797,13 @@ mod tests {
             ConfigScope::Organization,
         )
         .unwrap();
-        let parents = Some(vec![organization]);
+        let parents = vec![organization];
         let under = layered_form(
             &draft.source,
             ConfigScope::Person,
             &[],
             parents.clone(),
+            None,
             |_| {},
         )
         .unwrap();
@@ -1561,7 +1819,7 @@ mod tests {
         );
 
         // A project sets no price, so it is offered none.
-        let project = layered_form("", ConfigScope::Project, &[], parents, |_| {}).unwrap();
+        let project = layered_form("", ConfigScope::Project, &[], parents, None, |_| {}).unwrap();
         assert_eq!(source(&project), None);
         assert_eq!(price(&project, "claude-opus"), None);
     }
@@ -1588,6 +1846,13 @@ mod tests {
                     "list" => vec![json!(["/opt/example"])],
                     "toggle" => vec![json!(true), json!(false)],
                     "number" => vec![json!(1)],
+                    OUTSIDE_PLAN_KIND => {
+                        assert!(field.options.is_empty(), "each option carries its places");
+                        assert_eq!(field.effective.as_deref(), Some("go_on"));
+                        let forms = ["go_on", "ask", "never", "{ ask_after_files: 4 }"];
+                        let parsed = json!({"go_on_in": ["docs/**"]});
+                        forms.map(Value::from).into_iter().chain([parsed]).collect()
+                    }
                     "select" => {
                         assert!(
                             field

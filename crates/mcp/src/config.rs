@@ -315,11 +315,7 @@ pub fn review_settings(
                 return Err(format!("{} falls outside the allowed range.", field.label));
             }
         }
-        let option = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        if let Some(reason) = rules.blocked.get(&option) {
+        if let Some(reason) = rules.blocked.get(&field.option_of(value)) {
             return Err(format!("{} is blocked. {reason}", field.label));
         }
         if rules.impact.is_some() {

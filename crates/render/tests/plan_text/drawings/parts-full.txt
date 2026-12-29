@@ -1,0 +1,36 @@
+36 columns
+
+  Customer notifications service
+  changes
+  asks each customer how they want
+  to hear about their invoices
+  steps 1, 2 and 3
+↓ Queue  new
+  holds each request  step 2
+↓ File store  as today
+  keeps it for 7 days
+↓ Internationalization  changes
+  puts the words of each language in
+  their place  step 4
+↓ Mail  as today
+  sends it
+↓ Audit log  new
+  says who asked for what, and when
+  step 5
+↓ Monthly reports  changes
+  count them  steps 1 and 5
+
+80 columns
+
+  Customer notifications service  changes   asks each customer how they want to
+                                            hear about their invoices  steps 1,
+                                            2 and 3
+↓ Queue                           new       holds each request  step 2
+↓ File store                      as today  keeps it for 7 days
+↓ Internationalization            changes   puts the words of each language in
+                                            their place  step 4
+↓ Mail                            as today  sends it
+↓ Audit log                       new       says who asked for what, and when
+                                            step 5
+↓ Monthly reports                 changes   count them  steps 1 and 5
+

@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use yunta_domain::mark::Marked;
-use yunta_protocol::thread::{
-    ChecksState, DecisionState, PlanStanding, TaskState, ThreadEntryBody,
-};
+use yunta_domain::plan::card::{PlanCard, PlanStanding};
+use yunta_protocol::thread::{ChecksState, DecisionState, ThreadEntryBody};
 use yunta_render::run_window::evidence::short_commit;
 use yunta_render::run_window::{checks_say, failure_says};
+use yunta_render::views::built_so_far;
 use yunta_testkit::run_thread::RecordedRun;
 
 use super::recorded::{one_answer, Watched};
@@ -88,7 +88,6 @@ fn what_opens_beside_a_run_reads_as_its_grid() {
         watched.at.look().grid()
     };
     let is_file = |stop: &Stop| matches!(stop, Stop::File { .. });
-    let is_task = |stop: &Stop| matches!(stop, Stop::Task { .. });
     let ascii = Watched::open("ship", SMALL, &TuiTheme::plain_ascii())
         .at
         .look()
@@ -101,7 +100,7 @@ fn what_opens_beside_a_run_reads_as_its_grid() {
         holds("file-110x34", &evidence("ship", &is_file, WIDE)),
         holds("file-160x34", &evidence("ship", &is_file, BESIDE)),
         holds("file-60x24", &evidence("ship", &is_file, SMALL)),
-        holds("task-110x34", &evidence("building", &is_task, WIDE)),
+        holds("step-110x34", &evidence("building", &is_a_step, WIDE)),
         holds("ship-ascii-60x24", &ascii),
     ]);
 }
@@ -150,6 +149,14 @@ pub(super) fn checks_words(entry: &ThreadEntryBody) -> Vec<String> {
     words
 }
 
+/// The title of a plan in the same way: what is built of it is counted with signs.
+pub(super) fn plan_words(card: &PlanCard) -> Vec<String> {
+    let count = built_so_far(None, card);
+    let count = count.map(|built| format!("{}/{}", built.done(), built.total()));
+    let beside = count.or_else(|| card.says.clone());
+    std::iter::once(card.title.clone()).chain(beside).collect()
+}
+
 /// What an entry carries is on the grid, a scroll away at most.
 fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
     let mut words = match entry {
@@ -163,6 +170,7 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             });
             short.collect()
         }
+        ThreadEntryBody::Plan { .. } => Vec::new(),
         _ => entry_lines(entry),
     };
     match entry {
@@ -170,29 +178,13 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             words.push(text.clone());
         }
         ThreadEntryBody::Step { label, .. } => words.push(label.clone()),
-        ThreadEntryBody::Plan {
-            standing,
-            headline,
-            summary,
-            tasks,
-            choices,
-            ..
-        } => {
-            let done = tasks.iter().filter(|task| task.state == TaskState::Done);
-            words.push(match standing {
-                PlanStanding::Building | PlanStanding::Built => {
-                    format!("{}/{}", done.count(), tasks.len())
-                }
-                PlanStanding::Proposed | PlanStanding::Replaced => headline.clone(),
-            });
-            if *standing != PlanStanding::Replaced {
-                words.push(summary.clone());
-                words.extend(
-                    tasks
-                        .iter()
-                        .flat_map(|task| [task.title.clone(), task.proof.words().to_string()]),
-                );
-                words.extend(choices.iter().map(|choice| choice.choice.clone()));
+        ThreadEntryBody::Plan { card, .. } => {
+            words.extend(plan_words(card));
+            // A round that another one replaced is a line until somebody opens it.
+            if card.standing != PlanStanding::Replaced {
+                let blocks = card.blocks.iter();
+                words.extend(blocks.filter_map(|block| block.heading.clone()));
+                words.extend(card.steps().map(|line| line.title.text.clone()));
             }
         }
         ThreadEntryBody::Changes { files, .. } => {
@@ -210,12 +202,14 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
             question,
             detail,
             caution,
+            not_in_the_plan,
             state,
             ..
         } => {
             if matches!(state, DecisionState::Open { .. }) {
                 words.extend([question.clone(), detail.clone()]);
                 words.extend(caution.clone());
+                words.extend(not_in_the_plan.as_ref().map(|files| files.says.clone()));
             }
         }
         ThreadEntryBody::Fact { text, .. } => words.push(text.clone()),

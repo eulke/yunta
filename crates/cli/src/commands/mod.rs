@@ -31,6 +31,7 @@ use surco_cli::{ColorWhen, EnvNames, Terminal, TerminalEnv};
 use surco_core::Document;
 use tokio::sync::broadcast;
 use yunta_domain::event::CapKind;
+use yunta_domain::id::Timestamp;
 use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
 use yunta_domain::spend::{Rate, Usd};
@@ -41,6 +42,7 @@ use yunta_protocol::usage::{
     ModelPriceView, ProviderPricesView, ProviderQuotasView, WorkflowUsageView,
 };
 use yunta_protocol::views::{PreflightReport, WorkflowGraphView};
+use yunta_render::plan::card::Reading;
 
 #[cfg(unix)]
 pub use self::bridges::{install_bridge, remove_bridge, run_bridge};
@@ -356,6 +358,10 @@ impl<'a> CommandCtx<'a> {
         }
     }
 
+    pub(crate) fn reading(&self) -> Reading {
+        reading_of(self.flags, false, self.stream)
+    }
+
     pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
         draw_doc(doc, self.flags, is_stderr, self.stream)
     }
@@ -649,8 +655,8 @@ pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput
     CliOutput::err(err.render().ansi().to_string(), code)
 }
 
-/// Parses a `--note` address such as `task:global-flag` or
-/// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
+/// Parses a `--note` address such as `step:global-flag` or
+/// `4-6@step:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
 pub use yunta_protocol::methods::parse_note_address;
 
 /// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
@@ -1184,8 +1190,9 @@ pub fn format_method_output(
         }
     }
 
-    if let Some(doc) = yunta_render::views::render_method_result(method, val) {
-        let is_err = exit_code != 0;
+    let is_err = exit_code != 0;
+    let reading = reading_of(flags, is_err, stream);
+    if let Some(doc) = yunta_render::views::render_method_result(method, val, reading) {
         let rendered = draw_doc(&doc, flags, is_err, stream);
         if is_err {
             return CliOutput::err(rendered, exit_code);
@@ -1715,6 +1722,25 @@ pub fn draw_doc(
     is_stderr: bool,
     stream: StreamContext,
 ) -> String {
+    let terminal = terminal_of(flags, is_stderr, stream);
+    let doc = yunta_render::columns::fitted(doc, usize::from(terminal.width()));
+    let rendered = yunta_render::columns::plain_spaces(&terminal.draw(&doc));
+    if rendered.is_empty() || rendered.ends_with('\n') {
+        rendered
+    } else {
+        format!("{rendered}\n")
+    }
+}
+
+/// When a page of this command is read, and in how many columns.
+fn reading_of(flags: &GlobalFlags, is_stderr: bool, stream: StreamContext) -> Reading {
+    let now = Timestamp::from_millis(jiff::Timestamp::now().as_millisecond());
+    let width = terminal_of(flags, is_stderr, stream).width();
+    Reading::at(now).in_columns(usize::from(width))
+}
+
+/// The terminal a page of this command goes to.
+fn terminal_of(flags: &GlobalFlags, is_stderr: bool, stream: StreamContext) -> Terminal {
     let measured = stream
         .measured_columns
         .and_then(|c| u16::try_from(c).ok())
@@ -1743,12 +1769,7 @@ pub fn draw_doc(
     } else {
         stream.stdout_tty
     };
-    let rendered = Terminal::from_env(&env, tty, flags.color).draw(doc);
-    if rendered.is_empty() || rendered.ends_with('\n') {
-        rendered
-    } else {
-        format!("{rendered}\n")
-    }
+    Terminal::from_env(&env, tty, flags.color)
 }
 
 /// Service label registered with `launchd` and `systemd` user managers.

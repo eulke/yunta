@@ -3,22 +3,22 @@
  Needs you  Nothing is written until you answer       $0.12
  ✓ plan ↻ 2 ── ✓ spec ── ? approve-plan ── implement ──
 ─────────────────────────────────────────── 15 more above ──
- Plan round 2 · 1 task changed
+ Plan  round 2
+ What changes  How  Steps  Choices  Risks  Limits
+
+ What your notes changed
+ Step 1  how it is proven
+
  Every wait goes through one capped function, and attempt
  64 stops overflowing.
- 1  Cap the delay at 30 seconds                     changed
-    src/retry.rs · with a proof · covers your note
- 2  Stop attempt 64 from overflowing
-    src/attempt.rs · with a proof
- 3  State the cap in the webhook guide
-    docs/webhooks.md · with a proof
-
- 7 more below · G goes to the end
-┌──────────────────────────────────────────────────────────┐
-│ ? Approve the plan and its proofs before anyone writes   │
+ 52 more below · G goes to the end
+┌ ? Changes 3 files on a branch. ──────────────────────────┐
+│   It asks you before it goes outside the plan ▾, before  │
+│   it ships, and if it gets stuck.                        │
+│   Approve the plan and its proofs before anyone writes   │
 │   code?                                                  │
-│   Round 2. One task changed with your notes.             │
+│   Round 2. One step changed with your notes.             │
 │ What should change in the plan?                          │
 │ 2 [Ask for changes → plan]  1 [Approve plan → implement] │
 └──────────────────────────────────────────────────────────┘
-  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys
+  1 2 Answer  o Change it for this plan  Esc Back  ? Keys

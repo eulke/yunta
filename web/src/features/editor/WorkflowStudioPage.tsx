@@ -47,6 +47,7 @@ import {
   queryKeys,
   useConfig,
   useMaintenanceState,
+  useOutsidePlanWays,
   useProjects,
   useRun,
   useRuns,
@@ -222,6 +223,7 @@ export function WorkflowStudioPage({
       ? effectiveConfigQuery.data
       : null;
   const runnersHere = useProjectRunners(checkProject, effectiveConfig);
+  const waysQuery = useOutsidePlanWays(checkProject, workspaceReady);
 
   const usageQuery = useWorkflowUsage(
     workflowName,
@@ -1701,6 +1703,7 @@ export function WorkflowStudioPage({
                 edges={checkResult?.graph?.edges ?? []}
                 rootProperties={checkResult?.graph?.properties ?? []}
                 runners={runnersHere}
+                ways={waysQuery.data ?? null}
                 past={usageQuery.data ?? null}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
                 readOnly={editingLocked || !checkResult?.graph}

@@ -180,7 +180,7 @@ describe("YuntaWebClient", () => {
     const ack = await client.call("decision.mark_opened", {
       run_id: "01JTEST000000000000000001",
       decision_id: "D-001",
-      place: "task:auth",
+      place: "step:auth",
     });
     expect(ack.ok).toBe(true);
     expect(calls[0]).toEqual({

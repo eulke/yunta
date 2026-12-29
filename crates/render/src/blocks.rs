@@ -100,9 +100,15 @@ pub(crate) fn kv_block(rows: Vec<KeyValueRow>) -> Block {
 /// Builds a level-2 [`Block::Section`] with a strong heading.
 #[must_use]
 pub(crate) fn section(title: impl Into<String>, children: Vec<Block>) -> Block {
+    section_of_words(RichText::toned(Tone::Strong, title), children)
+}
+
+/// Builds a level-2 [`Block::Section`] whose heading has styles of its own.
+#[must_use]
+pub(crate) const fn section_of_words(title: RichText, children: Vec<Block>) -> Block {
     Block::Section {
         level: Some(HeadingLevel::H2),
-        title: RichText::toned(Tone::Strong, title),
+        title,
         subtitle: None,
         children,
     }

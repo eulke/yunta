@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::config::{ConfigScope, KnownCli, LoadsPolicy};
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
+    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt,
 };
 use yunta_domain::event::{
     CapKind, DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
@@ -20,6 +20,9 @@ use yunta_domain::id::{
 };
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::plan::approval::PlanApproval;
+use yunta_domain::plan::card::{PlanCard, PlanStepState};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::relay::{SessionFacts, SessionRecord};
 use yunta_domain::session_model::{StandInView, TookOverView};
 use yunta_domain::spend::{LimitRefusal, Measure, Prices, SpendLimit, TokenTotals};
@@ -27,7 +30,6 @@ use yunta_domain::visits::VisitsSign;
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
-use crate::thread::TaskState;
 use crate::usage::{LimitOrigin, LimitReachedView, LowQuotaView, PlanFitView, UsageView};
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
@@ -115,6 +117,9 @@ pub struct RunView {
     /// step waits for its answer: a resume goes back to that question, which takes the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_on: Option<StoppedSessionView>,
+    /// When a held run goes on by itself: the first of the days its plan waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_at: Option<Timestamp>,
 }
 
 /// How far a run had come when a view of it was read. Of two views of one run, the one that saw it
@@ -292,7 +297,7 @@ pub struct SeatView {
 pub struct TaskView {
     pub id: String,
     pub title: String,
-    pub state: TaskState,
+    pub state: PlanStepState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -344,11 +349,26 @@ pub struct DecisionView {
     pub node: NodePath,
     pub open: bool,
     pub question: String,
+    /// What to know to answer. For a question about one step, what the plan says to look at: `After
+    /// 4 days with no difference.` For a gate that shows the change, what was left out of it:
+    /// `Steps 7 and 8 were left out.`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub menu: Vec<DecisionMenuEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<RecommendationView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<TasksDocument>,
+    pub plan: Option<PlanDocument>,
+    /// `plan` as a person reads it, the same as in the thread of its run: proposed at the gate that
+    /// shows it, and as building it stands at any other decision. The engine gives one with every
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<PlanCard>,
+    /// What a yes to `plan` starts, how far the run goes by itself from there, and the ways it can
+    /// go for this plan alone. Absent once it is answered, and where no step waits to go by the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PlanApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<QuestionsDocument>,
     #[serde(default)]
@@ -771,6 +791,10 @@ pub struct DecisionMenuEntry {
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
+    /// The steps of the plan that nobody does once it is taken: `Steps 7 and 8 stay undone.`
+    /// Absent on every option but the one that leaves a step out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaves_undone: Option<String>,
 }
 
 impl DecisionView {

@@ -570,7 +570,7 @@ impl<'de> Deserialize<'de> for OptionId {
 }
 define_kebab_id!(
     TaskId,
-    "Identifier of a task inside a tasks document or choice inside a plan.",
+    "Identifier of a step or a choice inside a plan, and of a task inside a spec.",
     GRAPH_ENDS,
     "add-parser"
 );
@@ -1337,7 +1337,7 @@ pub(crate) const SECS_PER_MINUTE: u64 = 60;
 /// Seconds per hour for whole-second duration conversion.
 pub(crate) const SECS_PER_HOUR: u64 = 3_600;
 /// Seconds per fixed 24-hour day for whole-second duration conversion.
-pub(crate) const SECS_PER_DAY: u64 = 86_400;
+pub const SECS_PER_DAY: u64 = 86_400;
 
 impl DurationSpec {
     /// Parses a non-negative whole-second duration string such as `30s`, `10m`,

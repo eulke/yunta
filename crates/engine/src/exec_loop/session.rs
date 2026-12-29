@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId};
+use yunta_contract::session::contract;
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
-use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
+use yunta_domain::config::{Config, LoadsPolicy};
+use yunta_domain::document::{DocumentKind, SpecDocument};
 use yunta_domain::event::{
     Actor, CapKind, Event, EventBody, Failure, LimitStop,
     SessionFailureCause as DomainSessionFailureCause, StopReason as RunStopReason,
@@ -29,6 +30,9 @@ use yunta_domain::id::{
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::outside_plan::OutsideRecord;
+use yunta_domain::plan::difference::ChangedTest;
+use yunta_domain::plan::{PlanDocument, PlanStep};
 use yunta_domain::protected::OpenedSettings;
 use yunta_domain::session_model::SessionModel;
 use yunta_domain::spend::{Spend, SpendLimit, Used};
@@ -54,22 +58,21 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::closing::{
-    collect_findings_json, effective_session_scope, eval_criterion_command,
-    evaluate_closing_judgment, run_live_check, ClosingVerdict,
+    collect_findings_json, eval_criterion_command, evaluate_closing_judgment, run_live_check,
+    ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
     bind_provider_network, build_session_box, exemptible_protected_patterns,
     expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
-    resolve_declared_secrets, rules_that_grant_scope, unconditional_protected_patterns,
-    ProviderNetwork, SessionBoxInput,
+    resolve_declared_secrets, unconditional_protected_patterns, ProviderNetwork, SessionBoxInput,
 };
 use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
     build_box_rules, build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
-    build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
-    resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
+    collect_carried_notes, collect_recommended_gate_menus, collect_resolved_parked_context,
+    line_of_the_step, load_and_render_prompt, load_node_skills, resolve_context_reads,
+    resolve_line, resolve_scope_patterns, ResolvedRunner,
 };
 use crate::exec_loop::session_policy::{SessionPolicy, TurnedDown};
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
@@ -77,8 +80,11 @@ use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::gap::Gap;
 use crate::model_picks::Reviewers;
 use crate::model_views::{asked_model, reviews_done, reviews_of, Reviews, UNSAID};
+use crate::outside::{Assignment, Outside, PlanInForce};
+use crate::owed_tests::Reviewer;
 use crate::quotas::Payer;
 use crate::reach::Place;
 use crate::refusal::LaunchFailure;
@@ -86,6 +92,7 @@ use crate::session_links::{SessionLinks, Work};
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
 };
+use crate::tools::validate::PlanGoes;
 use crate::tools::RunToolServer;
 use crate::turn_spend::{Told, TurnSpend};
 
@@ -399,7 +406,8 @@ pub async fn execute_run_agent(
         binding.as_deref(),
         None,
     );
-    if let Some(detail) = resolved_docs.plan_error.or(resolved_docs.spec_error) {
+    let unread = resolved_docs.plan_error.as_ref();
+    if let Some(detail) = unread.or(resolved_docs.spec_error.as_ref()) {
         return Err(ProtocolError::new(
             ErrorCode::Internal,
             Some("evidence_error"),
@@ -407,7 +415,7 @@ pub async fn execute_run_agent(
         ));
     }
     let base_commit = state.head_commit.clone();
-    if !engine.claim_visit(run_id, state, &node, visit)? {
+    if !engine.claim_visit(run_id, state, &node, visit, None)? {
         return Ok(false);
     }
     let launch_config = match engine.run_launch_config(state) {
@@ -448,14 +456,6 @@ pub async fn execute_run_agent(
         &super::budget::frame_node(&node),
         wf_node.common.timeout,
     );
-    let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
-        || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
-        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
-    {
-        Some(yunta_domain::config::AskPolicy::Always)
-    } else {
-        agent_node.ask.or(checked.workflow.defaults.ask)
-    };
     let node_attributes: BTreeMap<String, Vec<String>> = agent_node
         .attributes
         .iter()
@@ -472,8 +472,27 @@ pub async fn execute_run_agent(
             &run_changed,
         )
     };
-    let (granted_scope, decision_resolutions) =
-        collect_resolved_parked_context(engine, events, &node, None);
+    let mut outputs = agent_node.outputs.values();
+    let makes_a_plan =
+        outputs.any(|kind| matches!(kind, OutputType::Document(DocumentKind::Tasks)));
+    let plan = (!makes_a_plan)
+        .then(|| PlanInForce::find(&resolved_docs, &checked.workflow, &node, events))
+        .flatten();
+    let assignment = Assignment {
+        state,
+        workflow: &checked.workflow,
+        node: &node,
+        tree: &tree,
+    };
+    let outside = assignment.of_the_workflow(engine, &scope_patterns, plan)?;
+    let decision_resolutions = collect_resolved_parked_context(
+        engine,
+        events,
+        &node,
+        None,
+        resolved_docs.plan_origin,
+        &BTreeMap::new(),
+    );
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
@@ -505,6 +524,11 @@ pub async fn execute_run_agent(
             .zip(accepted_spec.as_ref())
             .map(|(d, s)| (d, accepted_spec_origin, accepted_spec_source.as_ref(), s)),
     );
+    let changed_tests = if wf_node.is_a_review() {
+        engine.changed_tests(run_id)?
+    } else {
+        Vec::new()
+    };
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -585,7 +609,7 @@ pub async fn execute_run_agent(
                 return Ok(true);
             }
             engine.append_next_event(run_id,Actor::engine(),EventBody::NodeFailed {
-                node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0}
+                node:node.clone(),visit,failure:Failure::Infra{detail:"Review checkout differs from the run candidate. Restore the checkout before retrying.".into(),retries:0},
             })?;
             Ok(false)
         };
@@ -654,6 +678,10 @@ pub async fn execute_run_agent(
                     .iter()
                     .map(|n| (&n.key, &n.text))
                     .collect::<Vec<_>>(),
+                changed_tests
+                    .iter()
+                    .map(|test| (&test.path, &test.holds))
+                    .collect::<Vec<_>>(),
             ))
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
@@ -695,7 +723,7 @@ pub async fn execute_run_agent(
         let mut pending = pending.as_slice();
         while !pending.is_empty() {
             let snapshot = engine.fold_run_state(run_id)?;
-            if snapshot.status != yunta_domain::event::RunStatus::Running {
+            if snapshot.asks_about_the_run() || !snapshot.works_at(&node, visit) {
                 return Ok(true);
             }
             if !ensure_candidate()? {
@@ -714,7 +742,7 @@ pub async fn execute_run_agent(
                 )?;
                 return Ok(false);
             }
-            let (batch, rest) = pending.split_at(room.reviewers(pending.len()));
+            let (batch, rest) = pending.split_at(room.whole_slots(pending.len()));
             pending = rest;
             let futs = batch.iter().map(|(role, chain, cut)| {
                 let inv = SessionInvocation {
@@ -726,8 +754,7 @@ pub async fn execute_run_agent(
                     visit,
                     node_kind: SessionNodeKind::Agent,
                     permissions: agent_node.permissions,
-                    scope_patterns: scope_patterns.clone(),
-                    granted_scope: granted_scope.clone(),
+                    outside: outside.clone(),
                     tree: tree.clone(),
                     base_commit: base_commit.clone(),
                     prior_proof_base: None,
@@ -749,6 +776,11 @@ pub async fn execute_run_agent(
                     recommended_gate_menus: recommended_gate_menus.clone(),
                     node_criteria: agent_node.criteria.clone(),
                     carried_notes: carried_notes.clone(),
+                    owed_tests: Reviewer {
+                        node: node.clone(),
+                        role: Some(role.clone()),
+                    }
+                    .owes(&changed_tests, events),
                     max_attempts: agent_node.attempts.max(1),
                     network: agent_node.network.clone(),
                     secrets: secrets.clone(),
@@ -763,11 +795,11 @@ pub async fn execute_run_agent(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
+                    called_off: None,
                     cut: cut.clone(),
                     knowledge_rag: agent_node.knowledge_rag.clone(),
                     run_starter_actor_kind: starter_actor_kind,
                     node_timeout,
-                    node_ask,
                     node_attributes: node_attributes.clone(),
                     allows_protected_proposal: allows_protected_proposal.clone(),
                 };
@@ -842,7 +874,7 @@ pub async fn execute_run_agent(
             visit,
             &base_commit,
             None,
-            vec![(
+            &[(
                 Actor::engine(),
                 EventBody::NodeFinished {
                     node: node.clone(),
@@ -873,8 +905,7 @@ pub async fn execute_run_agent(
             visit,
             node_kind: SessionNodeKind::Agent,
             permissions: agent_node.permissions,
-            scope_patterns,
-            granted_scope,
+            outside,
             tree: tree.clone(),
             base_commit: base_commit.clone(),
             prior_proof_base: None,
@@ -896,6 +927,11 @@ pub async fn execute_run_agent(
             recommended_gate_menus,
             node_criteria: agent_node.criteria.clone(),
             carried_notes,
+            owed_tests: Reviewer {
+                node: node.clone(),
+                role: None,
+            }
+            .owes(&changed_tests, events),
             max_attempts: agent_node.attempts.max(1),
             network: agent_node.network.clone(),
             secrets,
@@ -910,11 +946,11 @@ pub async fn execute_run_agent(
             keep_open_for_integration: false,
             recovered_feedback: None,
             repairing_integration: false,
+            called_off: None,
             cut,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
             node_timeout,
-            node_ask,
             node_attributes,
             allows_protected_proposal,
         },
@@ -983,9 +1019,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) visit: u32,
     pub(crate) node_kind: SessionNodeKind,
     pub(crate) permissions: PermissionsMode,
-    pub(crate) scope_patterns: Vec<String>,
-    /// Prior `ScopeDecided` grants carried across retries/visits, preserved even under `plan: self`.
-    pub(crate) granted_scope: Vec<String>,
+    /// What it may write, and what it owes for the rest. What it was let into is in the log.
+    pub(crate) outside: Outside,
     pub(crate) tree: PathBuf,
     pub(crate) base_commit: String,
     /// A revised assignment can already be integrated into its checkout.
@@ -999,8 +1034,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) decision_resolutions: Vec<String>,
     pub(crate) declared_outputs: BTreeMap<OutputName, OutputType>,
     pub(crate) plan_self: bool,
-    pub(crate) current_task: Option<TaskItem>,
-    pub(crate) accepted_plan: Option<TasksDocument>,
+    pub(crate) current_task: Option<PlanStep>,
+    pub(crate) accepted_plan: Option<PlanDocument>,
     pub(crate) accepted_plan_digest: Option<Digest>,
     pub(crate) accepted_plan_origin: Option<u64>,
     pub(crate) accepted_plan_session: Option<SessionId>,
@@ -1011,6 +1046,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
+    /// The tests from before the run that this review answers for.
+    pub(crate) owed_tests: Vec<ChangedTest>,
     pub(crate) max_attempts: u32,
     pub(crate) network: Option<NetworkSpec>,
     pub(crate) secrets: Vec<yunta_domain::id::SecretName>,
@@ -1028,14 +1065,32 @@ pub(crate) struct SessionInvocation {
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
     pub(crate) repairing_integration: bool,
+    /// Turns true when nothing of the visit may go on, also what other sessions do beside this
+    /// one. Absent for a session that has nobody beside it.
+    pub(crate) called_off: Option<tokio::sync::watch::Receiver<bool>>,
     /// The session whose work this visit goes on with. Absent when it begins the work.
     pub(crate) cut: Option<CutSession>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
     pub(crate) node_timeout: Option<Duration>,
-    pub(crate) node_ask: Option<AskPolicy>,
     pub(crate) node_attributes: BTreeMap<String, Vec<String>>,
     pub(crate) allows_protected_proposal: Vec<String>,
+}
+
+impl SessionInvocation {
+    fn is_called_off(&self) -> bool {
+        self.called_off.as_ref().is_some_and(|off| *off.borrow())
+    }
+}
+
+/// Waits until `off` says that the session was called off, for ever when nobody can.
+async fn until_called_off(off: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    if let Some(off) = off {
+        if off.wait_for(|off| *off).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Extracts the `ActorKind` from the initial `RunCreated` event (fail-closed `ActorKind::Engine`).
@@ -1291,7 +1346,7 @@ impl OpenTaskSession {
 
         loop {
             // Stop immediately during graceful daemon shutdown without writing failure or stop events.
-            if engine.is_shutting_down() {
+            if engine.is_shutting_down() || self.inv.is_called_off() {
                 return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
             // Stop immediately if the run was externally stopped, finished, or closed.
@@ -1383,6 +1438,7 @@ impl OpenTaskSession {
             // ends says whether it did.
             let mut is_cut = false;
             let mut buffered = None;
+            let mut told_to_end = false;
             if let Err(err) = self
                 .session
                 .control
@@ -1444,6 +1500,12 @@ impl OpenTaskSession {
                                 // best-effort: a sibling crosses the shared ceiling while this provider streams.
                                 let _ = self.session.control.interrupt().await;
                             }
+                            continue;
+                        }
+                        () = until_called_off(self.inv.called_off.as_mut()), if !told_to_end => {
+                            told_to_end = true;
+                            // best-effort: the turn ends by itself when the provider does not hear it.
+                            let _ = self.session.control.interrupt().await;
                             continue;
                         }
                         () = async {
@@ -1759,6 +1821,11 @@ impl OpenTaskSession {
             active.finish(engine, ended)?;
             self.used = self.used.plus(used);
             engine.record_turn_spend(&self.inv.run_id, self.spend_project(), used);
+            // The step goes on from here in another visit, and what this turn came to is no
+            // verdict about it.
+            if self.inv.is_called_off() {
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
+            }
 
             if let Some(turned_down) = turned_down.filter(|_| !failed_before_turned_down) {
                 return Ok(SessionExit::turned_down(turned_down));
@@ -1896,6 +1963,9 @@ impl OpenTaskSession {
                 &mut self.last_red_criteria,
             ))
             .await?;
+            if self.inv.is_called_off() {
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
+            }
 
             match closing {
                 ClosingVerdict::Passed { needs_commit } => {
@@ -2215,7 +2285,7 @@ fn record_close(
         inv.visit,
         &inv.base_commit,
         Some(session),
-        batch,
+        &batch,
     )? {
         return Ok(true);
     }
@@ -2471,10 +2541,10 @@ fn commit_judged_tree(
     Ok(sha)
 }
 
-/// Only an interrupted task with the same plan, base and dirty checkout can
-/// bypass generation. It still runs the entire closing and integration path.
-/// What a session left there that ended because its CLI moved to a model the organization does
-/// not allow, or on a flagged request, is for another model to close.
+/// Only an interrupted task with the same plan and base can bypass generation, when its agent had
+/// said that it was done or left edits that pass every check. It still runs the entire closing and
+/// integration path. What a session left there that ended because its CLI moved to a model the
+/// organization does not allow, or on a flagged request, is for another model to close.
 pub(super) async fn check_recovered_task(
     engine: &Engine,
     inv: &mut SessionInvocation,
@@ -2514,6 +2584,8 @@ pub(super) async fn check_recovered_task(
     }
     let mut owner = None;
     let mut interrupted = false;
+    // The engine looks at the tree once the last turn of the agent ends well.
+    let mut was_done = false;
     for ev in events.iter().skip(start + 1) {
         match &ev.body {
             EventBody::SessionOpened {
@@ -2521,7 +2593,16 @@ pub(super) async fn check_recovered_task(
                 task: Some(id),
                 node,
                 ..
-            } if id == &task.id && node == &inv.node => owner = Some(session),
+            } if id == &task.id && node == &inv.node => {
+                owner = Some(session);
+                was_done = false;
+            }
+            EventBody::TurnStarted { session, .. } if owner == Some(session) => was_done = false,
+            EventBody::TreeAudited {
+                node,
+                task: Some(id),
+                ..
+            } if id == &task.id && node == &inv.node => was_done = owner.is_some(),
             EventBody::SessionLost {
                 session,
                 refusal:
@@ -2551,7 +2632,7 @@ pub(super) async fn check_recovered_task(
     };
     let git = engine.workspace().git();
     if git.rev_parse(&inv.tree, "HEAD").as_ref().ok() != Some(&inv.base_commit)
-        || !git.is_dirty(&inv.tree).unwrap_or(false)
+        || !(was_done || git.is_dirty(&inv.tree).unwrap_or(false))
     {
         return Ok(None);
     }
@@ -2565,25 +2646,26 @@ pub(super) async fn check_recovered_task(
         &mut Vec::new(),
     )
     .await?;
-    if engine.is_shutting_down()
-        || engine.fold_run_state(&inv.run_id)?.status != yunta_domain::event::RunStatus::Running
-    {
+    let goes_on = engine
+        .fold_run_state(&inv.run_id)?
+        .works_at(&inv.node, inv.visit);
+    if engine.is_shutting_down() || inv.is_called_off() || !goes_on {
         return Ok(Some(VisitOutcome::Parked));
     }
     match verdict {
-        ClosingVerdict::Passed { needs_commit: true } => {
-            let commit_sha = commit_judged_tree(engine, inv).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-            })?;
+        ClosingVerdict::Passed { needs_commit } => {
+            let commit_sha = match needs_commit {
+                true => commit_judged_tree(engine, inv).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+                })?,
+                false => None,
+            };
             Ok(Some(VisitOutcome::Finished {
                 outputs: BTreeMap::new(),
                 commit_sha,
                 live_session: None,
             }))
         }
-        ClosingVerdict::Passed {
-            needs_commit: false,
-        } => Ok(None),
         ClosingVerdict::Retryable { feedback, .. } => {
             inv.recovered_feedback = Some(feedback);
             Ok(None)
@@ -3059,6 +3141,18 @@ async fn run_assigned_session(
                 .await
                 .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
+            let writes_a_plan = inv
+                .declared_outputs
+                .values()
+                .any(|t| *t == OutputType::Document(DocumentKind::Tasks));
+            let plan_goes = if inv.plan_self {
+                PlanGoes::StepByStep
+            } else if writes_a_plan {
+                engine.where_a_plan_goes(&inv.run_id, &inv.node, &inv.checked)
+            } else {
+                PlanGoes::Nowhere
+            };
+
             // Build the authorized run-tool list from the node's session context.
             let tool_ctx = SessionToolContext {
                 node_kind: inv.node_kind,
@@ -3071,12 +3165,10 @@ async fn run_assigned_session(
                         .as_ref()
                         .is_some_and(|t| !t.criteria.is_empty()),
                 carries_notes: !inv.carried_notes.is_empty(),
+                owes_tests: !inv.owed_tests.is_empty(),
                 has_on_demand_knowledge,
-                is_planner: inv
-                    .declared_outputs
-                    .values()
-                    .any(|t| *t == OutputType::Document(DocumentKind::Tasks))
-                    || inv.plan_self,
+                is_planner: writes_a_plan || inv.plan_self,
+                plans_for_one_agent: plan_goes == PlanGoes::ToOneAgent,
                 is_spec_writer: inv
                     .declared_outputs
                     .values()
@@ -3091,40 +3183,27 @@ async fn run_assigned_session(
 
             let writes_tree =
                 inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
-            let scope = if writes_tree {
-                let test_paths = &inv.state.config.workspace.test_paths;
-                let only_tests = inv.state.effective_level == Some(0);
-                effective_session_scope(
-                    false,
-                    &inv.scope_patterns,
-                    &inv.granted_scope,
-                    None,
-                    &[],
-                    only_tests.then_some(test_paths.as_slice()),
-                )
+            let run_events = engine.events_for_run(&inv.run_id)?;
+            let let_in = OutsideRecord::of(&run_events, &inv.outside.asker).let_in();
+            let (scope, names) = if writes_tree {
+                let now = inv.outside.scope.let_into(let_in.clone());
+                (now.writes(), now.let_in())
             } else {
-                Vec::new()
+                Default::default()
             };
-            // The box does not change once the session is open, so it has open from the start what
-            // a rule can grant later.
-            let mut scope_of_the_box = scope.clone();
-            if writes_tree {
-                let by_rule = rules_that_grant_scope(&inv.state.config, inv.node_ask);
-                scope_of_the_box.extend(by_rule.iter().cloned());
-            }
-
+            let opened = [scope.as_slice(), &names].concat();
             // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
             // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
             // human-approved `approved_judge_paths`.
             let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
             let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
-            let mut spec_rel_paths = Vec::new();
-            for sp in &inv.spec_protected_files {
-                if let Ok(rel) = sp.strip_prefix(&inv.tree) {
-                    let rel_s = rel.to_string_lossy().replace('\\', "/");
-                    uncond_patterns.push(rel_s.clone());
-                    spec_rel_paths.push(rel_s);
-                }
+            let spec_rel_paths = crate::outside::within(&inv.tree, &inv.spec_protected_files);
+            uncond_patterns.extend(spec_rel_paths.iter().cloned());
+            // The box does not change once the session is open, so it has open from the start what
+            // the step can take later by itself.
+            let mut scope_of_the_box = opened.clone();
+            if writes_tree {
+                scope_of_the_box.extend(inv.outside.leeway.goes_on_in());
             }
             let mut protected_paths = expand_protected_paths_with_judges(
                 &inv.tree,
@@ -3143,7 +3222,7 @@ async fn run_assigned_session(
                 inv.approved_judge_paths.iter().cloned().collect();
             let policy = Arc::new(
                 DefaultPolicyBroker::new(inv.tree.clone(), &scope, protected_paths, true)
-                    .and_then(|b| b.with_protected_patterns(&uncond_patterns))
+                    .with_protected_patterns(&uncond_patterns)
                     .and_then(|b| b.with_judge_patterns(&exemptible_patterns, &approved_judge_list))
                     .map(|b| {
                         b.with_command_policy(
@@ -3151,12 +3230,12 @@ async fn run_assigned_session(
                             &inv.state.config.permissions.commands_deny,
                         )
                     })
+                    .and_then(|b| b.let_into(&names, || Ok(true)).map(|_| b))
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("policy"), e.to_string())
                     })?,
             );
 
-            let run_events = engine.events_for_run(&inv.run_id)?;
             let mut saved_instructions = VecDeque::new();
             for (digest, interrupt) in undelivered_messages(
                 &run_events,
@@ -3210,7 +3289,7 @@ async fn run_assigned_session(
             let tool_state = Arc::new(Mutex::new(initial_tool_state));
             let rt_handle = tokio::runtime::Handle::current();
 
-            // Wire callbacks for all 17 run tools against live engine state.
+            // Wire the callbacks of the run tools against live engine state.
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
             let session_plan = inv.checked.clone();
@@ -3219,6 +3298,12 @@ async fn run_assigned_session(
                 id: session_id.to_string(),
                 ..Actor::engine()
             });
+            // Of several reviewers, the log says which one posted a finding.
+            let signs = move |body: &EventBody| match body {
+                EventBody::FindingPosted { .. } => reviewer.clone().unwrap_or_else(Actor::engine),
+                _ => Actor::engine(),
+            };
+            let signs_together = signs.clone();
             let expected_reopen_parent = inv.node.parent();
             let append_event = Arc::new(move |body: EventBody| {
                 if let EventBody::DecisionOpened {
@@ -3267,13 +3352,8 @@ async fn run_assigned_session(
                         );
                     }
                 }
-                let actor = if matches!(body, EventBody::FindingPosted { .. }) {
-                    reviewer.clone().unwrap_or_else(Actor::engine)
-                } else {
-                    Actor::engine()
-                };
                 engine_ref
-                    .append_next_event(&run_id_ev, actor, body)
+                    .append_next_event(&run_id_ev, signs(&body), body)
                     .map_err(|e| e.to_string())
             });
 
@@ -3289,12 +3369,29 @@ async fn run_assigned_session(
                 collect_findings_json(&engine_find, &run_id_find, include_closed)
             });
 
-            let policy_expand = Arc::clone(&policy);
-            let expand_scope = Arc::new(move |extra: &[String]| {
-                policy_expand
-                    .add_writable_patterns(extra)
-                    .map_err(|e| e.to_string())
+            let engine_log = engine.runtime_handle();
+            let run_id_log = inv.run_id.clone();
+            let read_log = Arc::new(move || {
+                let events = engine_log.events_for_run(&run_id_log);
+                events.map_err(|e| e.to_string())
             });
+
+            let engine_take = engine.runtime_handle();
+            let run_id_take = inv.run_id.clone();
+            let policy_take = Arc::clone(&policy);
+            let append_together = Arc::new(
+                move |seen: u64, places: &[String], bodies: Vec<EventBody>| {
+                    engine_take.gaps.pass(Gap::BeforeTaken);
+                    let bodies = bodies.into_iter();
+                    let batch = bodies.map(|body| (signs_together(&body), body)).collect();
+                    let record = || {
+                        let appended = engine_take.append_right_after(&run_id_take, seen, batch);
+                        appended.map_err(|e| e.to_string())
+                    };
+                    let taken = policy_take.let_into(places, record);
+                    taken.map_err(|e| e.to_string())
+                },
+            );
 
             // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
             let engine_cmd = engine.runtime_handle();
@@ -3343,17 +3440,14 @@ async fn run_assigned_session(
             )));
             let live_check_ctx_chk = Arc::clone(&live_check_ctx);
             let cfg_chk = inv.launch_config.clone();
-            let scope_chk = inv.scope_patterns.clone();
-            let granted_scope_chk = inv.granted_scope.clone();
+            let outside_chk = inv.outside.clone();
+            let repairs_chk = inv.repairing_integration;
             let writes_chk = writes_tree;
             let task_chk = inv.current_task.clone();
             let spec_chk = inv.accepted_spec.clone();
             let spec_prot_chk = inv.spec_protected_files.clone();
             let node_criteria_chk = inv.node_criteria.clone();
-            let plan_self_chk = inv.plan_self;
             let approved_judges_chk = inv.approved_judge_paths.clone();
-            let level0_test_paths_chk = (inv.state.effective_level == Some(0))
-                .then(|| inv.state.config.workspace.test_paths.clone());
             let state_chk = Arc::clone(&tool_state);
             let live_check = Arc::new(move |filter: Option<&str>| {
                 let filter_owned = filter.map(String::from);
@@ -3367,35 +3461,19 @@ async fn run_assigned_session(
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 let cfg_c = cfg_chk.clone();
-                let scope_c = scope_chk.clone();
-                let granted_c = granted_scope_chk.clone();
+                let outside_c = outside_chk.clone();
                 let task_c = task_chk.clone();
                 let spec_c = spec_chk.clone();
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
-                let level0_c = level0_test_paths_chk.clone();
                 let st_c = Arc::clone(&state_chk);
                 rt_chk.block_on(async move {
-                    let (extra_scope, plan_self_tasks, submitted_spec) = st_c
+                    let (plan_self_tasks, submitted_spec) = st_c
                         .lock()
-                        .map(|g| {
-                            (
-                                g.granted_extra_scope.clone(),
-                                g.accepted_tasks.clone(),
-                                g.accepted_spec.clone(),
-                            )
-                        })
+                        .map(|g| (g.accepted_tasks.clone(), g.accepted_spec.clone()))
                         .unwrap_or_default();
                     let effective_spec = submitted_spec.or(spec_c);
-                    let full_scope = effective_session_scope(
-                        plan_self_chk,
-                        &scope_c,
-                        &granted_c,
-                        plan_self_tasks.as_ref(),
-                        &extra_scope,
-                        level0_c.as_deref(),
-                    );
                     let res = run_live_check(
                         &engine_c,
                         &run_id_c,
@@ -3404,8 +3482,8 @@ async fn run_assigned_session(
                         &cfg_c,
                         &tree_c,
                         &base_c,
-                        &full_scope,
-                        level0_c.as_deref(),
+                        &outside_c,
+                        repairs_chk,
                         writes_chk,
                         task_c.as_ref(),
                         plan_self_tasks.as_ref(),
@@ -3600,6 +3678,13 @@ async fn run_assigned_session(
             )
             .unwrap_or(u32::MAX);
 
+            let changed_files = {
+                let git = engine.workspace().git().clone();
+                let (tree, base) = (inv.tree.clone(), inv.base_commit.clone());
+                Arc::new(move || super::compute_run_changed_paths_with_git(&git, &tree, &base))
+                    as crate::tools::session_handler::ChangedFilesFn
+            };
+
             let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
                 session_id: session_id.clone(),
                 node: inv.node.clone(),
@@ -3620,6 +3705,7 @@ async fn run_assigned_session(
                 accepted_spec_session: inv.accepted_spec_session.clone(),
                 recommended_gate_menus: inv.recommended_gate_menus.clone(),
                 carried_notes: inv.carried_notes.clone(),
+                owed_tests: inv.owed_tests.clone(),
                 spec_protected_files: spec_rel_paths,
                 approved_judge_paths: inv.run_approved_judge_paths.clone(),
                 effective_level: inv
@@ -3632,6 +3718,7 @@ async fn run_assigned_session(
                     .nodes
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
+                plan_goes,
                 is_merge_repair: inv.state.merge_repair_item_id.is_some(),
                 gate_approvers: inv
                     .checked
@@ -3643,7 +3730,7 @@ async fn run_assigned_session(
                         _ => None,
                     })
                     .collect(),
-                node_ask: inv.node_ask,
+                outside: inv.outside.clone(),
                 allows_protected_proposal: inv.allows_protected_proposal.clone(),
                 contest_rounds_used,
                 blobs: Arc::clone(engine.blobs()),
@@ -3655,7 +3742,9 @@ async fn run_assigned_session(
                 eval_command,
                 live_check,
                 list_findings,
-                expand_scope,
+                read_log,
+                append_together,
+                changed_files,
                 state: Arc::clone(&tool_state),
             }));
 
@@ -3939,13 +4028,13 @@ async fn run_assigned_session(
                 engine.runtime_handle().active_policy,
                 when_flagged,
             ));
-            let mut system_rules = build_system_rules(&offered_specs);
+            let mut system_rules = contract(&tool_ctx, &inv.declared_outputs);
             system_rules.push_str(&build_box_rules(
                 resolved.backend,
                 &launch.confinement,
                 &reached,
                 &unconditional_protected_patterns(&inv.launch_config.run),
-                &OpenedSettings::by(&scope).closed_at_the_root(),
+                &OpenedSettings::by(&opened).closed_at_the_root(),
             ));
             let session_spec = SessionSpec {
                 when_flagged,
@@ -4179,6 +4268,7 @@ async fn run_assigned_session(
                     draft.as_deref(),
                     &knowledge.markdown,
                     handover.as_ref(),
+                    &let_in,
                 )
             };
 

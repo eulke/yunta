@@ -555,10 +555,10 @@ impl GrantProposal {
     }
 
     /// The limit it leaves, and how much of it is left to what goes on: `New limit $32, $5.55
-    /// left`, and `New limit $15, $0.40 left for the tasks` when the run keeps a part for the steps
-    /// after them. `metered` is what the run or the session has used of the limit up to now, with
-    /// that part among what is set aside, and only a cap of what agents use has one. A session that
-    /// ended says no more than the limit: the next one of its step has all of it.
+    /// left`, and `New limit $15, $0.40 left for the plan` when the run keeps a part for after it.
+    /// `metered` is what the run or the session has used of the limit up to now, with that part
+    /// among what is set aside, and only a cap of what agents use has one. A session that ended
+    /// says no more than the limit: the next one of its step has all of it.
     #[must_use]
     pub fn new_limit(&self, metered: Option<&Metered>) -> String {
         let raised = self
@@ -574,7 +574,7 @@ impl GrantProposal {
             raised.unwrap_or_else(|| (self.allowed.saturating_add(self.amount), None));
         let limit = format!("New limit {}", self.cap.notation().whole(limit));
         match left {
-            Some(left) if self.kept() > 0 => format!("{limit}, {left} for the tasks"),
+            Some(left) if self.kept() > 0 => format!("{limit}, {left} for the plan"),
             Some(left) => format!("{limit}, {left}"),
             None => limit,
         }
@@ -672,8 +672,8 @@ pub fn at_cap_by_step(stop: &LimitStop, prices: Prices, visits: Option<&Visits>)
 /// How far something got: `9 processes, over its limit of 8`, `$26.45, over the run's limit of $25`. A
 /// measured amount rounds up to the cap's grain, so a step over its limit reads over it. Under the
 /// limit it says what did not fit: `$22.31 used of the run's $25, and the next session sets aside
-/// $5`, `$10.60 used of the run's $12, which keeps $4 for the steps after the tasks`. One whose
-/// limit a grant raised since is under it too: `$26.45 used of the run's $32`.
+/// $5`, `$10.60 used of the run's $12, which keeps $4 for after the plan`. One whose limit a grant
+/// raised since is under it too: `$26.45 used of the run's $32`.
 #[must_use]
 pub fn at_cap(stop: &LimitStop, prices: Prices) -> String {
     let LimitStop {
@@ -725,10 +725,7 @@ fn at_spend_limit(stop: &LimitStop, measure: Measure) -> String {
             format!("{shown} used of the {limit} one session may use")
         };
         if kept > 0 {
-            says += &format!(
-                ", which keeps {} for the steps after the tasks",
-                measure.write(kept)
-            );
+            says += &format!(", which keeps {} for after the plan", measure.write(kept));
         }
         if let Some(wanted) = wanted {
             says += &format!(
@@ -785,7 +782,7 @@ fn at_hidden_limit(stop: &LimitStop) -> String {
         None => format!("over {whose}"),
     };
     if used < allowed && kept > 0 {
-        says += ", which keeps a part for the steps after the tasks";
+        says += ", which keeps a part for after the plan";
     }
     if used < allowed && wanted.is_some() {
         says += ", and the next session sets aside more than what is left";
@@ -1020,12 +1017,12 @@ mod tests {
         let stopped = of_12("10.60", None);
         assert_eq!(
             at_cap(&stopped, Prices::Shown),
-            "$10.60 used of the run's $12, which keeps $4 for the steps after the tasks"
+            "$10.60 used of the run's $12, which keeps $4 for after the plan"
         );
         assert_eq!(
             at_cap(&of_12("7.20", Some("1")), Prices::Shown),
-            "$7.20 used of the run's $12, which keeps $4 for the steps after the tasks, and the \
-             next session sets aside $1"
+            "$7.20 used of the run's $12, which keeps $4 for after the plan, and the next session \
+             sets aside $1"
         );
         assert_eq!(
             at_cap(&of_12("12.30", None), Prices::Shown),
@@ -1033,7 +1030,7 @@ mod tests {
         );
         assert_eq!(
             at_cap(&stopped, Prices::Hidden),
-            "88% of the run's limit, which keeps a part for the steps after the tasks"
+            "88% of the run's limit, which keeps a part for after the plan"
         );
 
         let grant = GrantProposal::for_cap(&stopped, &sort);
@@ -1050,7 +1047,7 @@ mod tests {
         };
         assert_eq!(
             grant.new_limit(Some(&metered)),
-            "New limit $15, $0.40 left for the tasks"
+            "New limit $15, $0.40 left for the plan"
         );
         for amount in choices {
             let raised = LimitStop {

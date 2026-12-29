@@ -9,14 +9,16 @@ use std::time::Duration;
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
-use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
-use yunta_domain::event::{Event, EventBody, NoteKey};
+use yunta_domain::document::{DocumentKind, SpecDocument};
+use yunta_domain::event::{Event, EventBody, NoteKey, TaskRef};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, SessionId, TaskId};
+use yunta_domain::id::{GateId, NodePath, OptionId, ProviderId, RunId, Seq, SessionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
 use yunta_domain::model::Candidate;
 use yunta_domain::network::{NetworkHosts, NetworkSpec};
+use yunta_domain::outside_plan::{OutsideAnswer, OutsideFile};
+use yunta_domain::plan::{PlanDocument, PlanSources, PlanStep};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
     Node, NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec,
@@ -38,6 +40,7 @@ use crate::exec_loop::{
     effective_inline_limit, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::owed_tests;
 use crate::projection::decision_diff_files;
 use crate::reach::place;
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
@@ -144,7 +147,7 @@ fn value_env_for_task(
     state: &RunState,
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> MapValueEnv {
     let node_id = node.map(NodePath::leaf);
     let mut env = value_env_for_node(state, checked, node_id.as_ref());
@@ -166,7 +169,7 @@ pub(crate) fn load_and_render_prompt(
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
     prompt: Option<&(yunta_domain::yaml::SourceSpan, PromptSource)>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Result<String, String> {
     let raw = match prompt {
         Some((_, PromptSource::Inline(s))) => s.clone(),
@@ -234,7 +237,7 @@ pub(crate) fn render_prompt_templates_strict(
     state: &RunState,
     checked: &CheckedWorkflow,
     node: Option<&NodePath>,
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Result<String, String> {
     let spans = extract_template_spans(raw)
         .map_err(|e| format!("invalid prompt template expression: {e}"))?;
@@ -331,7 +334,7 @@ pub(crate) fn build_box_rules(
         if !closed_settings.is_empty() {
             out.push_str(&format!(
                 "- {} start programs on the person's computer, so they are closed to you. When \
-                 your work is about one of them, ask for it with `request_scope`.\n",
+                 your work is about one of them, name it in `go_outside_plan` and say why.\n",
                 quoted(closed_settings)
             ));
         }
@@ -371,18 +374,6 @@ fn quoted<S: AsRef<str>>(words: &[S]) -> String {
     quoted.collect::<Vec<_>>().join(", ")
 }
 
-pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) -> String {
-    let mut out = String::from(
-        "You are operating inside a confined Yunta workflow session. Follow the declared contract, \
-         use the `yunta` MCP tools to submit structured outputs, check criteria, or answer notes, \
-         and stay strictly inside your allowed write scope.\n\nOffered Yunta tools:\n",
-    );
-    for t in offered {
-        out.push_str(&format!("- `{}`: {}\n", t.name, t.description));
-    }
-    out
-}
-
 /// What a session that a provider resumed natively is told: why its work was cut, and what it does
 /// not know yet. Its conversation holds the rest.
 pub(crate) fn build_resumed_turn_prompt(inv: &SessionInvocation, answered: bool) -> String {
@@ -405,6 +396,7 @@ pub(crate) fn build_resumed_turn_prompt(inv: &SessionInvocation, answered: bool)
             }
         }
     }
+    out.push_str(&owed_tests::section(&inv.owed_tests));
     if let Some(feedback) = &inv.recovered_feedback {
         out.push_str("\nRecovered checkout needs correction.\n");
         out.push_str(feedback);
@@ -444,8 +436,9 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
 ) -> crate::tools::session_handler::SessionToolState {
     use serde_json::json;
     use yunta_domain::document::{
-        DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument, TasksDocument,
+        DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument,
     };
+    use yunta_domain::plan::PlanDocument;
 
     let mut state = crate::tools::session_handler::SessionToolState {
         contested,
@@ -486,9 +479,9 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
             } if ev_node == node => match doc_kind {
                 DocumentKind::Tasks => {
                     if let Ok(bytes) = blobs.get(digest) {
-                        if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                        if let Ok(doc) = serde_json::from_slice::<PlanDocument>(&bytes) {
                             let task_ids: Vec<&str> =
-                                doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                                doc.steps.iter().map(|t| t.id.as_str()).collect();
                             let summary = json!({
                                 "digest": digest.as_str(),
                                 "tasks": task_ids,
@@ -593,12 +586,28 @@ pub(crate) fn hydrate_tool_state<B: yunta_store::traits::BlobStore>(
 
 /// Share contracts, not the implementation instructions for unrelated workers.
 /// Explicit workflow context reads remain authoritative and complete.
-fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
+fn relevant_plan(plan: &PlanDocument, task: Option<&PlanStep>) -> String {
     let Some(task) = task else {
         return serde_json::to_string(plan).unwrap_or_default();
     };
-    let mut relevant = plan.clone();
-    relevant.tasks.retain(|t| task.depends_on.contains(&t.id));
+    // What a person reads to answer the plan builds nothing. A round that changes only that
+    // leaves every step as it was judged, so it stays out of what a builder is told.
+    let mut relevant = PlanDocument {
+        picture: None,
+        look_first: Vec::new(),
+        outcomes: Vec::new(),
+        starts: None,
+        date: None,
+        money: None,
+        work_cost: None,
+        way_back: None,
+        meanwhile: None,
+        outside: Vec::new(),
+        risks: Vec::new(),
+        sources: PlanSources::default(),
+        ..plan.clone()
+    };
+    relevant.steps.retain(|t| task.depends_on.contains(&t.id));
     relevant.shapes.retain(|s| {
         s.owner == task.id || task.depends_on.contains(&s.owner) || task.uses.contains(&s.name)
     });
@@ -636,7 +645,7 @@ pub(super) fn prior_plan_output(
 
 pub(crate) fn task_effort(
     runner: &ResolvedRunner,
-    task: Option<&TaskItem>,
+    task: Option<&PlanStep>,
     repair: bool,
 ) -> Option<String> {
     let Some(cli) = runner.adapts_to_the_task() else {
@@ -664,6 +673,7 @@ pub(crate) fn build_compiled_visit_prompt(
     draft: Option<&PlanDraft>,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
+    let_in: &[String],
 ) -> (String, BTreeMap<String, u64>) {
     // System rules are delivered once via `SessionSpec.system_prompt` (honored by Claude,
     // Codex, and ACP drivers), so leave `stable_rules` empty here to avoid duplicating them.
@@ -699,12 +709,14 @@ pub(crate) fn build_compiled_visit_prompt(
         if Some(digest) != inv.accepted_plan_digest.as_ref() {
             volatile.push_str(&format!("\n### Previous output `{output}`\n{value}\n"));
         }
-        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or task_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
+        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or step_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
     }
     volatile.push('\n');
 
     if !inv.declared_outputs.is_empty() {
-        volatile.push_str("\n### Declared Outputs (submit via `submit`)\n");
+        volatile.push_str(
+            "\n### Declared Outputs (submit via `submit`, in the shape your contract shows)\n",
+        );
         for (name, ty) in &inv.declared_outputs {
             let label = match ty {
                 OutputType::Text => "text".to_string(),
@@ -733,10 +745,9 @@ pub(crate) fn build_compiled_visit_prompt(
     }
     if inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks {
         volatile.push_str("\n### Session Limits\n");
-        volatile.push_str(&format!(
-            "- Allowed write scope: {}\n",
-            inv.scope_patterns.join(", ")
-        ));
+        for line in inv.outside.told(let_in) {
+            volatile.push_str(&format!("- {line}\n"));
+        }
         if !inv.state.config.judges.is_empty() {
             volatile.push_str(&format!(
                 "- Protected judges: {}\n",
@@ -763,8 +774,9 @@ pub(crate) fn build_compiled_visit_prompt(
     if let Some(task) = &inv.current_task {
         if let Ok(tj) = serde_json::to_string(task) {
             assigned_bytes = tj.len();
+            // The prompt of the node speaks of the whole plan, and of writing it when it is its own.
             volatile.push_str(&format!(
-                "\n### Current Task (`{}`)\n```json\n{tj}\n```\n",
+                "\n### Current Task (`{}`)\nThe plan is settled. Build this step of it and no other: the run builds the rest.\n```json\n{tj}\n```\n",
                 task.id
             ));
         }
@@ -792,6 +804,7 @@ pub(crate) fn build_compiled_visit_prompt(
             }
         }
     }
+    volatile.push_str(&owed_tests::section(&inv.owed_tests));
     if let Some(hd) = handover {
         volatile.push('\n');
         volatile.push_str(&hd.render_markdown());
@@ -899,7 +912,7 @@ pub(crate) fn collect_recommended_gate_menus(
     out
 }
 
-/// Canonical producer identity for a resolved `TasksDocument` (either a node's output
+/// Canonical producer identity for a resolved `PlanDocument` (either a node's output
 /// or a forwarded sub-workflow input) so byte-identical sibling plans remain distinguishable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanSource {
@@ -908,6 +921,19 @@ pub(crate) enum PlanSource {
 }
 
 impl PlanSource {
+    /// Where a read of a workflow within `call_prefix` finds its document.
+    pub(crate) fn of_read(call_prefix: Option<&NodePath>, read: &ReadKind) -> Option<Self> {
+        match read {
+            ReadKind::NodeOutput { node, output, .. } => {
+                let writer =
+                    call_prefix.map_or_else(|| NodePath::from_node(node), |call| call.join(node));
+                Some(Self::NodeOutput(writer, output.clone()))
+            }
+            ReadKind::Input { name, .. } => Some(Self::CallInput(name.to_string())),
+            _ => None,
+        }
+    }
+
     /// Derives the exact [`PlanSource`] from a `tasks.plan` reference string within `call_prefix`.
     pub(crate) fn from_plan_ref(call_prefix: Option<&NodePath>, plan_ref: &str) -> Option<Self> {
         let trimmed = plan_ref.trim().trim_end_matches('?');
@@ -950,8 +976,41 @@ impl BoundDocument {
         if yunta_domain::id::Digest::of_bytes(&bytes) != self.digest {
             return Err(format!("Corrupt task document {}", self.digest));
         }
-        serde_json::from_slice(&bytes).map_err(|_| format!("Invalid task document {}", self.digest))
+        // What a step hands in is checked before it is kept.
+        serde_json::from_slice(&bytes).map_err(|_| {
+            format!(
+                "Another version of Yunta wrote {}, and this one does not read it. Start the run again.",
+                self.digest
+            )
+        })
     }
+}
+
+/// The plan a gate shows, by the sequence of its `DocumentAccepted`: the last of what it reads
+/// that is one. `history` ends where the gate opened. `None` when it shows none.
+pub(crate) fn plan_shown_at(
+    blobs: &impl BlobStore,
+    workflow: &Workflow,
+    gate: &NodePath,
+    history: &[Event],
+) -> Result<Option<Seq>, String> {
+    let Some(NodeKind::Gate(node)) = workflow.nodes.get(&gate.leaf()).map(|node| &node.kind) else {
+        return Ok(None);
+    };
+    let chosen = super::gate_outputs(blobs, workflow, gate, history, None)?;
+    let call = gate.parent();
+    let documents = frame_documents(history, call.as_ref());
+    let mut plans = node.shows.iter().enumerate().filter_map(|(slot, read)| {
+        if chosen.as_ref().is_some_and(|chosen| !chosen.includes(slot)) {
+            return None;
+        }
+        let source = PlanSource::of_read(call.as_ref(), &read.kind)?;
+        let mut documents = documents.iter();
+        documents.find(|document| document.source == source && document.kind == DocumentKind::Tasks)
+    });
+    Ok(plans
+        .next_back()
+        .and_then(|plan| Seq::new(plan.identity().1).ok()))
 }
 
 /// Select by source and publication before loading bytes. A failed visit
@@ -1019,7 +1078,7 @@ pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) plan: Option<(
         yunta_domain::id::Digest,
         Option<yunta_domain::id::SessionId>,
-        TasksDocument,
+        PlanDocument,
     )>,
     pub(crate) plan_origin: Option<u64>,
     pub(crate) plan_source: Option<PlanSource>,
@@ -1036,7 +1095,7 @@ pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) spec_error: Option<String>,
 }
 
-/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
+/// Resolves the bound `PlanDocument` and `SpecDocument` (with their content digests,
 /// originating sessions, and binding sequence) strictly within the requesting workflow frame
 /// (`call_prefix`), current walk (`active_nodes`), and verified accepted-document provenance.
 pub(crate) fn latest_plan_and_spec_with_digests(
@@ -1109,7 +1168,7 @@ pub(crate) async fn resolve_context_reads(
     checked: &CheckedWorkflow,
     tree: &Path,
     reads: &[ReadSpec],
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> String {
     if reads.is_empty() {
         return String::new();
@@ -1371,7 +1430,7 @@ pub(crate) fn load_node_skills(
     state: &RunState,
     checked: &CheckedWorkflow,
     skill_refs: &[SkillRef],
-    current_task: Option<&TaskItem>,
+    current_task: Option<&PlanStep>,
 ) -> Vec<SkillSpec> {
     if skill_refs.is_empty() {
         return Vec::new();
@@ -1772,30 +1831,41 @@ fn pack_dir_matches_namespace(pack_dir: &Path, ns: &str, is_project: bool) -> bo
     })
 }
 
-/// Collects previously resolved person decisions and approved scope expansions for `node`
-/// so a visit re-entering after a parked decision (`ask`, `scope`, `contest`, `reopen`)
-/// carries the person's exact answers and granted paths.
+/// What people answered the earlier sessions of a step, a line each, for the visit that goes on
+/// after a parked decision. What a person writes when they say yes to a step reaches its first
+/// session the same way, and so does what they write when they say that one it waits for is done.
+///
+/// `plan` is the plan the next session works on, by the sequence of its `DocumentAccepted`, and
+/// `before` are the steps of that plan the session's own one waits for, by their numbers. The
+/// files a step may write besides are not here: [`OutsideRecord`] reads them.
+///
+/// [`OutsideRecord`]: yunta_domain::outside_plan::OutsideRecord
 pub(crate) fn collect_resolved_parked_context(
     engine: &Engine,
     events: &[Event],
     node: &NodePath,
     task_id: Option<&TaskId>,
-) -> (Vec<String>, Vec<String>) {
-    let mut dec_meta: BTreeMap<
-        yunta_domain::id::DecisionId,
-        (
-            yunta_domain::event::DecisionKind,
-            NodePath,
-            Option<yunta_domain::id::SessionId>,
-        ),
-    > = BTreeMap::new();
-    let mut requests = BTreeMap::new();
-    let mut unkeyed = BTreeMap::new();
-    let mut replying = BTreeMap::new();
+    plan: Option<u64>,
+    before: &BTreeMap<&TaskId, usize>,
+) -> Vec<String> {
+    /// What a question was opened about, kept until its answer is read.
+    struct Asked<'a> {
+        kind: yunta_domain::event::DecisionKind,
+        node: &'a NodePath,
+        parked: Option<&'a yunta_domain::id::SessionId>,
+        about: Option<&'a TaskRef>,
+    }
+
+    let mut asked = BTreeMap::new();
+    let mut files_of = BTreeMap::new();
     let mut active = BTreeSet::new();
     let mut session_nodes: BTreeMap<yunta_domain::id::SessionId, NodePath> = BTreeMap::new();
-    let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
+    let words_in = |text: &Option<yunta_domain::id::Digest>| {
+        let words = engine.blobs().get(text.as_ref()?).ok()?;
+        let words = String::from_utf8(words).ok()?;
+        (!words.trim().is_empty()).then_some(words)
+    };
 
     let events = events_of_this_call(events, node);
     for ev in events {
@@ -1824,55 +1894,29 @@ pub(crate) fn collect_resolved_parked_context(
                     session_nodes.insert(session.clone(), snode.clone());
                 }
             }
-            EventBody::ScopeRequested {
-                decision,
-                session,
-                paths,
+            EventBody::OutsideAsked {
+                decision: Some(decision),
+                files,
                 ..
             } => {
-                if let Some(id) = decision {
-                    requests.insert((session, id), paths);
-                } else {
-                    unkeyed
-                        .entry(session)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(paths));
-                }
-            }
-            EventBody::ScopeDecided {
-                decision,
-                session,
-                granted,
-                ..
-            } => {
-                let resolved = replying.remove(session);
-                let paths = match decision.as_ref().or(resolved) {
-                    Some(id) => requests.remove(&(session, id)),
-                    None => unkeyed.remove(session).flatten(),
-                };
-                if *granted && session_nodes.get(session) == Some(node) {
-                    if let Some(paths) = paths {
-                        granted_scope.extend(paths.iter().cloned());
-                    }
-                }
+                files_of.insert(decision, files);
             }
             EventBody::DecisionOpened {
                 decision,
                 decision_kind,
                 node: dnode,
                 parked_session,
+                about,
                 ..
             } => {
-                if *decision_kind == yunta_domain::event::DecisionKind::Scope {
-                    if let Some(session) = parked_session {
-                        if let Some(Some(paths)) = unkeyed.remove(session) {
-                            requests.entry((session, decision)).or_insert(paths);
-                        }
-                    }
-                }
-                dec_meta.insert(
-                    decision.clone(),
-                    (*decision_kind, dnode.clone(), parked_session.clone()),
+                asked.insert(
+                    decision,
+                    Asked {
+                        kind: *decision_kind,
+                        node: dnode,
+                        parked: parked_session.as_ref(),
+                        about: about.as_ref(),
+                    },
                 );
             }
             EventBody::DecisionResolved {
@@ -1881,63 +1925,84 @@ pub(crate) fn collect_resolved_parked_context(
                 text,
                 ..
             } => {
-                if let Some((kind, dnode, parked_sess)) = dec_meta.get(decision) {
-                    if *kind == yunta_domain::event::DecisionKind::Scope {
-                        if let Some(session) = parked_sess {
-                            replying.insert(session.clone(), decision);
-                        }
-                    }
-                    let belongs = parked_sess.as_ref().map_or_else(
-                        || task_id.is_none() && dnode == node,
-                        |s| session_nodes.get(s) == Some(node),
+                let Some(asked) = asked.get(decision) else {
+                    continue;
+                };
+                let belongs = asked.parked.map_or_else(
+                    || task_id.is_none() && asked.node == node,
+                    |s| session_nodes.get(s) == Some(node),
+                );
+                if asked.kind == yunta_domain::event::DecisionKind::OutsidePlan {
+                    let files = files_of.get(decision).filter(|_| belongs);
+                    let answer = OutsideAnswer::of(option);
+                    resolutions.extend(
+                        (answer.zip(files)).map(|(answer, files)| outside_answer(answer, files)),
                     );
-                    if belongs
-                        && matches!(
-                            kind,
-                            yunta_domain::event::DecisionKind::Questions
-                                | yunta_domain::event::DecisionKind::Scope
-                                | yunta_domain::event::DecisionKind::Contest
-                                | yunta_domain::event::DecisionKind::JudgeChange
-                                | yunta_domain::event::DecisionKind::Reopen
-                        )
-                    {
-                        let txt = text
-                            .as_ref()
-                            .and_then(|d| engine.blobs().get(d).ok())
-                            .and_then(|b| String::from_utf8(b).ok())
-                            .filter(|s| !s.trim().is_empty());
-                        let kind_label = match kind {
-                            yunta_domain::event::DecisionKind::Questions => "questions",
-                            yunta_domain::event::DecisionKind::Scope => "scope",
-                            yunta_domain::event::DecisionKind::Contest => "contest",
-                            yunta_domain::event::DecisionKind::JudgeChange => "judge_change",
-                            yunta_domain::event::DecisionKind::Reopen => "reopen",
-                            yunta_domain::event::DecisionKind::Gate => "gate",
-                            yunta_domain::event::DecisionKind::Failure => "failure",
-                            yunta_domain::event::DecisionKind::Cap => "cap",
-                        };
-                        let summary = match txt {
-                            Some(t) if t.contains('\n') => format!(
-                                "Decision `{}` ({kind_label}) resolved as `{option}`:\n{t}",
-                                decision.as_str()
-                            ),
-                            Some(t) => format!(
-                                "Decision `{}` ({kind_label}) resolved as `{option}`: {t}",
-                                decision.as_str()
-                            ),
-                            None => format!(
-                                "Decision `{}` ({kind_label}) resolved as `{option}`",
-                                decision.as_str()
-                            ),
-                        };
-                        resolutions.push(summary);
-                    }
+                    continue;
                 }
+                let of_this_plan = asked
+                    .about
+                    .filter(|step| step.node == *node && Some(step.plan.get()) == plan);
+                let of_this_step = of_this_plan.is_some_and(|step| Some(&step.task) == task_id);
+                let done_before = of_this_plan
+                    .filter(|_| asked.kind == yunta_domain::event::DecisionKind::StepDone)
+                    .and_then(|step| Some((&step.task, before.get(&step.task)?)));
+                if let (Some((step, number)), Some(words)) = (done_before, words_in(text)) {
+                    resolutions.push(format!(
+                        "Step {number} of the plan (`{step}`) is done, by somebody else. What \
+                         they say of it: {words}"
+                    ));
+                }
+                let kind_label = match asked.kind {
+                    // A bare yes tells the step nothing: it is at work because of it.
+                    yunta_domain::event::DecisionKind::StartStep
+                        if of_this_step && text.is_some() =>
+                    {
+                        "start_step"
+                    }
+                    yunta_domain::event::DecisionKind::Questions if belongs => "questions",
+                    yunta_domain::event::DecisionKind::Contest if belongs => "contest",
+                    yunta_domain::event::DecisionKind::JudgeChange if belongs => "judge_change",
+                    yunta_domain::event::DecisionKind::Reopen if belongs => "reopen",
+                    _ => continue,
+                };
+                let summary = match words_in(text) {
+                    Some(t) if t.contains('\n') => format!(
+                        "Decision `{}` ({kind_label}) resolved as `{option}`:\n{t}",
+                        decision.as_str()
+                    ),
+                    Some(t) => format!(
+                        "Decision `{}` ({kind_label}) resolved as `{option}`: {t}",
+                        decision.as_str()
+                    ),
+                    None => format!(
+                        "Decision `{}` ({kind_label}) resolved as `{option}`",
+                        decision.as_str()
+                    ),
+                };
+                resolutions.push(summary);
             }
             _ => {}
         }
     }
-    (granted_scope, resolutions)
+    resolutions
+}
+
+/// What a step reads of the answer about the `files` it asked for. What the person wrote with it
+/// comes apart, as a note the step answers.
+fn outside_answer(answer: OutsideAnswer, files: &[OutsideFile]) -> String {
+    let files = crate::outside::paths_of(files).join(", ");
+    match answer {
+        OutsideAnswer::Without => format!(
+            "You asked for {files}. A person says to do without, so change nothing there and say \
+             so in your summary."
+        ),
+        OutsideAnswer::Allow => format!("You asked for {files}. A person says yes."),
+        OutsideAnswer::AllowRun => format!(
+            "You asked for {files}. A person says yes, and to whatever else the work needs: say \
+             why with `go_outside_plan` for each other file."
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1953,7 +2018,7 @@ pub(crate) fn collect_carried_notes(
         &yunta_domain::id::Digest,
         Option<u64>,
         Option<&PlanSource>,
-        &TasksDocument,
+        &PlanDocument,
     )>,
     bound_spec: Option<(
         &yunta_domain::id::Digest,
@@ -2037,6 +2102,8 @@ pub(crate) fn collect_carried_notes(
     let mut answered: BTreeMap<NoteKey, BTreeSet<Option<TaskId>>> = BTreeMap::new();
     let mut routed_decisions: Vec<(yunta_domain::id::DecisionId, NoteRouteOrigin)> = Vec::new();
     let mut dec_nodes: BTreeMap<yunta_domain::id::DecisionId, NodePath> = BTreeMap::new();
+    // The one step each question about files outside the plan is of.
+    let mut outside_askers = BTreeMap::new();
 
     // Determine the active-invocation start sequence for this node and for every ancestor call
     // so parent review notes routed `to: <call>` or continuing over forwarded plan/spec lineage
@@ -2462,9 +2529,30 @@ pub(crate) fn collect_carried_notes(
                     dec_shown_outputs.insert(decision.clone(), shown_outputs_vec);
                 }
             }
+            EventBody::OutsideAsked {
+                decision: Some(decision),
+                node: asker,
+                task,
+                plan,
+                ..
+            } => {
+                outside_askers.insert(decision, (asker, task.as_ref(), plan.map(Seq::get)));
+            }
             EventBody::DecisionResolved {
                 decision, option, ..
             } => {
+                if let Some((asker, task, plan)) = outside_askers.get(decision) {
+                    let current = current_plan_id.as_ref().and_then(|(_, origin)| *origin);
+                    // The words are for whoever asked, and not for the other steps of the plan.
+                    let is_the_asker =
+                        *asker == node && *task == task_id && (task.is_none() || *plan == current);
+                    if is_the_asker {
+                        let to_node = node.clone();
+                        let origin = NoteRouteOrigin::SameScopeExplicit { to_node };
+                        routed_decisions.push((decision.clone(), origin));
+                    }
+                    continue;
+                }
                 let to_node = decision_notes.sent_back(decision, option);
                 let dec_parent = dec_nodes.get(decision).and_then(NodePath::parent);
                 let dec_plan = dec_plan_binding.get(decision).and_then(|opt| opt.as_ref());
@@ -3018,7 +3106,7 @@ pub(crate) fn collect_carried_notes(
                 // Always load decision-time plan/spec bindings for BOTH qualified and unqualified
                 // notes so re-entering a call for revision quotes the exact reviewed passage
                 // rather than an absent or replaced current-invocation document.
-                let decision_plan_override: Option<TasksDocument> =
+                let decision_plan_override: Option<PlanDocument> =
                     note_plan_binding.and_then(|(_, (d, _))| {
                         engine
                             .blobs()
@@ -3132,6 +3220,8 @@ mod tests {
     use yunta_domain::config::ProviderConfig;
     use yunta_domain::id::{DecisionId, RunnerName};
     use yunta_domain::model::RunModels;
+    use yunta_domain::plan::PlanShape;
+    use yunta_testkit::plans;
 
     /// An agent reads the rules of the box it has, and none where it has none.
     #[test]
@@ -3202,8 +3292,15 @@ mod tests {
 
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
-        let mut plan = TasksDocument::example();
-        let common = plan.tasks[0].clone();
+        let mut plan = plans::named("fix");
+        plan.steps.truncate(1);
+        let common = plan.steps[0].clone();
+        plan.shapes = vec![PlanShape {
+            name: "MAX_RETRY_DELAY_MS".into(),
+            owner: common.id.clone(),
+            file: "src/retry.rs".into(),
+            code: None,
+        }];
         for index in 1..=27 {
             let mut worker = common.clone();
             worker.id = TaskId::parse(format!("consumer-{index}")).unwrap();
@@ -3215,25 +3312,25 @@ mod tests {
                 worker.uses.clear();
                 worker.notes = Some("private assignment instructions".into());
             }
-            plan.tasks.push(worker);
+            plan.steps.push(worker);
         }
         let full = relevant_plan(&plan, None);
-        assert_eq!(serde_json::from_str::<TasksDocument>(&full).unwrap(), plan);
+        assert_eq!(serde_json::from_str::<PlanDocument>(&full).unwrap(), plan);
         let mut sent = 0;
-        for assignment in &plan.tasks {
+        for assignment in &plan.steps {
             let scoped = relevant_plan(&plan, Some(assignment));
             sent += scoped.len();
             assert!(!scoped.contains("private assignment instructions"));
-            let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
-            assert_eq!(narrowed.summary, plan.summary);
+            let narrowed: PlanDocument = serde_json::from_str(&scoped).unwrap();
+            assert_eq!(narrowed.claim, plan.claim);
             if assignment.depends_on.is_empty() {
-                assert!(narrowed.tasks.is_empty());
+                assert!(narrowed.steps.is_empty());
             } else {
-                assert_eq!(narrowed.tasks, vec![common.clone()]);
+                assert_eq!(narrowed.steps, vec![common.clone()]);
                 assert_eq!(narrowed.shapes, plan.shapes);
             }
         }
-        let repeated = full.len() * plan.tasks.len();
+        let repeated = full.len() * plan.steps.len();
         assert!(sent < repeated);
         eprintln!("Plan bytes across 28 assignments, complete {repeated}, scoped {sent}");
     }
@@ -3262,7 +3359,7 @@ runners:
             let line = models.line_of_a_runner(&config, config.run.default_loads, &runner);
             resolve_line(&line, &config).unwrap()
         };
-        let mut simple = TasksDocument::example().tasks[0].clone();
+        let mut simple = plans::parser().steps[0].clone();
         simple.invariants.clear();
         simple.unproven = None;
         simple.criteria.truncate(1);
@@ -3402,8 +3499,10 @@ nodes:
         assert!(!resolved.declaration.loopback_ipc);
     }
 
+    /// The answers of two questions can come in any order. Each one reads as what the step may do
+    /// with the files it asked for, and reaches only the step that asked.
     #[test]
-    fn parked_scope_replay_pairs_unkeyed_requests_before_reversed_replies() {
+    fn the_answers_about_files_reach_the_step_that_asked_in_plain_words() {
         use yunta_domain::event::{Actor, DecisionKind, DecisionResolutionHow};
         use yunta_domain::id::{Seq, Timestamp};
         let tmp = tempfile::tempdir().unwrap();
@@ -3452,15 +3551,19 @@ nodes:
             },
         ];
         for (id, path) in [(&one, "denied"), (&two, "allowed")] {
-            bodies.push(EventBody::ScopeRequested {
-                decision: None,
+            bodies.push(EventBody::OutsideAsked {
+                decision: Some(id.clone()),
                 session: session.clone(),
-                paths: vec![path.into()],
-                reason: path.into(),
+                node: node.clone(),
+                task: Some(task.clone()),
+                plan: Some(Seq::FIRST),
+                files: vec![OutsideFile::at(path)],
+                why: "the types are wrong".into(),
+                for_a_setting: false,
             });
             bodies.push(EventBody::DecisionOpened {
                 decision: id.clone(),
-                decision_kind: DecisionKind::Scope,
+                decision_kind: DecisionKind::OutsidePlan,
                 node: node.clone(),
                 menu: Vec::new(),
                 commit: None,
@@ -3468,21 +3571,17 @@ nodes:
                 parked_session: Some(session.clone()),
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             });
         }
-        for (id, choice) in [(two, "approve"), (one, "deny")] {
+        for (id, choice) in [(two, "allow"), (one, "without")] {
             bodies.push(EventBody::DecisionResolved {
                 decision: id,
                 option: OptionId::parse(choice).unwrap(),
                 text: None,
                 checked_revision: None,
                 how: DecisionResolutionHow::Person,
-            });
-            bodies.push(EventBody::ScopeDecided {
-                decision: None,
-                session: session.clone(),
-                granted: choice == "approve",
-                by: "person".into(),
+                outside_plan: None,
             });
         }
         let events: Vec<_> = bodies
@@ -3496,14 +3595,20 @@ nodes:
                 body,
             })
             .collect();
-        let (paths, answers) =
-            collect_resolved_parked_context(&engine, &events, &node, Some(&task));
-        assert_eq!(paths, ["allowed"]);
-        assert_eq!(answers.len(), 2);
+        let nothing = BTreeMap::new();
+        let told = |step| {
+            let (step, plan) = (Some(step), Some(1));
+            collect_resolved_parked_context(&engine, &events, &node, step, plan, &nothing)
+        };
         assert_eq!(
-            collect_resolved_parked_context(&engine, &events, &node, Some(&other)),
-            (Vec::new(), Vec::new())
+            told(&task),
+            [
+                "You asked for allowed. A person says yes.",
+                "You asked for denied. A person says to do without, so change nothing there and say \
+                 so in your summary.",
+            ]
         );
+        assert_eq!(told(&other), [""; 0]);
     }
 
     #[test]

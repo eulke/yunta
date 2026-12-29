@@ -198,6 +198,20 @@ pub fn rgba_to_hsla(c: TokenRgba) -> Hsla {
     rgba(packed).into()
 }
 
+/// `share` of `over` laid on `under`, both opaque: a tint that hides what it is painted over.
+#[must_use]
+pub fn tinted(over: Rgb, share: f32, under: Rgb) -> Hsla {
+    let mixed = |over: u8, under: u8| {
+        let under = f32::from(under);
+        (f32::from(over) - under).mul_add(share, under).round() as u8
+    };
+    rgb_to_hsla(Rgb(
+        mixed(over.0, under.0),
+        mixed(over.1, under.1),
+        mixed(over.2, under.2),
+    ))
+}
+
 /// Maps `surco_tokens::TypeWeight` to GPUI [`FontWeight`].
 #[must_use]
 pub const fn font_weight(weight: TypeWeight) -> FontWeight {
@@ -533,6 +547,29 @@ impl DesktopTheme {
         rgb_to_hsla(self.tokens.tones.info.bg)
     }
 
+    // The marks of a drawing.
+
+    /// The color of the marks of the `nth` thing a drawing tells apart, from zero.
+    #[must_use]
+    pub fn series(&self, nth: usize) -> Hsla {
+        rgb_to_hsla(self.tokens.dataviz.at(nth))
+    }
+
+    /// `share` of the first of them on the ground of a card, for a mark that says less.
+    #[must_use]
+    pub fn data(&self, share: f32) -> Hsla {
+        let data = self.tokens.dataviz.at(0);
+        tinted(data, share, self.tokens.surfaces.base)
+    }
+
+    /// A mark of what is over, or not yet: it says that something is there and no more.
+    #[must_use]
+    pub fn data_faint(&self) -> Hsla {
+        /// Under it, the mark does not stand out from the light ground.
+        const FAINT: f32 = 0.72;
+        tinted(self.tokens.borders.strong, FAINT, self.tokens.surfaces.base)
+    }
+
     // Diff colors.
     #[must_use]
     pub fn diff_added_fg(&self) -> Hsla {
@@ -625,6 +662,14 @@ mod tests {
         assert_eq!(zoomed.zoom, MIN_ZOOM);
         zoomed.reset_zoom();
         assert_eq!(zoomed.zoom_percent_label(), "100%");
+    }
+
+    #[test]
+    fn a_tint_goes_from_the_ground_to_the_whole_color() {
+        let (ink, ground) = (Rgb(10, 200, 0), Rgb(110, 0, 255));
+        assert_eq!(tinted(ink, 0., ground), rgb_to_hsla(ground));
+        assert_eq!(tinted(ink, 1., ground), rgb_to_hsla(ink));
+        assert_eq!(tinted(ink, 0.5, ground), rgb_to_hsla(Rgb(60, 100, 128)));
     }
 
     #[test]

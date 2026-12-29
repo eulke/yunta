@@ -1,0 +1,412 @@
+{
+  "claim": "The second shop opens on Saturday 13 March, for $48,300",
+  "why": {
+    "reason": "On weekends the first shop turns away about 40 people a day. The owner holds this place for us until 11 January.",
+    "from": [
+      "Sales book, 2026",
+      "Email from the owner, 22 December"
+    ]
+  },
+  "picture": {
+    "title": "The building work and the oven set the date",
+    "draw": {
+      "kind": "calendar"
+    }
+  },
+  "look_first": [
+    {
+      "what": "On 11 January you sign a lease for 3 years. Leaving early costs the deposit, $6,400.",
+      "why": "Until then you can stop for free.",
+      "about": "step:keys"
+    },
+    {
+      "what": "Nobody has checked that the building has enough power for the oven.",
+      "why": "The electrician goes on 6 January. You get the answer before you sign.",
+      "about": "1@unchecked"
+    }
+  ],
+  "outcomes": [
+    {
+      "what": "Fixed costs, a month",
+      "today": "$7,900",
+      "after": "$14,300",
+      "checked": "From the lease, $3,200, and two people’s pay, $3,200",
+      "worse": true
+    },
+    {
+      "what": "Sales a day that cover them",
+      "today": "60",
+      "after": "108, both shops",
+      "checked": "The first shop sells 72 a day, so the new one needs 36",
+      "worse": true
+    },
+    {
+      "what": "People turned away, a weekend day",
+      "today": "about 40",
+      "after": "close to none",
+      "checked": "Counted again in April"
+    }
+  ],
+  "steps": [
+    {
+      "id": "check-place",
+      "title": "Check the power and read the lease",
+      "does": "The electrician goes on Wednesday 6 January and writes down if the 380 volts are there. A lawyer reads the lease the same week.",
+      "takes": "6d",
+      "who": "Marta",
+      "leaves": "One page: the power, and what the lease asks of you"
+    },
+    {
+      "id": "keys",
+      "title": "Get the keys",
+      "does": "Two months of deposit and the first month: $9,600. The deposit comes back at the end of the lease, not before.",
+      "takes": "1d",
+      "depends_on": [
+        "check-place"
+      ],
+      "who": "You",
+      "leaves": "Keys, and a copy of the lease in the folder",
+      "ask_first": {
+        "what": "Sign the lease",
+        "on": "2027-01-11"
+      },
+      "undo": {
+        "costs": "leaving costs the deposit, $6,400"
+      },
+      "wording": {
+        "title": "What you sign",
+        "text": "Three years, $3,200 a month, 4% more each year.\nLeaving early costs the deposit: two months of rent.\nYou may change the inside, not the front."
+      }
+    },
+    {
+      "id": "permit",
+      "title": "Get the permit to open",
+      "does": "The city takes 30 to 45 days. With 45 it arrives on 26 February.",
+      "takes": "45d",
+      "depends_on": [
+        "keys"
+      ],
+      "who": "Marta",
+      "leaves": "The permit, on the wall"
+    },
+    {
+      "id": "building",
+      "title": "Build the counter, water and power",
+      "does": "Counter, sink, a new power line for the oven and paint.",
+      "takes": "35d",
+      "depends_on": [
+        "keys"
+      ],
+      "not_before": "2027-01-18",
+      "who": "Pablo",
+      "leaves": "The place ready for the inspection"
+    },
+    {
+      "id": "oven",
+      "title": "Buy the oven and the coffee machine",
+      "does": "A used oven with a 1 year guarantee, and a new coffee machine.",
+      "takes": "41d",
+      "depends_on": [
+        "keys"
+      ],
+      "who": "Marta",
+      "leaves": "Both working in the shop"
+    },
+    {
+      "id": "hire",
+      "title": "Hire and train two people",
+      "does": "They work three weeks in the first shop before the opening.",
+      "takes": "25d",
+      "depends_on": [
+        "keys"
+      ],
+      "not_before": "2027-02-01",
+      "who": "Ana",
+      "leaves": "Two people who can open and close alone"
+    },
+    {
+      "id": "inspection",
+      "title": "Pass the safety inspection",
+      "does": "One visit. If something fails, they come back within 10 days.",
+      "takes": "5d",
+      "depends_on": [
+        "building",
+        "oven"
+      ],
+      "not_before": "2027-02-22",
+      "who": "Pablo",
+      "leaves": "The certificate"
+    },
+    {
+      "id": "stock",
+      "title": "Stock the shop and open for friends",
+      "does": "Two evenings with 30 people to find what fails.",
+      "takes": "5d",
+      "depends_on": [
+        "permit",
+        "hire",
+        "inspection"
+      ],
+      "not_before": "2027-03-08",
+      "who": "Ana",
+      "leaves": "A list of what to fix, done",
+      "ask_first": {
+        "what": "Decide: go or wait",
+        "when": "after six free days",
+        "on": "2027-03-05"
+      }
+    },
+    {
+      "id": "open",
+      "title": "Open the doors",
+      "does": "Opens at 9, with the four people.",
+      "takes": "1d",
+      "depends_on": [
+        "stock"
+      ],
+      "not_before": "2027-03-13",
+      "who": "Everyone",
+      "leaves": "The first day of sales"
+    }
+  ],
+  "starts": "2027-01-04",
+  "date": {
+    "name": "Opens",
+    "on": "2027-03-13"
+  },
+  "money": {
+    "currency": "$",
+    "title": "Where the $48,300 goes",
+    "rows": [
+      {
+        "what": "Building work",
+        "amount": 17800,
+        "steps": [
+          "building"
+        ]
+      },
+      {
+        "what": "Oven and machine",
+        "amount": 12400,
+        "steps": [
+          "oven"
+        ]
+      },
+      {
+        "what": "Lease: deposit and a month",
+        "amount": 9600,
+        "steps": [
+          "keys"
+        ]
+      },
+      {
+        "what": "First stock",
+        "amount": 3900,
+        "steps": [
+          "stock"
+        ]
+      },
+      {
+        "what": "Signs and the two evenings",
+        "amount": 2500,
+        "steps": [
+          "stock"
+        ]
+      },
+      {
+        "what": "Permit and insurance",
+        "amount": 2100,
+        "steps": [
+          "permit"
+        ]
+      }
+    ],
+    "total": 48300,
+    "at_most": 55000
+  },
+  "meanwhile": "Nothing is signed or paid yet.",
+  "outside": [
+    {
+      "what": "The owner of 812 Defensa",
+      "note": "a lease for 3 years",
+      "touch": "new",
+      "unit": "contract",
+      "steps": [
+        "keys"
+      ]
+    },
+    {
+      "what": "Ruiz Construction",
+      "note": "$17,800 for the building work",
+      "touch": "new",
+      "unit": "contract",
+      "steps": [
+        "building"
+      ]
+    },
+    {
+      "what": "The seller of the oven",
+      "note": "an order, $12,400",
+      "touch": "new",
+      "unit": "contract",
+      "steps": [
+        "oven"
+      ]
+    },
+    {
+      "what": "Marta, Pablo and Ana",
+      "note": "two days a week until March",
+      "touch": "changes",
+      "count": 3,
+      "unit": "person",
+      "steps": [
+        "permit",
+        "building",
+        "hire"
+      ]
+    },
+    {
+      "what": "Two new people",
+      "note": "hired from 1 February",
+      "touch": "new",
+      "count": 2,
+      "unit": "person",
+      "steps": [
+        "hire"
+      ]
+    }
+  ],
+  "choices": [
+    {
+      "id": "place",
+      "question": "Which place?",
+      "picked": {
+        "name": "812 Defensa",
+        "values": [
+          "$3,200",
+          "340",
+          "5 weeks",
+          "3 years"
+        ]
+      },
+      "others": [
+        {
+          "name": "540 Bolívar",
+          "values": [
+            "$2,600",
+            "190",
+            "3 weeks",
+            "2 years"
+          ]
+        },
+        {
+          "name": "Perú street gallery",
+          "values": [
+            "$4,100",
+            "510",
+            "none",
+            "1 year"
+          ]
+        }
+      ],
+      "compared_on": [
+        "Rent a month",
+        "People passing, an hour",
+        "Work it needs",
+        "Lease"
+      ],
+      "steps": [
+        "keys"
+      ]
+    },
+    {
+      "id": "oven",
+      "question": "New oven or used?",
+      "picked": {
+        "name": "Used, with a 1 year guarantee",
+        "says": "$5,200 less. The seller installs it."
+      },
+      "others": [
+        {
+          "name": "New",
+          "says": "Arrives in 9 weeks: the opening moves to April."
+        },
+        {
+          "name": "Bring bread from the first shop",
+          "says": "No oven to buy. The bread arrives cold."
+        }
+      ],
+      "steps": [
+        "oven"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "Few people come in",
+      "shows": "Under 36 sales a day by the end of April.",
+      "then": "The two new people work half days, and in July you decide again: stay, or leave for $6,400.",
+      "steps": [
+        "open"
+      ]
+    },
+    {
+      "what": "The inspection fails",
+      "shows": "The inspector leaves a list on the day of the visit.",
+      "then": "There are six free days to fix it. After that, the opening moves to 27 March.",
+      "steps": [
+        "inspection"
+      ]
+    },
+    {
+      "what": "The oven arrives late",
+      "shows": "The seller has not confirmed the truck by 12 February.",
+      "then": "The shop opens with coffee, and bread from the first shop. The oven is inspected later.",
+      "steps": [
+        "oven"
+      ]
+    },
+    {
+      "what": "The permit takes more than 45 days",
+      "shows": "The city’s page still says “in review” on 26 February.",
+      "then": "The opening waits. Each week costs about $1,500 in rent and pay.",
+      "steps": [
+        "permit"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "The first shop: its hours, its people and its prices."
+    ],
+    "left_out": [
+      {
+        "what": "Selling online from the new shop",
+        "why": "After the first three months, if it covers its costs."
+      },
+      {
+        "what": "Insurance against opening late",
+        "why": "It costs $420. Without it, each late week costs about $1,500 and nobody pays it back.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That the building has power for the oven",
+        "why": "The oven needs 380 volts. Without it, a new line costs about $4,000 and three weeks: ask the owner to pay it, or choose Bolívar.",
+        "step": "check-place"
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "Sales book, 2026",
+      "the draft of the lease",
+      "three offers for the building work",
+      "the city’s page on permits"
+    ],
+    "missed": [
+      "The plan of the building’s wiring"
+    ]
+  }
+}

@@ -214,6 +214,7 @@ function ConfigurationEditor({
 }: {
   scope: "person" | "project";
   effectiveConfig: Config | null;
+  /** The project of the settings, or the one a person looks at, whose choice can be stricter. */
   project: string | null;
   title: string;
   description: string;
@@ -265,7 +266,7 @@ function ConfigurationEditor({
   const { form, values, pending, issue, incomplete, reject, resolve, change, reset } =
     useSettingsForm(
       scope,
-      effectiveProject,
+      project,
       draft,
       setDraft,
       Boolean(initializedFor && !advanced && workspaceReady),
@@ -1658,10 +1659,10 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
               <MaintenanceNotice reason={maintenanceReason} />
             ) : (
               <ConfigurationEditor
-                key="person"
+                key={`person:${activeProject ?? "default"}`}
                 effectiveConfig={null}
                 scope="person"
-                project={null}
+                project={activeProject}
                 title="Personal configuration"
                 description="Overrides stored in ~/.yunta/config.yaml for your local machine."
                 canEdit={canEditConfig}

@@ -110,7 +110,7 @@
  › Cap the retry delay at one minute                                                            ^[[0;1m│^[[0m ^[[0;2mnext. This chat reads the run and can't^[[0m
    Attempt 64 overflows today.                                                                  ^[[0;1m│^[[0m ^[[0;2mchange it. Only you see it.^[[0m
                                                                                                 ^[[0;1m│^[[0m
- ✓ ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                                ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m › Is it on track?
+ ✓ ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                                ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m › Is it on track?
  ✓ ^[[0;1mApprove plan^[[0;2m · you signed^[[0m                                                                    ^[[0;1m│^[[0m Yes. Both agents work.
                                                                                                 ^[[0;1m│^[[0m ^[[0;2mCopy^[[0m
  ● ^[[0;1mcap^[[0m ^[[0;2mfast · Gemini 4 Neon^[[0m                                                 ^[[0;1m$1.05^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m▴^[[0m ^[[0;1m│^[[0m
@@ -142,7 +142,7 @@
  › Cap the retry delay at one minute                                                            ^[[0;1m│^[[0m ^[[0;2mnext. This chat reads the run and can't^[[0m
    Attempt 64 overflows today.                                                                  ^[[0;1m│^[[0m ^[[0;2mchange it. Only you see it.^[[0m
                                                                                                 ^[[0;1m│^[[0m
- ✓ ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                                ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m › Is it on track?
+ ✓ ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                                ^[[0;2m$3.85^[[0m       ^[[0;2m▾^[[0m ^[[0;1m│^[[0m › Is it on track?
  ✓ ^[[0;1mApprove plan^[[0;2m · you signed^[[0m                                                                    ^[[0;1m│^[[0m Yes. Both agents work.
                                                                                                 ^[[0;1m│^[[0m ^[[0;2mCopy^[[0m
  ● ^[[0;1mcap^[[0m ^[[0;2mfast · Gemini 4 Neon^[[0m                                                 ^[[0;1m$1.05^[[0;2m of $5^[[0m  ^[[0;2m10 m^[[0m ^[[0;2m▴^[[0m ^[[0;1m│^[[0m

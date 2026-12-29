@@ -51,7 +51,8 @@ use yunta_protocol::views::{
 };
 
 use crate::blocks::{headline_doc, kv, kv_block, kv_code, note, prose, titled_doc};
-use crate::plan::render_decision;
+use crate::plan::card::Reading;
+use crate::plan::{render_decision, render_run_plan};
 use crate::views::{
     render_config_check, render_daemon_status, render_migration_apply, render_migration_plan,
     render_pack_list, render_preflight, render_provider_list, render_receipt, render_run_list,
@@ -86,7 +87,7 @@ pub use self::platform::{
     render_merge_queue_status, render_merge_queue_verify, render_metrics_export,
     render_metrics_flaky, render_metrics_summary, render_workspace_preview,
 };
-pub use self::reading::{render_run_changes, render_run_plan, render_run_voice};
+pub use self::reading::{render_run_changes, render_run_voice};
 pub use self::side_chat::{render_side_answer, render_side_chat};
 pub use self::thread::{render_run_thread, render_run_visit, render_step_with_no_visit};
 pub use self::usage::{
@@ -100,12 +101,12 @@ pub use self::workspaces::{
 /// Renders the protocol result JSON of any non-internal [`Method`] as a Surco
 /// [`Document`], guaranteeing aligned human output instead of raw JSON dumps.
 #[must_use]
-pub fn render_method_result(method: Method, val: &Value) -> Option<Document> {
+pub fn render_method_result(method: Method, val: &Value, reading: Reading) -> Option<Document> {
     if method.is_internal() {
         return None;
     }
     Some(
-        render_method_typed(method, val)
+        render_method_typed(method, val, reading)
             .unwrap_or_else(|| render_generic_value(method.name(), val)),
     )
 }
@@ -114,7 +115,7 @@ pub fn render_method_result(method: Method, val: &Value) -> Option<Document> {
 /// the generic key/value renderer. Returns `None` for internal methods or when
 /// `val` does not match the method's typed protocol result schema.
 #[must_use]
-pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
+pub fn render_method_typed(method: Method, val: &Value, reading: Reading) -> Option<Document> {
     if method.is_internal() {
         return None;
     }
@@ -184,13 +185,13 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
             .map(|p| render_run_voice(&p.items, &[], |_| true)),
         Method::RunPlan => serde_json::from_value::<RunPlan>(val.clone())
             .ok()
-            .map(|p| render_run_plan(&p)),
+            .map(|p| render_run_plan(&p, reading)),
         Method::RunChanges => serde_json::from_value::<RunChanges>(val.clone())
             .ok()
             .map(|c| render_run_changes(&c)),
         Method::RunThread => serde_json::from_value::<RunThread>(val.clone())
             .ok()
-            .map(|t| render_run_thread(&t)),
+            .map(|t| render_run_thread(&t, reading)),
         Method::SideChatGet | Method::SideChatAsk | Method::SideChatStop => {
             serde_json::from_value::<SideChat>(val.clone())
                 .ok()
@@ -202,7 +203,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::DecisionGet | Method::DecisionNote => {
             serde_json::from_value::<DecisionView>(val.clone())
                 .ok()
-                .map(|d| render_decision(&d))
+                .map(|d| render_decision(&d, reading))
         }
         Method::WorkflowList => serde_json::from_value::<Page<WorkflowSummaryView>>(val.clone())
             .ok()

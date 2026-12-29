@@ -14,7 +14,7 @@ use crate::config::RunConfig;
 use crate::document::{FindingSeverity, PendingUsage};
 use crate::event::{
     CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
-    RouteRule, RunFollows, RunOutcome, RunStatus, RunTarget, StopReason, TurnAllocation,
+    RouteRule, RunFollows, RunOutcome, RunStatus, RunTarget, StopReason, TaskRef, TurnAllocation,
     TurnMetrics,
 };
 use crate::grant::GrantScope;
@@ -25,6 +25,7 @@ use crate::id::{
 };
 use crate::mark::Marked;
 use crate::model::says_default;
+use crate::outside_plan::OutsidePlan;
 use crate::spend::{Billing, Measure, Spend, SpendLimit, Used};
 use crate::visits::{
     asks_about_the_checks_at, path_of_point, step_of_check, LogPoint, StepVisit, Visits,
@@ -69,11 +70,40 @@ pub struct WorkerInterruptionBinding {
     pub checkpoint_digest: Option<Digest>,
 }
 
+/// What the current visit of a node does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Work {
+    /// No visit is open: the node never started, its visit ended, or a stop cut it.
+    #[default]
+    None,
+    InFlight,
+    /// Every step left of its plan waits for a person or for a day, and nothing came yet.
+    Asleep,
+    /// It rested, and an answer about one of its steps or a day of one came. The scheduler goes
+    /// back to it in the same visit.
+    Woken,
+}
+
+impl Work {
+    /// Whether the visit goes on with nobody working at it.
+    #[must_use]
+    pub const fn rests(self) -> bool {
+        matches!(self, Self::Asleep | Self::Woken)
+    }
+
+    /// Whether the visit goes on, at work or at rest.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Folded per-node visit state derived strictly from the event log.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NodeVisitState {
     pub visits: u32,
-    pub in_flight: bool,
+    pub work: Work,
     pub last_started_seq: Option<u64>,
     pub last_finished_seq: Option<u64>,
     pub last_finished_visit: Option<u32>,
@@ -88,6 +118,21 @@ pub struct NodeVisitState {
     pub route_rounds: u32,
     pub outputs: BTreeMap<OutputName, serde_json::Value>,
     pub documents: BTreeMap<OutputName, Digest>,
+}
+
+impl NodeVisitState {
+    /// Whether the node works now. Not whether its visit is open, which a node at rest keeps.
+    #[must_use]
+    pub fn in_flight(&self) -> bool {
+        self.work == Work::InFlight
+    }
+}
+
+/// A step that waits for a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTask {
+    pub task: TaskRef,
+    pub until: Timestamp,
 }
 
 /// Open decision tracked in folded state until `decision_resolved`.
@@ -108,6 +153,18 @@ pub struct OpenDecision {
     /// Persisted gate approver restriction recorded when this decision opened.
     #[serde(default)]
     pub allowed_approvers: Option<Vec<String>>,
+    /// The step of a plan the question is about. `None` asks about the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<TaskRef>,
+}
+
+impl OpenDecision {
+    /// Its turn among the questions open at once: the run's own go before the ones about a single
+    /// step, because nothing goes on past them, and then the oldest.
+    #[must_use]
+    pub const fn turn(&self) -> (bool, Seq) {
+        (self.about.is_some(), self.opened_at_seq)
+    }
 }
 
 /// Active `kind: call` sub-workflow frame tracked in folded state until the call finishes or fails.
@@ -215,6 +272,16 @@ pub struct RunState {
     pub active_leases: BTreeSet<LeaseId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
+    /// Steps that wait for a time, by the sequence of the event that says so. Not in
+    /// [`Self::deadlines`], which keeps no step.
+    #[serde_as(as = "Vec<(_, _)>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_tasks: BTreeMap<Seq, HeldTask>,
+    /// What the yes to each plan chose for a file the plan does not name, by the sequence of the
+    /// plan's `DocumentAccepted`. A later round of a plan is another one, and starts with none.
+    #[serde_as(as = "Vec<(_, _)>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside_plan: BTreeMap<Seq, OutsidePlan>,
     /// Amounts people granted, by what each raises. Read through [`RunState::granted`].
     #[serde_as(as = "Vec<(_, _)>")]
     pub grants: BTreeMap<GrantScope, u64>,
@@ -230,6 +297,9 @@ pub struct RunState {
     /// Why the run entered each step, task and delivery check, and how that ended.
     pub visits: Visits,
     pub writer_lease_held_by: Option<NodePath>,
+    /// The node with a step that an agent began in the tree of the run and that is not closed.
+    /// Read through [`RunState::tree_kept_by`].
+    pub step_in_the_tree: Option<NodePath>,
     #[serde(default)]
     pub bound_branch: Option<String>,
     #[serde(default)]
@@ -306,6 +376,8 @@ impl Default for RunState {
             sessions: BTreeMap::new(),
             active_leases: BTreeSet::new(),
             deadlines: BTreeMap::new(),
+            held_tasks: BTreeMap::new(),
+            outside_plan: BTreeMap::new(),
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivery_judgments: BTreeMap::new(),
@@ -314,6 +386,7 @@ impl Default for RunState {
             total_node_visits: 0,
             visits: Visits::default(),
             writer_lease_held_by: None,
+            step_in_the_tree: None,
             bound_branch: None,
             knowledge_pins: BTreeMap::new(),
             external_refs: Vec::new(),
@@ -403,16 +476,152 @@ impl RunState {
     /// count: it is under way between the steps it calls, with nothing to cut.
     #[must_use]
     pub fn has_work_under_way(&self) -> bool {
-        let steps = self.nodes.iter();
-        let mut steps = steps.filter(|(path, _)| !self.active_calls.contains_key(*path));
-        !self.active_sessions.is_empty() || steps.any(|(_, step)| step.in_flight)
+        !self.active_sessions.is_empty() || self.steps().any(|(_, step)| step.in_flight())
     }
 
-    /// The steps whose visit goes on after the run stops there: a question that nobody answered, and
-    /// a workflow that is halfway.
+    /// The nodes that do work of their own. A call is no step: it goes on between the ones it
+    /// calls.
+    pub(crate) fn steps(&self) -> impl Iterator<Item = (&NodePath, &NodeVisitState)> {
+        let nodes = self.nodes.iter();
+        nodes.filter(|(path, _)| !self.active_calls.contains_key(*path))
+    }
+
+    /// Whether every step whose visit goes on rests, and nothing woke one.
+    fn is_asleep(&self) -> bool {
+        let works = self.steps().map(|(_, step)| step.work);
+        let mut open = works.filter(|work| work.is_open()).peekable();
+        open.peek().is_some() && open.all(|work| work == Work::Asleep)
+    }
+
+    /// Whether a question of the run is open, or a session one parked. The run starts nothing
+    /// until somebody answers, while a question about a step holds only that step.
+    #[must_use]
+    pub fn asks_about_the_run(&self) -> bool {
+        let of_a_step = |decision: &DecisionId| {
+            let open = self.open_decisions.get(decision);
+            open.is_some_and(|open| open.about.is_some())
+        };
+        self.open_decisions.keys().any(|open| !of_a_step(open))
+            || self.parked_sessions.values().any(|open| !of_a_step(open))
+    }
+
+    /// Whether the engine may do something of the run now: it lives, and nobody is asked about all
+    /// of it. Not [`Self::holds_place`]: a run at rest holds none, though another node of it can
+    /// be ready to start.
+    #[must_use]
+    pub fn goes_on(&self) -> bool {
+        self.status.is_live() && !self.asks_about_the_run()
+    }
+
+    /// Whether the run holds one of the `parallel_runs` places: it works, or a wake gave it
+    /// something to do. A question about a step takes no place away from the work beside it.
+    #[must_use]
+    pub fn holds_place(&self) -> bool {
+        self.goes_on() && !self.is_asleep()
+    }
+
+    /// Says what a live run does now. What stopped it or ended it decides otherwise.
+    fn settle_status(&mut self) {
+        if !self.status.is_live() {
+            return;
+        }
+        self.status = if !self.open_decisions.is_empty() {
+            RunStatus::Waiting
+        } else if self.is_asleep() {
+            RunStatus::Held
+        } else {
+            RunStatus::Running
+        };
+    }
+
+    /// Takes away what the steps had under way. A call goes on, and so does what rests, which has
+    /// nothing to cut.
+    fn cut_the_work(&mut self) {
+        for (path, step) in &mut self.nodes {
+            if self.active_calls.contains_key(path) {
+                step.work = Work::InFlight;
+            } else if step.in_flight() {
+                step.work = Work::None;
+            }
+        }
+    }
+
+    /// Gives a node at rest something to do.
+    fn wake(&mut self, node: &NodePath) {
+        if let Some(step) = self.nodes.get_mut(node) {
+            if step.work.rests() {
+                step.work = Work::Woken;
+            }
+        }
+    }
+
+    /// Ends what goes on beneath a call, with the times its steps waited for.
+    fn end_beneath(&mut self, call: &NodePath) {
+        let beneath = |path: &NodePath| path.strip_prefix(call).is_some();
+        for (path, step) in &mut self.nodes {
+            if beneath(path) {
+                step.work = Work::None;
+            }
+        }
+        self.held_tasks.retain(|_, held| !beneath(&held.task.node));
+    }
+
+    /// Takes away the times the steps of an older plan of the same node waited for, now that the
+    /// log speaks of a step of the plan that replaced it.
+    fn forget_older_plans(&mut self, task: &TaskRef) {
+        self.held_tasks
+            .retain(|_, held| held.task.node != task.node || held.task.plan >= task.plan);
+    }
+
+    /// Ends every visit, with the questions and the times it waited for.
+    fn let_go_of_everything(&mut self) {
+        for step in self.nodes.values_mut() {
+            step.work = Work::None;
+        }
+        self.open_decisions.clear();
+        self.deadlines.clear();
+        self.held_tasks.clear();
+        self.active_sessions.clear();
+        self.parked_sessions.clear();
+        self.active_environments.clear();
+        self.active_calls.clear();
+        self.writer_lease_held_by = None;
+        self.step_in_the_tree = None;
+    }
+
+    /// Whether `visit` of `node` goes on in this run with somebody at work.
+    #[must_use]
+    pub fn works_at(&self, node: &NodePath, visit: u32) -> bool {
+        let at = self.nodes.get(node);
+        self.status.is_live() && at.is_some_and(|at| at.in_flight() && at.visits == visit)
+    }
+
+    /// The node at rest that left the work on a step half done in the tree of the run. Nobody
+    /// else works there until that step ends: what they commit would take its edits along. Not
+    /// [`Self::writer_lease_held_by`], which is somebody at work.
+    #[must_use]
+    pub fn tree_kept_by(&self) -> Option<&NodePath> {
+        let node = self.step_in_the_tree.as_ref()?;
+        // A call sees the nodes of others only as the one that keeps the tree.
+        let rests = self.nodes.get(node).is_none_or(|visit| visit.work.rests());
+        rests.then_some(node)
+    }
+
+    /// The steps whose visit goes on after the run stops there: a question that nobody answered, a
+    /// workflow that is halfway, and a plan whose steps all wait. A question about one step of a
+    /// plan does not keep the visit that builds it.
     fn outlives_a_stop(&self) -> BTreeSet<NodePath> {
-        let asked = self.open_decisions.values().map(|open| &open.node);
-        self.active_calls.keys().chain(asked).cloned().collect()
+        let of_the_node = self
+            .open_decisions
+            .values()
+            .filter(|open| open.about.is_none());
+        let asked = of_the_node.map(|open| &open.node);
+        let at_rest = self.nodes.iter().filter(|(_, step)| step.work.rests());
+        let calls = self.active_calls.keys().chain(asked);
+        calls
+            .chain(at_rest.map(|(path, _)| path))
+            .cloned()
+            .collect()
     }
 
     /// Whether a decision currently has an open parked session holding the tree lock.
@@ -497,6 +706,13 @@ impl RunState {
                 scope.cap == cap && scope.node.as_ref().is_none_or(|at| Some(at) == node)
             })
             .fold(0, |sum, (_, amount)| sum.saturating_add(*amount))
+    }
+
+    /// When a held run goes on by itself: the first of the days that a step of its plans waits for.
+    #[must_use]
+    pub fn resumes_at(&self) -> Option<Timestamp> {
+        let held = self.held_tasks.values().map(|held| held.until).min();
+        held.filter(|_| self.status == RunStatus::Held)
     }
 
     /// What the run may use: the limit frozen when it started, with what people granted it. Not
@@ -610,8 +826,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     .deadlines
                     .insert(event.seq, (DeadlineKind::ComeBack, *come_back_at));
             }
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
+            for ns in state.nodes.values_mut().filter(|ns| ns.in_flight()) {
+                ns.work = Work::None;
             }
             state.status = RunStatus::Stopped;
             state.stop_reason = Some(reason.clone());
@@ -634,15 +850,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if !asked.any(|open| state.checks_asked_about(open).is_some()) {
                 state.red_checks = None;
             }
-            for (path, ns) in &mut state.nodes {
-                ns.in_flight = state.active_calls.contains_key(path);
+            state.cut_the_work();
+            for ns in state.nodes.values_mut() {
                 ns.stopped = false;
             }
-            state.status = if state.open_decisions.is_empty() {
-                RunStatus::Running
-            } else {
-                RunStatus::Waiting
-            };
+            state.status = RunStatus::Running;
             let by = event.actor.kind.into();
             state.visits.run_resumes(at, by, &state.outlives_a_stop());
         }
@@ -651,31 +863,13 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.status = RunStatus::Finished;
             state.outcome = Some(*outcome);
             state.receipt = Some(receipt.clone());
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
-            }
-            state.open_decisions.clear();
-            state.deadlines.clear();
-            state.active_sessions.clear();
-            state.parked_sessions.clear();
-            state.active_environments.clear();
-            state.active_calls.clear();
-            state.writer_lease_held_by = None;
+            state.let_go_of_everything();
         }
         EventBody::RunClosed => {
             state.visits.run_ends(at);
             state.status = RunStatus::Closed;
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
-            }
-            state.open_decisions.clear();
-            state.deadlines.clear();
             state.active_leases.clear();
-            state.active_sessions.clear();
-            state.parked_sessions.clear();
-            state.active_environments.clear();
-            state.active_calls.clear();
-            state.writer_lease_held_by = None;
+            state.let_go_of_everything();
         }
         EventBody::GrantRecorded { cap, amount, node } => {
             let scope = GrantScope::of(*cap, node.as_ref());
@@ -696,12 +890,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::NodeStarted { node, visit, .. } => {
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.visits = (*visit).max(entry.visits);
-            entry.in_flight = true;
+            entry.work = Work::InFlight;
             entry.last_started_seq = Some(event.seq.get());
             entry.last_failed = None;
             entry.last_visit_was_routed = entry.owed_by_route;
             entry.owed_by_route = false;
             state.total_node_visits = state.total_node_visits.saturating_add(1);
+            if state.step_in_the_tree.as_ref() == Some(node) {
+                state.step_in_the_tree = None;
+            }
             state.visits.step_starts(node, at);
         }
         EventBody::NodeFinished {
@@ -709,8 +906,10 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             visit,
             outputs,
         } => {
+            state.end_beneath(node);
+            state.held_tasks.retain(|_, held| held.task.node != *node);
             let entry = state.nodes.entry(node.clone()).or_default();
-            entry.in_flight = false;
+            entry.work = Work::None;
             entry.last_finished_visit = Some(*visit);
             entry.last_finished_seq = Some(event.seq.get());
             entry.last_failed = None;
@@ -739,8 +938,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.visits.step_finishes(node, at);
         }
         EventBody::NodeFailed { node, failure, .. } => {
+            state.end_beneath(node);
             let entry = state.nodes.entry(node.clone()).or_default();
-            entry.in_flight = false;
+            entry.work = Work::None;
             entry.last_failed = Some(failure.clone());
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             if let Some(target) = state.target.as_deref_mut() {
@@ -797,6 +997,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             input_documents,
             prompt_files,
         } => {
+            state.end_beneath(node);
             // Reset per-invocation state of every descendant node under `node` while preserving
             // its monotonic `visits` counter so `StepId` and scratch/session identities remain
             // unique across repeated call invocations.
@@ -814,7 +1015,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 .retain(|p, _| p != node && p.strip_prefix(node).is_none());
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.visits = (*visit).max(entry.visits);
-            entry.in_flight = true;
+            entry.work = Work::InFlight;
             entry.outputs.clear();
             entry.documents.clear();
             state.active_calls.insert(
@@ -918,7 +1119,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.documents.insert(output.clone(), digest.clone());
         }
-        EventBody::TaskStarted { node, task, .. } => state.visits.task_starts(node, task, at),
+        EventBody::TaskStarted {
+            node,
+            task,
+            isolated,
+            ..
+        } => {
+            if !isolated {
+                state.step_in_the_tree = Some(node.clone());
+            }
+            state.visits.task_starts(node, task, at);
+        }
         EventBody::JudgmentStarted { .. } => {}
         EventBody::CriteriaJudged {
             node,
@@ -977,14 +1188,38 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 state.invalidate_delivery();
                 state.visits.task_passes(node, task, at);
             }
+            if state.step_in_the_tree.as_ref() == Some(node) {
+                state.step_in_the_tree = None;
+            }
             if let Some(sha) = commit {
                 state.head_commit = sha.clone();
             }
         }
+        EventBody::TaskHeld { task, until, .. } => {
+            state.forget_older_plans(task);
+            state.held_tasks.insert(
+                event.seq,
+                HeldTask {
+                    task: task.clone(),
+                    until: *until,
+                },
+            );
+        }
+        // Delivery owes one step less than when it was judged.
+        EventBody::TaskLeftOut { .. } => state.invalidate_delivery(),
+        EventBody::TasksRested { node, .. } => {
+            state.nodes.entry(node.clone()).or_default().work = Work::Asleep;
+            if state.writer_lease_held_by.as_ref() == Some(node) {
+                state.writer_lease_held_by = None;
+            }
+        }
+        EventBody::TasksTakenUp { node, .. } => {
+            state.nodes.entry(node.clone()).or_default().work = Work::InFlight;
+        }
         EventBody::CriterionContested { .. } => {}
         EventBody::ContestResolved { .. } => {}
-        EventBody::ScopeRequested { .. } => {}
-        EventBody::ScopeDecided { .. } => {}
+        EventBody::OutsideAsked { .. } => {}
+        EventBody::OutsideDecided { .. } => {}
         // These facts can change walk membership without a new commit or
         // a new visit to a gate that approves delivery checks.
         EventBody::TreeAudited {
@@ -1025,11 +1260,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             expires_at,
             parked_session,
             allowed_approvers,
+            about,
             ..
         } => {
+            if let Some(about) = about {
+                state.forget_older_plans(about);
+            }
             if let Some(sess) = parked_session {
                 state.parked_sessions.insert(sess.clone(), decision.clone());
-                state.visits.asks(decision, sess);
+                state.visits.asks(decision, sess, about.is_none());
             }
             if let Some(exp) = expires_at {
                 state
@@ -1050,11 +1289,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     parked_session: parked_session.clone(),
                     notes: BTreeMap::new(),
                     allowed_approvers: allowed_approvers.clone(),
+                    about: about.clone(),
                 },
             );
-            if state.status == RunStatus::Running {
-                state.status = RunStatus::Waiting;
-            }
         }
         EventBody::DecisionNoted {
             decision,
@@ -1080,12 +1317,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             }
         }
         EventBody::NoteAnswered { .. } => {}
+        EventBody::TestAnswered { .. } => {}
         EventBody::DecisionResolved {
             decision,
             option,
+            outside_plan,
             how,
             ..
         } => {
+            if let Some(chosen) = outside_plan {
+                state
+                    .outside_plan
+                    .insert(chosen.plan, chosen.picked.clone());
+            }
             if let Some(closed) = state.open_decisions.remove(decision) {
                 state.visits.answered(decision, at);
                 let stopped = option.as_str() == "stop";
@@ -1104,8 +1348,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         state.parked_sessions.remove(&sess);
                     }
                 }
-                match closed.kind {
-                    DecisionKind::Gate => {
+                match (&closed.about, closed.kind) {
+                    // The node goes on with its other steps while one is asked about, so the
+                    // answer cuts nothing.
+                    (Some(step), _) => state.wake(&step.node),
+                    (None, DecisionKind::StartStep | DecisionKind::StepDone) => {}
+                    (None, DecisionKind::Gate) => {
                         let chosen_is_route = closed
                             .menu
                             .iter()
@@ -1122,11 +1370,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             }
                         }
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = false;
+                        node_state.work = Work::None;
                         node_state.last_finished_seq = Some(event.seq.get());
                         node_state.last_finished_visit = Some(node_state.visits.max(1));
                     }
-                    DecisionKind::Reopen => {
+                    (None, DecisionKind::Reopen) => {
                         if option.as_str() != "keep" {
                             let chosen_is_route = closed
                                 .menu
@@ -1145,20 +1393,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                                 }
                             }
                             let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                            node_state.in_flight = false;
+                            node_state.work = Work::None;
                             node_state.last_finished_seq = Some(event.seq.get());
                             node_state.last_finished_visit = Some(node_state.visits.max(1));
                         }
                         // If a live session parked to request gate reopening, release its
                         // in-flight marker so the scheduler can re-enter or recompute the walk.
                         if had_parked {
-                            for (path, ns) in &mut state.nodes {
-                                ns.in_flight = state.active_calls.contains_key(path);
-                            }
+                            state.cut_the_work();
                             state.writer_lease_held_by = None;
                         }
                     }
-                    DecisionKind::Failure => {
+                    (None, DecisionKind::Failure) => {
                         match of_the_checks {
                             _ if stopped => {}
                             Some(judged_for) => {
@@ -1170,7 +1416,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         }
                         let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = is_active_call;
+                        node_state.work = if is_active_call {
+                            Work::InFlight
+                        } else {
+                            Work::None
+                        };
                         node_state.last_failed = None;
                         node_state.stopped = stopped;
                         node_state.consecutive_failures = 0;
@@ -1185,13 +1435,16 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             state.writer_lease_held_by = None;
                         }
                     }
-                    DecisionKind::Questions
-                    | DecisionKind::Scope
-                    | DecisionKind::Contest
-                    | DecisionKind::JudgeChange
-                    | DecisionKind::Cap => {
+                    (
+                        None,
+                        DecisionKind::Questions
+                        | DecisionKind::OutsidePlan
+                        | DecisionKind::Contest
+                        | DecisionKind::JudgeChange
+                        | DecisionKind::Cap,
+                    ) => {
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = false;
+                        node_state.work = Work::None;
                         // A parked tool reply cannot discharge a sibling task's failure.
                         if closed.kind == DecisionKind::Cap {
                             if !stopped {
@@ -1207,16 +1460,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             state.writer_lease_held_by = None;
                         }
                         if had_parked {
-                            for (path, ns) in &mut state.nodes {
-                                ns.in_flight = state.active_calls.contains_key(path);
-                            }
+                            state.cut_the_work();
                             state.writer_lease_held_by = None;
                         }
                     }
                 }
-            }
-            if state.status == RunStatus::Waiting && state.open_decisions.is_empty() {
-                state.status = RunStatus::Running;
             }
         }
         EventBody::TreeLeased {
@@ -1228,7 +1476,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 if let Some((path, _)) = state
                     .nodes
                     .iter()
-                    .find(|(p, ns)| ns.in_flight && !state.active_calls.contains_key(*p))
+                    .find(|(p, ns)| ns.in_flight() && !state.active_calls.contains_key(*p))
                 {
                     state.writer_lease_held_by = Some(path.clone());
                 }
@@ -1247,6 +1495,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::CommitRecorded { sha, .. } => {
             state.head_commit = sha.clone();
         }
+        EventBody::ChangeRecorded { .. } => {}
         EventBody::WorkerLeased { .. } => {}
         EventBody::WorkerReleased { .. } => {}
         EventBody::WorkerLost { .. } => {}
@@ -1296,26 +1545,30 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             source_seq,
             deadline_kind,
         } => {
-            if state.deadlines.remove(source_seq).is_some() {
-                match deadline_kind {
-                    DeadlineKind::DecisionExpiry => {
-                        for open in state.open_decisions.values_mut() {
-                            if open.opened_at_seq == *source_seq {
-                                open.expiry_spent = true;
-                                if open.notes.is_empty() {
-                                    state.expired_decisions.insert(open.decision.clone());
-                                }
+            let was_due = state.deadlines.remove(source_seq).is_some();
+            match deadline_kind {
+                DeadlineKind::TaskHold => {
+                    if let Some(held) = state.held_tasks.remove(source_seq) {
+                        state.wake(&held.task.node);
+                    }
+                }
+                DeadlineKind::DecisionExpiry if was_due => {
+                    for open in state.open_decisions.values_mut() {
+                        if open.opened_at_seq == *source_seq {
+                            open.expiry_spent = true;
+                            if open.notes.is_empty() {
+                                state.expired_decisions.insert(open.decision.clone());
                             }
                         }
                     }
-                    DeadlineKind::ComeBack => {
-                        if matches!(state.stop_reason, Some(StopReason::ProviderLimit { .. })) {
-                            state.stop_reason = None;
-                            state.status = RunStatus::Running;
-                        }
-                    }
-                    DeadlineKind::ParkAffinity | DeadlineKind::PreemptGrace => {}
                 }
+                DeadlineKind::ComeBack if was_due => {
+                    if matches!(state.stop_reason, Some(StopReason::ProviderLimit { .. })) {
+                        state.stop_reason = None;
+                        state.status = RunStatus::Running;
+                    }
+                }
+                DeadlineKind::DecisionExpiry | DeadlineKind::ComeBack => {}
             }
         }
         EventBody::EngineFault { fault_id, .. } => {
@@ -1330,6 +1583,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
     }
 
+    state.settle_status();
     state
 }
 
@@ -1357,7 +1611,7 @@ mod tests {
         base.nodes.insert(
             node.clone(),
             NodeVisitState {
-                in_flight: true,
+                work: Work::InFlight,
                 visits: 1,
                 ..NodeVisitState::default()
             },
@@ -1377,6 +1631,7 @@ mod tests {
                 parked_session: Some(sess),
                 allowed_approvers: None,
                 notes: BTreeMap::new(),
+                about: None,
             },
         );
 
@@ -1394,7 +1649,7 @@ mod tests {
             },
         );
         assert_eq!(finished.status, RunStatus::Finished);
-        assert!(!finished.nodes[&node].in_flight);
+        assert_eq!(finished.nodes[&node].work, Work::None);
         assert!(finished.parked_sessions.is_empty());
 
         let closed = fold(
@@ -1408,7 +1663,7 @@ mod tests {
             },
         );
         assert_eq!(closed.status, RunStatus::Closed);
-        assert!(!closed.nodes[&node].in_flight);
+        assert_eq!(closed.nodes[&node].work, Work::None);
         assert!(closed.parked_sessions.is_empty());
     }
 
@@ -1497,7 +1752,7 @@ mod tests {
         );
         let reset = &s.nodes[&child_node];
         assert_eq!(reset.visits, 1);
-        assert!(!reset.in_flight);
+        assert_eq!(reset.work, Work::None);
         assert_eq!(reset.last_finished_seq, None);
         assert_eq!(reset.last_finished_visit, None);
         assert!(reset.outputs.is_empty());
@@ -1849,6 +2104,48 @@ mod tests {
         assert!(serde_json::from_value::<RunState>(in_one_figure).is_err());
     }
 
+    /// Two plans of one run keep the choice made with the yes to each, and a snapshot too. An
+    /// answer that chose nothing changes none.
+    #[test]
+    fn each_plan_keeps_the_choice_made_with_the_yes_to_it() {
+        let answer = |chosen: Option<(u64, &str)>| EventBody::DecisionResolved {
+            decision: DecisionId::example(),
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            how: crate::event::DecisionResolutionHow::Person,
+            checked_revision: None,
+            outside_plan: chosen.map(|(plan, picked)| crate::outside_plan::PickedForPlan {
+                plan: Seq::new(plan).unwrap(),
+                picked: picked.parse().unwrap(),
+            }),
+        };
+        let mut state = RunState::default();
+        for body in [
+            answer(Some((4, "never"))),
+            answer(None),
+            answer(Some((9, "{ ask_in: [docs/**] }"))),
+        ] {
+            let event = Event {
+                run: RunId::example(),
+                seq: Seq::new(state.last_seq + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::person("alice", Surface::Cli),
+                body,
+            };
+            let written = serde_json::to_string(&event).unwrap();
+            state = fold(state, &serde_json::from_str(&written).unwrap());
+        }
+        let kept: Vec<_> = state
+            .outside_plan
+            .iter()
+            .map(|(plan, picked)| (plan.get(), picked.to_string()))
+            .collect();
+        let expected = [(4, "never".into()), (9, "{ ask_in: [docs/**] }".into())];
+        assert_eq!(kept, expected);
+        let read: RunState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(read, state);
+    }
+
     /// Each step keeps the runner a person resumed with there until it finishes, or the call it is
     /// in does. A resume for another step takes nothing from it, and neither does one that names no
     /// runner.
@@ -2051,6 +2348,7 @@ mod tests {
                 2,
                 EventBody::TreeAudited {
                     node: NodePath::parse("edit").unwrap(),
+                    task: None,
                     changed_paths: vec!["src/lib.rs".into(), "outside.txt".into()],
                     out_of_scope: vec!["outside.txt".into()],
                     silencers: Vec::new(),

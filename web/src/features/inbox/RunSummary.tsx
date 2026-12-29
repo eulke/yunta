@@ -50,7 +50,7 @@ export function RunSummary({ run, decision }: { run: RunView; decision: Decision
   );
   const item = { run, decision, key: decision.id };
   const title = caseTitle(item);
-  const summary = review?.plan?.summary || review?.question;
+  const summary = review?.plan?.claim || review?.question;
   const params = { runId: run.id, decisionId: decision.id };
   const changeText = [
     changed.length ? counted(changed.length, "updated item", "updated items") : null,

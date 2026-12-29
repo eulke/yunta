@@ -1571,7 +1571,7 @@ mod tests {
         let [desk, elsewhere] = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
         let broker = || {
             let tree = desk.path().to_path_buf();
-            DefaultPolicyBroker::new(tree, &[], vec![], false).unwrap()
+            DefaultPolicyBroker::new(tree, &[], vec![], false)
         };
         let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
         let some = broker().with_reads_only_in([desk.path().to_path_buf()]);

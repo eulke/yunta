@@ -6,6 +6,8 @@ use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 use std::sync::Arc;
 
+mod leeway;
+
 struct Settings {
     ui: VisualTestContext,
     store: Entity<DesktopStore>,

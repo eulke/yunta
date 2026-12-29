@@ -1772,11 +1772,15 @@ impl TuiApp {
             }
         }
         if project.is_none() {
+            let is_another = self.new_runs.opened_name() != Some(view.name.as_str());
             self.new_runs.opened_project = Some(ListedProject {
                 name: view.name.clone(),
                 path: view.path.clone(),
             });
             self.list_opened_runs();
+            if is_another {
+                effects.extend(self.preview_beside_the_project());
+            }
         }
         effects
     }

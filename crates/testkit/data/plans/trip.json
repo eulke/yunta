@@ -1,0 +1,407 @@
+{
+  "claim": "Nine people spend three days in Mendoza, 14 to 16 April, for $412 each",
+  "why": {
+    "reason": "Two teams that have never met start one project in May. The last one that started without meeting lost its first month.",
+    "from": [
+      "Your message",
+      "Notes of the last project"
+    ]
+  },
+  "picture": {
+    "title": "One city, one day of work, one day outside",
+    "draw": {
+      "kind": "route",
+      "places": [
+        {
+          "name": "Airport",
+          "lat": -32.83,
+          "lon": -68.79
+        },
+        {
+          "name": "City",
+          "lat": -32.89,
+          "lon": -68.845
+        },
+        {
+          "name": "Potrerillos lake",
+          "lat": -32.955,
+          "lon": -69.2
+        },
+        {
+          "name": "Luján de Cuyo",
+          "lat": -33.04,
+          "lon": -68.885
+        }
+      ],
+      "days": [
+        {
+          "name": "Wed 14",
+          "path": [
+            "Airport",
+            "City"
+          ],
+          "rows": [
+            {
+              "at": "11:40",
+              "what": "Land",
+              "place": "Airport"
+            },
+            {
+              "at": "13:30",
+              "what": "Lunch near the hotel"
+            },
+            {
+              "at": "15:00",
+              "what": "The two teams present themselves",
+              "place": "City"
+            },
+            {
+              "at": "20:30",
+              "what": "Dinner for nine"
+            }
+          ]
+        },
+        {
+          "name": "Thu 15",
+          "path": [
+            "City",
+            "Potrerillos lake",
+            "City"
+          ],
+          "rows": [
+            {
+              "at": "09:00",
+              "what": "Van to the lake, 1 h",
+              "place": "Potrerillos lake"
+            },
+            {
+              "at": "10:30",
+              "what": "Walk, 2 h, easy"
+            },
+            {
+              "at": "13:30",
+              "what": "Lunch by the water"
+            },
+            {
+              "at": "17:00",
+              "what": "Back. Free evening"
+            }
+          ]
+        },
+        {
+          "name": "Fri 16",
+          "path": [
+            "City",
+            "Luján de Cuyo",
+            "Airport"
+          ],
+          "rows": [
+            {
+              "at": "09:30",
+              "what": "The plan of the first month",
+              "place": "City"
+            },
+            {
+              "at": "13:00",
+              "what": "Lunch in a winery",
+              "place": "Luján de Cuyo"
+            },
+            {
+              "at": "16:45",
+              "what": "Van to the airport, 50 min"
+            },
+            {
+              "at": "19:10",
+              "what": "Fly home"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "look_first": [
+    {
+      "what": "Two people have not said what they can eat, or if they can walk for two hours.",
+      "why": "Thursday depends on it. They are asked first.",
+      "about": "step:ask"
+    },
+    {
+      "what": "After 20 March, cancelling costs $558. After 7 April, everything.",
+      "why": "You pay on 20 March, not before.",
+      "about": "step:pay"
+    }
+  ],
+  "steps": [
+    {
+      "id": "hold",
+      "title": "Hold the flights and the hotel",
+      "does": "Holds nine seats and nine rooms. Nothing is charged.",
+      "takes": "4d",
+      "who": "Booking agent",
+      "leaves": "Two confirmations, with their dates to cancel"
+    },
+    {
+      "id": "ask",
+      "title": "Ask the nine what they eat and need",
+      "does": "Food, health, and if they can walk for two hours. The answers go only to you.",
+      "takes": "10d",
+      "who": "Booking agent",
+      "leaves": "One list. Two answers are missing: Tomás and Irene"
+    },
+    {
+      "id": "book",
+      "title": "Book the van, the work room and the lunches",
+      "does": "A van with a driver for two days, the work room of the hotel, and two lunches.",
+      "takes": "11d",
+      "depends_on": [
+        "ask"
+      ],
+      "who": "Booking agent",
+      "leaves": "Three bookings, free to cancel until April"
+    },
+    {
+      "id": "pay",
+      "title": "Pay and send everybody the plan",
+      "does": "Pays the flights and the hotel, and sends each person their own page: times, addresses and who to call.",
+      "takes": "4d",
+      "depends_on": [
+        "hold",
+        "book"
+      ],
+      "who": "Booking agent",
+      "leaves": "Nine messages, one for each person",
+      "ask_first": {
+        "what": "Pay, or call it off",
+        "on": "2027-03-20"
+      },
+      "undo": {
+        "costs": "the hotel keeps $558"
+      }
+    }
+  ],
+  "starts": "2027-01-04",
+  "date": {
+    "name": "When",
+    "on": "2027-04-14",
+    "until": "2027-04-16"
+  },
+  "money": {
+    "currency": "$",
+    "title": "What $412 buys each person",
+    "rows": [
+      {
+        "what": "Flight, both ways",
+        "amount": 168,
+        "steps": [
+          "hold"
+        ]
+      },
+      {
+        "what": "Hotel, 2 nights",
+        "amount": 124,
+        "steps": [
+          "hold"
+        ]
+      },
+      {
+        "what": "Food",
+        "amount": 62,
+        "steps": [
+          "book"
+        ]
+      },
+      {
+        "what": "Van",
+        "amount": 31,
+        "steps": [
+          "book"
+        ]
+      },
+      {
+        "what": "Winery and walk",
+        "amount": 27,
+        "steps": [
+          "book"
+        ]
+      }
+    ],
+    "total": 412,
+    "at_most": 4000,
+    "people": 9
+  },
+  "meanwhile": "Nothing is paid.",
+  "outside": [
+    {
+      "what": "Nine people",
+      "note": "three days of April",
+      "touch": "changes",
+      "count": 9,
+      "unit": "person",
+      "steps": [
+        "ask"
+      ]
+    },
+    {
+      "what": "Airline",
+      "note": "nine seats, both ways",
+      "touch": "new",
+      "unit": "booking",
+      "steps": [
+        "hold"
+      ]
+    },
+    {
+      "what": "Hotel in the city",
+      "note": "nine rooms, two nights",
+      "touch": "new",
+      "unit": "booking",
+      "steps": [
+        "hold"
+      ]
+    },
+    {
+      "what": "Van with a driver",
+      "note": "Thursday and Friday",
+      "touch": "new",
+      "unit": "booking",
+      "steps": [
+        "book"
+      ]
+    },
+    {
+      "what": "The hotel’s work room",
+      "note": "two mornings",
+      "touch": "new",
+      "unit": "booking",
+      "steps": [
+        "book"
+      ]
+    },
+    {
+      "what": "Winery in Luján de Cuyo",
+      "note": "lunch on Friday",
+      "touch": "new",
+      "unit": "booking",
+      "steps": [
+        "book"
+      ]
+    }
+  ],
+  "choices": [
+    {
+      "id": "where",
+      "question": "Where?",
+      "picked": {
+        "name": "Mendoza",
+        "values": [
+          "$412",
+          "4 h",
+          "2 days in the month",
+          "in the hotel"
+        ]
+      },
+      "others": [
+        {
+          "name": "Bariloche",
+          "values": [
+            "$538",
+            "5 h",
+            "9 days in the month",
+            "in the hotel"
+          ]
+        },
+        {
+          "name": "Colonia",
+          "values": [
+            "$296",
+            "3 h",
+            "8 days in the month",
+            "15 min away"
+          ]
+        }
+      ],
+      "compared_on": [
+        "For each person",
+        "Door to door",
+        "April rain",
+        "Work room"
+      ],
+      "steps": [
+        "hold"
+      ]
+    },
+    {
+      "id": "thursday",
+      "question": "What to do on Thursday?",
+      "picked": {
+        "name": "A walk by the lake",
+        "says": "People talk when they walk, and it costs little."
+      },
+      "others": [
+        {
+          "name": "Rafting",
+          "says": "$45 more each, and two people do not swim."
+        },
+        {
+          "name": "A second day of work",
+          "says": "They can do that from home."
+        }
+      ],
+      "steps": [
+        "book"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "what": "It rains on Thursday",
+      "shows": "The forecast of the evening before.",
+      "then": "The work moves to Thursday, and a shorter walk to Friday morning. The van is booked for either day.",
+      "steps": [
+        "book"
+      ]
+    },
+    {
+      "what": "The flight on Wednesday is cancelled",
+      "shows": "The airline writes to the booking agent.",
+      "then": "There is another at 15:20. The presentation moves to dinner, the same day.",
+      "steps": [
+        "hold"
+      ]
+    }
+  ],
+  "limits": {
+    "same": [
+      "Everybody is back at work on Monday, as usual."
+    ],
+    "left_out": [
+      {
+        "what": "Partners and children",
+        "why": "The rooms are for one person."
+      },
+      {
+        "what": "Travel insurance",
+        "why": "It costs $9 each. Without it, if somebody gets sick there, the team pays.",
+        "unprotected": true
+      }
+    ],
+    "unchecked": [
+      {
+        "what": "That the nine can travel those days",
+        "why": "Seven said yes. Tomás and Irene have not answered.",
+        "step": "ask"
+      }
+    ]
+  },
+  "sources": {
+    "read": [
+      "flights for those days",
+      "six hotels",
+      "April weather, last ten years",
+      "notes of the last project"
+    ],
+    "missed": [
+      "The calendars of Tomás and Irene"
+    ]
+  }
+}

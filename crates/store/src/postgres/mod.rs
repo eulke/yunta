@@ -42,11 +42,11 @@ use tokio_postgres::Client;
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::warn;
 use yunta_domain::event::{
-    Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
+    Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, TaskRef,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, TaskId, Timestamp, WorkflowName,
 };
 use yunta_domain::visits::RepeatVisits;
 
@@ -59,8 +59,9 @@ use crate::sqlite::{
     deserialize_event_body, incident_columns, IncidentCheck, IngestItemOutcome, PreparedIngestItem,
     RunStatusCounts, LIVE_AND_WAITING_RUNS,
 };
+use crate::standing::{moves_a_run, read_status, HeldColumns, LIVE};
 use crate::traits::{
-    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
+    DueTask, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
 };
 
@@ -94,6 +95,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "side_chat",
     "decisions",
     "decision_runs",
+    "held_tasks",
     "run_starters",
     "run_external_refs",
     "incident_requests",
@@ -1053,7 +1055,7 @@ impl PostgresStore {
             if let Some(row) = existing {
                 let status_s: String = row.get(0);
                 let last_seq_i: i64 = row.get(1);
-                if status_s == "running" || status_s == "waiting" {
+                if read_status(&status_s).is_live() {
                     let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
                     for (actor, body) in events {
                         let ev = Event {
@@ -1204,7 +1206,7 @@ impl PostgresStore {
                         next_seq = next_seq.saturating_add(1);
                     }
                 }
-                if status_s == "running" || status_s == "waiting" {
+                if read_status(&status_s).is_live() {
                     for (actor, body) in active_only_events {
                         let ev = Event {
                             run: run_clone.clone(),
@@ -1316,7 +1318,7 @@ impl PostgresStore {
             };
             let status_s: String = row.get(0);
             let last_seq_i: i64 = row.get(1);
-            if status_s != "running" && status_s != "waiting" {
+            if !read_status(&status_s).is_live() {
                 return Ok(false);
             }
             let next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
@@ -1568,15 +1570,15 @@ impl PostgresStore {
             use_delivery_in(&tx, delivery_key.as_deref(), at).await?;
             let existing = tx
                 .query_opt(
-                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    "SELECT status, last_seq, holds_place FROM runs WHERE run_id = $1",
                     &[&run_clone.as_str()],
                 )
                 .await
                 .map_err(pg_err)?;
-            let (status_s, last_seq_i): (String, i64) = match existing {
-                Some(row) => (row.get(0), row.get(1)),
+            let (status_s, last_seq_i, held_a_place): (String, i64, bool) = match existing {
+                Some(row) => (row.get(0), row.get(1), row.get(2)),
                 None if parallel_runs.is_some() && expected_last_seq == Some(0) => {
-                    (String::new(), 0)
+                    (String::new(), 0, false)
                 }
                 None => return Ok(None),
             };
@@ -1615,7 +1617,7 @@ impl PostgresStore {
                 next_seq = next_seq.saturating_add(1);
             }
             if let Some(limit) = parallel_runs {
-                check_its_place(&tx, &run_clone, &status_s, limit).await?;
+                check_its_place(&tx, &run_clone, held_a_place, limit).await?;
             }
             if let Some(ref wq_row) = enqueue_worker {
                 let active_lease = tx
@@ -1737,7 +1739,7 @@ impl PostgresStore {
                 .iter()
                 .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. } | EventBody::TurnStarted{..}|EventBody::TurnFinished{..}));
             if needs_validation {
-                if status_s != "running" && status_s != "waiting" {
+                if !read_status(&status_s).is_live() {
                     return Err(StoreError::RetryAuthorizationConsumed(format!(
                         "cannot consume worker retry authorization for `{status_s}` run `{run_clone}`"
                     )));
@@ -1961,7 +1963,7 @@ impl EventStore for PostgresStore {
             }
 
             let next_state = fold(prev_state, &ev);
-            let next_status_s = run_status_str(next_state.status);
+            let next_status_s = next_state.status.as_str();
             let digests = crate::sqlite::event_digests(&ev.body);
             let public_event = ev.body.to_public_event();
 
@@ -2165,7 +2167,7 @@ impl EventStore for PostgresStore {
                     run: RunId::parse(run_s)?,
                     project: ProjectId::parse(project_s)?,
                     workflow: WorkflowName::parse(wf_s)?,
-                    status: parse_run_status(&status_s),
+                    status: read_status(&status_s),
                     outcome: outcome_s.as_deref().and_then(parse_run_outcome),
                     last_seq: u64::try_from(last_seq_i).unwrap_or(0),
                     created_at: Timestamp::from_millis(created_ms),
@@ -2176,16 +2178,49 @@ impl EventStore for PostgresStore {
         })
     }
 
-    fn count_running_runs(&self) -> Result<usize, StoreError> {
+    fn count_places_taken(&self) -> Result<usize, StoreError> {
         let pool = self.pool.clone();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
-                .prepare_cached("SELECT COUNT(*) FROM runs WHERE status = 'running'")
+                .prepare_cached("SELECT COUNT(*) FROM runs WHERE holds_place")
                 .await
                 .map_err(pg_err)?;
             let count: i64 = client.query_one(&stmt, &[]).await.map_err(pg_err)?.get(0);
             Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
+    fn due_tasks(&self, now: Timestamp) -> Result<Vec<DueTask>, StoreError> {
+        let pool = self.pool.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(&format!(
+                    "SELECT h.run_id, h.seq, h.node_path, h.task_id, h.plan_seq, h.until_ms
+                     FROM held_tasks h JOIN runs r ON r.run_id = h.run_id
+                     WHERE h.until_ms <= $1 AND r.status IN {LIVE}
+                     ORDER BY h.until_ms ASC, h.run_id ASC, h.seq ASC",
+                ))
+                .await
+                .map_err(pg_err)?;
+            let now_ms = now.as_millis();
+            let rows = client.query(&stmt, &[&now_ms]).await.map_err(pg_err)?;
+            let mut due = Vec::with_capacity(rows.len());
+            for row in rows {
+                let sequence = |column: usize| Seq::new(row.get::<_, i64>(column).unsigned_abs());
+                due.push(DueTask {
+                    run: RunId::parse(row.get::<_, String>(0))?,
+                    held: sequence(1)?,
+                    task: TaskRef {
+                        node: NodePath::parse(row.get::<_, &str>(2))?,
+                        task: TaskId::parse(row.get::<_, &str>(3))?,
+                        plan: sequence(4)?,
+                    },
+                    until: Timestamp::from_millis(row.get(5)),
+                });
+            }
+            Ok(due)
         })
     }
 
@@ -2472,6 +2507,9 @@ async fn rebuild_projections_on_client_tx(
     tx.execute("DELETE FROM decision_runs", &[])
         .await
         .map_err(pg_err)?;
+    tx.execute("DELETE FROM held_tasks", &[])
+        .await
+        .map_err(pg_err)?;
     tx.execute("DELETE FROM run_starters", &[])
         .await
         .map_err(pg_err)?;
@@ -2583,25 +2621,23 @@ pub(crate) fn pg_err(err: tokio_postgres::Error) -> StoreError {
     }
 }
 
+/// Whether the event changes no row but the run's own status and time.
 fn is_steady_state_projection(body: &EventBody) -> bool {
     if let EventBody::SessionOpened { launch, .. } = body {
         return launch.sandbox != yunta_domain::launch::SandboxBackend::External;
     }
-    !matches!(
-        body,
-        EventBody::RunCreated { .. }
-            | EventBody::DecisionOpened { .. }
-            | EventBody::DecisionResolved { .. }
-            | EventBody::TreeLeased { .. }
-            | EventBody::RunFinished { .. }
-            | EventBody::RunClosed
-            | EventBody::FindingPosted { .. }
-            | EventBody::FindingWithdrawn { .. }
-            | EventBody::FindingSettled { .. }
-            | EventBody::EngineFault { .. }
-            | EventBody::TurnFinished { .. }
-            | EventBody::PullRequestOpened { .. }
-    ) && !RepeatVisits::may_rise_with(body)
+    !moves_a_run(body)
+        && !matches!(
+            body,
+            EventBody::TreeLeased { .. }
+                | EventBody::FindingPosted { .. }
+                | EventBody::FindingWithdrawn { .. }
+                | EventBody::FindingSettled { .. }
+                | EventBody::TurnFinished { .. }
+                | EventBody::PullRequestOpened { .. }
+                | EventBody::RunLinked { .. }
+        )
+        && !RepeatVisits::may_rise_with(body)
 }
 
 pub(super) async fn lock_run_xact(
@@ -2766,7 +2802,7 @@ async fn apply_event_projections_in_tx(
     let run_s = ev.run.as_str();
     let seq_i = i64::try_from(ev.seq.get()).unwrap_or(i64::MAX);
     let at_ms = ev.at.as_millis();
-    let status_s = run_status_str(next_state.status);
+    let status_s = next_state.status.as_str();
     let outcome_s = next_state.outcome.map(run_outcome_str);
     let snap_ver = i32::try_from(PROJECTION_VERSION).unwrap_or(1);
 
@@ -3038,6 +3074,9 @@ async fn apply_event_projections_in_tx(
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
     }
+    if moves_a_run(&ev.body) {
+        write_how_it_goes_on(tx, run_s, next_state).await?;
+    }
     if let Some(external_ref) = ev.body.external_ref() {
         let stmt = tx
             .prepare_cached(
@@ -3052,6 +3091,49 @@ async fn apply_event_projections_in_tx(
     }
     for digest in digests {
         insert_run_object_ref_in_tx(tx, run_s, digest.as_str()).await?;
+    }
+    Ok(())
+}
+
+/// Writes whether the run holds a place and the steps that wait for a time.
+async fn write_how_it_goes_on(
+    tx: &deadpool_postgres::Transaction<'_>,
+    run_id: &str,
+    state: &RunState,
+) -> Result<(), StoreError> {
+    let place = tx
+        .prepare_cached("UPDATE runs SET holds_place = $2 WHERE run_id = $1")
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&place, &[&run_id, &state.holds_place()])
+        .await
+        .map_err(pg_err)?;
+    let clear = tx
+        .prepare_cached("DELETE FROM held_tasks WHERE run_id = $1")
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&clear, &[&run_id]).await.map_err(pg_err)?;
+    for held in HeldColumns::of(state) {
+        let hold = tx
+            .prepare_cached(
+                "INSERT INTO held_tasks (run_id, seq, node_path, task_id, plan_seq, until_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.execute(
+            &hold,
+            &[
+                &run_id,
+                &held.seq,
+                &held.node,
+                &held.task,
+                &held.plan,
+                &held.until_ms,
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
     }
     Ok(())
 }
@@ -3228,7 +3310,7 @@ async fn apply_prepared_ingest_pg(
         follow_committed.push(follow);
     }
     if let EventBody::RunCreated { config, .. } = &item.created.body {
-        check_its_place(tx, &item.created.run, "", config.limits.parallel_runs).await?;
+        check_its_place(tx, &item.created.run, false, config.limits.parallel_runs).await?;
     }
     if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
         let audit_stmt = tx
@@ -3305,7 +3387,7 @@ async fn check_or_record_incident_pg(
                AND words = $5
                AND EXISTS (
                    SELECT 1 FROM runs r WHERE r.run_id = incidents.active_run_id
-                     AND (r.status IN ('running', 'waiting', 'stopped')
+                     AND (r.status IN ('running', 'waiting', 'held', 'stopped')
                           OR CASE WHEN $7::bigint IS NULL THEN incidents.cooldown_until_ms > $6
                                   ELSE r.created_at_ms > $7 END))
              RETURNING active_run_id,
@@ -3403,23 +3485,23 @@ async fn count_live_and_waiting_on_tx(
     ))
 }
 
-/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
-/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
-/// also when the limit was lowered under the runs that go on. A run that stops takes no admission
-/// lock, so the count is of one moment: it may not be compared with an earlier one.
+/// Refuses what was just written when it gave `run` a place with every one of `parallel_runs`
+/// taken by others. A run that waits, rests or stops needs none, and one that `held_one` before
+/// keeps it, also when the limit was lowered under the runs that go on. A run that stops takes no
+/// admission lock, so the count is of one moment: it may not be compared with an earlier one.
 async fn check_its_place(
     tx: &deadpool_postgres::Transaction<'_>,
     run: &RunId,
-    before: &str,
+    held_one: bool,
     parallel_runs: u32,
 ) -> Result<(), StoreError> {
-    if before == "running" {
+    if held_one {
         return Ok(());
     }
     let stmt = tx
         .prepare_cached(
             "SELECT COALESCE(BOOL_OR(run_id = $1), FALSE), COUNT(*)
-             FROM runs WHERE status = 'running'",
+             FROM runs WHERE holds_place",
         )
         .await
         .map_err(pg_err)?;
@@ -3427,8 +3509,8 @@ async fn check_its_place(
         .query_one(&stmt, &[&run.as_str()])
         .await
         .map_err(pg_err)?;
-    let (goes_on, going): (bool, i64) = (row.get(0), row.get(1));
-    if goes_on && going > i64::from(parallel_runs) {
+    let (holds_one, taken): (bool, i64) = (row.get(0), row.get(1));
+    if holds_one && taken > i64::from(parallel_runs) {
         return Err(StoreError::ParallelRuns);
     }
     Ok(())
@@ -3444,26 +3526,6 @@ async fn total_failed_webhooks_on_client(client: &Client) -> Result<u64, StoreEr
         .map_err(pg_err)?;
     let total: i64 = row.get(0);
     Ok(u64::try_from(total).unwrap_or(0))
-}
-
-pub(crate) fn run_status_str(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Running => "running",
-        RunStatus::Waiting => "waiting",
-        RunStatus::Stopped => "stopped",
-        RunStatus::Finished => "finished",
-        RunStatus::Closed => "closed",
-    }
-}
-
-pub(crate) fn parse_run_status(s: &str) -> RunStatus {
-    match s {
-        "waiting" => RunStatus::Waiting,
-        "stopped" => RunStatus::Stopped,
-        "finished" => RunStatus::Finished,
-        "closed" => RunStatus::Closed,
-        _ => RunStatus::Running,
-    }
 }
 
 pub(crate) fn run_outcome_str(outcome: RunOutcome) -> &'static str {
@@ -3485,12 +3547,14 @@ pub(crate) fn decision_kind_str(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
-        DecisionKind::Scope => "scope",
+        DecisionKind::OutsidePlan => "outside_plan",
         DecisionKind::Contest => "contest",
         DecisionKind::JudgeChange => "judge_change",
         DecisionKind::Reopen => "reopen",
         DecisionKind::Failure => "failure",
         DecisionKind::Cap => "cap",
+        DecisionKind::StartStep => "start_step",
+        DecisionKind::StepDone => "step_done",
     }
 }
 
