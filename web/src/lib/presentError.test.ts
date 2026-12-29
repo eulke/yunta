@@ -99,6 +99,8 @@ describe("presentError", () => {
         code,
         rule: "unrecognized_future_rule",
       });
+      const error = new YuntaRpcError({ code, problem: "", rule: "unrecognized_future_rule" });
+      expect(presentError(error).problem).toBe(expected);
     }
   });
 
