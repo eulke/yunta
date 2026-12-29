@@ -148,6 +148,14 @@ nodes:
 
 Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any single criterion or guard, including clean-checkout builds. Machine and person layers set the ceiling; projects may only shorten it. A timeout yields `no_result` (never a failing base proof) and routes closing/integration failures through `on_failure.infra` without asking the agent to edit code. Command nodes use their own `timeout` field.
 
+In Git projects, each plan criterion gets a fresh checkout of the base commit. Direct Cargo commands in the same plan can reuse compiler intermediates in a private directory. With `workspace.warm`, Yunta uses the configured paths instead.
+
+When a plan or spec takes more than 45 seconds to check in a separate checkout, `submit` or `patch_submission` can return `accepted: false` with the command in `running`. Call `submit` with only the same `output` to keep waiting. Sending the same value also reuses the check. Sending a different value, cancelling the waiting call, or ending the turn stops it. Only a call that receives the result can accept the document.
+
+A proposed finding runs its criterion on the files the agent edits. Plan criteria do the same in projects without Git. The call waits for each command under its usual judgment timeout. Cancelling the call stops the command. These checks have no background work to poll.
+
+The `check` tool also runs on the live files. After 45 seconds it stops and returns `incomplete: true`. Ask for one `criterion` or end the turn for full closing judgment.
+
 ### Limits of cost and tokens
 
 `max_cost` and `max_tokens` limit a run, or each session of a step. Write one, or both to stop at the first one reached. Without them there is no limit:

@@ -2085,6 +2085,8 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
     );
 }
 
+/// A refused search tells the agent which source and policy block it, separately from the remedy.
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/tools/session_handler.rs`, `crates/engine/src/tools/mod.rs`
 #[cfg(unix)]
 #[tokio::test]
 async fn session_rag_enforces_network_none_and_declared_knowledge_rag_sources() {
@@ -2392,6 +2394,15 @@ nodes:
         "network: none node must refuse RAG search: {}",
         none_res[0]
     );
+    let refused = &none_res[0]["result"]["structuredContent"]["refused"];
+    assert!(
+        refused["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("corp-rag") && why.contains("network: none")),
+        "{refused}"
+    );
+    assert!(refused["remedy"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_ne!(refused["why"], refused["remedy"]);
 
     // 3. Querying a registered RAG source NOT listed in node's `knowledge_rag` MUST be refused!
     let undecl_res = run_probe("rag-ok", "secret-rag", Arc::clone(&engine)).await;

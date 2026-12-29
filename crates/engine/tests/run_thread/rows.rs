@@ -1355,6 +1355,50 @@ async fn words_to_an_agent_have_a_row_and_so_has_stopping_it() {
     assert_eq!(ben[2], "ana wrote to answer · builder: Say it in one line.");
 }
 
+/// The recorded interrupt stops tools even if the provider keeps talking. The message
+/// still reaches the next turn of the same session, where tools work again.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/tools/gate.rs`
+#[tokio::test]
+async fn an_unconfirmed_interrupt_ends_tool_access_for_just_one_turn() {
+    let mut at = project_where(|scene| {
+        if scene.is_told("Count the retries.") {
+            return vec![submits("summary", json!("Seven retries."))];
+        }
+        vec![
+            stays_in("answer", "cat src/retry.rs"),
+            Act::IsRefused(
+                "submit",
+                json!({ "output": "summary", "value": "Too late." }),
+                "This turn",
+            ),
+        ]
+    });
+    at.cast.refuse_interrupts();
+    at.cast.hold("answer");
+    let run = at.starts("say", Some(SMALL_REQUEST)).await;
+    at.is_there("answer").await;
+    let said = SessionMessageParams {
+        run_id: run.clone(),
+        session_id: None,
+        message: Some("Count the retries.".into()),
+        idempotency_key: None,
+    };
+    let error = at
+        .engine
+        .steer_session(&said, true, ana())
+        .await
+        .unwrap_err();
+    assert_eq!(error.rule.as_deref(), Some("interrupt_unconfirmed"));
+    assert!(error.problem.contains("this turn"));
+    let fix = "Check the session before retrying.";
+    assert_eq!(error.fix.as_deref(), Some(fix));
+    assert!(!error.problem.contains(fix));
+    at.cast.let_go("answer");
+    at.settles().await;
+    assert_eq!(at.cast.told("Count the retries.").len(), 1);
+    assert_eq!(at.view(&run).status, RunStatus::Finished);
+}
+
 /// A window that lost the answer to a message sends it again. Its name for the message is between
 /// the two of them.
 ///

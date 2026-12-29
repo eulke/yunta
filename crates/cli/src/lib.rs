@@ -26,8 +26,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
-use yunta_protocol::error::ErrorCode;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::RpcNotification;
 
@@ -299,17 +298,25 @@ impl HttpRpcTransport {
     async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
         let client = self.get_or_connect_http().await?;
         let res = client.call_raw(method.name(), params).await;
-        if let Err(ref err) = res {
-            if err.code == ErrorCode::Unavailable
+        if res.as_ref().is_err_and(|err| {
+            err.code == ErrorCode::Unavailable
                 && matches!(
                     err.rule.as_deref(),
-                    Some("server_unreachable" | "http_body" | "http_status" | "http")
+                    Some(
+                        rule::SERVER_UNREACHABLE
+                            | rule::NETWORK_UNREACHABLE
+                            | rule::TLS_UNTRUSTED
+                            | rule::DAEMON_DISCONNECTED
+                            | rule::REQUEST_TIMEOUT
+                            | rule::HTTP_BODY
+                            | rule::HTTP_STATUS
+                    )
                 )
-            {
-                let mut guard = self.http.lock().await;
-                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &client)) {
-                    *guard = None;
-                }
+        }) {
+            // The server may have acted on this request. Only the next call reconnects.
+            let mut guard = self.http.lock().await;
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &client)) {
+                *guard = None;
             }
         }
         res
