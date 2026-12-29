@@ -2396,7 +2396,7 @@ impl PreflightReport {
     }
 
     /// The rule of the error a start is refused with, whose data is the report.
-    pub const REFUSAL_RULE: &'static str = "preflight_blocked";
+    pub const REFUSAL_RULE: &'static str = crate::error::rule::PREFLIGHT_BLOCKED;
 
     /// Whether nothing blocks: the report has no issue.
     #[must_use]
@@ -2439,8 +2439,9 @@ impl PreflightReport {
 
     /// The error a start is refused with: `None` when the report has no issue. Its code is
     /// `Invalid` when the caller fixes an issue by changing the request and `Refused`
-    /// otherwise, its rule is [`Self::REFUSAL_RULE`], its fix is the
-    /// [`leading issue`](Self::leading_issue)'s fix, and its data is this report.
+    /// otherwise, its rule is [`Self::REFUSAL_RULE`], its `problem` is the
+    /// [`leading issue`](Self::leading_issue)'s message, its `fix` is the leading issue's fix,
+    /// and its data is this report.
     #[must_use]
     pub fn refusal(&self) -> Option<ProtocolError> {
         let leading = self.leading_issue()?;
@@ -2450,7 +2451,8 @@ impl PreflightReport {
             ErrorCode::Refused
         };
         Some(
-            ProtocolError::new(code, Some(Self::REFUSAL_RULE), leading.fix.clone())
+            ProtocolError::new(code, Some(Self::REFUSAL_RULE), leading.message.clone())
+                .with_fix(leading.fix.clone())
                 .with_data(serde_json::to_value(self).unwrap_or_default()),
         )
     }
@@ -2730,7 +2732,8 @@ mod tests {
         let refused = caller.refusal().unwrap();
         assert_eq!(refused.code, ErrorCode::Invalid);
         assert_eq!(refused.rule.as_deref(), Some(PreflightReport::REFUSAL_RULE));
-        assert_eq!(refused.fix, "fix 0");
+        assert_eq!(refused.problem, "issue 0");
+        assert_eq!(refused.fix.as_deref(), Some("fix 0"));
         assert_eq!(PreflightReport::of_refusal(&refused), Some(caller));
 
         let machine = report(
@@ -2772,7 +2775,9 @@ mod tests {
         );
         let leading = denied.leading_issue().unwrap();
         assert_eq!(leading.kind.rule(), "policy_provider_denied");
-        assert_eq!(denied.refusal().unwrap().fix, "fix 2");
+        let refusal = denied.refusal().unwrap();
+        assert_eq!(refusal.problem, "issue 2");
+        assert_eq!(refusal.fix.as_deref(), Some("fix 2"));
 
         let undenied = report(
             PreflightMode::Launch,

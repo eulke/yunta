@@ -74,13 +74,7 @@ pub(crate) async fn execute_provision_env(
         .compose_envs()
         .provision_async(run_id.as_str(), &spec, &allowed)
         .await
-        .map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Refused,
-                Some("environment_policy"),
-                e.to_string(),
-            )
-        })?;
+        .map_err(crate::engine::compose_error_to_protocol)?;
 
     if let Some(ref seed_cmd) = spec.seed_command {
         if let Err(err) = run_confined_seed_command(
@@ -212,11 +206,9 @@ pub(crate) async fn provision_virgin_envs_for_delivery(
             Ok(p) => p,
             Err(err) => {
                 release_virgin_envs(engine, &stack_ids).await;
-                return Err(LaunchFailure::Engine(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("environment_policy"),
-                    err.to_string(),
-                )));
+                return Err(LaunchFailure::Engine(
+                    crate::engine::compose_error_to_protocol(err),
+                ));
             }
         };
         stack_ids.push(prov.stack_id.clone());
@@ -265,9 +257,7 @@ pub(crate) async fn reset_virgin_envs_and_reseed(
             .compose_envs()
             .reset_async(stack_id)
             .await
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("env_reset"), e.to_string())
-            })?;
+            .map_err(crate::engine::compose_error_to_protocol)?;
         if let Some(spec) = config.run.workspace.environments.get(env_name) {
             if let Some(ref seed_cmd) = spec.seed_command {
                 run_confined_seed_command(
@@ -364,7 +354,7 @@ async fn run_confined_seed_command(
         helper_binary: resolve_helper_binary(),
         host_paths: engine.host_paths(),
     })
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+    .map_err(crate::engine::io_error_to_protocol)?;
     spec_runtime
         .ca_bundle
         .stage(&sess_dir, &mut conf)
@@ -385,11 +375,13 @@ async fn run_confined_seed_command(
     )
     .await
     .map_err(|e| {
+        tracing::error!(seed_command = %seed_command_name, error = %e, "seed_command failed to launch");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("seed_command"),
-            format!("seed_command `{seed_command_name}` failed to launch: {e}"),
+            format!("seed_command `{seed_command_name}` failed to launch"),
         )
+        .with_fix("Verify the command configuration and sandbox setup, then retry.")
     })?;
     drop(spec_runtime.proxy);
 

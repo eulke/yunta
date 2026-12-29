@@ -325,7 +325,10 @@ impl Server {
     fn answers(&self) -> Vec<String> {
         let comments = self.forge.comments_for(7).into_iter();
         let answers = comments.filter(|comment| {
-            comment.contains("nothing new started") || comment.contains("`fix: ")
+            comment.contains("nothing new started")
+                || comment.contains("`not found: ")
+                || comment.contains("`invalid: ")
+                || comment.contains("`refused: ")
         });
         answers
             .map(|answer| answer.split("<!--").next().unwrap().trim().to_owned())
@@ -463,16 +466,16 @@ async fn a_comment_that_starts_nothing_new_is_answered_once() {
     assert_eq!(answer["refused"]["rule"], "not_found", "{answer}");
     assert_eq!(
         server.answer(2).await,
-        "- `not found [not_found]: /yunta run fix --project payments`\n\
-         - `fix: verify 'project' identifier 'payments' exists`"
+        "- `not found: /yunta run fix --project payments`\n\
+         - `project 'payments' was not found`"
     );
     let nothing = "/yunta run nothing --project mobile";
     let (status, _) = server.deliver_by(carol, "delivery-7", 7, nothing).await;
     assert_eq!(status, 200);
     assert_eq!(
         server.answer(3).await,
-        "- `not found [not_found]: /yunta run nothing --project mobile`\n\
-         - `fix: verify 'workflow' identifier 'nothing' exists`"
+        "- `not found: /yunta run nothing --project mobile`\n\
+         - `workflow 'nothing' was not found`"
     );
     server.deliver_by(carol, "delivery-8", 8, run).await;
     assert_eq!(
@@ -501,8 +504,8 @@ async fn the_app_that_does_not_start_is_told_with_its_own_command() {
         let fix = format!("{project}/.yunta/workflows/fix.yaml");
         std::fs::remove_file(server.folder.path().join(fix)).unwrap();
         format!(
-            "- `not found [not_found]: /yunta run fix --project {project}`\n\
-             - `fix: verify 'workflow' identifier 'fix' exists`"
+            "- `not found: /yunta run fix --project {project}`\n\
+             - `workflow 'fix' was not found`"
         )
     };
     let mobile = without_fix("mobile");
@@ -536,8 +539,10 @@ async fn a_member_reads_only_why_their_own_run_did_not_start() {
     }
     assert_eq!(
         server.answer(1).await,
-        "- `invalid [invalid_bridge_command]: /yunta run fix --project`\n\
-         - `fix: error: a value is required for '--project <PROJECT>' but none was supplied`"
+        "- `invalid: /yunta run fix --project`\n\
+         - `The '/yunta' command is missing a value for '--project'.`\n\
+         - `fix: Usage: /yunta run [workflow] [--project <name>] [--workspace <id>] [--prompt <text>] [words...]`\n\
+         - `Example: /yunta run yunta/bugfix-repro Fix timeout on login`"
     );
     server.stop().await;
 }
@@ -558,8 +563,8 @@ async fn no_folder_of_the_server_is_named_on_an_issue() {
         assert_eq!(
             server.answer(count).await,
             format!(
-                "- `not found [not_found]: {command}`\n\
-                 - `fix: verify 'project_root' identifier 'mobile ([REDACTED])' exists`"
+                "- `not found: {command}`\n\
+                 - `project_root 'mobile ([REDACTED])' was not found`"
             )
         );
     }
@@ -654,8 +659,8 @@ async fn work_that_finds_no_place_starts_later() {
     assert_eq!(answer["refused"]["rule"], "parallel_runs", "{answer}");
     assert_eq!(
         server.answer(1).await,
-        "- `refused [parallel_runs]: /yunta run fix --project mobile`\n\
-         - `fix: wait for an active run to pause or finish, or raise 'limits.parallel_runs'`"
+        "- `refused: /yunta run fix --project mobile`\n\
+         - `wait for an active run to pause or finish, or raise 'limits.parallel_runs'`"
     );
     assert_eq!(server.runs().len(), 0);
 

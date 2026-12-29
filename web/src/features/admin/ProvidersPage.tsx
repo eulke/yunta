@@ -178,7 +178,6 @@ export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
 function ProviderProbeBlock({ providerId }: { providerId: string }) {
   const probe = useProviderProbeMutation();
   const [confirming, setConfirming] = useState(false);
-  const failure = probe.error?.message;
   const send = (turn: boolean) => {
     setConfirming(false);
     probe.mutate({ provider: providerId, ...(turn ? { turn } : {}) });
@@ -198,7 +197,7 @@ function ProviderProbeBlock({ providerId }: { providerId: string }) {
         >
           Test with one turn
         </Button>
-        {!probe.data && !failure ? (
+        {!probe.data && !probe.error ? (
           <span className="text-caption text-ink-muted">
             A probe shows how this provider would launch on the daemon's machine and proves each
             step; no turn is sent.
@@ -220,9 +219,7 @@ function ProviderProbeBlock({ providerId }: { providerId: string }) {
           </div>
         </div>
       ) : null}
-      {failure ? (
-        <p className="text-caption text-tone-danger-fg break-words">Probe failed: {failure}</p>
-      ) : null}
+      {probe.error ? <ErrorBanner error={probe.error} onDismiss={() => probe.reset()} /> : null}
       {probe.data ? <ProbeResultView result={probe.data} /> : null}
     </div>
   );

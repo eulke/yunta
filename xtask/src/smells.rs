@@ -135,6 +135,18 @@ fn measure(root: &Path) -> Result<Measured, String> {
         "wildcard_in_fold".to_string(),
         boundaries::wildcard_in_fold(root)?,
     );
+    counts.insert(
+        "dev_command_in_user_surface".to_string(),
+        boundaries::dev_command_in_user_surface(root)?,
+    );
+    counts.insert(
+        "ad_hoc_error_json_in_http".to_string(),
+        boundaries::ad_hoc_error_json_in_http(root)?,
+    );
+    counts.insert(
+        "direct_rpc_error_object".to_string(),
+        boundaries::direct_rpc_error_object(root)?,
+    );
 
     // Prose and documentation reference smells.
     counts.insert(

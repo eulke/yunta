@@ -80,7 +80,13 @@ pub fn reading_says(what: &str) -> String {
 /// plan. Check the connection.`
 #[must_use]
 pub fn unread_says(what: &str, error: &ProtocolError) -> String {
-    format!("Could not read {what}. {}", error.fix)
+    format!("Could not read {what}. {}", present_inline(error))
+}
+
+/// Formats `error` on a single line via [`crate::views::present_error`] without technical
+/// prefixes.
+pub(crate) fn present_inline(error: &ProtocolError) -> String {
+    crate::views::present_error(error).inline_text()
 }
 
 /// The lines under a request that follows another run: the one that opens that run, and whose

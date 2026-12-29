@@ -287,11 +287,12 @@ After a decision, a resume or a grant, the bridge says what the engine applied, 
 When a command is refused, the bridge names the command and says why, in the words the shell prints:
 
 ```text
-invalid [unknown_provider]: /yunta decide retry --model acme/haiku
-fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.
+invalid: /yunta decide retry --model acme/haiku
+Unknown provider `acme`.
+fix: Use one of: claude, codex, antigravity.
 ```
 
-Either answer comes where you wrote the command:
+Refused commands never expose raw internal `[rule]` tags. When a daemon fault occurs, the reply includes `Fault ID: <id>` for correlating with server logs. Either answer comes where you wrote the command:
 
 - In Slack you read it in the reply to the slash command, in the dialog after you confirm a decision, or in a private message in the run's thread.
 - On GitHub and Jira you read it in one comment on the issue or pull request.

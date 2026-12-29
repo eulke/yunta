@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 #[cfg(unix)]
 use tokio_util::codec::{FramedRead, LinesCodec};
 #[cfg(unix)]
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 #[cfg(unix)]
 use yunta_protocol::methods::{InitializeResult, Method, SubscribeParams, SubscribeResult};
 #[cfg(unix)]
@@ -57,6 +57,18 @@ const DAEMON_STOP_POLL_ATTEMPTS: usize = 400;
 /// Interval in milliseconds between stop-wait polls for a local daemon.
 #[cfg(unix)]
 const DAEMON_STOP_POLL_MS: u64 = 50;
+
+/// Maximum byte window read from the tail of a daemon startup log on failure (`4 KiB`).
+#[cfg(unix)]
+const MAX_STARTUP_LOG_TAIL_BYTES: usize = 4096;
+
+/// Maximum trailing non-empty lines included from a daemon startup log on failure.
+#[cfg(unix)]
+const MAX_STARTUP_LOG_TAIL_LINES: usize = 6;
+
+/// Maximum character length of a formatted startup log tail in an error fix message.
+#[cfg(unix)]
+const MAX_STARTUP_LOG_TAIL_CHARS: usize = 400;
 
 #[cfg(unix)]
 struct SocketClientInner {
@@ -114,16 +126,9 @@ impl UnixSocketClient {
         surface: yunta_protocol::views::RunViewSurface,
         project_root: Option<&Path>,
     ) -> Result<Self, ProtocolError> {
-        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_unreachable"),
-                format!(
-                    "cannot connect to daemon at `{}`: {e}",
-                    socket_path.display()
-                ),
-            )
-        })?;
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| classify_socket_connect_error(socket_path, e))?;
         Self::connect_stream_with_project_root(
             stream,
             client_name,
@@ -189,7 +194,10 @@ impl UnixSocketClient {
             closed_writer.store(true, Ordering::SeqCst);
             // best-effort: broadcast socket close to lifecycle watchers.
             let _ = closed_tx_writer.send(true);
-            fail_all_pending(&pending_writer, "daemon socket write failed");
+            fail_all_pending(
+                &pending_writer,
+                "Local daemon socket write failed before a reply was received.",
+            );
         });
 
         let pending_reader = Arc::clone(&pending);
@@ -228,7 +236,10 @@ impl UnixSocketClient {
             closed_reader.store(true, Ordering::SeqCst);
             // best-effort: broadcast socket close to lifecycle watchers immediately on EOF.
             let _ = closed_tx_reader.send(true);
-            fail_all_pending(&pending_reader, "daemon closed connection before replying");
+            fail_all_pending(
+                &pending_reader,
+                "Local daemon closed the connection before replying.",
+            );
             notify_reader.notify_one();
         });
 
@@ -264,19 +275,20 @@ impl UnixSocketClient {
             }),
         };
         let init_resp = client.send_raw(init_req).await?;
-        let parsed: InitializeResult = serde_json::from_value(init_resp).map_err(|e| {
+        let parsed: InitializeResult = serde_json::from_value(init_resp).map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("invalid_initialize_response"),
-                e.to_string(),
+                "Local daemon returned an invalid initialize response.",
             )
+            .with_fix("Restart the local daemon with `yunta daemon restart` or run `yunta doctor`.")
         })?;
         // Rebuild inner with the parsed handshake result cleanly (single owner before returning).
         let mut inner = Arc::try_unwrap(client.inner).map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("socket_client_init"),
-                "client reference escaped during initialize",
+                "Failed to initialize the local socket client.",
             )
         })?;
         inner.server_info = parsed;
@@ -337,11 +349,21 @@ impl UnixSocketClient {
         method: &str,
         params: &P,
     ) -> Result<R, ProtocolError> {
-        let raw_params = serde_json::to_value(params)
-            .map_err(|e| ProtocolError::invalid("serialize_params", e.to_string()))?;
+        let raw_params = serde_json::to_value(params).map_err(|_| {
+            ProtocolError::invalid(
+                "serialize_params",
+                "Failed to encode RPC request parameters.",
+            )
+        })?;
         let val = self.call_raw(method, raw_params).await?;
-        serde_json::from_value(val)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))
+        serde_json::from_value(val).map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode"),
+                "Local daemon returned a response with an unexpected shape.",
+            )
+            .with_fix("Ensure the CLI and local daemon match (`yunta daemon restart`).")
+        })
     }
 
     /// Calls `method` with raw JSON params and returns the raw JSON result value.
@@ -355,7 +377,12 @@ impl UnixSocketClient {
             .core
             .lock()
             .map_err(|_| {
-                ProtocolError::new(ErrorCode::Internal, Some("lock"), "client lock poisoned")
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some(rule::INTERNAL),
+                    "Local client state became unavailable after an unexpected internal failure.",
+                )
+                .with_fix("Retry the command or reconnect to the local daemon.")
             })?
             .build_raw_request(method, params);
         self.send_raw(req).await
@@ -365,23 +392,30 @@ impl UnixSocketClient {
         &self,
         req: yunta_protocol::rpc::RpcRequest,
     ) -> Result<serde_json::Value, ProtocolError> {
-        let mut line = serde_json::to_string(&req)
-            .map_err(|e| ProtocolError::invalid("serialize_request", e.to_string()))?;
+        let mut line = serde_json::to_string(&req).map_err(|_| {
+            ProtocolError::invalid("serialize_request", "Failed to encode JSON-RPC request.")
+        })?;
         line.push('\n');
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let mut map = self.inner.pending.lock().map_err(|_| {
-                ProtocolError::new(ErrorCode::Internal, Some("lock"), "pending lock poisoned")
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some(rule::INTERNAL),
+                    "Local client request tracker became unavailable after an unexpected internal failure.",
+                )
+                .with_fix("Retry the command or reconnect to the local daemon.")
             })?;
             // Check `closed` inside the `pending` lock so `fail_all_pending` cannot
             // drain the map before this entry is inserted (eliminating hang races).
             if self.inner.closed.load(Ordering::SeqCst) {
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("daemon_closed"),
-                    "daemon connection is closed",
-                ));
+                    Some(rule::DAEMON_CLOSED),
+                    "Local daemon connection is already closed.",
+                )
+                .with_fix("Reconnect to the local daemon and retry."));
             }
             map.insert(req.id.clone(), resp_tx);
         }
@@ -392,17 +426,19 @@ impl UnixSocketClient {
             }
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("daemon_closed"),
-                "daemon writer task is closed",
-            ));
+                Some(rule::DAEMON_CLOSED),
+                "Local daemon connection closed before sending the request.",
+            )
+            .with_fix("Reconnect to the local daemon and retry."));
         }
 
         let resp = resp_rx.await.map_err(|_| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
-                Some("daemon_disconnected"),
-                "daemon closed connection before replying",
+                Some(rule::DAEMON_DISCONNECTED),
+                "Local daemon closed the connection before replying.",
             )
+            .with_fix("Check run status before retrying if you started or modified a run.")
         })?;
         ClientCore::unwrap_response(resp)
     }
@@ -418,7 +454,12 @@ fn fail_all_pending(pending: &Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>
         // best-effort: notify all waiting callers that the connection dropped.
         let _ = tx.send(RpcResponse::err(
             id,
-            ProtocolError::new(ErrorCode::Unavailable, Some("daemon_disconnected"), message),
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some(rule::DAEMON_DISCONNECTED),
+                message,
+            )
+            .with_fix("Check run status before retrying if you started or modified a run."),
         ));
     }
 }
@@ -896,6 +937,301 @@ fn safe_daemon_spawn_dir(preferred: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Derives `<socket>.start.log` beside `socket_path` for detached auto-start diagnostics.
+#[cfg(unix)]
+fn daemon_start_log_path_for(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".start.log");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn open_startup_log_stdio(log_path: &Path) -> std::process::Stdio {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::create_dir_all(parent).is_err() {
+            return std::process::Stdio::null();
+        }
+    }
+    match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(log_path)
+    {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
+#[cfg(unix)]
+fn classify_socket_connect_error(socket_path: &Path, err: std::io::Error) -> ProtocolError {
+    use std::io::ErrorKind;
+
+    match err.kind() {
+        ErrorKind::NotFound => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(rule::DAEMON_UNREACHABLE),
+            "Local daemon is not running.",
+        )
+        .with_fix(format!(
+            "Start it with `yunta daemon start` or check socket `{}`.",
+            socket_path.display()
+        )),
+        ErrorKind::PermissionDenied => ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some(rule::DAEMON_PERMISSION_DENIED),
+            format!(
+                "Permission denied connecting to local daemon socket `{}`.",
+                socket_path.display()
+            ),
+        )
+        .with_fix(
+            "Check ownership and permissions on your Yunta socket directory or run `yunta doctor`.",
+        ),
+        ErrorKind::ConnectionRefused => {
+            if is_local_daemon_lock_held(socket_path) {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::DAEMON_UNREACHABLE),
+                    "Local daemon is busy or still starting and refused the socket connection.",
+                )
+                .with_fix(
+                    "Retry in a moment, or run `yunta doctor` if the daemon stays unreachable.",
+                )
+            } else {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some(rule::DAEMON_STALE_SOCKET),
+                    format!(
+                        "Local daemon socket `{}` is stale and no daemon is listening.",
+                        socket_path.display()
+                    ),
+                )
+                .with_fix("Run `yunta daemon start` or `yunta doctor` to clean up and restart the daemon.")
+            }
+        }
+        kind => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(rule::DAEMON_UNREACHABLE),
+            format!(
+                "Cannot connect to local daemon at `{}` ({}).",
+                socket_path.display(),
+                crate::io_kind_description(kind)
+            ),
+        )
+        .with_fix("Run `yunta daemon start` or `yunta doctor`."),
+    }
+}
+
+#[cfg(unix)]
+fn classify_spawn_error(exe: &Path, err: std::io::Error) -> ProtocolError {
+    use std::io::ErrorKind;
+
+    let problem = match err.kind() {
+        ErrorKind::NotFound => format!(
+            "Could not find `yunta` executable `{}` to start local daemon.",
+            exe.display()
+        ),
+        ErrorKind::PermissionDenied => format!(
+            "Permission denied launching `{}` to start local daemon.",
+            exe.display()
+        ),
+        kind => format!(
+            "Failed to launch `{}` to start local daemon ({}).",
+            exe.display(),
+            crate::io_kind_description(kind)
+        ),
+    };
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::DAEMON_SPAWN_FAILED),
+        problem,
+    )
+    .with_fix(
+        "Verify `yunta` is installed and on PATH (or set `YUNTA_BIN`), or run `yunta doctor`.",
+    )
+}
+
+#[cfg(unix)]
+fn connect_aborted_error() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::DAEMON_CONNECT_ABORTED),
+        "Local daemon connection was canceled.",
+    )
+}
+
+#[cfg(unix)]
+fn sanitize_log_tail(raw: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ' || *c == '\t')
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(MAX_STARTUP_LOG_TAIL_LINES);
+    let joined = lines.get(start..).unwrap_or_default().join(" | ");
+    if joined.chars().count() <= MAX_STARTUP_LOG_TAIL_CHARS {
+        return Some(joined);
+    }
+    let mut end_byte = 0usize;
+    for (idx, (byte_idx, ch)) in joined.char_indices().enumerate() {
+        if idx >= MAX_STARTUP_LOG_TAIL_CHARS.saturating_sub(3) {
+            break;
+        }
+        end_byte = byte_idx + ch.len_utf8();
+    }
+    let prefix = joined.get(..end_byte).unwrap_or("");
+    Some(format!("{prefix}..."))
+}
+
+#[cfg(unix)]
+fn read_bounded_log_tail(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+    let window = u64::try_from(MAX_STARTUP_LOG_TAIL_BYTES).unwrap_or(u64::MAX);
+    let start_offset = file_len.saturating_sub(window);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(file_len.saturating_sub(start_offset))
+            .unwrap_or(MAX_STARTUP_LOG_TAIL_BYTES),
+    );
+    if file.take(window).read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+    let slice = if start_offset > 0 {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) => bytes.get(nl + 1..).unwrap_or(&[]),
+            None => &bytes,
+        }
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(slice);
+    sanitize_log_tail(&text)
+}
+
+#[cfg(unix)]
+fn latest_rolling_daemon_log(log_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(log_dir).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("daemon.log"))
+        })
+        .collect();
+    files.sort();
+    files.pop()
+}
+
+#[cfg(unix)]
+fn matching_data_log_dir(socket_path: &Path) -> Option<PathBuf> {
+    if let Ok(yunta_home) = std::env::var("YUNTA_HOME") {
+        let trimmed = yunta_home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("data").join("logs"));
+        }
+    }
+    let default_sock = default_socket_path();
+    if socket_path == default_sock {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            return Some(dirs.home_dir().join(".yunta").join("data").join("logs"));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn find_startup_log_tail(socket_path: &Path) -> Option<(PathBuf, String)> {
+    let start_log = daemon_start_log_path_for(socket_path);
+    if let Some(tail) = read_bounded_log_tail(&start_log) {
+        return Some((start_log, tail));
+    }
+    if let Some(log_dir) = matching_data_log_dir(socket_path) {
+        if let Some(latest) = latest_rolling_daemon_log(&log_dir) {
+            if let Some(tail) = read_bounded_log_tail(&latest) {
+                return Some((latest, tail));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn startup_diagnostic_fix(socket_path: &Path, suffix: &str) -> String {
+    if let Some((log_path, tail)) = find_startup_log_tail(socket_path) {
+        format!(
+            "Recent daemon log (`{}`): {tail}. {suffix}",
+            log_path.display()
+        )
+    } else if let Some(log_dir) = matching_data_log_dir(socket_path) {
+        format!(
+            "{suffix} Check daemon logs in `{}` or `{}`.",
+            log_dir.display(),
+            daemon_start_log_path_for(socket_path).display()
+        )
+    } else {
+        format!(
+            "{suffix} Check `{}` for startup output.",
+            daemon_start_log_path_for(socket_path).display()
+        )
+    }
+}
+
+#[cfg(unix)]
+fn early_exit_error(socket_path: &Path, status: std::process::ExitStatus) -> ProtocolError {
+    let problem = match status.code() {
+        Some(code) => format!("Local daemon exited with status {code} before opening its socket."),
+        None => "Local daemon terminated before opening its socket.".to_string(),
+    };
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::DAEMON_SPAWN_FAILED),
+        problem,
+    )
+    .with_fix(startup_diagnostic_fix(
+        socket_path,
+        "Run `yunta doctor` to diagnose startup failures.",
+    ))
+}
+
+#[cfg(unix)]
+fn start_timeout_error(socket_path: &Path) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::DAEMON_START_TIMEOUT),
+        "Timed out waiting for the local daemon to start.",
+    )
+    .with_fix(startup_diagnostic_fix(
+        socket_path,
+        "Run `yunta doctor` if the daemon fails to start.",
+    ))
+}
+
 #[cfg(unix)]
 fn spawn_local_daemon_process(
     exe: &Path,
@@ -905,6 +1241,8 @@ fn spawn_local_daemon_process(
 ) -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
 
+    let start_log = daemon_start_log_path_for(socket_path);
+    let stderr_stdio = open_startup_log_stdio(&start_log);
     let mut cmd = std::process::Command::new(exe);
     // A group of its own: the terminal sends Ctrl+C, Ctrl+Z and its hangup to the group of the
     // command that spawned the daemon, and they end or stop that command, not the daemon and
@@ -920,7 +1258,7 @@ fn spawn_local_daemon_process(
     ])
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
+    .stderr(stderr_stdio);
     if let Some(dir) = safe_daemon_spawn_dir(working_dir) {
         cmd.current_dir(dir);
     }
@@ -973,23 +1311,12 @@ async fn connect_or_spawn_local_stream_in_dir(
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) && auto_start => {}
         Err(err) => {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_unreachable"),
-                format!(
-                    "cannot connect to daemon at `{}`: {err}",
-                    socket_path.display()
-                ),
-            ));
+            return Err(classify_socket_connect_error(socket_path, err));
         }
     }
 
     if should_abort() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_connect_aborted"),
-            "local daemon connect aborted",
-        ));
+        return Err(connect_aborted_error());
     }
 
     let initial_spawn_attempt = if !spawn_allowed || is_local_daemon_lock_held(socket_path) {
@@ -1006,11 +1333,7 @@ async fn connect_or_spawn_local_stream_in_dir(
             // Whoever holds the lock starts or stops, and a stop takes longer.
             for _ in 0..DAEMON_STOP_POLL_ATTEMPTS {
                 if should_abort() {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("daemon_connect_aborted"),
-                        "local daemon connect aborted",
-                    ));
+                    return Err(connect_aborted_error());
                 }
                 if let Ok(stream) = UnixStream::connect(socket_path).await {
                     return Ok(stream);
@@ -1032,22 +1355,14 @@ async fn connect_or_spawn_local_stream_in_dir(
                 tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
             }
             if !ready_to_spawn {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("daemon_start_timeout"),
-                    "timed out waiting for local daemon socket to bind",
-                ));
+                return Err(start_timeout_error(socket_path));
             }
             acquired
         }
     };
 
     if should_abort() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_connect_aborted"),
-            "local daemon connect aborted",
-        ));
+        return Err(connect_aborted_error());
     }
 
     // Re-check socket and daemon lock after acquiring `<socket>.spawn.lock` so a daemon that
@@ -1061,66 +1376,69 @@ async fn connect_or_spawn_local_stream_in_dir(
         None
     } else {
         Some(
-            spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir).map_err(
-                |err| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("daemon_spawn_failed"),
-                        format!(
-                            "failed to auto-start `{}` for `{}`: {err}",
-                            exe.display(),
-                            socket_path.display()
-                        ),
-                    )
-                },
-            )?,
+            spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir)
+                .map_err(|err| classify_spawn_error(&exe, err))?,
         )
     });
 
     let mut retried_spawn = false;
+    let mut last_exit_status: Option<std::process::ExitStatus> = None;
     for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
         if should_abort() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_connect_aborted"),
-                "local daemon connect aborted",
-            ));
+            return Err(connect_aborted_error());
         }
         if let Ok(stream) = UnixStream::connect(socket_path).await {
             return Ok(stream);
         }
-        if !retried_spawn && !is_local_daemon_lock_held(socket_path) {
+        if !is_local_daemon_lock_held(socket_path) {
             // Retry at most once only when no child was spawned yet (a stopping daemon held
             // `<socket>.lock` initially) or `try_wait()` confirms the first child actually exited
             // (e.g., lost a race with a shutting-down daemon). Never spawn a second daemon while
             // the first child is still alive and starting up.
-            let should_respawn = match spawned_child.0.as_mut() {
-                None => true,
-                Some(child) => match child.try_wait() {
-                    Ok(Some(_)) => {
-                        spawned_child.0 = None;
-                        true
+            match spawned_child.0.as_mut() {
+                None if !retried_spawn => {
+                    retried_spawn = true;
+                    if let Ok(new_child) =
+                        spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir)
+                    {
+                        spawned_child.0 = Some(new_child);
                     }
-                    Ok(None) | Err(_) => false,
-                },
-            };
-            if should_respawn {
-                retried_spawn = true;
-                if let Ok(new_child) =
-                    spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir)
-                {
-                    spawned_child.0 = Some(new_child);
                 }
+                Some(child) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        last_exit_status = Some(status);
+                        spawned_child.0 = None;
+                        if !retried_spawn {
+                            retried_spawn = true;
+                            match spawn_local_daemon_process(
+                                &exe,
+                                socket_path,
+                                idle_exit,
+                                working_dir,
+                            ) {
+                                Ok(new_child) => spawned_child.0 = Some(new_child),
+                                Err(err) => return Err(classify_spawn_error(&exe, err)),
+                            }
+                        } else if !status.success() {
+                            if let Ok(stream) = UnixStream::connect(socket_path).await {
+                                return Ok(stream);
+                            }
+                            if !is_local_daemon_lock_held(socket_path) {
+                                return Err(early_exit_error(socket_path, status));
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
     }
 
-    Err(ProtocolError::new(
-        ErrorCode::Unavailable,
-        Some("daemon_start_timeout"),
-        "timed out waiting for local daemon socket to bind",
-    ))
+    if let Some(status) = last_exit_status.filter(|s| !s.success()) {
+        return Err(early_exit_error(socket_path, status));
+    }
+    Err(start_timeout_error(socket_path))
 }
 
 /// Ensures a local Yunta daemon is listening on `socket_path`, probing with a real
@@ -1400,8 +1718,9 @@ pub async fn connect_local_daemon_with_handoff(
                         return Err(ProtocolError::new(
                             ErrorCode::Unavailable,
                             Some("daemon_stop_timeout"),
-                            "timed out waiting for stale local daemon to stop; run `yunta daemon restart`",
-                        ));
+                            "Timed out waiting for the previous local daemon to stop.",
+                        )
+                        .with_fix("Run `yunta daemon restart`."));
                     }
                 };
                 let next_stream = connect_or_spawn_local_stream_in_dir(
@@ -1565,10 +1884,13 @@ pub fn open_in_local_editor(path: &Path, line: Option<u32>) -> Result<String, Pr
         ));
     }
     let canonical = std::fs::canonicalize(path).map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Invalid,
-            Some("invalid_local_path"),
-            format!("cannot resolve `{}`: {err}", path.display()),
+        ProtocolError::invalid(
+            "invalid_local_path",
+            format!(
+                "Cannot resolve local path `{}` ({}).",
+                path.display(),
+                crate::io_kind_description(err.kind())
+            ),
         )
     })?;
     let effective_line = if canonical.is_file() { line } else { None };
@@ -1582,7 +1904,8 @@ pub fn open_in_local_editor(path: &Path, line: Option<u32>) -> Result<String, Pr
         });
     let (program, args) = if let Some(ed) = configured {
         build_editor_command_args(&ed, &canonical, effective_line).ok_or_else(|| {
-            ProtocolError::invalid("editor_config", "configured $EDITOR command is empty")
+            ProtocolError::invalid("editor_config", "Configured $EDITOR command is empty.")
+                .with_fix("Set $VISUAL or $EDITOR to a valid editor command, or unset it.")
         })?
     } else {
         #[cfg(target_os = "macos")]
@@ -1604,9 +1927,13 @@ pub fn open_in_local_editor(path: &Path, line: Option<u32>) -> Result<String, Pr
             ErrorCode::Unavailable,
             Some("editor_launch_failed"),
             format!(
-                "failed to launch `{program}` for `{}`: {err}",
-                canonical.display()
+                "Could not launch `{program}` for `{}` ({}).",
+                canonical.display(),
+                crate::io_kind_description(err.kind())
             ),
+        )
+        .with_fix(
+            "Check that the configured $VISUAL or $EDITOR binary is installed and executable.",
         )
     })?;
     reap_child_in_background(child);
@@ -1847,6 +2174,231 @@ mod tests {
         assert_eq!(
             safe_daemon_spawn_dir(Some(&expected_repo)),
             Some(expected_repo)
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn socket_connect_classifier_distinguishes_missing_stale_locked_and_permission_denied() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yt-sc-{}-{:x}",
+            std::process::id(),
+            nanos & 0xffff_ffff
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Missing socket -> DAEMON_UNREACHABLE without raw `os error`.
+        let missing = dir.join("missing.sock");
+        let missing_err = UnixSocketClient::connect(
+            &missing,
+            "yunta",
+            "test",
+            yunta_protocol::views::RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("missing socket must fail");
+        assert_eq!(missing_err.code, ErrorCode::Unavailable);
+        assert_eq!(missing_err.rule.as_deref(), Some(rule::DAEMON_UNREACHABLE));
+        assert!(!missing_err.problem.contains("os error"));
+        assert!(missing_err.fix.is_some());
+        assert!(crate::reached_no_daemon(&missing_err));
+
+        // 2. Stale socket (listener dropped, no `<socket>.lock`) -> DAEMON_STALE_SOCKET.
+        let stale = dir.join("stale.sock");
+        {
+            let listener = tokio::net::UnixListener::bind(&stale).expect("bind stale socket");
+            drop(listener);
+        }
+        let stale_err = UnixSocketClient::connect(
+            &stale,
+            "yunta",
+            "test",
+            yunta_protocol::views::RunViewSurface::Cli,
+        )
+        .await
+        .err()
+        .expect("stale socket must fail");
+        assert_eq!(stale_err.code, ErrorCode::Unavailable);
+        assert_eq!(stale_err.rule.as_deref(), Some(rule::DAEMON_STALE_SOCKET));
+        assert!(!stale_err.problem.contains("os error"));
+        assert!(stale_err.fix.is_some());
+        assert!(crate::reached_no_daemon(&stale_err));
+
+        // 3. ConnectionRefused while `<socket>.lock` is held -> DAEMON_UNREACHABLE (busy/starting).
+        let locked_sock = dir.join("locked.sock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(daemon_lock_path_for(&locked_sock))
+            .expect("open lock file");
+        lock_file.try_lock().expect("hold exclusive lock");
+        let locked_err = classify_socket_connect_error(
+            &locked_sock,
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        );
+        assert_eq!(locked_err.code, ErrorCode::Unavailable);
+        assert_eq!(locked_err.rule.as_deref(), Some(rule::DAEMON_UNREACHABLE));
+        assert!(!locked_err.problem.contains("os error"));
+        drop(lock_file);
+
+        // 4. PermissionDenied -> Forbidden + DAEMON_PERMISSION_DENIED + reached_no_daemon.
+        let perm_err = classify_socket_connect_error(
+            &missing,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(perm_err.code, ErrorCode::Forbidden);
+        assert_eq!(
+            perm_err.rule.as_deref(),
+            Some(rule::DAEMON_PERMISSION_DENIED)
+        );
+        assert!(!perm_err.problem.contains("os error"));
+        assert!(crate::reached_no_daemon(&perm_err));
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn poisoned_client_locks_never_surface_lock_poisoned_prose() {
+        let (client_stream, server_stream) = UnixStream::pair().expect("unix stream pair");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let (read_half, mut write_half) = server_stream.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).expect("parse init req");
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "supports_criterion_scopes": false,
+                        "protocol_version": yunta_protocol::methods::PROTOCOL_VERSION,
+                        "server_version": "0.3.0",
+                        "capabilities": [],
+                        "actor_id": "tester",
+                        "role": "admin"
+                    }
+                });
+                let mut wire = serde_json::to_string(&resp).expect("serialize init resp");
+                wire.push('\n');
+                let _ = write_half.write_all(wire.as_bytes()).await;
+            }
+            let _ = lines.next_line().await;
+        });
+
+        let client = UnixSocketClient::connect_stream(
+            client_stream,
+            "yunta-test",
+            "0.1.0",
+            yunta_protocol::views::RunViewSurface::Cli,
+        )
+        .await
+        .expect("handshake succeeds");
+
+        // Poison `core` mutex inside `catch_unwind`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = client.inner.core.lock().expect("lock core");
+            panic!("simulated panic holding core mutex");
+        }));
+        let core_err = client
+            .call_raw("daemon.status", serde_json::json!({}))
+            .await
+            .expect_err("poisoned core mutex must fail cleanly");
+        assert_eq!(core_err.code, ErrorCode::Internal);
+        assert_eq!(core_err.rule.as_deref(), Some(rule::INTERNAL));
+        assert!(!core_err.problem.to_lowercase().contains("poisoned"));
+
+        // Poison `pending` mutex inside `catch_unwind`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = client.inner.pending.lock().expect("lock pending");
+            panic!("simulated panic holding pending mutex");
+        }));
+        let dummy_req = yunta_protocol::rpc::RpcRequest::new(
+            RpcId::Number(99),
+            "daemon.status",
+            serde_json::json!({}),
+        );
+        let pending_err = client
+            .send_raw(dummy_req)
+            .await
+            .expect_err("poisoned pending mutex must fail cleanly");
+        assert_eq!(pending_err.code, ErrorCode::Internal);
+        assert_eq!(pending_err.rule.as_deref(), Some(rule::INTERNAL));
+        assert!(!pending_err.problem.to_lowercase().contains("poisoned"));
+
+        drop(client);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn auto_start_early_exit_captures_bounded_startup_log_tail_without_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yt-ad-{}-{:x}",
+            std::process::id(),
+            nanos & 0xffff_ffff
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("daemon.sock");
+        let fake_bin = dir.join("fake-yunta.sh");
+        let script = concat!(
+            "#!/bin/sh\n",
+            "i=0\n",
+            "while [ $i -lt 200 ]; do\n",
+            "  echo \"startup noise line $i padding padding padding padding\" >&2\n",
+            "  i=$((i + 1))\n",
+            "done\n",
+            "echo \"yunta daemon start: sandbox probe failed cleanly\" >&2\n",
+            "exit 2\n"
+        );
+        std::fs::write(&fake_bin, script).expect("write fake bin");
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+
+        let err =
+            connect_or_spawn_local_stream(&sock, Some(&fake_bin), "15m", true, true, || false)
+                .await
+                .expect_err("exiting child must fail fast");
+
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.rule.as_deref(), Some(rule::DAEMON_SPAWN_FAILED));
+        assert!(crate::reached_no_daemon(&err));
+        assert!(err.problem.contains("status 2"), "{err:?}");
+        let fix = err.fix.as_deref().expect("fix must be present");
+        assert!(fix.contains("yunta doctor"), "{fix}");
+        assert!(fix.contains(".start.log"), "{fix}");
+        assert!(
+            fix.contains("sandbox probe failed cleanly"),
+            "fix should include bounded tail: {fix}"
+        );
+        assert!(
+            !fix.contains("startup noise line 0 "),
+            "fix must bound old lines out: {fix}"
+        );
+
+        let timeout_err = start_timeout_error(&sock);
+        assert_eq!(
+            timeout_err.rule.as_deref(),
+            Some(rule::DAEMON_START_TIMEOUT)
+        );
+        assert!(
+            timeout_err
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("yunta doctor") && f.contains(".start.log")),
+            "{timeout_err:?}"
         );
 
         drop(std::fs::remove_dir_all(&dir));

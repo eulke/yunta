@@ -239,10 +239,11 @@ impl OidcVerifier {
     pub fn generate_pkce_pair() -> Result<(String, String), ProtocolError> {
         let mut rnd = [0u8; PKCE_VERIFIER_ENTROPY_BYTES];
         getrandom::fill(&mut rnd).map_err(|err| {
+            tracing::error!(error = %err, "OS cryptographic randomness unavailable for PKCE");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("entropy_unavailable"),
-                format!("OS cryptographic randomness unavailable: {err}"),
+                "OS cryptographic randomness unavailable",
             )
         })?;
         let verifier = URL_SAFE_NO_PAD.encode(rnd);
@@ -316,10 +317,11 @@ impl OidcVerifier {
             ));
         };
         let mut parsed = Url::parse(authorization_endpoint).map_err(|err| {
+            tracing::warn!(error = %err, endpoint = %authorization_endpoint, "invalid OIDC authorization endpoint URL");
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_discovery_invalid"),
-                format!("invalid OIDC `authorization_endpoint`: {err}"),
+                "invalid OIDC `authorization_endpoint` URL",
             )
         })?;
         parsed
@@ -365,11 +367,13 @@ impl OidcVerifier {
             .send()
             .await
             .map_err(|err| {
+                tracing::error!(error = %err, "failed exchanging OIDC authorization code");
                 ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("oidc_token_exchange_failed"),
-                    format!("failed exchanging OIDC authorization code: {err}"),
+                    "failed contacting OIDC token endpoint",
                 )
+                .with_fix("Retry sign-in or check identity provider availability.")
             })?;
         if !resp.status().is_success() {
             return Err(unauth(
@@ -381,9 +385,10 @@ impl OidcVerifier {
             ));
         }
         let body: OidcTokenResponse = resp.json().await.map_err(|err| {
+            tracing::warn!(error = %err, "invalid OIDC token endpoint JSON response");
             unauth(
                 "oidc_token_exchange_invalid",
-                format!("invalid OIDC token endpoint response: {err}"),
+                "invalid response from OIDC token endpoint",
             )
         })?;
         if let Some(id_token) = body
@@ -417,27 +422,30 @@ impl OidcVerifier {
     ) -> Result<(String, Option<String>, Option<String>), ProtocolError> {
         let discovery_url = format!("{}/.well-known/openid-configuration", self.config.issuer);
         let resp = self.http.get(&discovery_url).send().await.map_err(|err| {
+            tracing::error!(url = %discovery_url, error = %err, "failed fetching OIDC discovery");
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_discovery_failed"),
-                format!("failed to fetch OIDC discovery `{discovery_url}`: {err}"),
+                "failed to reach OIDC discovery endpoint",
             )
+            .with_fix("Check identity provider availability and OIDC configuration.")
         })?;
         if !resp.status().is_success() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_discovery_failed"),
                 format!(
-                    "OIDC discovery `{discovery_url}` returned HTTP {}",
+                    "OIDC discovery endpoint returned HTTP {}",
                     resp.status().as_u16()
                 ),
             ));
         }
         let meta: OpenIdProviderMetadata = resp.json().await.map_err(|err| {
+            tracing::warn!(error = %err, "invalid OIDC discovery JSON");
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_discovery_invalid"),
-                format!("invalid OIDC discovery JSON: {err}"),
+                "invalid OIDC discovery metadata",
             )
         })?;
         if meta.issuer.trim().trim_end_matches('/') != self.config.issuer {
@@ -630,14 +638,16 @@ impl OidcVerifier {
         let resp = match self.http.get(&jwks_uri).send().await {
             Ok(r) => r,
             Err(err) => {
+                tracing::error!(url = %jwks_uri, error = %err, "failed fetching OIDC JWKS");
                 // Drop cached `jwks_uri` on transport failure so the next refresh re-discovers.
                 let mut guard = self.cache.write().await;
                 guard.jwks_uri = None;
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("oidc_jwks_failed"),
-                    format!("failed to fetch OIDC JWKS `{jwks_uri}`: {err}"),
-                ));
+                    "failed to fetch OIDC signing keys",
+                )
+                .with_fix("Check identity provider availability and retry."));
             }
         };
         if !resp.status().is_success() {
@@ -647,14 +657,15 @@ impl OidcVerifier {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_jwks_failed"),
-                format!("OIDC JWKS `{jwks_uri}` returned HTTP {status}"),
+                format!("OIDC signing keys endpoint returned HTTP {status}"),
             ));
         }
         let doc: JwkSet = resp.json().await.map_err(|err| {
+            tracing::warn!(error = %err, "invalid OIDC JWKS JSON");
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_jwks_invalid"),
-                format!("invalid OIDC JWKS JSON: {err}"),
+                "invalid OIDC signing keys response",
             )
         })?;
         let mut guard = self.cache.write().await;
@@ -967,10 +978,11 @@ fn validate_oidc_endpoint_url(
 ) -> Result<String, ProtocolError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|err| {
+        tracing::warn!(field, url = trimmed, error = %err, "invalid OIDC discovery endpoint URL");
         ProtocolError::new(
             ErrorCode::Unavailable,
             Some("oidc_discovery_invalid"),
-            format!("OIDC `{field}` URL `{trimmed}` is invalid: {err}"),
+            format!("OIDC `{field}` URL `{trimmed}` is invalid"),
         )
     })?;
     let allow_http = issuer.starts_with("http://");
@@ -1099,10 +1111,11 @@ fn build_oidc_http_client(
                 .build()
         })
         .map_err(|err| {
+            tracing::error!(error = %err, "failed to initialize OIDC HTTP client");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("oidc_http_init"),
-                format!("failed to initialize OIDC HTTP client: {err}"),
+                "failed to initialize OIDC HTTP client",
             )
         })
 }

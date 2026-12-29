@@ -9,6 +9,7 @@ import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { meterOf } from "../../components/usageCases";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { RouteStop, SubscriptionEvent, ThreadEntry } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import {
@@ -37,7 +38,8 @@ type Said = VoicePage["items"][number];
 class ForgetfulDaemon extends RunDaemon {
   protected override answerRead(asked: Asked): void {
     if (asked.method !== "run.thread") super.answerRead(asked);
-    else asked.refuse({ code: "refused", fix: "Its workflow is gone. `yunta status` shows it." });
+    else
+      asked.refuse({ code: "refused", problem: "Its workflow is gone. `yunta status` shows it." });
   }
 }
 
@@ -957,14 +959,24 @@ describe("what goes on by itself", () => {
   });
 
   it("says where the thread goes why there is none, and offers no box to write in", async () => {
-    await open("ship_gate", { daemon: new ForgetfulDaemon("ship_gate") });
-    expect(thread().textContent).toBe(
+    const app = await open("ship_gate", { daemon: new ForgetfulDaemon("ship_gate") });
+    const alert = within(thread()).getByRole("alert");
+    expect(alert.textContent).toContain(
       "Could not read the run. Its workflow is gone. yunta status shows it.",
     );
     expect(screen.getAllByText(/Its workflow is gone/)).toHaveLength(1);
     expect(document.getElementById("run-message")).toBeNull();
     expect(button("Side chat")).toBeTruthy();
     expect(button("Record")).toBeTruthy();
+
+    // Clicking Retry on the thread error calls readAgain (distinct from confirmation refresh).
+    app.daemon.reads.length = 0;
+    app.daemon.holds = true;
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(app.daemon.reads).toContain("run.thread");
+    app.daemon.holds = false;
+    app.daemon.answerReads();
+    await settle();
   });
 
   it("says once why nobody reads a message yet", async () => {
@@ -1054,5 +1066,36 @@ describe("what goes on by itself", () => {
     await moves(app, "delivered");
     expect(sideChat()).toBeNull();
     expect(button("Side chat").textContent).toBe(before);
+  });
+
+  it("surfaces opened-places failures in the box with Retry instead of swallowing them silently", async () => {
+    const daemon = new RunDaemon("plan_gate");
+    let failPlaces = true;
+    const openedPlacesSpy = vi
+      .spyOn(yuntaClient, "getOpenedPlaces")
+      .mockImplementation(async () => {
+        if (failPlaces) {
+          throw new YuntaRpcError(
+            {
+              code: "unavailable",
+              rule: "store_locked",
+              problem: "Could not read opened places.",
+              fix: "Retry shortly.",
+            },
+            503,
+          );
+        }
+        return ["overview"];
+      });
+
+    const app = await open("plan_gate", { daemon });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not read opened places.");
+    expect(openedPlacesSpy).toHaveBeenCalled();
+
+    failPlaces = false;
+    await app.user.click(button("Retry"));
+    await settle();
+    expect(screen.queryByText("Could not read opened places.")).toBeNull();
   });
 });

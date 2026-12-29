@@ -266,8 +266,14 @@ fn render_migrations_list(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
             }
         }
     } else if let Some(err) = &app.migrations.error {
-        for chunk in hard_wrap_tokens(&format!("Error: {}", err.fix), w) {
+        let presented = yunta_render::views::present_error(err);
+        for chunk in hard_wrap_tokens(&presented.problem, w) {
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        if let Some(fix) = &presented.fix {
+            for chunk in hard_wrap_tokens(fix, w) {
+                lines.push(Line::from(Span::styled(chunk, theme.muted())));
+            }
         }
     } else {
         lines.push(Line::from(Span::styled(
@@ -296,8 +302,14 @@ fn render_migration_preview(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp,
     }
 
     if let Some(err) = &app.migrations.error {
-        for chunk in hard_wrap_tokens(&format!("Last error: {}", err.fix), inner_w) {
+        let presented = yunta_render::views::present_error(err);
+        for chunk in hard_wrap_tokens(&presented.problem, inner_w) {
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        if let Some(fix) = &presented.fix {
+            for chunk in hard_wrap_tokens(fix, inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.muted())));
+            }
         }
         lines.push(Line::default());
     }

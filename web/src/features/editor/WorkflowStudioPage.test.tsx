@@ -239,7 +239,7 @@ describe("WorkflowStudioPage", () => {
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
         if (savedSources.length === 0) {
-          throw new YuntaRpcError({ code: "not_found", fix: "workflow not found" });
+          throw new YuntaRpcError({ code: "not_found", problem: "workflow not found" });
         }
         return {
           name: "brand-new",
@@ -628,7 +628,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-2-on-disk" },
-          fix: "Workflow changed on disk.",
+          problem: "Workflow changed on disk.",
         });
       }
       return {} as never;
@@ -890,7 +890,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: null },
-          fix: "Workflow was deleted on disk.",
+          problem: "Workflow was deleted on disk.",
         });
       }
       return {} as never;
@@ -989,7 +989,7 @@ describe("WorkflowStudioPage", () => {
         code: "conflict",
         rule: "stale_revision",
         data: { found: "rev-person-99" },
-        fix: "Personal workflow already exists.",
+        problem: "Personal workflow already exists.",
       }),
     );
 
@@ -1079,7 +1079,7 @@ describe("WorkflowStudioPage", () => {
         code: "conflict",
         rule: "stale_revision",
         data: { found: null },
-        fix: "Workflow file is absent on disk.",
+        problem: "Workflow file is absent on disk.",
       }),
     );
 
@@ -1176,7 +1176,7 @@ describe("WorkflowStudioPage", () => {
         code: "conflict",
         rule: "stale_revision",
         data: { found: "rev-person-42" },
-        fix: "Personal workflow already exists.",
+        problem: "Personal workflow already exists.",
       }),
     );
 
@@ -1220,6 +1220,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "project", id: "beta" },
+            problem: "project `beta` was not found",
             fix: "verify `project` identifier `beta` exists",
           });
         }
@@ -1228,6 +1229,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -1245,7 +1247,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-disk-B" },
-          fix: "Workflow changed on disk.",
+          problem: "Workflow changed on disk.",
         });
       }
       return {} as never;
@@ -1338,7 +1340,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-proj-B" },
-          fix: "Workflow changed on disk.",
+          problem: "Workflow changed on disk.",
         });
       }
       return {} as never;
@@ -1401,7 +1403,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
-            fix: "Workflow file is missing on disk.",
+            problem: "Workflow file is missing on disk.",
           });
         }
         return {
@@ -1418,7 +1420,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-proj-B" },
-          fix: "Workflow changed on disk.",
+          problem: "Workflow changed on disk.",
         });
       }
       return {} as never;
@@ -1495,7 +1497,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-person-99" },
-          fix: "Personal workflow already exists.",
+          problem: "Personal workflow already exists.",
         });
       }
       return {} as never;
@@ -1670,7 +1672,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-person-99" },
-          fix: "Personal workflow already exists.",
+          problem: "Personal workflow already exists.",
         });
       }
       return {} as never;
@@ -1741,7 +1743,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
-            fix: "Workflow file is absent.",
+            problem: "Workflow file is absent.",
           });
         }
         return {
@@ -1758,7 +1760,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-proj-B" },
-          fix: "Workflow changed on disk.",
+          problem: "Workflow changed on disk.",
         });
       }
       return {} as never;
@@ -1794,7 +1796,7 @@ describe("WorkflowStudioPage", () => {
           code: "not_found",
           rule: "not_found",
           data: { entity: "workflow", id: "fragua" },
-          fix: "Workflow file is absent.",
+          problem: "Workflow file is absent.",
         }),
       );
       await Promise.resolve();
@@ -1922,6 +1924,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2040,7 +2043,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: null },
-          fix: "Deleted on project disk.",
+          problem: "Deleted on project disk.",
         }),
       );
       await Promise.resolve();
@@ -2070,6 +2073,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2211,7 +2215,7 @@ describe("WorkflowStudioPage", () => {
             throw new YuntaRpcError({
               code: "refused",
               rule: "permission_denied",
-              fix: "Beta access revoked.",
+              problem: "Beta access revoked.",
             });
           }
           return {
@@ -2229,6 +2233,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2295,7 +2300,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: null },
-          fix: "Deleted on disk.",
+          problem: "Deleted on disk.",
         }),
       );
       await Promise.resolve();
@@ -2333,7 +2338,7 @@ describe("WorkflowStudioPage", () => {
           throw new YuntaRpcError({
             code: "internal",
             rule: "daemon_unavailable",
-            fix: "Background refresh failed.",
+            problem: "Background refresh failed.",
           });
         }
         const place = (params as { place?: { kind?: string } } | undefined)?.place;
@@ -2343,6 +2348,7 @@ describe("WorkflowStudioPage", () => {
               code: "not_found",
               rule: "not_found",
               data: { entity: "workflow", id: "fragua" },
+              problem: "workflow `fragua` was not found",
               fix: "verify `workflow` identifier `fragua` exists",
             });
           }
@@ -2360,6 +2366,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2377,7 +2384,7 @@ describe("WorkflowStudioPage", () => {
           throw new YuntaRpcError({
             code: "invalid",
             rule: "save_failed",
-            fix: "Non-conflict save failure.",
+            problem: "Non-conflict save failure.",
           });
         }
         const p = (params ?? {}) as { place?: unknown; expected?: unknown };
@@ -2517,6 +2524,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2544,6 +2552,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2668,6 +2677,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2821,6 +2831,7 @@ describe("WorkflowStudioPage", () => {
           code: "not_found",
           rule: "not_found",
           data: { entity: "workflow", id: "fragua" },
+          problem: "workflow `fragua` was not found",
           fix: "verify `workflow` identifier `fragua` exists",
         });
       }
@@ -2872,6 +2883,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -2995,6 +3007,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -3052,6 +3065,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -3069,7 +3083,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-beta-99" },
-          fix: "Beta conflict.",
+          problem: "Beta conflict.",
         });
       }
       return {} as never;
@@ -3142,7 +3156,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: "rev-beta-77" },
-          fix: "Beta conflict.",
+          problem: "Beta conflict.",
         });
       }
       return {} as never;
@@ -3190,6 +3204,7 @@ describe("WorkflowStudioPage", () => {
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
+            problem: "workflow `fragua` was not found",
             fix: "verify `workflow` identifier `fragua` exists",
           });
         }
@@ -3257,7 +3272,8 @@ describe("WorkflowStudioPage", () => {
             code: "conflict",
             rule: "workflow_draft_busy",
             data: { workflow: "fragua" },
-            fix: "another save is currently updating this workflow draft; retry shortly",
+            problem: "Another save is currently updating this workflow draft.",
+            fix: "Retry shortly.",
           });
         }
         return { name: "fragua", place: { kind: "project" }, revision: "draft-pr#42" } as never;
@@ -3315,7 +3331,7 @@ describe("WorkflowStudioPage", () => {
           throw new YuntaRpcError({
             code: "refused",
             rule: "permission_denied",
-            fix: "Access denied for beta project.",
+            problem: "Access denied for beta project.",
           });
         }
         return {
@@ -3377,7 +3393,7 @@ describe("WorkflowStudioPage", () => {
           code: "conflict",
           rule: "stale_revision",
           data: { found: null },
-          fix: "Deleted on disk after unmount.",
+          problem: "Deleted on disk after unmount.",
         }),
       );
       await Promise.resolve();
@@ -3438,7 +3454,7 @@ describe("WorkflowStudioPage", () => {
         code: "conflict",
         rule: "stale_revision",
         data: { found: null },
-        fix: "Workflow file was deleted on disk.",
+        problem: "Workflow file was deleted on disk.",
       }),
     );
 

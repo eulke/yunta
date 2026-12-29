@@ -1187,7 +1187,8 @@ impl RunWindow {
             return self.refused(error);
         }
         let behind = error.code == yunta_protocol::error::ErrorCode::Conflict;
-        let reason = if behind { ANSWERED_BEFORE } else { &error.fix };
+        let inline = saying::present_inline(&error);
+        let reason = if behind { ANSWERED_BEFORE } else { &inline };
         self.the_decision_is_over(&decision, None, reason);
         self.done.push(TonedLine::caution(ALREADY_ANSWERED));
         Reaction::default()
@@ -1232,8 +1233,14 @@ impl RunWindow {
                 }
             }
             _ => {
-                self.follow_up_refused |= std::mem::take(&mut self.starts_a_follow_up);
-                self.done = vec![TonedLine::bad(error.fix)];
+                let follow_up = std::mem::take(&mut self.starts_a_follow_up);
+                self.follow_up_refused |= follow_up;
+                let line = if follow_up && crate::new_run::is_lost_start_response(&error) {
+                    crate::new_run::LOST_START_RESPONSE.to_owned()
+                } else {
+                    saying::present_inline(&error)
+                };
+                self.done = vec![TonedLine::bad(line)];
             }
         }
         Reaction::default()
@@ -1263,7 +1270,7 @@ impl RunWindow {
             blocked: None,
             armed_at,
             reads_again: self.asks_to_be_read_again(),
-            refused: confirming.refused.as_ref().map(|error| error.fix.clone()),
+            refused: confirming.refused.as_ref().map(saying::present_inline),
             sending: false,
         };
         match &confirming.asks {

@@ -141,7 +141,7 @@ impl StreamContext {
     #[must_use]
     pub fn stream_paints(self, color: ColorWhen) -> (HelpStyle, HelpStyle) {
         let env = TerminalEnv::from_lookup(
-            |k| std::env::var(k).ok(),
+            |k| self.env_var(k),
             &YUNTA_ENV_NAMES,
             self.stdout_tty,
             self.stderr_tty,
@@ -340,20 +340,18 @@ impl<'a> CommandCtx<'a> {
         render_error_output(err, self.flags, self.stream)
     }
 
+    pub(crate) fn render_error_with_code(&self, err: &ProtocolError, exit_code: u8) -> CliOutput {
+        render_error_output_with_code(err, exit_code, self.flags, self.stream)
+    }
+
     pub(crate) fn render_usage_error(
         &self,
         rule: &str,
         human_stderr: &str,
         exit_code: u8,
     ) -> CliOutput {
-        if self.flags.json {
-            let err = ProtocolError::invalid(rule, human_stderr.trim());
-            let mut out = render_error_output(&err, self.flags, self.stream);
-            out.exit_code = exit_code;
-            out
-        } else {
-            CliOutput::err(human_stderr.to_string(), exit_code)
-        }
+        let err = ProtocolError::invalid(rule, human_stderr.trim());
+        render_error_output_with_code(&err, exit_code, self.flags, self.stream)
     }
 
     pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
@@ -702,9 +700,10 @@ async fn handle_list_runs(ctx: &CommandCtx<'_>, all: bool) -> CliOutput {
                 {
                     Ok(p) => p.items.into_iter().map(|r| r.id).collect(),
                     Err(err) => {
-                        return ctx.render_error(&ProtocolError::internal(format!(
-                            "failed to decode full run list for suffix disambiguation: {err}"
-                        )));
+                        tracing::warn!(error = %err, "failed to decode full run list");
+                        return ctx.render_error(&ProtocolError::internal(
+                            "The daemon returned an unreadable run list.",
+                        ));
                     }
                 };
                 let doc = yunta_render::views::render_run_list_with_all_ids(&page.items, &all_ids);
@@ -750,10 +749,10 @@ pub async fn execute_parsed(
                         let resolved = yunta_client::socket::resolve_local_project_root(&cwd);
                         let err = ProtocolError::refused(
                             "unsafe_project_root",
-                            format!(
-                                "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
-                                resolved.display()
-                            ),
+                            format!("Refusing to initialize a project at `{}`.", resolved.display()),
+                        )
+                        .with_fix(
+                            "Move into a git repository directory instead of `/` or your home directory.",
                         );
                         return ctx.render_error(&err);
                     }
@@ -979,10 +978,7 @@ pub async fn execute_parsed(
                     Err(err) => return ctx.render_error(&err),
                 };
                 let mut out = ctx.format_output(Method::MigrationPlan, &val, None);
-                let ready = val
-                    .get("ready")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let ready = val.get("ready").and_then(Value::as_bool).unwrap_or(true);
                 if check && !ready {
                     out.exit_code = 1;
                 }
@@ -1003,7 +999,7 @@ pub async fn execute_parsed(
             ctx.exec(Method::DocumentShape, json!({ "kind": document }))
                 .await
         }
-        Command::Work {action}=>platform::handle_work(&ctx,action).await,
+        Command::Work { action } => platform::handle_work(&ctx, action).await,
         Command::Workspace { action } => platform::handle_workspace(&ctx, action).await,
         Command::Ingest { action } => platform::handle_ingest(&ctx, action).await,
         Command::Knowledge { action } => platform::handle_knowledge(&ctx, action).await,
@@ -1022,35 +1018,36 @@ pub async fn execute_parsed(
         Command::Deployment { action } => platform::handle_deployment(&ctx, action).await,
         Command::Completions { shell } => match completions_script(shell) {
             Ok(script) => CliOutput::ok(script),
-            Err(msg) => CliOutput::err(format!("{msg}\n"), 2),
+            Err(msg) => ctx.render_usage_error("completions", &msg, 2),
         },
-        Command::Login { .. } => CliOutput::err(
-            "yunta login: configure `--server <url>` and `--token <tok>` (or OIDC issuer on a remote server)\n"
-                .into(),
+        Command::Login { .. } => ctx.render_usage_error(
+            "login_requires_binary",
+            "Configure `--server <url>` and `--token <tok>`, or use OIDC on a remote server.",
             2,
         ),
-        Command::Logout => CliOutput::err(
-            "yunta logout: run via the `yunta` binary with `--server <url>` or `YUNTA_SERVER`\n"
-                .into(),
+        Command::Logout => ctx.render_usage_error(
+            "logout_requires_binary",
+            "Run `yunta logout` via the `yunta` binary with `--server <url>` or `YUNTA_SERVER`.",
             2,
         ),
-        Command::Tui | Command::Mcp => CliOutput::err(
-            "interactive `tui` and `mcp` commands must be started via the `yunta` binary\n".into(),
+        Command::Tui | Command::Mcp => ctx.render_usage_error(
+            "interactive_requires_binary",
+            "Interactive `tui` and `mcp` commands must be started via the `yunta` binary.",
             2,
         ),
         #[cfg(unix)]
         Command::Practice(_) => ctx.render_usage_error(
             "local_practice_only",
-            "Practice needs a local daemon. Omit --server and unset YUNTA_SERVER.\n",
+            "Practice needs a local daemon. Omit `--server` and unset `YUNTA_SERVER`.",
             2,
         ),
         #[cfg(unix)]
-        Command::Restore { .. }
-        | Command::SessionBridge
-        | Command::SandboxHelper { .. } => CliOutput::err(
-            "host-local commands must be started via the `yunta` binary\n".into(),
-            2,
-        ),
+        Command::Restore { .. } | Command::SessionBridge | Command::SandboxHelper { .. } => ctx
+            .render_usage_error(
+                "host_local_requires_binary",
+                "Host-local commands must be started via the `yunta` binary.",
+                2,
+            ),
     }
 }
 
@@ -1118,20 +1115,11 @@ pub fn format_method_output(
 
     if method == Method::WorkflowGraph {
         if matches!(graph_format, Some("mermaid" | "dot")) && (flags.json || flags.tsv) {
-            if flags.json {
-                let err = ProtocolError::invalid(
-                    "conflicting_output_format",
-                    "`--format mermaid|dot` cannot be combined with `--json` or `--tsv`",
-                );
-                let mut out = render_error_output(&err, flags, stream);
-                out.exit_code = 2;
-                return out;
-            }
-            return CliOutput::err(
-                "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n"
-                    .into(),
-                2,
+            let err = ProtocolError::invalid(
+                "conflicting_output_format",
+                "`--format mermaid|dot` cannot be combined with `--json` or `--tsv`.",
             );
+            return render_error_output_with_code(&err, 2, flags, stream);
         }
         if graph_format == Some("json") {
             let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
@@ -1683,7 +1671,30 @@ fn format_generic_tsv_array(items: &[Value]) -> String {
     out
 }
 
-/// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, color, and TTY width.
+/// Builds a clean [`ProtocolError`] for an unreadable local file without leaking raw OS error codes.
+pub(crate) fn unreadable_file_error(path: &Path, err: &std::io::Error) -> ProtocolError {
+    tracing::warn!(path = %path.display(), error = %err, "cannot read local file");
+    if err.kind() == std::io::ErrorKind::NotFound {
+        ProtocolError::new(
+            ErrorCode::NotFound,
+            Some("file_not_found"),
+            format!(
+                "Cannot read `{}` because it does not exist.",
+                path.display()
+            ),
+        )
+        .with_fix("Verify the file path and try again.")
+    } else {
+        ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("unreadable_file"),
+            format!("Cannot read `{}`.", path.display()),
+        )
+        .with_fix("Check file permissions and try again.")
+    }
+}
+
+/// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, `--verbose`, color, and TTY width.
 #[must_use]
 pub fn render_error_output(
     err: &ProtocolError,
@@ -1695,12 +1706,35 @@ pub fn render_error_output(
         (None, ErrorCode::Invalid | ErrorCode::Conflict) => 2,
         (None, _) => 1,
     };
+    render_error_output_with_code(err, code, flags, stream)
+}
+
+/// Renders a [`ProtocolError`] to [`CliOutput`] with an explicit exit code, honoring `--json`,
+/// `--verbose`, color, and TTY width.
+#[must_use]
+pub fn render_error_output_with_code(
+    err: &ProtocolError,
+    exit_code: u8,
+    flags: &GlobalFlags,
+    stream: StreamContext,
+) -> CliOutput {
     if flags.json {
         let pretty = serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string());
-        CliOutput::err(format!("{pretty}\n"), code)
+        CliOutput::err(format!("{pretty}\n"), exit_code)
     } else {
-        let rendered = draw_doc(&yunta_render::views::render_error(err), flags, true, stream);
-        CliOutput::err(rendered, code)
+        let mut doc = yunta_render::views::render_error(err);
+        if flags.verbose {
+            let presented = yunta_render::views::present_error(err);
+            for line in presented.technical.copy_text().lines() {
+                doc = doc.with(surco_core::Block::Paragraph {
+                    role: surco_tokens::TypeRole::Body,
+                    wrap: surco_core::WrapMode::Wrap,
+                    content: surco_core::RichText::toned(surco_tokens::Tone::Muted, line),
+                });
+            }
+        }
+        let rendered = draw_doc(&doc, flags, true, stream);
+        CliOutput::err(rendered, exit_code)
     }
 }
 
@@ -1731,7 +1765,7 @@ pub fn draw_doc(
                     });
                 }
             }
-            std::env::var(k).ok()
+            stream.env_var(k)
         },
         &YUNTA_ENV_NAMES,
         stream.stdout_tty,
@@ -2107,6 +2141,7 @@ mod box_run_exit_tests {
             server: None,
             token: None,
             no_tui: false,
+            verbose: false,
         };
         let stream = StreamContext {
             stdout_tty: false,

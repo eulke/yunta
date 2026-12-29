@@ -399,7 +399,7 @@ impl PackManager {
                         if let Err(err) = load_manifest(&manifest_path) {
                             findings.push(format!(
                                 "{dir_name}: invalid or unreadable pack.yaml ({})",
-                                err.fix
+                                err.problem
                             ));
                         } else if let Ok(manifest) = load_manifest(&manifest_path) {
                             if manifest.name != dir_name {
@@ -992,7 +992,7 @@ impl PackManager {
                 Some("packs_publisher_denied"),
                 format!(
                     "{scope_label} pack `{pack_name}` has invalid pack.yaml: {}",
-                    err.fix
+                    err.problem
                 ),
             )
         })?;

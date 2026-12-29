@@ -648,9 +648,8 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
                     assert_ne!(
                         err.code,
                         ErrorCode::Forbidden,
-                        "role `{role:?}` should be ALLOWED to invoke `{}` but got Forbidden: {}",
+                        "role `{role:?}` should be ALLOWED to invoke `{}` but got Forbidden: {err}",
                         method.name(),
-                        err.fix
                     );
                 }
             } else {

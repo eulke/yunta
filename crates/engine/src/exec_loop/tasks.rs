@@ -12,7 +12,7 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, LoadsPolicy, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TaskItem, TasksDocument};
 use yunta_domain::event::{
-    Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
+    Actor, Event, EventBody, Failure, InfraCause, SessionFailureCause as DomainSessionFailureCause,
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
@@ -79,8 +79,9 @@ pub async fn execute_run_tasks(
         if state.effective_level == Some(0) && state.config.workspace.test_paths.is_empty() {
             return Err(ProtocolError::refused(
                 "adoption_level_0_test_paths_required",
-                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-            ));
+                "adoption level 0 requires non-empty `workspace.test_paths`",
+            )
+            .with_fix("Configure `workspace.test_paths` in `.yunta/config.yaml` before running."));
         }
         Checkpoint::Edit
     } else {
@@ -151,7 +152,7 @@ pub async fn execute_run_tasks(
                             node,
                             visit,
                             failure: Failure::Session {
-                                cause: DomainSessionFailureCause::RefusedFinal { detail },
+                                cause: DomainSessionFailureCause::PromptRenderFailed { detail },
                             },
                         },
                     )?;
@@ -1331,8 +1332,9 @@ fn materialize_proofs(
             {
                 return Err(ProtocolError::refused(
                     "protected",
-                    format!("restore the accepted proof at {}", file.path),
-                ));
+                    format!("accepted proof file `{}` was modified", file.path),
+                )
+                .with_fix(format!("Restore the accepted proof at `{}`.", file.path)));
             }
         }
         let parent = target
@@ -1542,7 +1544,7 @@ async fn lose_live(
     cause: &DomainSessionFailureCause,
 ) {
     if let Some(open) = live.take() {
-        let lost = open.close_lost(engine, cause.message(), Some(cause.clone()));
+        let lost = open.close_lost(engine, cause.message(false), Some(cause.clone()));
         // best-effort: a session that fails to close has no login change to report.
         let end = lost.await.ok();
         note_login_change(login_changed, end.and_then(ProcessEnd::into_login_change));
@@ -1694,13 +1696,17 @@ async fn run_single_plan_task(
                 match evaluation {
                     Ok(outcome) if outcome.exit_code.is_none() => {
                         return Ok(TaskRunResult::Failed(Failure::Infra {
-                            detail: format!("{crit_id} on base: {}", outcome.distilled),
+                            cause: InfraCause::CheckUnavailable {
+                                detail: format!("{crit_id} on base: {}", outcome.distilled),
+                            },
                             retries: 0,
                         }));
                     }
                     Err(detail) => {
                         return Ok(TaskRunResult::Failed(Failure::Infra {
-                            detail: format!("{crit_id} on base: {detail}"),
+                            cause: InfraCause::CheckUnavailable {
+                                detail: format!("{crit_id} on base: {detail}"),
+                            },
                             retries: 0,
                         }))
                     }
@@ -1789,7 +1795,7 @@ async fn run_single_plan_task(
         Ok(body) => body,
         Err(detail) => {
             return Ok(TaskRunResult::Failed(Failure::Session {
-                cause: DomainSessionFailureCause::RefusedFinal { detail },
+                cause: DomainSessionFailureCause::PromptRenderFailed { detail },
             }));
         }
     };
@@ -1862,8 +1868,9 @@ async fn run_single_plan_task(
         if state.config.workspace.test_paths.is_empty() {
             return Err(ProtocolError::refused(
                 "adoption_level_0_test_paths_required",
-                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-            ));
+                "adoption level 0 requires non-empty `workspace.test_paths`",
+            )
+            .with_fix("Configure `workspace.test_paths` in `.yunta/config.yaml` before running."));
         }
         state.config.workspace.test_paths.clone()
     } else {

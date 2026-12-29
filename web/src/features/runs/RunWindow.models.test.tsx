@@ -144,7 +144,7 @@ class Driver {
     const confirmation = document.getElementById("run-confirmation");
     await this.click(confirmation?.querySelector("[data-main]"));
     const asked = this.daemon.next(({ method }) => method === "run.resume");
-    asked.refuse({ code: "refused", fix: "Another run holds the project." });
+    asked.refuse({ code: "refused", problem: "Another run holds the project." });
     await settle();
     await this.click(
       within(confirmation as HTMLElement).getByRole("button", { name: "Back", hidden: true }),

@@ -895,7 +895,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap_err();
-        assert!(err.fix.contains("7 lines"), "got {}", err.fix);
+        assert!(err.problem.contains("7 lines"), "got {}", err.problem);
 
         // Non-passage part refuses passage.
         assert!(extract_passage(

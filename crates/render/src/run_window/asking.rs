@@ -548,7 +548,7 @@ impl RunWindow {
             } else {
                 Vec::new()
             },
-            off: off.or_else(|| problem.map(|error| error.fix.clone())),
+            off: off.or_else(|| problem.map(saying::present_inline)),
             cost: chat.and_then(ChatCost::of),
         }
     }

@@ -309,8 +309,14 @@ where
     T: Serialize + ReadBy + Send + 'static,
 {
     Ok(Answer(Box::new(move |reader| {
-        serde_json::to_value(view.read_by(reader))
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+        serde_json::to_value(view.read_by(reader)).map_err(|e| {
+            tracing::error!(error = %e, "failed serializing RPC answer");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("serde"),
+                "failed encoding server response",
+            )
+        })
     })))
 }
 

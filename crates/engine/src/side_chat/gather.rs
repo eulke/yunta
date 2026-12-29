@@ -111,6 +111,7 @@ impl Engine {
             outputs: self.printed(&events),
             now: self.now(),
             prices: reader.prices,
+            remote: reader.remote,
             decisions,
             said,
             change,

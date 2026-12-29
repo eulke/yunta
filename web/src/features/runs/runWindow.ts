@@ -18,6 +18,7 @@
 import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
 import { formatRunnerChange, partKey, shortRunId } from "../../lib/format";
 import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
+import { presentInline } from "../../lib/presentError";
 import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import {
@@ -113,6 +114,7 @@ import {
   type Writer,
 } from "../models/relay";
 import { capital } from "../models/words";
+import { isLostStartResponse, LOST_START_RESPONSE } from "../new-run/newRun";
 import { startsAgain } from "./limitWords";
 import { closestLimit, limitToRaise } from "./runView";
 import { about, due, span } from "./timeWords";
@@ -1022,8 +1024,8 @@ class Reading {
 // ---- Words.
 
 /** In place of something that could not be read, with what to do about it. */
-function unreadSays(what: string, { fix }: Pick<ProtocolError, "fix">): string {
-  return `Could not read ${what}. ${fix}`;
+function unreadSays(what: string, error: ProtocolError): string {
+  return `Could not read ${what}. ${presentInline(error)}`;
 }
 
 /** How long ago an agent was last heard: `active now`, `active 12 s ago`. */
@@ -3498,7 +3500,7 @@ export class RunWindow {
 
   /** The daemon did not take it. Its words stay, with why. */
   messageRefused(ticket: Ticket, error: ProtocolError): Reaction {
-    this.messageIs(ticket, { kind: "not_sent", reason: error.fix });
+    this.messageIs(ticket, { kind: "not_sent", reason: presentInline(error) });
     return NOTHING;
   }
 
@@ -3803,7 +3805,7 @@ export class RunWindow {
   decisionUnread(ticket: Ticket, error: ProtocolError): Reaction {
     if (this.askedAgain?.ticket === ticket) {
       this.askedAgain = null;
-      this.done = [bad(error.fix)];
+      this.done = [bad(presentInline(error))];
       return NOTHING;
     }
     if (this.confirming?.waitsFor === ticket) {
@@ -4061,10 +4063,11 @@ export class RunWindow {
   noteRefused(ticket: Ticket, error: ProtocolError): Reaction {
     const notes = [...this.desks.values()].flatMap((desk) => desk.keeping);
     const note = notes.find((held) => held.ticket === ticket);
-    if (note) note.refused = error.fix;
+    const inline = presentInline(error);
+    if (note) note.refused = inline;
     else if (this.outgoing_.some((message) => message.ticket === ticket)) {
       return this.messageRefused(ticket, error);
-    } else this.done = [bad(`The note is still there. ${error.fix}`)];
+    } else this.done = [bad(`The note is still there. ${inline}`)];
     return this.noteAnswered(ticket);
   }
 
@@ -4574,13 +4577,14 @@ export class RunWindow {
    */
   private theLinkDropped() {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
+    const dropped: ProtocolError = { code: "unavailable", problem: DROPPED };
     const { confirming } = this;
     if (confirming) {
       const { signed, asks, waitsFor, limit } = confirming;
       if (asks.kind === "act" && waitsFor !== null) {
-        confirming.limit = { ...limit, unread: unreadSays("the limit", { fix: DROPPED }) };
+        confirming.limit = { ...limit, unread: unreadSays("the limit", dropped) };
       } else if (asks.kind === "answer" && isUnread(confirming)) {
-        confirming.outdated ??= unreadSays("the decision", { fix: DROPPED });
+        confirming.outdated ??= unreadSays("the decision", dropped);
       }
       confirming.waitsFor = null;
       if (signed) {
@@ -4803,7 +4807,7 @@ export class RunWindow {
       this.desk(decision).went = null;
       return this.refused(error);
     }
-    const reason = error.code === "conflict" ? ANSWERED_BEFORE : error.fix;
+    const reason = error.code === "conflict" ? ANSWERED_BEFORE : presentInline(error);
     this.theDecisionIsOver(decision, null, reason);
     this.done = [...this.done, caution(ALREADY_ANSWERED)];
     return NOTHING;
@@ -4886,14 +4890,17 @@ export class RunWindow {
       const behind = error.code === "conflict";
       confirming.signed = null;
       confirming.outdated = behind ? MOVED : null;
-      confirming.refused = error.fix;
+      confirming.refused = presentInline(error);
       const { asks } = confirming;
       if (asks.kind === "act" && asks.act.kind === "start_over") this.followUpRefused = true;
       return behind ? this.readRun() : NOTHING;
     }
-    if (this.startsAFollowUp) this.followUpRefused = true;
+    const followUp = this.startsAFollowUp;
+    this.followUpRefused ||= followUp;
     this.startsAFollowUp = false;
-    this.done = [bad(error.fix)];
+    const line =
+      followUp && isLostStartResponse(error) ? LOST_START_RESPONSE : presentInline(error);
+    this.done = [bad(line)];
     return NOTHING;
   }
 
@@ -5581,7 +5588,7 @@ export class RunWindow {
       text: this.chatText,
       placeholder: "Ask about this run…",
       suggestions: off === null ? suggestions.slice(0, SUGGESTIONS_SHOWN) : [],
-      off: off ?? this.chatProblem?.fix ?? null,
+      off: off ?? (this.chatProblem ? presentInline(this.chatProblem) : null),
       canAsk: off === null && (this.chatText.trim() !== "" || this.chatAbout !== null),
       cost: this.chat && chatCostOf(this.chat),
     };

@@ -296,7 +296,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
     // Slack opens no dialog without a trigger.
     let refused = types("", "decide approve").await;
     let opening = format!(
-        "refused [confirmation_modal_required]: /yunta --run {} decide approve\nfix: ",
+        "refused: /yunta --run {} decide approve\nSlack `/yunta decide` requires a trigger to open the confirmation modal.\nfix: ",
         run_b.id
     );
     assert!(refused.starts_with(&opening), "{refused}");
@@ -458,7 +458,7 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     assert_eq!(told["refused"]["rule"], "confirmation_modal_required");
     let (status, told) = slack.command(&bridge, bob, "", "decide approve").await;
     assert_eq!(status, 200, "{told}");
-    let refused = "refused [confirmation_modal_required]: /yunta decide approve\nfix: ";
+    let refused = "refused: /yunta decide approve\nSlack `/yunta decide` requires a trigger to open the confirmation modal.\nfix: ";
     let told = told["text"].as_str().unwrap();
     assert!(told.starts_with(refused), "{told}");
 
@@ -475,17 +475,29 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     slack.moves_on(50);
     let early = slack.confirms(&bridge, alice, &opened["modal"]).await;
     let early = told_in_the_dialog(&early);
-    assert!(early.contains("confirm_lock_active"), "{early}");
+    assert!(
+        early.contains("Wait at least 400ms before confirming"),
+        "{early}"
+    );
+    assert!(!early.contains("confirm_lock_active"), "{early}");
     slack.waits_for_the_lock();
     let of_another = slack.confirms(&bridge, bob, &opened["modal"]).await;
     let of_another = told_in_the_dialog(&of_another);
     assert!(
-        of_another.contains("confirmation_actor_mismatch"),
+        of_another.contains("does not match the person or option"),
+        "{of_another}"
+    );
+    assert!(
+        !of_another.contains("confirmation_actor_mismatch"),
         "{of_another}"
     );
     let own = slack.confirms(&bridge, alice, &opened["modal"]).await;
     let own = told_in_the_dialog(&own);
-    assert!(own.contains("self") || own.contains("forbidden"), "{own}");
+    assert!(
+        own.contains("cannot approve its own gate") || own.contains("self"),
+        "{own}"
+    );
+    assert!(!own.contains("no_self_approval"), "{own}");
 
     let (_, stale) = clicks(bob, "1700000001.0001").await;
     assert_eq!(stale["opened_places_count"], 1);
@@ -499,7 +511,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     slack.waits_for_the_lock();
     let stale = slack.confirms(&bridge, bob, &stale["modal"]).await;
     let stale = told_in_the_dialog(&stale);
-    assert!(stale.contains("stale_review_revision"), "{stale}");
+    assert!(stale.contains("Decision review changed"), "{stale}");
+    assert!(!stale.contains("stale_review_revision"), "{stale}");
 
     let (_, fresh) = clicks(bob, "1700000002.0002").await;
     slack.waits_for_the_lock();
@@ -510,7 +523,11 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     let again = slack.confirms(&bridge, bob, &fresh["modal"]).await;
     let again = told_in_the_dialog(&again);
     assert!(
-        again.contains("invalid_or_replayed_confirmation"),
+        again.contains("unknown, expired, or already submitted"),
+        "{again}"
+    );
+    assert!(
+        !again.contains("invalid_or_replayed_confirmation"),
         "{again}"
     );
 
@@ -616,13 +633,18 @@ async fn a_run_at_its_limit_goes_on_with_the_amount_somebody_picks_in_slack() {
     assert!(!writes, "the amount is what the grant needs: {opened:#}");
     let early = slack.confirms(&bridge, BOB, &opened["modal"]).await;
     let why = told_in_the_dialog(&early);
-    assert!(why.contains("confirm_lock_active"), "{why}");
+    assert!(
+        why.contains("Wait at least 400ms before confirming"),
+        "{why}"
+    );
+    assert!(!why.contains("confirm_lock_active"), "{why}");
     let mut again = early["view"].clone();
     again["blocks"].as_array_mut().unwrap().remove(0);
     assert_eq!(again, opened["modal"], "the dialog is there to confirm");
     let of_another = slack.confirms(&bridge, ALICE, &opened["modal"]).await;
     let why = told_in_the_dialog(&of_another);
-    assert!(why.contains("confirmation_actor_mismatch"), "{why}");
+    assert!(why.contains("does not match the person or option"), "{why}");
+    assert!(!why.contains("confirmation_actor_mismatch"), "{why}");
     let shows = of_another["view"]["blocks"].as_array().unwrap();
     assert_eq!(shows.len(), 1, "only its reader sees it: {of_another:#}");
     slack.waits_for_the_lock();
@@ -836,7 +858,8 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
     slack.waits_for_the_lock();
     let stale = slack.confirms(&bridge, BOB, &opened["modal"]).await;
     let stale = told_in_the_dialog(&stale);
-    assert!(stale.contains("stale_review_revision"), "{stale}");
+    assert!(stale.contains("Decision review changed"), "{stale}");
+    assert!(!stale.contains("stale_review_revision"), "{stale}");
 
     remote.stop().await;
     slack.waits_for_the_lock();
@@ -1011,7 +1034,9 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     let (status, refused) = slack.command(&bridge, in_thread, "trig-stop", &stop).await;
     assert_eq!(status, 200, "{refused}");
     let refused = refused["text"].as_str().unwrap();
-    let opening = format!("invalid [unsupported_run_flag]: /yunta {stop}\nfix: ");
+    let opening = format!(
+        "invalid: /yunta {stop}\nA thread belongs to one run, so its commands do not take `--run`.\nfix: "
+    );
     assert!(refused.starts_with(&opening), "{refused}");
 
     bridge.stop().await;

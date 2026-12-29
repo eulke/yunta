@@ -7,13 +7,14 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{DiagnoseBundle, Method};
 use yunta_protocol::views::{
     daemon_notices, DaemonStatusView, ProviderStatusView, WorkflowCheckView,
 };
 
 use super::config::{handle_field, save_file, FieldAction};
-use super::{CliOutput, CommandCtx};
+use super::{unreadable_file_error, CliOutput, CommandCtx};
 use crate::cli::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ScheduleAction, TokenAction,
     WebhookAction,
@@ -44,8 +45,9 @@ pub(super) async fn handle_pack(ctx: &CommandCtx<'_>, action: PackAction) -> Cli
             yes,
         } => {
             let Some(src) = from.or(source) else {
-                return CliOutput::err(
-                    "yunta pack update: specify `<source>` or `--from <source>`\n".into(),
+                return ctx.render_usage_error(
+                    "missing_pack_source",
+                    "Specify `<source>` or `--from <source>`.",
                     2,
                 );
             };
@@ -107,13 +109,7 @@ pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAct
             let source = match tokio::fs::read_to_string(&file).await {
                 Ok(s) => s,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!(
-                            "yunta config save: cannot read `{}`: {err}\n",
-                            file.display()
-                        ),
-                        1,
-                    );
+                    return ctx.render_error_with_code(&unreadable_file_error(&file, &err), 1);
                 }
             };
             save_file(ctx, scope, source, expected, force).await
@@ -181,24 +177,19 @@ pub(super) async fn handle_policy(ctx: &CommandCtx<'_>, action: Option<PolicyAct
             let raw = match tokio::fs::read_to_string(&file).await {
                 Ok(s) => s,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!(
-                            "yunta policy save: cannot read `{}`: {err}\n",
-                            file.display()
-                        ),
-                        1,
-                    );
+                    return ctx.render_error_with_code(&unreadable_file_error(&file, &err), 1);
                 }
             };
             let policy: Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(err) => {
-                    return CliOutput::err(
-                        format!(
-                            "yunta policy save: invalid policy JSON in `{}`: {err}\n",
-                            file.display()
-                        ),
-                        2,
+                    tracing::warn!(path = %file.display(), error = %err, "invalid policy JSON");
+                    return ctx.render_error(
+                        &ProtocolError::invalid(
+                            "invalid_policy_json",
+                            format!("Invalid policy JSON in `{}`.", file.display()),
+                        )
+                        .with_fix("Fix the JSON syntax and try again."),
                     );
                 }
             };
@@ -247,7 +238,11 @@ pub(super) async fn handle_doctor(
     }
     if box_mode {
         if command.is_empty() {
-            return CliOutput::err("yunta doctor --box: missing command after `--`\n".into(), 2);
+            return ctx.render_usage_error(
+                "missing_box_command",
+                "Missing command after `--` for `yunta doctor --box`.",
+                2,
+            );
         }
         let mut params = serde_json::Map::new();
         params.insert("command".to_string(), json!(command));
@@ -335,9 +330,13 @@ pub(super) async fn handle_doctor(
             let rendered = ctx.draw(&doc, true);
             return CliOutput::err(rendered, 1);
         }
-        return CliOutput::err(
-            "daemon is in maintenance mode; run `yunta migrate --apply`\n".into(),
-            1,
+        return ctx.render_error(
+            &ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("maintenance_mode"),
+                "The daemon is in maintenance mode.",
+            )
+            .with_fix("Run `yunta migrate --apply`."),
         );
     }
 
@@ -559,19 +558,24 @@ pub(super) async fn handle_diagnose(
     let bundle: DiagnoseBundle = match serde_json::from_value(val.clone()) {
         Ok(b) => b,
         Err(err) => {
-            return CliOutput::err(
-                format!("yunta diagnose: invalid diagnostic payload from daemon: {err}\n"),
-                1,
-            );
+            tracing::warn!(error = %err, "invalid diagnostic payload from daemon");
+            return ctx.render_error(&ProtocolError::internal(
+                "The daemon returned an unreadable diagnostic payload.",
+            ));
         }
     };
     if let Err(err) = write_diagnose_archive(&output_path, &bundle) {
-        return CliOutput::err(
-            format!(
-                "yunta diagnose: failed writing archive `{}`: {err}\n",
-                output_path.display()
-            ),
-            1,
+        tracing::warn!(path = %output_path.display(), error = %err, "failed writing diagnostic archive");
+        return ctx.render_error(
+            &ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("diagnose_write_failed"),
+                format!(
+                    "Failed writing diagnostic archive `{}`.",
+                    output_path.display()
+                ),
+            )
+            .with_fix("Check directory permissions and available disk space, then try again."),
         );
     }
 
@@ -677,8 +681,9 @@ pub(super) async fn handle_daemon(ctx: &CommandCtx<'_>, action: DaemonAction) ->
         DaemonAction::Stop => ctx.exec(Method::DaemonStop, json!({})).await,
         DaemonAction::Restart => ctx.exec(Method::DaemonRestart, json!({})).await,
         #[cfg(unix)]
-        DaemonAction::Start(_) | DaemonAction::Install { .. } => CliOutput::err(
-            "daemon start and install run locally via the `yunta` binary\n".into(),
+        DaemonAction::Start(_) | DaemonAction::Install { .. } => ctx.render_usage_error(
+            "daemon_binary_required",
+            "Daemon start and install run locally via the `yunta` binary.",
             2,
         ),
     }

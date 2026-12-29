@@ -165,6 +165,50 @@ pub struct ScopeConfigState {
     pub last_saved_source: Option<String>,
 }
 
+/// Origin of `TuiApp::last_error` so successful unrelated background refreshes never clear
+/// an error from another domain before the user reads or dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErrorSource {
+    Generic,
+    ProjectInit,
+    Migration,
+    ProviderModels,
+    Practice,
+    NewRunStart,
+    ConfigSave(SettingsScope),
+    WorkflowSave(String),
+}
+
+fn is_connection_error(err: &ProtocolError) -> bool {
+    use yunta_protocol::error::rule;
+    if matches!(
+        err.rule.as_deref(),
+        Some(
+            "daemon_offline"
+                | rule::DAEMON_UNREACHABLE
+                | rule::DAEMON_START_TIMEOUT
+                | rule::DAEMON_SPAWN_FAILED
+                | rule::DAEMON_CONNECT_ABORTED
+                | rule::DAEMON_CLOSED
+                | rule::DAEMON_DISCONNECTED
+                | rule::DAEMON_PERMISSION_DENIED
+                | rule::DAEMON_STALE_SOCKET
+                | rule::SERVER_UNREACHABLE
+                | rule::TLS_UNTRUSTED
+                | rule::TLS_PEM_IO
+                | rule::INVALID_CLIENT_IDENTITY
+                | rule::REQUEST_TIMEOUT
+                | rule::NETWORK_UNREACHABLE
+                | rule::WS_HTTP_STATUS
+                | rule::WS_CONNECT
+                | rule::UNAVAILABLE
+        )
+    ) {
+        return true;
+    }
+    err.code == ErrorCode::Unavailable && err.rule.is_none()
+}
+
 /// What only the program in the terminal can do: it has the screen, the disk and the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Foreground {
@@ -346,6 +390,8 @@ pub struct TuiApp {
     pub last_prune_preview: Option<RunPruneResult>,
     pub notice: Option<String>,
     pub last_error: Option<ProtocolError>,
+    pub(crate) last_error_source: Option<ErrorSource>,
+    pub error_expanded: bool,
 }
 
 impl Default for TuiApp {
@@ -453,6 +499,8 @@ impl TuiApp {
             last_prune_preview: None,
             notice: None,
             last_error: None,
+            last_error_source: None,
+            error_expanded: false,
         }
     }
 
@@ -721,6 +769,20 @@ impl TuiApp {
     fn handle_key_on_screen(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         // The window of a run has one table for all its keys, those of the terminal included.
         if self.screen == ScreenId::Run && !self.is_covered() {
+            let run_typing = self
+                .run_screens
+                .shown()
+                .is_some_and(|s| s.field().is_some() || s.picking.is_some());
+            if self.last_error.is_some() && !run_typing {
+                if key.code == KeyCode::Char('E') {
+                    self.error_expanded = true;
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if key.code == KeyCode::Char('X') {
+                    self.clear_last_error();
+                    return UpdateOutcome::handled(Vec::new());
+                }
+            }
             return self.press_in_run(key, is_repeat);
         }
 
@@ -899,14 +961,17 @@ impl TuiApp {
             return self.handle_runner_view_key(key);
         }
 
-        // Command palette (`:` / `Ctrl+K`) and `?` contextual keymap overlays intercept first.
+        // Command palette (`:` / `Ctrl+K`), `?` keymap, and expanded error details intercept first.
         if self.palette.open {
             return self.handle_palette_key(key);
         }
         if self.show_help {
             return self.handle_help_key(key);
         }
-        // Open palette or contextual help from any non-typing mode (never while typing text or confirming).
+        if self.last_error.is_some() && self.error_expanded {
+            return self.handle_error_overlay_key(key);
+        }
+        // Open palette, contextual help, or error details/dismiss from any non-typing mode.
         if !self.is_typing_mode() && self.lifecycle_confirm.is_none() {
             if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL)
                 || (key.code == KeyCode::Char(':') && !self.space_chord)
@@ -925,9 +990,23 @@ impl TuiApp {
                 self.open_help();
                 return UpdateOutcome::handled(Vec::new());
             }
+            if self.last_error.is_some() {
+                if key.code == KeyCode::Char('E') {
+                    self.error_expanded = true;
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if key.code == KeyCode::Char('X') {
+                    self.clear_last_error();
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if key.code == KeyCode::Esc && !self.screen_owns_esc_over_error() {
+                    self.clear_last_error();
+                    return UpdateOutcome::handled(Vec::new());
+                }
+            }
         }
 
-        let outcome = match self.screen {
+        match self.screen {
             ScreenId::NewRun => self.handle_new_run_key(key),
             // Its keys are in its own table, and what covers it took this one.
             ScreenId::Run => UpdateOutcome::ignored(),
@@ -941,11 +1020,61 @@ impl TuiApp {
             ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key, is_repeat),
             ScreenId::Inbox => self.handle_inbox_key(key),
             ScreenId::Runs => self.handle_runs_key(key),
-        };
-        if outcome.handled {
-            self.last_error = None;
         }
-        outcome
+    }
+
+    fn handle_error_overlay_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        match key.code {
+            KeyCode::Char('E') | KeyCode::Enter => {
+                self.error_expanded = false;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Esc | KeyCode::Char('X' | 'q') => {
+                self.clear_last_error();
+                UpdateOutcome::handled(Vec::new())
+            }
+            _ => UpdateOutcome::handled(Vec::new()),
+        }
+    }
+
+    fn screen_owns_esc_over_error(&self) -> bool {
+        self.space_chord
+            || self.filter_active
+            || (matches!(self.screen, ScreenId::Inbox | ScreenId::Runs)
+                && !self.run_filter.is_empty())
+            || (self.screen == ScreenId::Health && self.health.inspecting)
+            || matches!(
+                self.screen,
+                ScreenId::EditorDiagnostics | ScreenId::NewRun | ScreenId::Run
+            )
+    }
+
+    pub(crate) fn set_last_error(&mut self, error: ProtocolError) {
+        self.set_last_error_for(ErrorSource::Generic, error);
+    }
+
+    pub(crate) fn set_last_error_for(&mut self, source: ErrorSource, error: ProtocolError) {
+        self.last_error = Some(error);
+        self.last_error_source = Some(source);
+        self.error_expanded = false;
+    }
+
+    pub(crate) fn clear_last_error(&mut self) {
+        self.last_error = None;
+        self.last_error_source = None;
+        self.error_expanded = false;
+    }
+
+    pub(crate) fn clear_last_error_if(
+        &mut self,
+        predicate: impl FnOnce(Option<&ErrorSource>, &ProtocolError) -> bool,
+    ) {
+        let Some(err) = self.last_error.as_ref() else {
+            return;
+        };
+        if predicate(self.last_error_source.as_ref(), err) {
+            self.clear_last_error();
+        }
     }
 
     /// Returns `true` when any text input buffer or modal confirmation owns printable keys.
@@ -975,6 +1104,10 @@ impl TuiApp {
         }
         if self.show_help {
             self.show_help = false;
+            return true;
+        }
+        if self.last_error.is_some() && self.error_expanded {
+            self.error_expanded = false;
             return true;
         }
         if self.lifecycle_confirm.take().is_some() || self.close_runner_view() {
@@ -1744,7 +1877,9 @@ impl TuiApp {
             }
             News::ProjectInitialized { project, view } => {
                 self.init_applying = false;
-                self.last_error = None;
+                self.clear_last_error_if(|source, _| {
+                    matches!(source, Some(ErrorSource::ProjectInit))
+                });
                 self.notice = Some(format!(
                     "Initialized project config ({}; test: {}).",
                     view.primary_provider, view.test_command
@@ -1771,15 +1906,23 @@ impl TuiApp {
             } => {
                 if dry_run {
                     self.init_previews.remove(&project);
-                    self.notice = Some(format!("Project init preview failed: {}", error.fix));
+                    self.notice = Some(format!(
+                        "Project init preview failed: {}",
+                        yunta_render::views::present_error(&error).inline_text()
+                    ));
                 } else {
                     self.init_applying = false;
-                    self.last_error = Some(error);
+                    self.set_last_error_for(ErrorSource::ProjectInit, error);
                 }
             }
             News::MigrationPlanLoaded(plan) => {
                 self.migrations.loading = false;
                 self.migrations.error = None;
+                self.clear_last_error_if(|source, err| {
+                    matches!(source, Some(ErrorSource::Migration))
+                        || err.rule.as_deref()
+                            == Some(yunta_protocol::error::rule::MIGRATION_REQUIRED)
+                });
                 let items_changed = self
                     .migrations
                     .plan
@@ -1801,6 +1944,11 @@ impl TuiApp {
                 self.migrations.applying = false;
                 self.migrations.disarm_confirm();
                 self.migrations.error = None;
+                self.clear_last_error_if(|source, err| {
+                    matches!(source, Some(ErrorSource::Migration))
+                        || err.rule.as_deref()
+                            == Some(yunta_protocol::error::rule::MIGRATION_REQUIRED)
+                });
                 let count = result.applied.len();
                 let noun = if count == 1 {
                     "migration"
@@ -1846,9 +1994,12 @@ impl TuiApp {
                 self.migrations.applying = false;
                 self.migrations.disarm_confirm();
                 self.migrations.error = Some(err.clone());
-                self.last_error = Some(err);
+                self.set_last_error_for(ErrorSource::Migration, err);
             }
             News::ProviderModelsLoaded { refresh, lists } => {
+                self.clear_last_error_if(|source, _| {
+                    matches!(source, Some(ErrorSource::ProviderModels))
+                });
                 effects.extend(self.take_model_lists(refresh, &lists));
             }
             News::ProviderModelsFailed { refresh, error } => {
@@ -1856,8 +2007,9 @@ impl TuiApp {
                 let migrates = error.code == ErrorCode::Unavailable
                     && error.rule.as_deref() == Some("migration_required");
                 if !migrates {
-                    self.model_lists_error = Some(error.fix.clone());
-                    self.last_error = Some(error);
+                    self.model_lists_error =
+                        Some(yunta_render::views::present_error(&error).inline_text());
+                    self.set_last_error_for(ErrorSource::ProviderModels, error);
                 }
             }
             News::ProviderQuotasRead { refresh, answer } => {
@@ -1871,12 +2023,16 @@ impl TuiApp {
                     .insert(provider, ProviderProbe::Answered(result));
             }
             News::ProviderProbeFailed { provider, error } => {
-                self.provider_probes
-                    .insert(provider, ProviderProbe::Failed(error.fix));
+                self.provider_probes.insert(
+                    provider,
+                    ProviderProbe::Failed(yunta_render::views::present_error(&error).inline_text()),
+                );
             }
             News::RunsLoaded(runs) => {
                 self.connection.connected = true;
-                self.last_error = None;
+                self.clear_last_error_if(|source, err| {
+                    matches!(source, Some(ErrorSource::Generic) | None) && is_connection_error(err)
+                });
                 let mut existing_by_id: BTreeMap<RunId, RunView> =
                     self.runs.drain(..).map(|r| (r.id.clone(), r)).collect();
                 let mut merged = BTreeMap::<RunId, RunView>::new();
@@ -1993,6 +2149,9 @@ impl TuiApp {
                 self.practice = next_root;
                 match result {
                     Ok(run) => {
+                        self.clear_last_error_if(|source, _| {
+                            matches!(source, Some(ErrorSource::Practice))
+                        });
                         self.notice = Some(format!("Practice project in {}", root.display()));
                         self.upsert_run(run.clone());
                         if open {
@@ -2000,7 +2159,7 @@ impl TuiApp {
                             effects.extend(self.open_the_decision_of(&run).effects);
                         }
                     }
-                    Err(err) => self.last_error = Some(err),
+                    Err(err) => self.set_last_error_for(ErrorSource::Practice, err),
                 }
             }
             News::RunStarted {
@@ -2064,7 +2223,10 @@ impl TuiApp {
                 }
             }
             News::RunRefused { run_id, error } => {
-                self.tell_about_run(&run_id, error.fix);
+                self.tell_about_run(
+                    &run_id,
+                    yunta_render::views::present_error(&error).inline_text(),
+                );
             }
             News::RunResumed(resumed) => {
                 let run_id = resumed.run.id.clone();
@@ -2113,7 +2275,7 @@ impl TuiApp {
                         .as_ref()
                         .is_some_and(|e| e.rule.as_deref() == Some("migration_required"))
                     {
-                        self.last_error = None;
+                        self.clear_last_error();
                     }
                     let busy_input = self.is_typing_mode()
                         || self.lifecycle_confirm.is_some()
@@ -2153,7 +2315,7 @@ impl TuiApp {
                         .as_ref()
                         .is_some_and(|e| e.rule.as_deref() == Some("migration_required"))
                     {
-                        self.last_error = None;
+                        self.clear_last_error();
                     }
                     self.migrations.disarm_confirm();
                     if !self
@@ -2218,7 +2380,10 @@ impl TuiApp {
                 if cfg.fields.generation == generation {
                     match result {
                         Ok(preview) if preview.source == cfg.source => cfg.fields.resolve(preview),
-                        Err(err) => cfg.fields.preview_error = Some(err.fix),
+                        Err(err) => {
+                            cfg.fields.preview_error =
+                                Some(yunta_render::views::present_error(&err).inline_text())
+                        }
                         _ => {}
                     }
                     effects.extend(self.open_awaited_list(scope, true));
@@ -2325,7 +2490,9 @@ impl TuiApp {
                 scope,
                 saved_source,
             } => {
-                self.last_error = None;
+                self.clear_last_error_if(
+                    |source, _| matches!(source, Some(ErrorSource::ConfigSave(s)) if *s == scope),
+                );
                 let matches_recovery = self.editor_recovery.as_ref().is_some_and(|r| {
                     matches!(r.target, EditorTarget::Config { scope: s } if s == scope)
                         && r.source == saved_source
@@ -2400,20 +2567,25 @@ impl TuiApp {
             }
             News::ConfigSaveConflict { scope, message } => {
                 self.config_state_mut(scope).saving = false;
-                self.last_error = Some(ProtocolError::new(
-                    yunta_protocol::error::ErrorCode::Conflict,
-                    Some("revision_conflict"),
-                    message.clone(),
-                ));
                 let can_replace = self.editor_recovery.as_ref().is_none_or(
                     |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
                 );
                 if !can_replace {
-                    self.notice = Some(format!(
-                        "Save conflict (409) on {} config; active recovery buffer preserved.",
-                        scope.as_str()
-                    ));
+                    self.set_last_error_for(
+                        ErrorSource::ConfigSave(scope),
+                        ProtocolError::new(
+                            yunta_protocol::error::ErrorCode::Conflict,
+                            Some("revision_conflict"),
+                            format!(
+                                "Save conflict on {} config; active recovery buffer preserved.",
+                                scope.as_str()
+                            ),
+                        ),
+                    );
                 } else {
+                    self.clear_last_error_if(|source, _| {
+                        matches!(source, Some(ErrorSource::ConfigSave(s)) if *s == scope)
+                    });
                     let (source, expected_revision) = self
                         .editor_recovery
                         .as_ref()
@@ -2434,7 +2606,7 @@ impl TuiApp {
                         diagnostics: Vec::new(),
                         editor_error: None,
                         conflict_notice: Some(format!(
-                            "Save conflict (409) on {} config: {message}",
+                            "Save conflict on {} config: {message}",
                             scope.as_str()
                         )),
                         ready_to_save: false,
@@ -2496,7 +2668,9 @@ impl TuiApp {
                 }
             }
             News::WorkflowSaved(saved) => {
-                self.last_error = None;
+                self.clear_last_error_if(|source, _| {
+                    matches!(source, Some(ErrorSource::WorkflowSave(name)) if name == &saved.name)
+                });
                 if self.saving_workflow.as_deref() == Some(saved.name.as_str()) {
                     self.saving_workflow = None;
                 }
@@ -2521,11 +2695,6 @@ impl TuiApp {
                 if self.saving_workflow.as_deref() == Some(name.as_str()) {
                     self.saving_workflow = None;
                 }
-                self.last_error = Some(ProtocolError::new(
-                    yunta_protocol::error::ErrorCode::Conflict,
-                    Some("revision_conflict"),
-                    message.clone(),
-                ));
                 // The buffer being saved stays as the recovery of its own workflow until the save
                 // settles, so a conflict finds the edits there.
                 let own = |recovery: &&mut EditorRecoveryState| matches!(&recovery.target, EditorTarget::Workflow { name: n, .. } if *n == name);
@@ -2534,19 +2703,38 @@ impl TuiApp {
                         recovery.diagnostics.clear();
                         recovery.editor_error = None;
                         recovery.conflict_notice =
-                            Some(format!("Save conflict (409) on {name}.yaml: {message}"));
+                            Some(format!("Save conflict on {name}.yaml: {message}"));
                         recovery.ready_to_save = false;
                         recovery.confirm_discard = false;
                         recovery.scroll = 0;
+                        self.clear_last_error_if(|source, _| {
+                            matches!(source, Some(ErrorSource::WorkflowSave(n)) if n == &name)
+                        });
                         self.palette.open = false;
                         self.screen = ScreenId::EditorDiagnostics;
                     }
                     Some(_) => {
-                        self.notice = Some(format!(
-                            "Save conflict (409) on {name}.yaml; active recovery buffer preserved."
-                        ));
+                        self.set_last_error_for(
+                            ErrorSource::WorkflowSave(name.clone()),
+                            ProtocolError::new(
+                                yunta_protocol::error::ErrorCode::Conflict,
+                                Some("revision_conflict"),
+                                format!(
+                                    "Save conflict on {name}.yaml; active recovery buffer preserved."
+                                ),
+                            ),
+                        );
                     }
-                    None => {}
+                    None => {
+                        self.set_last_error_for(
+                            ErrorSource::WorkflowSave(name.clone()),
+                            ProtocolError::new(
+                                yunta_protocol::error::ErrorCode::Conflict,
+                                Some("revision_conflict"),
+                                format!("Save conflict on {name}.yaml: {message}"),
+                            ),
+                        );
+                    }
                 }
             }
             News::MetricsSummaryLoaded(summary) => {
@@ -2657,7 +2845,7 @@ impl TuiApp {
                         self.saving_workflow = None;
                     }
                 }
-                self.last_error = Some(error.clone());
+                let mut matched = false;
                 if let Some(recovery) = &mut self.editor_recovery {
                     let matches_target = match (&recovery.target, scope) {
                         (EditorTarget::Config { scope: rec_scope }, Some(err_scope)) => {
@@ -2669,14 +2857,25 @@ impl TuiApp {
                         _ => false,
                     };
                     if matches_target {
+                        matched = true;
+                        let presented = yunta_render::views::present_error(&error).inline_text();
                         recovery.editor_error =
-                            Some(format!("Save failed for {label}: {}", error.fix));
+                            Some(format!("Save failed for {label}: {presented}"));
                         if recovery.conflict_notice.is_none() {
                             recovery.ready_to_save = true;
                         }
                         self.palette.open = false;
                         self.screen = ScreenId::EditorDiagnostics;
                     }
+                }
+                if !matched {
+                    let source = match scope {
+                        Some(s) => ErrorSource::ConfigSave(s),
+                        None => ErrorSource::WorkflowSave(
+                            label.strip_suffix(".yaml").unwrap_or(&label).to_string(),
+                        ),
+                    };
+                    self.set_last_error_for(source, error);
                 }
             }
             News::Error(err) => {
@@ -2706,7 +2905,7 @@ impl TuiApp {
                         effects.push(Effect::LoadMigrationPlan);
                     }
                 } else {
-                    self.last_error = Some(err);
+                    self.set_last_error(err);
                 }
             }
         }
@@ -2969,6 +3168,7 @@ impl TuiApp {
             || self.show_help
             || self.lifecycle_confirm.is_some()
             || self.practice_prompt
+            || (self.last_error.is_some() && self.error_expanded)
     }
 
     /// The file the action waiting for confirmation writes, while there is one to read.

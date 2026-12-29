@@ -15,7 +15,7 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure,
-    LimitStop, NoteKey,
+    InfraCause, LimitStop, NoteKey,
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
@@ -54,11 +54,13 @@ use crate::tools::validate::{
 /// Inconclusive checks require an infrastructure decision, never code repair.
 pub(super) fn inconclusive_check(v: &yunta_exec::judge::CheckVerdict) -> Option<Failure> {
     (v.status == CheckStatus::NoResult).then(|| Failure::Infra {
-        detail: format!(
-            "{}: {}",
-            v.id,
-            v.cause.as_deref().unwrap_or(&v.distilled_output)
-        ),
+        cause: InfraCause::CheckUnavailable {
+            detail: format!(
+                "{}: {}",
+                v.id,
+                v.cause.as_deref().unwrap_or(&v.distilled_output)
+            ),
+        },
         retries: v.infra_retries,
     })
 }
@@ -99,7 +101,7 @@ pub(crate) async fn judge_specs_with_command_specs(
 ) -> Result<JudgmentReport, LaunchFailure> {
     let active_policy = engine.active_policy();
     let base_secrets = engine.collect_redaction_secrets();
-    judge_specs_core(
+    Box::pin(judge_specs_core(
         phase,
         specs,
         tree,
@@ -116,7 +118,7 @@ pub(crate) async fn judge_specs_with_command_specs(
         env_bindings,
         timeout,
         clone_ms,
-    )
+    ))
     .await
 }
 
@@ -376,7 +378,9 @@ async fn audit_of_session(
 
 fn checkout_not_inspected() -> ClosingVerdict {
     ClosingVerdict::Terminal(Failure::Infra {
-        detail: "Cannot inspect the task checkout before judgment".into(),
+        cause: InfraCause::CheckUnavailable {
+            detail: "Cannot inspect the task checkout before judgment".into(),
+        },
         retries: 0,
     })
 }
@@ -711,7 +715,9 @@ pub(crate) async fn evaluate_closing_judgment(
                             proof_failures.push(spec.id.clone());
                         } else {
                             inconclusive = Some(Failure::Infra {
-                                detail: cause.clone(),
+                                cause: InfraCause::CheckUnavailable {
+                                    detail: cause.clone(),
+                                },
                                 retries: 0,
                             });
                         }
@@ -1849,7 +1855,7 @@ enum ProofError {
     MissingCheckout,
     #[error(transparent)]
     Checkout(#[from] yunta_workspace::git::WorkspaceError),
-    #[error("{}", .0.fix)]
+    #[error("{}", .0.problem)]
     Check(#[from] ProtocolError),
     /// The proof's launch was refused before it started: its step fails with the issue, so no
     /// caller shows this as text.
@@ -1899,18 +1905,22 @@ impl ProofBase<'_> {
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
                 (None, Some(name)) => {
-                    let name = yunta_domain::id::EnvName::parse(name).map_err(|e| {
-                        LaunchFailure::Engine(ProtocolError::invalid("environment", e.to_string()))
+                    let name = yunta_domain::id::EnvName::parse(name).map_err(|err| {
+                        tracing::warn!(%name, error = %err, "invalid environment name in proof check");
+                        LaunchFailure::Engine(
+                            ProtocolError::invalid("environment", "the environment name is invalid")
+                                .with_fix("Use a valid environment name in the check configuration."),
+                        )
                     })?;
                     Some(
-                        crate::environments::provision_virgin_envs_for_delivery(
+                        Box::pin(crate::environments::provision_virgin_envs_for_delivery(
                             engine,
                             self.run_id,
                             self.config,
                             &[name],
                             &jt.path,
                             nonce,
-                        )
+                        ))
                         .await?,
                     )
                 }
@@ -1925,7 +1935,7 @@ impl ProofBase<'_> {
                 .join("r")
                 .join(short)
                 .join(format!("proof-judge-{nonce}"));
-            let report = judge_specs_with_command_specs(
+            let report = Box::pin(judge_specs_with_command_specs(
                 engine,
                 JudgmentPhase::Proof,
                 std::slice::from_ref(spec),
@@ -1937,7 +1947,7 @@ impl ProofBase<'_> {
                 bindings.as_ref(),
                 self.config.run.limits.judgment_timeout(),
                 u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-            )
+            ))
             .await;
             if let Some(lease) = lease {
                 crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;

@@ -29,9 +29,9 @@ use yunta_desktop::windows::tearoff::execute_canonical_tear_off;
 use yunta_desktop::workspace::{CONFIRMATION_ARM_LOCK_MS, OVERVIEW_SESSION_ID};
 use yunta_desktop::{
     build_app_menus, build_keybindings, load_workspace_geometry, save_workspace_geometry,
-    ConfirmationBlockReason, DaemonConnection, DaemonOption, DesktopStore, DesktopTransport,
-    MainWindow, OperationalState, PersistedWorkspaceGeometry, TearOffToggleOutcome, WindowGeometry,
-    WindowOrigin,
+    ConfirmationBlockReason, DaemonConnection, DaemonOption, DaemonProblem, DesktopStore,
+    DesktopTransport, MainWindow, OperationalState, PersistedWorkspaceGeometry,
+    TearOffToggleOutcome, WindowGeometry, WindowOrigin,
 };
 use yunta_desktop::{DaemonTarget, TargetDesktopTransport};
 use yunta_domain::id::OptionId;
@@ -156,7 +156,7 @@ async fn gpui_multi_window_tearoff_continuity_holds(cx: &mut TestAppContext) {
         OperationalState::Normal,
         OperationalState::Empty,
         OperationalState::Loading,
-        OperationalState::Error("daemon disconnected".to_string()),
+        OperationalState::Error(DaemonProblem::offline("daemon disconnected")),
         OperationalState::ReadOnly("viewer role".to_string()),
         OperationalState::PolicyOff("policy disabled".to_string()),
     ];
@@ -833,7 +833,7 @@ async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
     );
 
     // 2. Error recovery via apply_runs_snapshot & health_policy_off isolation.
-    live_store.operational_state = OperationalState::Error("socket lost".to_string());
+    live_store.operational_state = OperationalState::Error(DaemonProblem::offline("socket lost"));
     live_store.apply_runs_snapshot(Vec::new());
     assert_eq!(live_store.operational_state, OperationalState::Empty);
     live_store.health_policy_off = Some("org policy hides metrics".to_string());
@@ -3037,7 +3037,8 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
         }
         // Lagged RunsSnapshot recovery after a transient Error must restore ReadOnly, never Normal.
         ro_store.update(cx, |s, _| {
-            s.operational_state = OperationalState::Error("transient disconnect".to_string());
+            s.operational_state =
+                OperationalState::Error(DaemonProblem::offline("transient disconnect"));
             s.apply_runs_snapshot(Vec::new());
             assert!(
                 matches!(s.operational_state, OperationalState::ReadOnly(_)),
@@ -3389,7 +3390,8 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
         .expect("sample run");
     store.update(&mut main_cx, |s, cx| {
         s.open_factory_tab(FactorySection::Settings);
-        s.operational_state = OperationalState::Error("transient socket error".to_string());
+        s.operational_state =
+            OperationalState::Error(DaemonProblem::offline("transient socket error"));
         s.apply_runs_snapshot(vec![sample_run]);
         assert_eq!(
             s.active_session_id, OVERVIEW_SESSION_ID,
@@ -5948,7 +5950,7 @@ fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
     keep_two_runs(&mut store);
     let before = store.pending_decision_count();
     assert_ne!(before, 0);
-    store.connection_state = ConnectionState::Disconnected("offline".into());
+    store.connection_state = ConnectionState::Disconnected(DaemonProblem::offline("offline"));
     assert_eq!(store.pending_decision_count(), before);
 }
 
@@ -8815,7 +8817,15 @@ mod new_run_script {
                         "a run.start asks for the answer as soon as the run exists"
                     );
                     same(&start.follows, &None, "what it follows");
-                    same(&start.run, &self.request(sent), "what is started");
+                    assert!(
+                        start.run.idempotency_key.is_some(),
+                        "every run.start carries an idempotency key"
+                    );
+                    let run = RunRequest {
+                        idempotency_key: None,
+                        ..start.run
+                    };
+                    same(&run, &self.request(sent), "what is started");
                 }
                 Step::NothingSent {} => self.nothing_sent(),
                 Step::FieldShows { field, text } => {
@@ -9935,7 +9945,8 @@ mod new_run_script {
         let mut desk = Desk::open(cx, &script());
         desk.take(json!([step("open"), asked("acme/build"), step("report")]));
         desk.store.update(&mut desk.cx, |s, cx| {
-            s.connection_state = ConnectionState::Disconnected("socket closed".into());
+            s.connection_state =
+                ConnectionState::Disconnected(DaemonProblem::offline("socket closed"));
             cx.notify();
         });
         assert_eq!(
@@ -10682,4 +10693,477 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
         },
         "workspace creation sets managed state",
     );
+}
+
+/// Typed `DaemonProblem` variants classify protocol errors without exposing `error.data`, render
+/// variant-specific actionable buttons across `TearOffWindow` and `NewRun`, and clear cached
+/// project/workspace/role state on `Unauthenticated` or `Forbidden` responses.
+/// Reached by: `crates/desktop/src/errors.rs`, `crates/desktop/src/windows/tearoff.rs`,
+/// `crates/desktop/src/new_run.rs`, `crates/desktop/src/connection.rs`
+#[gpui::test]
+fn typed_daemon_problem_variants_render_actionable_banners_and_clear_unauthorized_state(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Modifiers;
+    use yunta_desktop::new_run::StartAccess;
+    use yunta_desktop::workspace::{ConnectionState, ProjectEntry};
+    use yunta_domain::workspaces::{Access, Workspace};
+    use yunta_protocol::error::{rule, ErrorCode};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::RemediationAction;
+    use yunta_render::new_run::{Remedy, WayOut};
+
+    // 1. Every error classification maps cleanly and never leaks raw `data` or `{code} ({rule}):`.
+    let cases = [
+        (
+            ProtocolError::new(ErrorCode::Unavailable, None, "Daemon socket unavailable.")
+                .with_data(json!({"raw_trace": "leak-unavailable"})),
+            "Offline",
+            "leak-unavailable",
+        ),
+        (
+            ProtocolError::new(ErrorCode::Unauthenticated, Some("auth"), "Token expired.")
+                .with_data(json!({"bearer": "leak-token"})),
+            "Unauthenticated",
+            "leak-token",
+        ),
+        (
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("forbidden"),
+                "Run access denied.",
+            )
+            .with_data(json!({"acl": "leak-acl"})),
+            "Forbidden",
+            "leak-acl",
+        ),
+        (
+            ProtocolError::new(
+                ErrorCode::Incompatible,
+                Some("protocol_mismatch"),
+                "Client and daemon differ.",
+            )
+            .with_data(json!({"handshake": "leak-handshake"})),
+            "Incompatible",
+            "leak-handshake",
+        ),
+        (
+            ProtocolError::new(
+                ErrorCode::Refused,
+                Some(rule::MIGRATION_REQUIRED),
+                "Pending schema migrations.",
+            )
+            .with_data(json!({"sql": "leak-sql"})),
+            "Maintenance",
+            "leak-sql",
+        ),
+        (
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("internal_db"),
+                "Database query failed.",
+            )
+            .with_data(json!({"sql": "leak-db"})),
+            "RequestFailed",
+            "leak-db",
+        ),
+    ];
+
+    let mut problems = Vec::new();
+    for (err, expected_variant, forbidden_leak) in &cases {
+        let problem = DaemonProblem::from_protocol_error(err);
+        let variant_name = match &problem {
+            DaemonProblem::Offline(_) => "Offline",
+            DaemonProblem::Unauthenticated(_) => "Unauthenticated",
+            DaemonProblem::Forbidden(_) => "Forbidden",
+            DaemonProblem::Incompatible(_) => "Incompatible",
+            DaemonProblem::Maintenance(_) => "Maintenance",
+            DaemonProblem::RequestFailed(_) => "RequestFailed",
+        };
+        assert_eq!(variant_name, *expected_variant);
+        let inline = problem.info().inline_text();
+        assert!(
+            !inline.contains(forbidden_leak),
+            "inline error text leaked error.data: {inline}"
+        );
+        assert!(
+            !inline.contains("unauthenticated (")
+                && !inline.contains("forbidden (")
+                && !inline.contains("internal ("),
+            "inline error text leaked raw ProtocolError::Display prefix: {inline}"
+        );
+        let tech = problem
+            .info()
+            .technical_copy_text()
+            .expect("protocol error has allowlisted technical metadata");
+        assert!(tech.contains("code: "));
+        assert!(!tech.contains(forbidden_leak));
+        problems.push(problem);
+    }
+
+    // 2. Render TearOffWindow error banner for every variant and verify StartAccess remedies.
+    let preview = yunta_desktop::preview::build_preview_dataset();
+    let sample_run = preview.runs[0].clone();
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let backup_opt = DaemonOption {
+        id: "local:/tmp/yunta-backup.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let transport: Arc<dyn DesktopTransport> = Arc::new(StubTransport);
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                preview_opt.clone(),
+                vec![preview_opt, backup_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    main_cx.run_until_parked();
+
+    let open_run_id = store.read_with(&main_cx, |s, _| s.runs[0].id.clone());
+    store.update(&mut main_cx, |s, cx| {
+        s.switch_session(open_run_id.as_str());
+        s.open_file_tab("src/retry.rs".to_string(), Some(1));
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    main_cx.update(|_window, cx| {
+        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
+    });
+    main_cx.run_until_parked();
+
+    let tearoff_handle = cx
+        .update(|cx| cx.windows().into_iter().find(|w| *w != main_handle.into()))
+        .expect("tear-off window must be open");
+    let mut tearoff_cx = VisualTestContext::from_window(tearoff_handle, cx);
+
+    for problem in &problems {
+        store.update(&mut tearoff_cx, |s, cx| {
+            s.active_daemon.is_remote = true;
+            s.operational_state = OperationalState::Error(problem.clone());
+            s.connection_state = ConnectionState::Connected;
+            cx.notify();
+        });
+        tearoff_cx.run_until_parked();
+
+        assert!(tearoff_cx.debug_bounds("op-error-banner").is_some());
+        assert!(tearoff_cx.debug_bounds("op-error-headline").is_some());
+        assert!(tearoff_cx.debug_bounds("op-error-retry").is_some());
+        assert!(tearoff_cx.debug_bounds("op-error-copy-details").is_some());
+        match problem {
+            DaemonProblem::Unauthenticated(_) => {
+                assert!(tearoff_cx.debug_bounds("op-error-signin").is_some());
+            }
+            DaemonProblem::Forbidden(_) | DaemonProblem::Incompatible(_) => {
+                assert!(tearoff_cx.debug_bounds("op-error-switch").is_some());
+            }
+            DaemonProblem::Maintenance(_) => {
+                assert!(tearoff_cx.debug_bounds("op-error-migrations").is_some());
+            }
+            DaemonProblem::Offline(_) | DaemonProblem::RequestFailed(_) => {}
+        }
+
+        // StartAccess maps each typed problem to a clean Notice + Remedy.
+        let access = store.read_with(&tearoff_cx, |s, _| s.start_access());
+        match (problem, access) {
+            (DaemonProblem::Maintenance(_), StartAccess::Refused(notice)) => {
+                assert_eq!(
+                    notice.ways_out,
+                    vec![WayOut::Elsewhere(RemediationAction::RunMigrate)]
+                );
+            }
+            (_, StartAccess::Refused(notice)) => {
+                assert_eq!(notice.ways_out, vec![WayOut::Here(Remedy::CheckAgain)]);
+            }
+            (_, other) => panic!("expected StartAccess::Refused for {problem:?}, got {other:?}"),
+        }
+    }
+
+    // 3. Clicking op-error-copy-details copies allowlisted technical text to clipboard.
+    let copy_center = tearoff_cx
+        .debug_bounds("op-error-copy-details")
+        .unwrap()
+        .center();
+    tearoff_cx.simulate_click(copy_center, Modifiers::none());
+    tearoff_cx.run_until_parked();
+    let clip = tearoff_cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        clip.contains("code: ") && !clip.contains("leak-db"),
+        "clipboard details must carry allowlisted metadata only: {clip}"
+    );
+
+    // 4. Unauthenticated / Forbidden refresh clears unauthorized project & workspace state.
+    struct FailingRefreshTransport {
+        code: std::sync::Mutex<ErrorCode>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for FailingRefreshTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                let code = *self.code.lock().unwrap();
+                let res = match method {
+                    Method::RunList => Err(ProtocolError::new(
+                        code,
+                        Some("auth_gate"),
+                        "Authorization required for this workspace.",
+                    )),
+                    _ => Ok(json!({ "ok": true })),
+                };
+                self.notify.notify_waiters();
+                res
+            })
+        }
+    }
+
+    for auth_code in [ErrorCode::Unauthenticated, ErrorCode::Forbidden] {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let fail_transport: Arc<dyn DesktopTransport> = Arc::new(FailingRefreshTransport {
+            code: std::sync::Mutex::new(auth_code),
+            notify: Arc::clone(&notify),
+        });
+        let opt = DaemonOption {
+            id: "remote:https://auth.example".to_string(),
+            label: "auth".to_string(),
+            is_remote: true,
+            is_preview: false,
+        };
+        let (auth_store, _auth_conn) = cx.update(|cx| {
+            let s = cx.new(|_| {
+                let mut s = DesktopStore::new(
+                    opt.clone(),
+                    vec![opt],
+                    PersistedWorkspaceGeometry::default(),
+                    None,
+                );
+                s.runs = vec![sample_run.clone()];
+                s.projects = vec![ProjectEntry {
+                    name: "secret-repo".to_string(),
+                    path: "/srv/secret".to_string(),
+                }];
+                s.workspace_picker.items = vec![Workspace {
+                    id: "secret-ws".to_string(),
+                    name: "Secret".to_string(),
+                    projects: vec!["secret-repo".to_string()],
+                    project_access: Some(
+                        [("secret-repo".to_string(), Access::Run)]
+                            .into_iter()
+                            .collect(),
+                    ),
+                    ..Workspace::default()
+                }];
+                s.workspace_picker.selected = Some("secret-ws".to_string());
+                s.connected_role = Some(Role::Approver);
+                s
+            });
+            let c = cx.new(|cx| {
+                DaemonConnection::new(fail_transport, rt.handle().clone(), s.clone(), cx)
+            });
+            (s, c)
+        });
+        let auth_cx = VisualTestContext::from_window(main_handle.into(), cx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            auth_cx.run_until_parked();
+            let cleared = auth_store.read_with(&auth_cx, |s, _| {
+                matches!(
+                    s.connection_state,
+                    ConnectionState::Disconnected(
+                        DaemonProblem::Unauthenticated(_) | DaemonProblem::Forbidden(_)
+                    )
+                ) && s.runs.is_empty()
+                    && s.projects.is_empty()
+                    && s.workspace_picker.items.is_empty()
+                    && s.workspace_picker.selected.is_none()
+                    && s.connected_role.is_none()
+            });
+            if cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for unauthorized state clearing ({auth_code:?})"
+            );
+            let n = Arc::clone(&notify);
+            let _ = rt.block_on(async move {
+                tokio::task::yield_now().await;
+                tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+            });
+        }
+    }
+}
+
+/// The bottom `#status-notice` bar exposes an explicit `#status-notice-dismiss` control that clears
+/// the active notice on click.
+/// Reached by: `crates/desktop/src/windows/main_window/navigation.rs`
+#[gpui::test]
+fn status_notice_bar_is_dismissible_by_clicking_dismiss_button(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    use yunta_desktop::workspace::StatusNotice;
+    use yunta_protocol::error::ErrorCode;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta-notice-dismiss.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let err = ProtocolError::new(ErrorCode::Internal, Some("save"), "Could not save rule.")
+        .with_data(json!({"raw_error": "hidden-diagnostic"}));
+    let notice = StatusNotice::of_protocol_error(&err);
+    assert!(
+        !notice.message.contains("hidden-diagnostic")
+            && !notice.message.contains("internal (save):"),
+        "status notice must use clean present_error prose: {}",
+        notice.message
+    );
+
+    store.update(&mut main_cx, |s, cx| {
+        s.status_notice = Some(notice);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    assert!(main_cx.debug_bounds("status-notice").is_some());
+    let dismiss_bounds = main_cx
+        .debug_bounds("status-notice-dismiss")
+        .expect("#status-notice-dismiss must be rendered when status_notice is present");
+    main_cx.simulate_click(dismiss_bounds.center(), Modifiers::none());
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        assert!(
+            s.status_notice.is_none(),
+            "clicking #status-notice-dismiss must clear status_notice"
+        );
+    });
+    assert!(main_cx.debug_bounds("status-notice").is_none());
+}
+
+/// When spawning a local PTY fails on Unix, `TerminalPane` renders a plain-English fallback with a
+/// Retry action and an actionable switch to the read-only file inspector.
+/// Reached by: `crates/desktop/src/terminal/view.rs`, `crates/desktop/src/terminal/pty_unix.rs`
+#[cfg(unix)]
+#[gpui::test]
+fn terminal_pane_pty_spawn_failure_shows_actionable_fallback_and_inspector_switch(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Modifiers;
+    use yunta_desktop::terminal::TerminalPane;
+    use yunta_desktop::workspace::{TabKind, TerminalLaunchRequest};
+
+    let sample_run = yunta_desktop::preview::build_preview_dataset()
+        .runs
+        .into_iter()
+        .next()
+        .expect("sample run");
+    let local_opt = DaemonOption {
+        id: "local:/tmp/yunta-pty-fallback.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let store = cx.update(|cx| {
+        cx.new(|_| {
+            let mut s = DesktopStore::new(
+                local_opt.clone(),
+                vec![local_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            );
+            s.runs = vec![sample_run.clone()];
+            s.switch_session(sample_run.id.as_str());
+            s.bottom_dock_open = true;
+            s.pending_terminal_launch = Some(TerminalLaunchRequest {
+                program: "/nonexistent-yunta-shell-for-test".to_string(),
+                args: Vec::new(),
+                cwd: std::env::temp_dir(),
+            });
+            s
+        })
+    });
+
+    let term_handle = cx.add_window(|_, cx| TerminalPane::new(store.clone(), cx));
+    let mut term_cx = VisualTestContext::from_window(term_handle.into(), cx);
+    let _ = term_handle.update(&mut term_cx, |pane, _, cx| {
+        pane.sync_worktree_if_open(cx);
+    });
+    term_cx.run_until_parked();
+
+    assert!(term_cx.debug_bounds("terminal-fallback").is_some());
+    assert!(term_cx.debug_bounds("terminal-fallback-problem").is_some());
+    assert!(term_cx.debug_bounds("terminal-fallback-fix").is_some());
+    assert!(term_cx.debug_bounds("terminal-retry-spawn").is_some());
+    let inspector_bounds = term_cx
+        .debug_bounds("terminal-open-readonly-inspector")
+        .expect("PTY fallback must expose read-only file inspector switch button");
+
+    term_cx.simulate_click(inspector_bounds.center(), Modifiers::none());
+    term_cx.run_until_parked();
+
+    store.read_with(&term_cx, |s, _| {
+        assert!(
+            !s.bottom_dock_open,
+            "switching to read-only file inspector closes the failed terminal dock"
+        );
+        let tab = s
+            .active_session()
+            .and_then(|sess| sess.active_tab())
+            .expect("inspector opens a file tab");
+        assert!(matches!(tab.kind, TabKind::File { .. }));
+    });
 }

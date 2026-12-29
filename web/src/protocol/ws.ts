@@ -1,5 +1,11 @@
 import { version as clientVersion } from "../../package.json";
-import { PROTOCOL_VERSION, SUBSCRIPTION_EVENT_METHOD, type SubscriptionEvent } from "./generated";
+import { normalizeProtocolError, type YuntaRpcError } from "./client";
+import {
+  PROTOCOL_VERSION,
+  type ProtocolErrorCode,
+  SUBSCRIPTION_EVENT_METHOD,
+  type SubscriptionEvent,
+} from "./generated";
 
 export type WsConnectionState =
   "connecting" | "connected" | "reconnecting" | "disconnected" | "unauthenticated";
@@ -9,6 +15,7 @@ export interface WsStreamHandlers {
   onStateChange?: (state: WsConnectionState) => void;
   onReconnected?: () => void;
   onAuthProbeNeeded?: () => void;
+  onInitializeError?: (error: YuntaRpcError) => void;
 }
 
 interface WsEnvelope {
@@ -20,8 +27,31 @@ interface WsEnvelope {
   error?: {
     code?: number;
     message?: string;
-    data?: { code?: string; rule?: string };
+    data?: unknown;
   };
+}
+
+function wsRpcFallbackCode(code: number | undefined): ProtocolErrorCode {
+  switch (code) {
+    case -32005:
+      return "unauthenticated";
+    case -32004:
+      return "forbidden";
+    case -32002:
+      return "conflict";
+    case -32001:
+      return "not_found";
+    case -32003:
+      return "refused";
+    case -32006:
+      return "incompatible";
+    case -32007:
+      return "unavailable";
+    case -32602:
+      return "invalid";
+    default:
+      return "internal";
+  }
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -185,11 +215,25 @@ export class YuntaWsStream {
       if (frame.id !== undefined && frame.id === this.initRequestId) {
         this.initRequestId = null;
         if (frame.error) {
-          if (frame.error.data?.code === "unauthenticated" || frame.error.code === -32005) {
+          const rpcError = normalizeProtocolError(
+            frame.error,
+            wsRpcFallbackCode(frame.error.code),
+            frame.error.message || "Realtime connection initialization failed.",
+          );
+          if (rpcError.code === "unauthenticated" || frame.error.code === -32005) {
             this.stopped = true;
             this.setState("unauthenticated");
             socket.close(1008, "unauthenticated");
             return;
+          }
+          this.handlers.onInitializeError?.(rpcError);
+          if (
+            rpcError.code === "incompatible" ||
+            rpcError.code === "forbidden" ||
+            rpcError.code === "invalid"
+          ) {
+            this.stopped = true;
+            this.setState("disconnected");
           }
           socket.close(1011, "initialize failed");
           return;

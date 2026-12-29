@@ -71,6 +71,7 @@ pub(super) enum Does {
     Browse(String),
     Copy(String),
     ReadAgain,
+    RetryThread,
     EarlierEvents,
     VerifyReceipt,
     SaveReceipt(String),

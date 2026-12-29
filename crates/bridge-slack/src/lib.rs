@@ -54,7 +54,7 @@ use yunta_bridge::domain::bridges::{BridgeDescription, BridgeField};
 use yunta_bridge::domain::id::{DecisionId, OptionId, RunId};
 use yunta_bridge::domain::model::ModelPick;
 use yunta_bridge::protocol::bridges::rule;
-use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{rule as error_rule, ErrorCode, ProtocolError};
 use yunta_bridge::protocol::methods::{
     AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveParams, RunIdParams,
 };
@@ -488,9 +488,10 @@ async fn handle_slack_events(
     let env: SlackEventEnvelope = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
+            tracing::debug!(%e, "malformed Slack event JSON");
             return map_err_response(ProtocolError::invalid(
                 "invalid_slack_event",
-                format!("malformed Slack event JSON: {e}"),
+                "The Slack event payload is not valid JSON.",
             ));
         }
     };
@@ -647,12 +648,16 @@ async fn relay_in_thread(
             session: None,
         },
     };
-    let run_id = run.ok_or_else(|| run_not_found(NO_RUN_IN_THREAD))?;
+    let run_id = run.ok_or_else(|| {
+        run_not_found("No active Yunta run belongs to this Slack thread.")
+            .with_fix("Reply inside an active run thread or pass `--run <id>` in a channel.")
+    })?;
     if matches!(command, BridgeCommand::Decide { .. }) {
         return Err(ProtocolError::refused(
             "confirmation_modal_required",
-            "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
-        ));
+            "Slack decisions require a confirmation modal.",
+        )
+        .with_fix("Click the decision card button or run `/yunta decide`."));
     }
     if command == BridgeCommand::Status {
         let (plain, blocks) = message_of_run(state, person, run_id).await?;
@@ -701,8 +706,9 @@ fn read_in_thread(command: &str) -> Result<WrittenCommand, ProtocolError> {
     if written.run.is_some() {
         return Err(ProtocolError::invalid(
             "unsupported_run_flag",
-            "a thread belongs to one run, so its commands take no `--run`; reply in the thread of the run you mean, or send `/yunta` in the channel",
-        ));
+            "A thread belongs to one run, so its commands do not take `--run`.",
+        )
+        .with_fix("Reply in the thread of the run you mean, or send `/yunta` in the channel."));
     }
     Ok(written)
 }
@@ -732,10 +738,10 @@ fn slack_lines(command: &str, outcome: Result<&Applied, &ProtocolError>) -> Vec<
 }
 
 /// Why a command, or a shortcut, in a thread no run belongs to is refused.
-const NO_RUN_IN_THREAD: &str = "no active Yunta run associated with this Slack message thread";
+const NO_RUN_IN_THREAD: &str = "No active Yunta run belongs to this Slack thread.";
 
 fn run_not_found(why: &str) -> ProtocolError {
-    ProtocolError::new(ErrorCode::NotFound, Some("run_not_found"), why)
+    ProtocolError::new(ErrorCode::NotFound, Some(error_rule::RUN_NOT_FOUND), why)
 }
 
 #[derive(Debug, Deserialize)]
@@ -803,9 +809,10 @@ async fn handle_slack_commands(
     let form: SlackSlashForm = match serde_urlencoded::from_bytes(&body) {
         Ok(f) => f,
         Err(e) => {
+            tracing::debug!(%e, "malformed Slack slash command form body");
             return map_err_response(ProtocolError::invalid(
                 "invalid_slack_form",
-                format!("malformed Slack slash command form body: {e}"),
+                "The Slack slash command payload is malformed.",
             ));
         }
     };
@@ -880,9 +887,8 @@ async fn run_slash_command(
         None => runs::of_channel(person, place, &written).await?,
     };
     let choice = choice.ok_or_else(|| {
-        run_not_found(
-            "no active Yunta run found for this Slack channel or thread; pass `--run <id>` or reply inside a run thread",
-        )
+        run_not_found("No active Yunta run was found for this Slack channel or thread.")
+            .with_fix("Pass `--run <id>` or reply inside a run thread.")
     })?;
     let run_id = match choice {
         RunChoice::Run(run_id) => run_id,
@@ -902,8 +908,9 @@ async fn run_slash_command(
             let Some(trigger) = trigger else {
                 return Err(ProtocolError::refused(
                     "confirmation_modal_required",
-                    "Slack `/yunta decide` requires a `trigger_id` to open the 2-step confirmation modal; click a decision button instead",
-                ));
+                    "Slack `/yunta decide` requires a trigger to open the confirmation modal.",
+                )
+                .with_fix("Click a decision button instead."));
             };
             let answer = Answer {
                 option,
@@ -1075,18 +1082,20 @@ async fn handle_slack_interactions(
     let form: SlackInteractionForm = match serde_urlencoded::from_bytes(&body) {
         Ok(f) => f,
         Err(e) => {
+            tracing::debug!(%e, "malformed Slack interaction form body");
             return map_err_response(ProtocolError::invalid(
                 "invalid_slack_interaction",
-                format!("malformed Slack interaction form body: {e}"),
+                "The Slack interaction form payload is malformed.",
             ));
         }
     };
     let payload: SlackInteractionPayload = match serde_json::from_str(&form.payload) {
         Ok(p) => p,
         Err(e) => {
+            tracing::debug!(%e, "malformed Slack interaction JSON payload");
             return map_err_response(ProtocolError::invalid(
                 "invalid_slack_interaction",
-                format!("malformed Slack interaction JSON payload: {e}"),
+                "The Slack interaction JSON payload is malformed.",
             ));
         }
     };
@@ -1112,12 +1121,14 @@ async fn handle_slack_message_shortcut(
 ) -> Result<Response, ProtocolError> {
     let place = payload.place()?;
     let run = runs::of_thread(state, &place).await?;
-    let run_id = run.ok_or_else(|| run_not_found(NO_RUN_IN_THREAD))?;
+    let run_id = run.ok_or_else(|| {
+        run_not_found(NO_RUN_IN_THREAD).with_fix("Use this shortcut inside an active run thread.")
+    })?;
     let trigger = payload.trigger_id.as_deref().map(str::trim);
     let Some(trigger) = trigger.filter(|trigger| !trigger.is_empty()) else {
         return Err(ProtocolError::refused(
             "confirmation_modal_required",
-            "Slack message shortcut requires a `trigger_id` to open the 2-step confirmation modal",
+            "Slack message shortcut requires a trigger to open the confirmation modal.",
         ));
     };
     let person = place.person(
@@ -1401,9 +1412,10 @@ async fn open_slack_confirmation_modal(
         Ok(s) => s,
         Err(err) => {
             state.in_flight_opens.lock().await.remove(&debounce_key);
-            return Err(ProtocolError::internal(format!(
-                "failed to encode Slack modal metadata: {err}"
-            )));
+            tracing::warn!(%err, "failed to encode Slack modal metadata");
+            return Err(ProtocolError::internal(
+                "Could not prepare the Slack confirmation modal.",
+            ));
         }
     };
     let modal = build_confirmation_modal(
@@ -1502,9 +1514,10 @@ async fn handle_slack_view_submission(
     let meta: SlackConfirmMetadata = match serde_json::from_str(&view.private_metadata) {
         Ok(meta) => meta,
         Err(err) => {
+            tracing::debug!(%err, "malformed confirmation metadata");
             let refused = ProtocolError::invalid(
                 "invalid_slack_interaction",
-                format!("malformed confirmation metadata: {err}"),
+                "The confirmation modal metadata is malformed.",
             );
             return map_err_response(refused);
         }
@@ -1545,23 +1558,25 @@ async fn confirm(
         let guard = state.pending_confirms.lock().await;
         guard.get(&meta.confirm_id).cloned()
     };
-    let pending = pending.ok_or(
-        "Confirmation modal is unknown, expired, or already submitted (invalid_or_replayed_confirmation).",
-    )?;
+    let pending =
+        pending.ok_or("This confirmation modal is unknown, expired, or already submitted.")?;
     if !pending.is_confirmed_by(payload, meta) {
-        return Err("Confirmation submission does not match the actor or option that opened this modal (confirmation_actor_mismatch).".into());
+        return Err(
+            "This confirmation does not match the person or option that opened this modal.".into(),
+        );
     }
 
     let now_ms = (state.now_ms)();
     let elapsed_ms = now_ms.saturating_sub(pending.opened_at_ms);
     if elapsed_ms < SLACK_CONFIRM_LOCK_MS {
         return Err(format!(
-            "Wait at least {SLACK_CONFIRM_LOCK_MS}ms before confirming (elapsed {elapsed_ms}ms; confirm_lock_active)."
+            "Wait at least {SLACK_CONFIRM_LOCK_MS}ms before confirming (elapsed {elapsed_ms}ms)."
         ));
     }
 
     // Re-check live run revision and decision state before consuming/committing.
-    let in_words = |err: ProtocolError| err.to_string();
+    let in_words =
+        |err: ProtocolError| yunta_bridge::render::views::present_error(&err).inline_text();
     let of_run = RunIdParams {
         run_id: pending.run_id.clone(),
     };
@@ -1588,7 +1603,7 @@ async fn confirm(
     {
         state.pending_confirms.lock().await.remove(&meta.confirm_id);
         return Err(format!(
-            "Decision review changed (modal r{}, live r{}; stale_review_revision). Re-open confirmation to review latest state.",
+            "Decision review changed (modal r{}, live r{}). Re-open confirmation to review the latest state.",
             pending.review_rev, live_run.revision
         ));
     }
@@ -1596,9 +1611,7 @@ async fn confirm(
     // Single-use consume before committing.
     let removed = state.pending_confirms.lock().await.remove(&meta.confirm_id);
     if removed.is_none() {
-        return Err(
-            "Confirmation modal was already submitted (invalid_or_replayed_confirmation).".into(),
-        );
+        return Err("This confirmation modal was already submitted.".into());
     }
 
     let event = format!("confirm:{}", meta.confirm_id);
@@ -1624,16 +1637,25 @@ async fn confirm(
                 Some(rule::ACCOUNT_NOT_LINKED | rule::TRUSTED_IDENTITY_MAPPING)
             ) =>
         {
-            Err(err.fix)
+            Err(yunta_bridge::render::views::present_error(&err).inline_text())
         }
         Err(err) => {
-            let remedy = match err.code {
-                ErrorCode::Forbidden => "An eligible project approver must sign this decision.",
-                ErrorCode::Conflict => "Open the latest decision before confirming again.",
-                ErrorCode::Unavailable => "Check the run in Yunta before trying again.",
-                _ => "Inspect the decision in Yunta.",
-            };
-            Err(format!("{err} {remedy}"))
+            let presented = yunta_bridge::render::views::present_error(&err);
+            let mut text = presented.inline_text();
+            if presented.fix.is_none() {
+                if !text.ends_with(['.', '!', '?']) {
+                    text.push('.');
+                }
+                let remedy = match err.code {
+                    ErrorCode::Forbidden => "An eligible project approver must sign this decision.",
+                    ErrorCode::Conflict => "Open the latest decision before confirming again.",
+                    ErrorCode::Unavailable => "Check the run in Yunta before trying again.",
+                    _ => "Inspect the decision in Yunta.",
+                };
+                text.push(' ');
+                text.push_str(remedy);
+            }
+            Err(text)
         }
     }
 }

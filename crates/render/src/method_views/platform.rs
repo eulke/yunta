@@ -281,7 +281,7 @@ pub fn render_ingestion_submit(res: &IngestionSubmitResult) -> Document {
                         Tone::Warning,
                         refused.error.rule.as_deref().unwrap_or("refused"),
                     ),
-                    cell_plain(&refused.error.fix),
+                    cell_plain(&refused.error.problem),
                 ])
             })
             .collect();
@@ -798,7 +798,7 @@ mod tests {
             "runs": [run("shop", None, false, false), run("mobile", Some("apps"), true, true)],
             "refused": [{
                 "project": "docs", "workflow": "write",
-                "error": { "code": "not_found", "rule": "not_found", "fix": "No workflow `write`." },
+                "error": { "code": "not_found", "rule": "not_found", "problem": "No workflow `write`." },
             }],
         }));
         for words in [

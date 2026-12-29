@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 
 import { Sign } from "../../components/count/Sign";
 import { OperationInputs } from "../../components/OperationInputs";
 import { Picker } from "../../components/Picker";
+import { ErrorBanner } from "../../components/StateNotice";
 import { LevelMark, UsageBar } from "../../components/UsageMeter";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import { markOf } from "../../lib/marks";
@@ -111,12 +112,25 @@ function WritingParts({ box, hint }: { box: Writing | null; hint: string }) {
 /** What a person reads before they write: what is asked, and what already goes with an answer. */
 function Above({ box }: { box: Writing }) {
   const { live } = useRunScreen();
+  const [initialDone] = useState(() => new Set(box.done.map((line) => line.text)));
+  const decisionId = box.to.kind === "decision" ? box.to.decision : null;
+  const openedPlacesErr = live.openedPlacesError(decisionId);
   return (
     <div className="run-above">
       {box.done.length > 0 ? (
         <div className="run-done">
-          <Lines lines={box.done} />
+          {box.done.map((line) => (
+            <div
+              key={line.text}
+              role={line.tone === "bad" && !initialDone.has(line.text) ? "alert" : undefined}
+            >
+              <Lines lines={[line]} />
+            </div>
+          ))}
         </div>
+      ) : null}
+      {openedPlacesErr && decisionId ? (
+        <ErrorBanner error={openedPlacesErr} onRetry={() => live.retryOpenedPlaces(decisionId)} />
       ) : null}
       {box.heading === null ? null : <Asked box={box} />}
       {box.mayNotFit ? <MayNotFit fit={box.mayNotFit} /> : null}

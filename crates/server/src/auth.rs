@@ -768,7 +768,12 @@ impl WebSessionStore {
         let mut rows = Vec::with_capacity(sessions.len());
         for (hash, session) in sessions.iter() {
             let auth_json = serde_json::to_string(&session.auth).map_err(|err| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), err.to_string())
+                tracing::error!(error = %err, "failed serializing web session context");
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("serde"),
+                    "failed serializing web session context",
+                )
             })?;
             rows.push(PersistedWebSessionRow {
                 session_hash: hash.clone(),
@@ -842,10 +847,11 @@ impl WebSessionStore {
         drop(guard);
         if let Some(db) = attached.as_ref() {
             let auth_json = serde_json::to_string(&auth).map_err(|err| {
+                tracing::error!(error = %err, "failed serializing web session context");
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("serde"),
-                    format!("failed serializing web session context: {err}"),
+                    "failed serializing web session context",
                 )
             })?;
             let expires_at_ms = now_ms.saturating_add(timeout_ms);
@@ -1155,10 +1161,11 @@ fn current_epoch_ms() -> i64 {
 fn csprng_hex() -> Result<String, ProtocolError> {
     let mut rnd = [0u8; TOKEN_ENTROPY_BYTES];
     getrandom::fill(&mut rnd).map_err(|err| {
+        tracing::error!(error = %err, "OS cryptographic randomness unavailable");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
-            format!("OS cryptographic randomness unavailable: {err}"),
+            "OS cryptographic randomness unavailable",
         )
     })?;
     Ok(const_hex::encode(rnd))

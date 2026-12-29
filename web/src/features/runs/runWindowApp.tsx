@@ -230,7 +230,7 @@ export class RunDaemon {
       case "decision.get": {
         const view = this.at.decisions.find(({ id }) => id === params.decision_id);
         if (view) asked.answer(view);
-        else asked.refuse({ code: "not_found", fix: "It is closed." });
+        else asked.refuse({ code: "not_found", problem: "It is closed." });
         break;
       }
       case "run.voice":
@@ -267,8 +267,8 @@ export class RunDaemon {
     this.at = now;
   }
 
-  failReads(fix: string): void {
-    for (const asked of this.held.splice(0)) asked.refuse({ code: "unavailable", fix });
+  failReads(problem: string): void {
+    for (const asked of this.held.splice(0)) asked.refuse({ code: "unavailable", problem });
   }
 
   /** The person opens the row of `session`: from here on what it reads counts. */

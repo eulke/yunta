@@ -95,9 +95,14 @@ export function Thread({
           ))}
         </div>
         {model.untold ? (
-          <p className="run-col run-line run-untold" data-tone={model.untold.tone}>
-            <PlainText text={model.untold.text} />
-          </p>
+          <div role="alert" className="run-col run-untold flex flex-wrap items-center gap-3">
+            <p className="run-line" data-tone={model.untold.tone}>
+              <PlainText text={model.untold.text} />
+            </p>
+            <button type="button" className="run-button run-small" onClick={() => live.readAgain()}>
+              Retry
+            </button>
+          </div>
         ) : null}
       </section>
       <FreshRows pane={pane} scroll={scroll} />

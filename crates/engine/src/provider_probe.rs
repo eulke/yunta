@@ -262,7 +262,7 @@ impl Engine {
                     launch = Err(if remote {
                         "the sandbox could not be prepared".to_string()
                     } else {
-                        format!("the sandbox could not be prepared: {}", err.fix)
+                        format!("the sandbox could not be prepared: {}", err.problem)
                     });
                 }
             }

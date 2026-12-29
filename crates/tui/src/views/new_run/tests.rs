@@ -815,7 +815,14 @@ impl<'a> Driver<'a> {
                         &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
-                    same(&params.run, &self.script.request(sent))
+                    same(&params.run.idempotency_key.is_some(), &true)?;
+                    same(
+                        &RunRequest {
+                            idempotency_key: None,
+                            ..params.run
+                        },
+                        &self.script.request(sent),
+                    )
                 }
                 other => Err(format!("the screen sent {other:?}")),
             },

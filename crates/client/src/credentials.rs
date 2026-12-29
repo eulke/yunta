@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 
 use crate::http::normalize_base_url;
 
@@ -84,19 +84,20 @@ fn read_existing_credentials_file(path: &Path) -> Result<Option<CredentialsFile>
             if raw.trim().is_empty() {
                 return Ok(Some(CredentialsFile::default()));
             }
-            let parsed: CredentialsFile = serde_json::from_str(&raw).map_err(|err| {
+            let parsed: CredentialsFile = serde_json::from_str(&raw).map_err(|_| {
                 ProtocolError::invalid(
                     "corrupt_credentials_file",
                     format!(
-                        "refusing to overwrite unreadable credentials file `{}`: {err}; fix or remove it manually",
+                        "Credentials file `{}` contains invalid JSON.",
                         path.display()
                     ),
                 )
+                .with_fix("Fix or remove the unreadable credentials file before signing in again.")
             })?;
             Ok(Some(parsed))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(io_err(err)),
+        Err(err) => Err(io_err(path, &err)),
     }
 }
 
@@ -111,8 +112,14 @@ pub fn save_credential(
 ) -> Result<(), ProtocolError> {
     let key = normalize_base_url(server_url)?;
     let mut file = read_existing_credentials_file(path)?.unwrap_or_default();
-    let encoded = serde_json::to_value(credential)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+    let encoded = serde_json::to_value(credential).map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some(rule::INTERNAL),
+            "Failed to encode credentials for storage.",
+        )
+        .with_fix("Retry signing in with `yunta login`.")
+    })?;
     file.servers.insert(key, encoded);
     write_credentials_file_atomic(path, &file)
 }
@@ -138,7 +145,7 @@ fn write_credentials_file_atomic(path: &Path, file: &CredentialsFile) -> Result<
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(io_err)?;
+    std::fs::create_dir_all(parent).map_err(|err| io_err(path, &err))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -148,14 +155,20 @@ fn write_credentials_file_atomic(path: &Path, file: &CredentialsFile) -> Result<
             std::fs::Permissions::from_mode(CREDENTIALS_DIR_MODE),
         );
     }
-    let body = serde_json::to_string_pretty(file)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+    let body = serde_json::to_string_pretty(file).map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some(rule::INTERNAL),
+            "Failed to encode credentials for storage.",
+        )
+        .with_fix("Retry signing in with `yunta login`.")
+    })?;
 
     let mut tmp = tempfile::Builder::new()
         .prefix(".credentials.")
         .suffix(".tmp")
         .tempfile_in(parent)
-        .map_err(io_err)?;
+        .map_err(|err| io_err(path, &err))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -163,15 +176,135 @@ fn write_credentials_file_atomic(path: &Path, file: &CredentialsFile) -> Result<
             tmp.path(),
             std::fs::Permissions::from_mode(CREDENTIALS_FILE_MODE),
         )
-        .map_err(io_err)?;
+        .map_err(|err| io_err(path, &err))?;
     }
-    tmp.write_all(body.as_bytes()).map_err(io_err)?;
-    tmp.write_all(b"\n").map_err(io_err)?;
-    tmp.as_file().sync_all().map_err(io_err)?;
-    tmp.persist(path).map_err(|err| io_err(err.error))?;
+    tmp.write_all(body.as_bytes())
+        .map_err(|err| io_err(path, &err))?;
+    tmp.write_all(b"\n").map_err(|err| io_err(path, &err))?;
+    tmp.as_file().sync_all().map_err(|err| io_err(path, &err))?;
+    tmp.persist(path).map_err(|err| io_err(path, &err.error))?;
     Ok(())
 }
 
-fn io_err(err: std::io::Error) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string())
+fn io_err(path: &Path, err: &std::io::Error) -> ProtocolError {
+    let code = match err.kind() {
+        std::io::ErrorKind::PermissionDenied => ErrorCode::Forbidden,
+        _ => ErrorCode::Internal,
+    };
+    ProtocolError::new(
+        code,
+        Some("credentials_io"),
+        format!(
+            "Cannot access credentials file `{}` ({}).",
+            path.display(),
+            crate::io_kind_description(err.kind())
+        ),
+    )
+    .with_fix("Check ownership and permissions on your Yunta credentials directory.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_credentials_file_returns_clean_problem_and_separate_fix() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let path = tmp.path().join("credentials.json");
+        std::fs::write(&path, "{ invalid json").expect("write corrupt file");
+
+        let err = save_credential(
+            &path,
+            "https://yunta.example.com",
+            StoredCredential {
+                token: "tok".into(),
+                issuer: "https://idp.example.com".into(),
+                client_id: "yunta-cli".into(),
+                expires_at_ms: None,
+                updated_at_ms: 1_760_000_000_000,
+            },
+        )
+        .expect_err("corrupt JSON must fail closed");
+
+        assert_eq!(err.code, ErrorCode::Invalid);
+        assert_eq!(err.rule.as_deref(), Some("corrupt_credentials_file"));
+        assert!(!err.problem.contains("line 1"));
+        assert!(!err.problem.contains("column"));
+        assert!(!err.problem.contains("fix or remove"));
+        assert!(err
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("Fix or remove")));
+
+        let clear_err = clear_credential(&path, "https://yunta.example.com")
+            .expect_err("clear on corrupt JSON must fail closed");
+        assert_eq!(clear_err.rule.as_deref(), Some("corrupt_credentials_file"));
+    }
+
+    #[test]
+    fn io_err_classifies_permission_and_other_errors_without_os_error_numbers() {
+        let path = Path::new("/tmp/yunta-creds/credentials.json");
+
+        let perm_raw = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let perm = io_err(path, &perm_raw);
+        assert_eq!(perm.code, ErrorCode::Forbidden);
+        assert_eq!(perm.rule.as_deref(), Some("credentials_io"));
+        assert!(!perm.problem.contains("os error"));
+        assert!(perm.problem.contains("permission denied"));
+        assert!(perm.fix.is_some());
+
+        let other_raw = std::io::Error::from_raw_os_error(5);
+        let other = io_err(path, &other_raw);
+        assert_eq!(other.code, ErrorCode::Internal);
+        assert_eq!(other.rule.as_deref(), Some("credentials_io"));
+        assert!(!other.problem.contains("os error"));
+        assert!(other.fix.is_some());
+    }
+
+    #[test]
+    fn save_load_and_clear_credentials_roundtrip_preserves_other_servers() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let path = tmp.path().join("credentials.json");
+        let now_ms = 1_760_000_000_000;
+
+        save_credential(
+            &path,
+            "https://alpha.example/",
+            StoredCredential {
+                token: "tok-a".into(),
+                issuer: "https://idp.alpha".into(),
+                client_id: "cid-a".into(),
+                expires_at_ms: Some(now_ms + 60_000),
+                updated_at_ms: now_ms,
+            },
+        )
+        .expect("save alpha");
+        save_credential(
+            &path,
+            "https://beta.example",
+            StoredCredential {
+                token: "tok-b".into(),
+                issuer: "https://idp.beta".into(),
+                client_id: "cid-b".into(),
+                expires_at_ms: None,
+                updated_at_ms: now_ms,
+            },
+        )
+        .expect("save beta");
+
+        assert_eq!(
+            load_credential(&path, "https://alpha.example", now_ms)
+                .expect("load alpha")
+                .token,
+            "tok-a"
+        );
+        assert!(clear_credential(&path, "https://alpha.example").expect("clear alpha"));
+        assert!(load_credential(&path, "https://alpha.example", now_ms).is_none());
+        assert_eq!(
+            load_credential(&path, "https://beta.example", now_ms)
+                .expect("beta must remain")
+                .token,
+            "tok-b"
+        );
+    }
 }

@@ -1047,6 +1047,29 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     draft: &AnswerDraft,
     prices: Prices,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
+    project_decision_view_with_slots_for_reader(
+        run_id,
+        decision_id,
+        events,
+        workflow,
+        blobs,
+        draft,
+        false,
+        prices,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_decision_view_with_slots_for_reader<B: BlobStore>(
+    run_id: &RunId,
+    decision_id: &DecisionId,
+    events: &[Event],
+    workflow: Option<&Workflow>,
+    blobs: &B,
+    draft: &AnswerDraft,
+    remote: bool,
+    prices: Prices,
+) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut last_failures = BTreeMap::new();
     let mut launch_issues = Vec::new();
@@ -1277,28 +1300,32 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             }
                         }
                         DecisionKind::Failure => match last_failures.get(node) {
-                            Some(Failure::Infra { detail, .. }) => {
-                                request_question =
-                                    Some(format!("Check unavailable on {node}. {detail}"));
+                            Some(Failure::Infra { cause, .. }) => {
+                                request_question = Some(cause.decision_question(node));
                             }
                             Some(Failure::LaunchRefused { issues }) => {
                                 request_question = Some(format!("{node} could not launch"));
                                 launch_issues = issues
                                     .iter()
-                                    .map(yunta_protocol::views::LaunchIssueView::from)
+                                    .map(|issue| {
+                                        yunta_protocol::views::LaunchIssueView::for_reader(
+                                            issue, remote,
+                                        )
+                                    })
                                     .collect();
                             }
                             Some(Failure::Session { cause }) => {
                                 let before = events.get(..at).unwrap_or_default();
-                                let message = cause.message();
-                                request_question =
-                                    Some(match (nobody_left(before, node, cause), cause.fix()) {
+                                let message = cause.message(remote);
+                                request_question = Some(
+                                    match (nobody_left(before, node, cause), cause.fix(remote)) {
                                         (Some(left), _) => left.to_string(),
                                         (None, Some(fix)) => {
                                             format!("{node} failed: {message}; {fix}")
                                         }
                                         (None, None) => format!("{node} failed: {message}"),
-                                    });
+                                    },
+                                );
                             }
                             Some(Failure::Independence { reason }) => {
                                 request_question = Some(format!("{node} failed: {reason}"));

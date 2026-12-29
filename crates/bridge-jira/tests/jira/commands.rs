@@ -237,61 +237,60 @@ async fn a_command_refused_in_jira_is_answered_there_once() {
     let before = jira.events();
 
     let early = "/yunta resume --model claude/claude-haiku-5-5";
-    let no_node = format!(
-        "fix: run '{}' has no node 'nowhere'; name a node of its workflow",
-        jira.run
-    );
+    let no_node = format!("run '{}' has no node 'nowhere'", jira.run);
     let refused = [
         (
             "ev-typo",
             "/yunta stopp",
             vec![
-                "invalid [invalid_bridge_command]: /yunta stopp",
-                "fix: error: unrecognized subcommand 'stopp'",
-                "tip: a similar subcommand exists: 'stop'",
-                "Usage: /yunta [OPTIONS] <COMMAND>",
+                "invalid: /yunta stopp",
+                "Unknown '/yunta' subcommand 'stopp'.",
+                "fix: Did you mean '/yunta stop'?",
+                "Usage: /yunta stop [--run <id>]",
+                "Example: /yunta stop",
             ],
         ),
         (
             "ev-model",
             "/yunta decide retry --model acme/haiku",
             vec![
-                "invalid [unknown_provider]: /yunta decide retry --model acme/haiku",
-                "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+                "invalid: /yunta decide retry --model acme/haiku",
+                "There is no provider 'acme'.",
+                "fix: Use one of: claude, codex, antigravity.",
             ],
         ),
         (
             "ev-policy",
             "/yunta decide retry --model claude/claude-opus-5-6",
             vec![
-                "refused [policy_model_denied]: /yunta decide retry --model claude/claude-opus-5-6",
-                "fix: model 'claude-opus-5-6' is not allowed by organization policy (allowed: \
-                 haiku)",
+                "refused: /yunta decide retry --model claude/claude-opus-5-6",
+                "model 'claude-opus-5-6' is not allowed by organization policy (allowed: haiku)",
             ],
         ),
         (
             "ev-step",
             "/yunta grant 10m --cap wall_time --node nowhere",
             vec![
-                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere",
+                "invalid: /yunta grant 10m --cap wall_time --node nowhere",
                 &no_node,
+                "fix: Name a node of its workflow.",
             ],
         ),
         (
             "ev-early",
             early,
             vec![
-                "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5",
-                "fix: plan failed and waits for an answer. Answer it with retry and the model.",
+                "invalid: /yunta resume --model claude/claude-haiku-5-5",
+                "plan failed and waits for an answer. Answer it with retry and the model.",
             ],
         ),
         (
             "ev-status",
             "/yunta status",
             vec![
-                "refused [status_is_private]: /yunta status",
-                "fix: Everybody here would read the answer, and it says what the run used. Open \
-                 the run in Yunta.",
+                "refused: /yunta status",
+                "Everybody here would read the answer, and it says what the run used.",
+                "fix: Open the run in Yunta.",
             ],
         ),
     ];
@@ -382,8 +381,8 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
     assert_eq!(jira.comments("ev-refused", refused).await, 200);
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let lines = [
-        "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
-        "fix: unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
+        "invalid: /yunta grant 5 --cap bananas",
+        "unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
          wall_time, visits, memory, processes, disk",
     ];
     assert_eq!(said, Some(answer("ev-refused", &lines)));
@@ -392,5 +391,38 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
     jira.comments_again("ev-refused", refused).await;
     assert_eq!(jira.events(), before, "a refused command changes nothing");
     assert!(tried.try_recv().is_err(), "nothing else is said");
+    jira.stop().await;
+}
+
+/// A command on a Jira issue without a Yunta run fails with `not_found` + `run_not_found` and
+/// posts clean plain-English problem and fix guidance.
+#[tokio::test]
+async fn a_command_on_an_issue_without_a_run_reports_run_not_found() {
+    let (jira, mut said) = RunInJira::answering().await;
+    let event = json!({
+        "webhook_event_id": "ev-no-run",
+        "issue_key": "PAY-999",
+        "summary": "Untracked issue",
+        "actor_account_id": BOB.0,
+        "actor_account_type": BOB.1,
+        "comment_body": "/yunta stop",
+    });
+    let (status, body) = jira.jira.sends(&jira.bridge, &event).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["refused"]["code"], "not_found", "{body}");
+    assert_eq!(body["refused"]["rule"], "run_not_found", "{body}");
+
+    let expected = answer(
+        "ev-no-run",
+        &[
+            "not found: /yunta stop",
+            "No Yunta run belongs to Jira issue 'PAY-999'.",
+            "fix: Start a run with '/yunta run' or name a run with '--run <id>'.",
+        ],
+    );
+    assert_eq!(
+        within("Jira getting run_not_found refusal", said.recv()).await,
+        Some(("PAY-999".to_owned(), expected))
+    );
     jira.stop().await;
 }

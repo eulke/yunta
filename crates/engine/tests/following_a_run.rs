@@ -561,7 +561,7 @@ async fn a_run_that_follows_a_change_that_is_gone_is_refused() {
     assert_eq!((issue.message.as_str(), issue.fix.as_str()), (gone, fix));
     let refused = shop.after(&earlier).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Invalid);
-    assert_eq!(refused.fix, format!("{gone} {fix}"));
+    assert_eq!(refused.problem, format!("{gone} {fix}"));
     assert_eq!(shop.engine.list_runs().unwrap().len(), 1);
     let named = RunRequest {
         base: Some("main".into()),

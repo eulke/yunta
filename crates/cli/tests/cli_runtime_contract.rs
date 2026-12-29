@@ -323,7 +323,7 @@ nodes:
                 let err: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|_| {
                     panic!("a JSON refusal: {}", String::from_utf8_lossy(&out.stderr))
                 });
-                err["fix"].as_str().unwrap_or_default().to_string()
+                err["problem"].as_str().unwrap_or_default().to_string()
             };
             let unchanged = refusal(
                 run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,
@@ -1156,7 +1156,7 @@ nodes:
         let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
         assert_eq!(refusal["rule"], "grant_amount");
         assert_eq!(
-            refusal["fix"],
+            refusal["problem"],
             "`600000` is not a duration; give a duration such as 10m"
         );
         assert_eq!(wall_time_grants(), [600_000]);
@@ -2165,6 +2165,70 @@ nodes:
         assert_eq!(first_diag["line"].as_u64(), Some(2));
         assert_eq!(first_diag["column"].as_u64(), Some(1));
         assert!(first_diag["length"].as_u64().unwrap_or(0) >= 1);
+
+        // 15. `main.rs` local/remote command errors (`login`, `logout`, `migrate`, `daemon start`)
+        //     share one `--json` and `--verbose` renderer without raw `eprintln!` leaks.
+        for (args, expected_exit, expected_rule) in [
+            (&["login"][..], 2, "missing_server"),
+            (&["logout"][..], 2, "missing_server"),
+            (
+                &[
+                    "--server",
+                    "https://yunta.example.test",
+                    "migrate",
+                    "--offline",
+                ],
+                2,
+                "invalid_migrate_flags",
+            ),
+            (
+                &["daemon", "start", "--listen", "not-an-addr"],
+                2,
+                "invalid_listen_addr",
+            ),
+        ] {
+            let run_with_prefix = |prefix: Option<&str>| {
+                let mut full_args: Vec<&str> = Vec::new();
+                if let Some(p) = prefix {
+                    full_args.push(p);
+                }
+                full_args.extend_from_slice(args);
+                Command::new(env!("CARGO_BIN_EXE_yunta"))
+                    .current_dir(&proj)
+                    .env("HOME", sock.with_file_name("home"))
+                    .env_remove("YUNTA_SERVER")
+                    .env_remove("YUNTA_TOKEN")
+                    .args(&full_args)
+                    .output()
+                    .expect("spawn yunta for main.rs error parity")
+            };
+
+            let text_out = run_with_prefix(None);
+            assert_eq!(text_out.status.code(), Some(expected_exit), "{args:?}");
+            assert!(text_out.stdout.is_empty(), "{args:?}");
+            let text_err = String::from_utf8_lossy(&text_out.stderr);
+            assert!(!text_err.contains("code:"), "{args:?}: {text_err}");
+
+            let json_out = run_with_prefix(Some("--json"));
+            assert_eq!(json_out.status.code(), Some(expected_exit), "{args:?}");
+            assert!(json_out.stdout.is_empty(), "{args:?}");
+            let json_err: Value = serde_json::from_slice(&json_out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "expected JSON error stderr for `--json {}`: {e}\n{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&json_out.stderr)
+                )
+            });
+            assert_eq!(json_err["rule"].as_str(), Some(expected_rule), "{args:?}");
+
+            let verbose_out = run_with_prefix(Some("--verbose"));
+            assert_eq!(verbose_out.status.code(), Some(expected_exit), "{args:?}");
+            let verbose_err = String::from_utf8_lossy(&verbose_out.stderr);
+            assert!(
+                verbose_err.contains(&format!("rule: {expected_rule}")),
+                "{args:?}: {verbose_err}"
+            );
+        }
 
         daemon.stop().await;
     }

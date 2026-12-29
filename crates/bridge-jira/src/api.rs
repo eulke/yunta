@@ -99,15 +99,17 @@ impl JiraApiClient {
     /// which certificates it trusts.
     pub fn new(config: JiraApiConfig, http: reqwest::ClientBuilder) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(config.base_url.trim()).map_err(|e| {
+            tracing::debug!(%e, url = %config.base_url, "invalid Jira base URL");
             ProtocolError::invalid(
                 "invalid_jira_url",
-                format!("invalid Jira base URL `{}`: {e}", config.base_url),
+                format!("`{}` is not a valid Jira base URL.", config.base_url),
             )
+            .with_fix("Use an http:// or https:// Jira base URL.")
         })?;
         if !matches!(base_url.scheme(), "http" | "https") {
             return Err(ProtocolError::invalid(
                 "invalid_jira_url",
-                "Jira base URL must use http:// or https://",
+                "Jira base URL must use http:// or https://.",
             ));
         }
         let http = http
@@ -115,7 +117,8 @@ impl JiraApiClient {
             .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
             .build()
             .map_err(|e| {
-                ProtocolError::internal(format!("failed to build Jira HTTP client: {e}"))
+                tracing::warn!(%e, "failed to build Jira HTTP client");
+                ProtocolError::internal("Could not build the Jira HTTP client.")
             })?;
         Ok(Self {
             base_url,
@@ -150,26 +153,30 @@ impl JiraApiClient {
             }
 
             let resp = req.send().await.map_err(|err| {
+                tracing::warn!(%err, %url, "Jira comment lookup network error");
                 ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("jira_api_network"),
-                    format!("Jira comment lookup error on {url}: {err}"),
+                    "Could not reach Jira while checking existing comments.",
                 )
+                .with_fix("Check network connectivity to Jira and retry.")
             })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(%status, %url, %body, "Jira comment lookup failed");
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("jira_reconcile_inconclusive"),
-                    format!("Jira comment lookup on {url} failed ({status}): {body}"),
+                    format!("Jira rejected the comment lookup with HTTP {status}."),
                 ));
             }
             let body: Value = resp.json().await.map_err(|err| {
+                tracing::warn!(%err, %url, "failed to decode Jira comments response");
                 ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("jira_reconcile_inconclusive"),
-                    format!("failed to decode Jira comments response: {err}"),
+                    "Jira returned an unexpected response while checking existing comments.",
                 )
             })?;
             let Some(comments) = body.get("comments").and_then(Value::as_array) else {
@@ -356,6 +363,7 @@ impl JiraApiClient {
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(%status, %url, %body, "Jira API request rejected");
                     let code = match status {
                         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                             ErrorCode::Invalid
@@ -369,7 +377,7 @@ impl JiraApiClient {
                     return Err(ProtocolError::new(
                         code,
                         Some("jira_api_rejected"),
-                        format!("Jira API request to {url} rejected ({status}): {body}"),
+                        format!("Jira API rejected the request with HTTP {status}."),
                     ));
                 }
                 Err(err) => {
@@ -384,11 +392,13 @@ impl JiraApiClient {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    tracing::warn!(%err, %url, "Jira API network error");
                     return Err(ProtocolError::new(
                         ErrorCode::Unavailable,
                         Some("jira_api_network"),
-                        format!("Jira API network error on {url}: {err}"),
-                    ));
+                        "Could not reach the Jira API.",
+                    )
+                    .with_fix("Check network connectivity to Jira and retry."));
                 }
             }
         }

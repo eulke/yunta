@@ -626,13 +626,13 @@ nodes:
         let conflict_step = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         performer.dispatch_all(conflict_step.effects, &news_tx);
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.last_error.is_some()
+            a.editor_recovery
+                .as_ref()
+                .and_then(|r| r.conflict_notice.as_deref())
+                .is_some()
         })
         .await;
-        assert_eq!(
-            app.last_error.as_ref().unwrap().code,
-            yunta_protocol::error::ErrorCode::Conflict
-        );
+        assert_eq!(app.last_error, None);
         assert!(
             std::fs::read_to_string(proj.join(".yunta/config.yaml"))
                 .unwrap()

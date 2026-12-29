@@ -739,11 +739,30 @@ async fn an_app_that_cannot_start_neither_holds_nor_hides_the_other() {
     let neither = server.sends(&both).await.unwrap_err();
     assert_eq!(neither.code, ErrorCode::Refused);
     assert_eq!(neither.rule.as_deref(), Some("config_invalid"));
-    assert!(neither.fix.contains("`fix` in `shop`"), "{}", neither.fix);
-    assert!(neither.fix.contains("`fix` in `mobile`"), "{}", neither.fix);
+    assert!(
+        neither
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("`fix` in `shop`")),
+        "{neither}"
+    );
+    assert!(
+        neither
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("`fix` in `mobile`")),
+        "{neither}"
+    );
     let alone = server.sends(&item(&["mobile"])).await.unwrap_err();
     assert_eq!(alone.rule.as_deref(), Some("config_invalid"));
-    assert!(!alone.fix.contains("No run started"), "{}", alone.fix);
+    assert!(
+        !alone.problem.contains("No run started")
+            && alone
+                .fix
+                .as_deref()
+                .is_none_or(|f| !f.contains("No run started")),
+        "{alone}"
+    );
     for (refused, apps) in [(&neither, &["shop", "mobile"][..]), (&alone, &["mobile"])] {
         let places = refused.data["refused"].as_array().unwrap().iter();
         let named: Vec<&Value> = places.map(|place| &place["project"]).collect();
@@ -789,17 +808,25 @@ async fn a_bridge_is_told_no_folder_of_the_server() {
     );
     for told in [json!(alone), beside["refused"][0]["error"].clone()] {
         assert_eq!(
-            told["fix"],
-            "verify `project_root` identifier `mobile ([REDACTED])` exists"
+            told["problem"],
+            "project_root `mobile ([REDACTED])` was not found"
         );
         let folder = server.tmp.path().to_str().unwrap();
         assert!(!told.to_string().contains(folder), "{told}");
     }
 
-    let admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
-    let told = server.sends_as(&admin, &item(&["mobile"])).await;
-    let told = told.unwrap_err().fix;
-    assert!(told.contains(root.to_str().unwrap()), "{told}");
+    let remote_admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
+    let remote_told = server.sends_as(&remote_admin, &item(&["mobile"])).await;
+    let remote_told = remote_told.unwrap_err().problem;
+    assert!(
+        !remote_told.contains(root.to_str().unwrap()),
+        "{remote_told}"
+    );
+
+    let local_admin = AuthContext::local_admin("admin".into());
+    let local_told = server.sends_as(&local_admin, &item(&["mobile"])).await;
+    let local_told = local_told.unwrap_err().problem;
+    assert!(local_told.contains(root.to_str().unwrap()), "{local_told}");
 }
 
 /// Whoever sent an event reads in the first reason whether to send it again, and whoever asked for
@@ -822,14 +849,10 @@ nodes:
     write("mobile/.yunta/workflows/fix.yaml", works).unwrap();
     let neither = server.sends(&item(&["shop", "mobile"])).await;
     let neither = neither.unwrap_err();
-    assert_eq!(
-        neither.rule.as_deref(),
-        Some("parallel_runs"),
-        "{}",
-        neither.fix
-    );
-    let place = |app: &str| neither.fix.find(&format!("`fix` in `{app}`")).unwrap();
-    assert!(place("shop") < place("mobile"), "{}", neither.fix);
+    assert_eq!(neither.rule.as_deref(), Some("parallel_runs"), "{neither}");
+    let fix = neither.fix.as_deref().unwrap_or("");
+    let place = |app: &str| fix.find(&format!("`fix` in `{app}`")).unwrap();
+    assert!(place("shop") < place("mobile"), "{neither}");
 
     write("mobile/.yunta/config.yaml", BOTH_APPS).unwrap();
     std::fs::remove_file(server.tmp.path().join("mobile/.yunta/workflows/fix.yaml")).unwrap();
@@ -857,7 +880,7 @@ async fn a_bridge_is_told_no_place_of_a_team() {
     }
     let sent = for_the_teams(item(&["bug"]));
     let told = server.sends(&sent).await.unwrap_err();
-    assert_eq!(told.fix, "verify `workflow` identifier `fix` exists");
+    assert_eq!(told.problem, "workflow `fix` was not found");
     let refused = [0, 1].map(|place| &told.data["refused"][place]["workflow"]);
     assert_eq!(refused, ["fix", "review"]);
 
@@ -865,7 +888,10 @@ async fn a_bridge_is_told_no_place_of_a_team() {
     let told = server.sends_as(&admin, &another(&sent)).await.unwrap_err();
     for workflow in ["fix", "review"] {
         let place = format!("`{workflow}` in `shop` for `checkout`");
-        assert!(told.fix.contains(&place), "{}", told.fix);
+        assert!(
+            told.fix.as_deref().is_some_and(|f| f.contains(&place)),
+            "{told}"
+        );
     }
 }
 
@@ -911,7 +937,10 @@ async fn two_teams_that_share_an_app_each_get_their_run_of_an_item() {
     assert_eq!(which.rule.as_deref(), Some("workspace_required"));
     assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
     let told = "Several workspaces fit this request. Say which one it is for.";
-    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
+    assert_eq!(
+        which.problem, told,
+        "a bridge can write it where anybody reads"
+    );
     let said = json!({ "project": "shop", "workflow": "review", "workspace": "growth" });
     let said = server.sends(&to_shop(said)).await.unwrap();
     assert_eq!(said["runs"][0]["workspace"], "growth");
@@ -996,7 +1025,10 @@ async fn a_rule_without_a_workflow_takes_what_is_asked_for() {
     assert_eq!(which.rule.as_deref(), Some("project_required"));
     assert_eq!(which.data["projects"], json!(["mobile", "shop"]));
     let told = "Several projects fit this request. Say which one it is for.";
-    assert_eq!(which.fix, told, "a bridge can write it where anybody reads");
+    assert_eq!(
+        which.problem, told,
+        "a bridge can write it where anybody reads"
+    );
     let said = json!({ "project": "mobile", "workflow": "review" });
     assert_eq!(
         server.goes(&asks(both, said)).await,
@@ -1045,7 +1077,7 @@ async fn whoever_asks_by_themselves_reads_the_places_in_the_question() {
         let which = server.call(&auth, "work.submit", asked).await.unwrap_err();
         assert_eq!(which.rule.as_deref(), Some("workspace_required"));
         assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
-        told.push(which.fix);
+        told.push(which.problem);
     }
     let names = |fix: &str| fix.contains("`checkout`, `growth`");
     assert!(names(&told[0]), "{told:?}");

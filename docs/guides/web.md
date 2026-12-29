@@ -74,7 +74,7 @@ The line under the box says what the run does and when it asks you. The steps be
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
-- The run opens as soon as the daemon accepts the request, with its box ready to write to its agent.
+- The run opens as soon as the daemon accepts the request, with its box ready to write to its agent. Each draft keeps a stable `idempotency_key` until you change its inputs; if the connection drops after sending, the screen warns you to check runs before retrying so retrying never duplicates a run.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Choose the models of a run
@@ -312,7 +312,10 @@ In **Workflows**, search by name or description and filter by source. Select a w
 
 `yunta open` mints a single-use login URL over the local Unix socket, starts a loopback HTTP listener, exchanges the token for an `HttpOnly` session cookie, strips the token from the URL, streams live updates over WebSocket, and closes after 10 minutes without browser connections.
 
+- **Error banners and boundaries:** Failed requests show the plain-English problem and recovery hint with optional **Retry** or dismiss actions, plus a collapsible **Technical details** panel with **Copy details** (`code`, `rule`, `fault_id`, and `retry_after_ms`, never raw `data`). Route and root error boundaries recover automatically from stale lazy-loaded bundles.
+- **Missing web bundle:** If a development daemon runs without an unpacked bundle, `yunta open` warns on `stderr` and browser navigation displays a self-contained HTML recovery page. Set `YUNTA_WEB_DIST` (or run `cargo xtask web` in a source checkout) to serve local web assets.
+
 > [!NOTE]
-> Treat the initial `yunta open` URL as a short-lived credential. Pass `YUNTA_NO_BROWSER=1` or `--json` for headless sessions. In a source checkout, run `cargo xtask web` (or set `YUNTA_WEB_DIST`) if a development binary reports a missing bundle.
+> Treat the initial `yunta open` URL as a short-lived credential. Pass `YUNTA_NO_BROWSER=1` or `--json` for headless sessions.
 
 [Connect a remote server](server.md) · [Use the terminal UI](tui.md) · [Use the desktop app](desktop.md)

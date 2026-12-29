@@ -132,7 +132,7 @@ fn notes_cover_all_routing_passage_round_and_answer_rules() {
     .unwrap_err();
     assert_eq!(past_end.code, ErrorCode::Invalid);
     assert!(
-        past_end.fix.contains('8'),
+        past_end.problem.contains('8'),
         "must state how many lines part holds: {past_end}"
     );
 

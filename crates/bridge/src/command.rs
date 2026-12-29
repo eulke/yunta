@@ -7,6 +7,7 @@
 //! To add a command, or a flag of one, give it to [`BridgeCommand`] and to the parser below it, and
 //! say in [`command_words`] whether a flag counts anywhere among the words.
 
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Parser, Subcommand};
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
@@ -142,14 +143,16 @@ enum RawBridgeSubcommand {
 pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), ProtocolError> {
     let line = line.trim();
     if line.is_empty() {
-        return Err(malformed(
-            "missing subcommand after `/yunta` (expected run, status, say, decide, note, stop, resume, close, or grant)",
-        ));
+        return Err(
+            malformed("The `/yunta` command is missing a subcommand.").with_fix(usage_summary())
+        );
     }
-    let arguments = command_words::arguments(line, &[])
-        .ok_or_else(|| malformed("unclosed quote in `/yunta` command arguments"))?;
-    let RawBridgeCli { mut run, cmd } = RawBridgeCli::try_parse_from(arguments)
-        .map_err(|error| malformed(error.render().to_string().trim()))?;
+    let arguments = command_words::arguments(line, &[]).ok_or_else(|| {
+        malformed("The `/yunta` command has an unclosed quote.")
+            .with_fix("Close any matching quotes and send the command again.")
+    })?;
+    let RawBridgeCli { mut run, cmd } = RawBridgeCli::try_parse_from(&arguments)
+        .map_err(|error| format_clap_error(&error, &arguments))?;
     let command = match cmd {
         RawBridgeSubcommand::Run {
             workspace,
@@ -173,9 +176,10 @@ pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), Proto
         } => {
             let message = said(&message.join(" "));
             if message.is_none() && !interrupt {
-                return Err(malformed(
-                    "`/yunta say` requires a non-empty message (or `--interrupt`)",
-                ));
+                return Err(
+                    malformed("`/yunta say` requires a message or `--interrupt`.")
+                        .with_fix(subcommand_usage("say").unwrap_or_default()),
+                );
             }
             BridgeCommand::Say {
                 message,
@@ -208,7 +212,8 @@ pub(crate) fn parse(line: &str) -> Result<(Option<String>, BridgeCommand), Proto
                 part,
                 passage,
                 text: text.ok_or_else(|| {
-                    malformed("`/yunta note` requires note text (or explicit `\"\"` to retract) after the address")
+                    malformed("`/yunta note` requires note text after the address.")
+                        .with_fix("Add note text after the address, or pass `\"\"` to retract an existing note.")
                 })?,
                 decision: named_decision(decision)?,
             }
@@ -248,8 +253,184 @@ fn malformed(why: &str) -> ProtocolError {
     ProtocolError::invalid("invalid_bridge_command", why)
 }
 
+fn format_clap_error(error: &clap::Error, arguments: &[String]) -> ProtocolError {
+    let subcommand = arguments
+        .iter()
+        .find(|arg| !arg.starts_with("--"))
+        .map(String::as_str);
+    let usage_for = |name: Option<&str>| {
+        name.and_then(subcommand_usage)
+            .map_or_else(usage_summary, str::to_owned)
+    };
+    let flag_token = |raw: &str| raw.split_whitespace().next().unwrap_or(raw).to_owned();
+
+    match error.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let bad = context_string(error, ContextKind::InvalidSubcommand)
+                .or_else(|| subcommand.map(str::to_owned));
+            let suggested = context_strings(error, ContextKind::SuggestedSubcommand);
+            let problem = match &bad {
+                Some(name) => format!("Unknown `/yunta` subcommand `{name}`."),
+                None => "Unknown `/yunta` subcommand.".to_owned(),
+            };
+            let fix = if let Some(first) = suggested.first() {
+                let mut lines = vec![format!("Did you mean `/yunta {first}`?")];
+                lines.push(usage_for(Some(first.as_str())));
+                lines.join("\n")
+            } else {
+                usage_summary()
+            };
+            malformed(&problem).with_fix(fix)
+        }
+        ErrorKind::MissingSubcommand => {
+            malformed("The `/yunta` command is missing a subcommand.").with_fix(usage_summary())
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = context_string(error, ContextKind::InvalidArg)
+                .unwrap_or_else(|| "unknown argument".to_owned());
+            let clean_arg = flag_token(&arg);
+            let problem = if clean_arg == "--help" || clean_arg == "-h" {
+                "`/yunta` commands do not use `--help`.".to_owned()
+            } else if let Some(sub) = subcommand.filter(|name| subcommand_usage(name).is_some()) {
+                format!("Unexpected argument `{clean_arg}` for `/yunta {sub}`.")
+            } else {
+                format!("Unexpected argument `{clean_arg}` in `/yunta` command.")
+            };
+            let suggested = context_strings(error, ContextKind::SuggestedArg);
+            let fix = if let Some(first) = suggested.first() {
+                format!("Did you mean `{first}`?\n{}", usage_for(subcommand))
+            } else {
+                usage_for(subcommand)
+            };
+            malformed(&problem).with_fix(fix)
+        }
+        ErrorKind::InvalidValue | ErrorKind::MissingRequiredArgument => {
+            let arg = context_string(error, ContextKind::InvalidArg);
+            let invalid_val = context_string(error, ContextKind::InvalidValue)
+                .filter(|val| !val.is_empty() && val != "--");
+            let problem = match (arg.as_deref(), invalid_val.as_deref()) {
+                (Some(raw), Some(val)) if raw.starts_with("--") => {
+                    format!("Invalid value `{val}` for `{}`.", flag_token(raw))
+                }
+                (Some(raw), None) if raw.starts_with("--") => {
+                    format!(
+                        "The `/yunta` command is missing a value for `{}`.",
+                        flag_token(raw)
+                    )
+                }
+                (Some(raw), Some(val)) => {
+                    format!("Invalid value `{val}` for `{raw}`.")
+                }
+                (Some(raw), None) => match subcommand.filter(|s| subcommand_usage(s).is_some()) {
+                    Some(sub) => format!("`/yunta {sub}` is missing required argument `{raw}`."),
+                    None => format!("The `/yunta` command is missing required argument `{raw}`."),
+                },
+                (None, _) => match subcommand.filter(|s| subcommand_usage(s).is_some()) {
+                    Some(sub) => format!("`/yunta {sub}` is missing a required argument."),
+                    None => "The `/yunta` command is missing a required argument.".to_owned(),
+                },
+            };
+            malformed(&problem).with_fix(usage_for(subcommand))
+        }
+        ErrorKind::ArgumentConflict => {
+            let arg = context_string(error, ContextKind::InvalidArg)
+                .unwrap_or_else(|| "argument".to_owned());
+            let clean_arg = flag_token(&arg);
+            let problem = format!("Flag `{clean_arg}` cannot be used more than once.");
+            malformed(&problem).with_fix(usage_for(subcommand))
+        }
+        ErrorKind::TooManyValues | ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => {
+            let arg = context_string(error, ContextKind::InvalidArg);
+            let problem = match arg.as_deref() {
+                Some(raw) => format!("Wrong number of values for `{}`.", flag_token(raw)),
+                None => "The `/yunta` command has an invalid number of arguments.".to_owned(),
+            };
+            malformed(&problem).with_fix(usage_for(subcommand))
+        }
+        _ => malformed("The `/yunta` command syntax is invalid.").with_fix(usage_for(subcommand)),
+    }
+}
+
+fn context_string(error: &clap::Error, kind: ContextKind) -> Option<String> {
+    match error.get(kind)? {
+        ContextValue::String(s) => Some(s.clone()),
+        ContextValue::StyledStr(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn context_strings(error: &clap::Error, kind: ContextKind) -> Vec<String> {
+    match error.get(kind) {
+        Some(ContextValue::Strings(list)) => list.clone(),
+        Some(ContextValue::String(s)) => vec![s.clone()],
+        Some(ContextValue::StyledStr(s)) => vec![s.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn subcommand_usage(subcommand: &str) -> Option<&'static str> {
+    Some(match subcommand {
+        "run" => {
+            "Usage: /yunta run [workflow] [--project <name>] [--workspace <id>] [--prompt <text>] [words...]\n\
+             Example: /yunta run yunta/bugfix-repro Fix timeout on login"
+        }
+        "say" => {
+            "Usage: /yunta say [--interrupt] [--session <node_or_id>] <message...>\n\
+             Example: /yunta say Focus on the failing test"
+        }
+        "decide" => {
+            "Usage: /yunta decide [--decision <id>] <option> [--model <pick>] [text...]\n\
+             Example: /yunta decide approve"
+        }
+        "note" => {
+            "Usage: /yunta note [--decision <id>] <address> <text...>\n\
+             Example: /yunta note plan Keep the change minimal"
+        }
+        "status" => {
+            "Usage: /yunta status [run]\n\
+             Example: /yunta status"
+        }
+        "stop" => {
+            "Usage: /yunta stop [--run <id>]\n\
+             Example: /yunta stop"
+        }
+        "resume" => {
+            "Usage: /yunta resume [--runner <name>] [--model <pick>]\n\
+             Example: /yunta resume --runner builder"
+        }
+        "close" => {
+            "Usage: /yunta close [--run <id>]\n\
+             Example: /yunta close"
+        }
+        "grant" => {
+            "Usage: /yunta grant <amount> [--cap <cap>] [--node <path>]\n\
+             Example: /yunta grant $10"
+        }
+        _ => return None,
+    })
+}
+
+fn usage_summary() -> String {
+    [
+        "Available `/yunta` commands:",
+        "  /yunta run [workflow] [--project <name>] [--workspace <id>] [--prompt <text>] [words...]",
+        "  /yunta status [run]",
+        "  /yunta say [--interrupt] [--session <node_or_id>] <message...>",
+        "  /yunta decide [--decision <id>] <option> [--model <pick>] [text...]",
+        "  /yunta note [--decision <id>] <address> <text...>",
+        "  /yunta stop",
+        "  /yunta resume [--runner <name>] [--model <pick>]",
+        "  /yunta close",
+        "  /yunta grant <amount> [--cap <cap>] [--node <path>]",
+        "Examples:",
+        "  /yunta run yunta/bugfix-repro Fix timeout on login",
+        "  /yunta decide approve",
+    ]
+    .join("\n")
+}
+
 fn not_a(rule: &str, what: &str, raw: &str, why: impl std::fmt::Display) -> ProtocolError {
-    ProtocolError::invalid(rule, format!("invalid {what} `{raw}`: {why}"))
+    ProtocolError::invalid(rule, format!("Invalid {what} `{raw}`: {why}."))
 }
 
 /// `written` without the spaces around it, or `None` when it says nothing.
@@ -260,8 +441,10 @@ fn said(written: &str) -> Option<String> {
 /// The place a flag of `/yunta run` names. A flag that names none is refused: without it the run
 /// would start somewhere the person did not mean.
 fn place(flag: &str, written: Option<String>) -> Result<Option<String>, ProtocolError> {
-    let named = written
-        .map(|written| said(&written).ok_or_else(|| malformed(&format!("`{flag}` needs a name"))));
+    let named = written.map(|written| {
+        said(&written)
+            .ok_or_else(|| malformed(&format!("Flag `{flag}` requires a non-empty name.")))
+    });
     named.transpose()
 }
 
@@ -387,9 +570,9 @@ mod tests {
             let refused = command(written).unwrap_err();
             assert_eq!(refused.rule.as_deref(), Some("invalid_model"));
             assert!(
-                refused.fix.contains("opus:high"),
+                refused.problem.contains("opus:high"),
                 "a refusal shows the form: {}",
-                refused.fix
+                refused.problem
             );
         }
         assert_eq!(command("/yunta close").unwrap(), BridgeCommand::Close);
@@ -650,7 +833,11 @@ mod tests {
             let refused = command(&format!("/yunta run {line}")).unwrap_err();
             let rule = refused.rule.as_deref();
             assert_eq!(rule, Some("invalid_bridge_command"), "{line}");
-            assert!(refused.fix.contains("--"), "{line}: {}", refused.fix);
+            assert!(
+                refused.problem.contains("--"),
+                "{line}: {}",
+                refused.problem
+            );
         }
     }
 
@@ -676,5 +863,64 @@ mod tests {
         let (named, command) = parse(&format!(" --run {run} stop")).unwrap();
         assert_eq!(named.as_deref(), Some(run));
         assert_eq!(command, BridgeCommand::Stop);
+    }
+
+    #[test]
+    fn invalid_commands_produce_clean_usage_without_raw_clap_or_broken_help_hints() {
+        let unknown_sub = command("/yunta stopp").unwrap_err();
+        assert_eq!(unknown_sub.rule.as_deref(), Some("invalid_bridge_command"));
+        assert_eq!(unknown_sub.problem, "Unknown `/yunta` subcommand `stopp`.");
+        let fix = unknown_sub.fix.as_deref().unwrap();
+        assert!(fix.contains("Did you mean `/yunta stop`?"), "{fix}");
+        assert!(fix.contains("Usage: /yunta stop [--run <id>]"), "{fix}");
+        assert!(!fix.contains("--help"), "{fix}");
+        assert!(!fix.contains("[OPTIONS]"), "{fix}");
+
+        let help_flag = command("/yunta --help").unwrap_err();
+        assert!(
+            help_flag.problem.contains("`--help`"),
+            "{}",
+            help_flag.problem
+        );
+        let help_fix = help_flag.fix.as_deref().unwrap();
+        assert!(
+            help_fix.contains("Available `/yunta` commands:"),
+            "{help_fix}"
+        );
+        assert!(help_fix.contains("Examples:"), "{help_fix}");
+        assert!(!help_fix.contains("try '--help'"), "{help_fix}");
+
+        let missing_sub = command("/yunta").unwrap_err();
+        assert_eq!(
+            missing_sub.problem,
+            "The `/yunta` command is missing a subcommand."
+        );
+        assert!(missing_sub
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("/yunta run [workflow]"));
+
+        let missing_val = command("/yunta run fix --project").unwrap_err();
+        assert_eq!(
+            missing_val.problem,
+            "The `/yunta` command is missing a value for `--project`."
+        );
+        assert!(missing_val
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("Usage: /yunta run"));
+
+        let bad_flag = command("/yunta stop --now").unwrap_err();
+        assert_eq!(
+            bad_flag.problem,
+            "Unexpected argument `--now` for `/yunta stop`."
+        );
+        assert!(bad_flag
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("Usage: /yunta stop"));
     }
 }

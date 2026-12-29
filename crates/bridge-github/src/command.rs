@@ -13,7 +13,7 @@ use yunta_bridge::domain::id::RunId;
 use yunta_bridge::domain::ingestion::{
     AskedWork, ContentTrust, WorkItemEnvelope, WorkItemTriggerActor,
 };
-use yunta_bridge::protocol::error::{ErrorCode, ProtocolError};
+use yunta_bridge::protocol::error::{rule, ProtocolError};
 use yunta_bridge::protocol::methods::IngestionSubmitResult;
 use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, status_is_private, Commander};
 use yunta_bridge::render::plan::{lines_after_command, Applied};
@@ -116,8 +116,12 @@ impl GitHub {
         let known_by = known_by.into_iter().filter(|name| !name.is_empty());
         let choice = by.person.choose_run(&written, known_by).await?;
         let choice = choice.ok_or_else(|| {
-            let why = format!("no Yunta run belongs to `{ticket}`");
-            ProtocolError::new(ErrorCode::NotFound, Some("run_not_found"), why)
+            ProtocolError::new(
+                yunta_bridge::protocol::error::ErrorCode::NotFound,
+                Some(rule::RUN_NOT_FOUND),
+                format!("No Yunta run belongs to `{ticket}`."),
+            )
+            .with_fix("Start a run with `/yunta run` or name a run with `--run <id>`.")
         })?;
         if command.goes_on && matches!(written.command, BridgeCommand::Note { .. }) {
             return Ok(Relayed::NoteOfSeveralLines);

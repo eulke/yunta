@@ -215,7 +215,10 @@ describe("HealthPage", () => {
       if (method === "project.list") return { items: [] } as never;
       if (method === "metrics.flaky") return { tests: [] } as never;
       if (method === "run.list") {
-        throw new YuntaRpcError({ code: "unavailable", fix: "Run list temporarily unavailable." });
+        throw new YuntaRpcError({
+          code: "unavailable",
+          problem: "Run list temporarily unavailable.",
+        });
       }
       if (method === "metrics.summary") {
         return {

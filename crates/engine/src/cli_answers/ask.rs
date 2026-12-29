@@ -12,6 +12,7 @@ use yunta_domain::config::{Config, KnownCli};
 use yunta_domain::launch::{CredentialSource, LaunchIssue, SandboxBackend};
 use yunta_domain::network::NetworkSpec;
 use yunta_domain::policy::OrgPolicy;
+use yunta_protocol::error::ProtocolError;
 use yunta_providers::launch::{
     derive_launch, LaunchSite, ProviderLaunch, ProviderRequest, StateAccess,
 };
@@ -44,8 +45,16 @@ pub(crate) struct Asked<'a> {
     pub(crate) redactor: &'a SecretRedactor,
 }
 
+fn failed_text(err: ProtocolError) -> NoLaunch {
+    let text = match err.fix.as_deref() {
+        Some(fix) => format!("{}; {fix}", err.problem),
+        None => err.problem,
+    };
+    NoLaunch::Failed(text)
+}
+
 fn refused(issue: impl Into<LaunchIssue>) -> NoLaunch {
-    NoLaunch::Failed(launch_refusal(issue, false).fix)
+    failed_text(launch_refusal(issue, false))
 }
 
 fn scratch_failure(err: impl std::fmt::Display) -> NoLaunch {
@@ -78,7 +87,7 @@ impl Engine {
         });
         let policy = policy.as_ref();
         let Some(backend) = SandboxBackend::on_host(external_sandbox) else {
-            return Err(NoLaunch::Failed(sandbox_unavailable().fix).into());
+            return Err(failed_text(sandbox_unavailable()).into());
         };
         let ca_bundle = crate::trust::load_ca_bundle(
             &config.host,
@@ -103,7 +112,7 @@ impl Engine {
             ca_bundle: ca_bundle.clone(),
         })
         .await
-        .map_err(|issues| NoLaunch::Failed(provider_refusal(issues, false).fix))?;
+        .map_err(|issues| failed_text(provider_refusal(issues, false)))?;
         if resolved.credential == CredentialSource::RunToken {
             return Err(NoLaunch::GatewayOfRuns.into());
         }
@@ -145,7 +154,7 @@ impl Engine {
         .await
         .map_err(|failure| match failure {
             LaunchFailure::Refused(issue) => refused(issue),
-            LaunchFailure::Engine(err) => NoLaunch::Failed(err.fix),
+            LaunchFailure::Engine(err) => failed_text(err),
         })?;
         let question = QUESTIONS.fetch_add(1, Ordering::Relaxed);
         let process_mark = ProcessMark::new(data_dir, &format!("{about}-{question}"));

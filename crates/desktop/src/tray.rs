@@ -240,7 +240,10 @@ impl NotificationService for OsNotificationService {
             .body(&alert.text)
             .action("review", "Review")
             .show()
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| {
+                eprintln!("yunta-desktop: desktop notification failed: {err}");
+                "Desktop notification could not be displayed.".to_string()
+            })?;
         let mut open = false;
         handle.wait_for_action(|action| open = matches!(action, "default" | "review" | "Review"));
         Ok(open)

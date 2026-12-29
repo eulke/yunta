@@ -8,7 +8,7 @@ Every Yunta surface—CLI, TUI, web app, desktop app, control MCP server, and ex
 
 Every session starts with `initialize`, supplying `protocol_version`, `client_name`, `client_version`, `surface` (`cli`, `tui`, `mcp`, `web`, `desktop`, `bridge`), and optional absolute `project_root` on local Unix sockets:
 
-- **Version check:** A `protocol_version` other than the daemon's fails immediately with `incompatible`.
+- **Version check:** The current wire `protocol_version` is `9`. A `protocol_version` other than the daemon's fails immediately with `incompatible` (and clients identify older daemons via `unknown_method`, `method_not_found`, or `daemon_predates_migration`).
 - **Remote isolation:** Supplying `project_root` on HTTP or WebSocket connections fails closed with `forbidden` (`remote_project_root_forbidden`).
 - **Unregistered directories:** Local Unix connections from an unregistered non-git directory fail project-scoped methods with `refused` (`unregistered_project_root`) until initialized or added with `project.add`.
 - **Many requests at once:** The daemon starts each request as it arrives and answers it when it is done. On a Unix socket or a WebSocket, answers can come in another order than their requests, with pushes between them, so match an answer by its `id` and wait for it before you send what depends on it. `initialize`, `subscribe`, and `unsubscribe` are done in the order they arrive, and every request after them counts on them. A connection has up to 64 requests under way. With that many, the daemon reads the next one once it answers another.
@@ -121,7 +121,20 @@ A run records the exact version of each runner's rule when it starts (`run_creat
 
 ## Structured errors
 
-The daemon never emits unstructured error prose. Every error carries typed fields (`code`, `rule`, `data`, `fix`) defined in [error.rs](../../crates/protocol/src/error.rs) so CLI, TUI, Web, Desktop, and MCP render consistent messages and recovery hints.
+The daemon never emits raw internal codes, OS error numbers, or raw library exceptions to callers. Every error carries a structured `ProtocolError` defined in [error.rs](../../crates/protocol/src/error.rs) so CLI, TUI, Web, Desktop, MCP, and bridges render consistent messages and recovery hints:
+
+| Field | Wire type | Meaning |
+| --- | --- | --- |
+| `code` | `ErrorCode` | Closed 9-variant category (`invalid`, `not_found`, `conflict`, `refused`, `forbidden`, `unauthenticated`, `incompatible`, `unavailable`, `internal`) mapped to JSON-RPC `error.code`. |
+| `rule` | `string?` | Optional machine-readable rule identifier (omitted when absent). Unknown rules degrade gracefully by `code`. |
+| `problem` | `string` | Plain-English statement of what failed. Also placed in JSON-RPC `error.message`. |
+| `fix` | `string?` | Optional plain-English recovery guidance (omitted when absent or empty, so surfaces never prefix symptoms with `fix:`). |
+| `fault_id` | `string?` | Unique correlation identifier (for example `flt_<hex>`) logged via `tracing::error!` for unexpected `internal` faults. |
+| `retry_after_ms` | `number?` | Explicit retry delay in milliseconds when the producer knows a real delay (`rate_limited`, `store_locked`, HTTP `429 Retry-After`). |
+| `data` | `any` | Typed diagnostic payload (`PreflightReport`, `offeredPlaces`, `{ found }`, `{ entity, id }`). Surfaces keep raw `data` out of copyable technical metadata so private names stay protected. |
+
+- **Remote redaction and internal fault scrubbing:** Outbound error handling keeps price visibility, remote exposure, and bridge public publication orthogonal. For remote callers, the daemon redacts server filesystem paths and active secrets from `problem`, `fix`, and `data`. For bridge callers, public replies also hide private workspace and project listings. Unexpected `internal` faults (such as lock poisoning, task join failures, or unhandled library errors) are scrubbed to `"An internal daemon error occurred."` with a unique `fault_id` logged server-side, while actionable storage and migration guidance remains intact.
+- **HTTP envelopes:** `POST /rpc` always returns a JSON-RPC 2.0 `RpcResponse` with `err.problem` in `error.message` and `ProtocolError` in `error.data`. REST endpoints (`/blobs/*`, `/internal/opened-places`, `/auth/*`, `/gateway/*`, `/ws` pre-upgrade rejections, missing `/assets/*`, host/origin rejections, and rate-limit responses) return serialized `ProtocolError` JSON. Browser document navigation to a daemon without a web bundle returns a self-contained HTML recovery page.
 
 ## Live subscriptions
 
@@ -161,11 +174,11 @@ Each successful MCP tool call returns:
 | `-32004` | Missing run, decision, workflow, or file |
 | `-32005` | Unavailable or conflicting live daemon action |
 
-A `run_start` refused by its preflight report carries the report in the error's `data`.
+A `run_start` refused by its preflight report carries the report in the error's `data`. MCP error messages render the readable `problem` and optional `fix` (or the preflight issue summary on a refused start, plus `Fault ID` when present) while preserving the JSON-RPC error codes above and `data`.
 
 ## CLI output modes and exit codes
 
-The CLI supports four deterministic output modes: TTY ANSI (highlighting the shortest unique run ID suffix), live TTY (`--follow`), headerless tab-separated (`--tsv`), and typed JSON (`--json`).
+The CLI supports four deterministic output modes: TTY ANSI (highlighting the shortest unique run ID suffix), live TTY (`--follow`), headerless tab-separated (`--tsv`), and typed JSON (`--json`). All commands render errors through one `--json`-aware error path on `stderr`, and `--verbose` appends allowlisted technical metadata (`code`, `rule`, `fault_id`, `retry_after_ms`) without exposing `data`.
 
 | Exit code | Meaning |
 | --- | --- |

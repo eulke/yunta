@@ -2552,11 +2552,14 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
             s.work_inbox.selected_detail.is_none(),
             "decode failure on incompatible wire shape must clear stale selected_detail"
         );
-        assert!(s
-            .work_inbox
-            .detail_error
-            .as_deref()
-            .is_some_and(|m| m.contains("decode")));
+        assert!(
+            s.work_inbox
+                .detail_error
+                .as_deref()
+                .is_some_and(|m| m.contains("unexpected response") && !m.contains("missing field")),
+            "expected plain-English decode notice, got {:?}",
+            s.work_inbox.detail_error
+        );
     });
 
     // 5. Transient Unavailable error clears stale detail; Forbidden error revokes cached item & review.

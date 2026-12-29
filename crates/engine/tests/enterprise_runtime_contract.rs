@@ -4106,7 +4106,11 @@ async fn a_session_failing_against_an_untrusted_issuer_names_the_host_and_the_fi
             );
             assert_eq!(
                 question,
-                format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
+                format!(
+                    "work failed: {}; {}",
+                    cause.message(false),
+                    cause.fix(false).unwrap()
+                )
             );
             assert!(question.contains("`localhost`"), "{question}");
             assert!(question.contains("network.ca_bundle"), "{question}");
@@ -4171,7 +4175,11 @@ async fn a_session_that_replaces_the_login_account_fails_its_visit() {
         );
         assert_eq!(
             question,
-            format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
+            format!(
+                "work failed: {}; {}",
+                cause.message(false),
+                cause.fix(false).unwrap()
+            )
         );
     }
 }
@@ -4824,7 +4832,11 @@ async fn a_kept_open_task_session_that_replaces_the_login_in_its_first_turn_fail
         );
         assert_eq!(
             question,
-            format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
+            format!(
+                "work failed: {}; {}",
+                cause.message(false),
+                cause.fix(false).unwrap()
+            )
         );
     }
 }
@@ -4936,7 +4948,11 @@ async fn a_repair_turn_failing_against_an_untrusted_issuer_names_the_host_and_th
             );
             assert_eq!(
                 question,
-                format!("work failed: {}; {}", cause.message(), cause.fix().unwrap())
+                format!(
+                    "work failed: {}; {}",
+                    cause.message(false),
+                    cause.fix(false).unwrap()
+                )
             );
         }
     }

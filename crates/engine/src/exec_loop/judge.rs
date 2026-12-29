@@ -15,7 +15,8 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
-    DecisionResolutionHow, Event, EventBody, Failure, ReadBinding, RunOutcome, StopReason,
+    DecisionResolutionHow, Event, EventBody, Failure, ForgeAction, ReadBinding, RunOutcome,
+    StopReason,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
@@ -552,7 +553,10 @@ pub async fn execute_run_command(
             if state.effective_level == Some(0) && scope_patterns.is_empty() {
                 return Err(ProtocolError::refused(
                     "adoption_level_0_test_paths_required",
-                    "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                    "adoption level 0 requires non-empty `workspace.test_paths`",
+                )
+                .with_fix(
+                    "Configure `workspace.test_paths` in `.yunta/config.yaml` before running.",
                 ));
             }
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
@@ -1570,7 +1574,8 @@ pub async fn execute_open_pull_request(
                 node,
                 visit,
                 failure: Failure::Forge {
-                    action: "open_pull_request".to_string(),
+                    action: ForgeAction::OpenPullRequest,
+                    target: None,
                     response: "run has no committed changes to open a pull request".to_string(),
                     no_changes: true,
                 },
@@ -1626,7 +1631,8 @@ pub async fn execute_open_pull_request(
                     node,
                     visit,
                     failure: Failure::Forge {
-                        action: "render_pull_request_title".to_string(),
+                        action: ForgeAction::RenderPullRequestTitle,
+                        target: None,
                         response: err,
                         no_changes: false,
                     },
@@ -1665,7 +1671,8 @@ pub async fn execute_open_pull_request(
                             node,
                             visit,
                             failure: Failure::Forge {
-                                action: format!("push `{head_branch}`"),
+                                action: ForgeAction::PushBranch,
+                                target: Some(head_branch.clone()),
                                 response: msg,
                                 no_changes: false,
                             },
@@ -1777,7 +1784,8 @@ pub async fn execute_open_pull_request(
                         node,
                         visit,
                         failure: Failure::Forge {
-                            action: format!("push `{head_branch}` to `{remote}`"),
+                            action: ForgeAction::PushBranch,
+                            target: Some(format!("{head_branch} to {remote}")),
                             response: err.to_string(),
                             no_changes: false,
                         },
@@ -1815,10 +1823,9 @@ pub async fn execute_open_pull_request(
     let head_commit_for_pr = head_commit.clone();
     let title_for_pr = title.clone();
     let body_for_pr = body.clone();
-    let action_label = if existing_pr.is_some() {
-        "update_pull_request"
-    } else {
-        "open_pull_request"
+    let (action_kind, action_target) = match existing_pr {
+        Some(num) => (ForgeAction::UpdatePullRequest, Some(format!("#{num}"))),
+        None => (ForgeAction::OpenPullRequest, None),
     };
     let pr_res = tokio::task::spawn_blocking(move || {
         if let Some(num) = existing_pr {
@@ -1854,7 +1861,8 @@ pub async fn execute_open_pull_request(
                     node,
                     visit,
                     failure: Failure::Forge {
-                        action: action_label.to_string(),
+                        action: action_kind,
+                        target: action_target,
                         response: err.to_string(),
                         no_changes: false,
                     },

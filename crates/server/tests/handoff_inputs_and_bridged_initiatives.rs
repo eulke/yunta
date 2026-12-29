@@ -66,7 +66,7 @@ async fn rpc(
         )
         .await;
     if let Some(e) = r.error {
-        return Err((e.data.code, e.data.rule, e.message));
+        return Err((e.data.code, e.data.rule.map(String::from), e.message));
     }
     Ok(r.result.unwrap())
 }

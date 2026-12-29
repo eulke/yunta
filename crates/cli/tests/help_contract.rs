@@ -41,6 +41,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
     for required in [
         "Usage: yunta",
         "--json",
+        "--verbose",
         "--socket",
         "--server",
         "init",

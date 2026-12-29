@@ -74,7 +74,7 @@ impl RpcResponse {
     /// Builds a structured error JSON-RPC 2.0 response frame.
     pub fn err(id: RpcId, err: ProtocolError) -> Self {
         let code = err.code.json_rpc_code();
-        let message = err.fix.clone();
+        let message = err.problem.clone();
         Self {
             jsonrpc: "2.0".to_string(),
             id,
@@ -157,8 +157,9 @@ fn validate_structured_params(params: Presence<Value>) -> Result<Value, Protocol
         Presence::Present(val @ (Value::Object(_) | Value::Array(_))) => Ok(val),
         Presence::Present(_) => Err(ProtocolError::invalid(
             "invalid_params",
-            "JSON-RPC 2.0 `params` must be a JSON object or array when present",
-        )),
+            "JSON-RPC 2.0 `params` is not a JSON object or array",
+        )
+        .with_fix("Send `params` as a JSON object or array.")),
     }
 }
 
@@ -169,16 +170,25 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
     if raw.len() > MAX_RPC_FRAME_BYTES {
         return Err(ProtocolError::invalid(
             "frame_too_large",
-            "reduce JSON-RPC payload below 16 MiB",
-        ));
+            "JSON-RPC payload exceeds the 16 MiB frame limit",
+        )
+        .with_fix("Reduce the JSON-RPC payload size below 16 MiB."));
     }
     let wire: WireFrame = serde_json::from_slice(raw).map_err(|e| {
         if e.is_syntax() || e.is_eof() {
-            ProtocolError::invalid("malformed_json", format!("send valid JSON: {e}"))
+            ProtocolError::invalid(
+                "malformed_json",
+                format!("malformed JSON in RPC frame: {e}"),
+            )
+            .with_fix("Send valid JSON.")
         } else {
             let msg = e.to_string();
             if msg.contains("a string \"2.0\"") {
-                ProtocolError::invalid("invalid_jsonrpc_version", "set `jsonrpc` to `\"2.0\"`")
+                ProtocolError::invalid(
+                    "invalid_jsonrpc_version",
+                    "JSON-RPC frame has an unsupported `jsonrpc` version",
+                )
+                .with_fix("Set `jsonrpc` to `\"2.0\"`.")
             } else {
                 ProtocolError::invalid("invalid_frame", format!("malformed JSON-RPC frame: {e}"))
             }
@@ -188,8 +198,9 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
     if matches!(wire.jsonrpc, Presence::Absent) {
         return Err(ProtocolError::invalid(
             "invalid_jsonrpc_version",
-            "set `jsonrpc` to `\"2.0\"`",
-        ));
+            "JSON-RPC frame is missing `jsonrpc`",
+        )
+        .with_fix("Set `jsonrpc` to `\"2.0\"`."));
     }
 
     match (wire.method, wire.id, wire.result, wire.error) {
@@ -215,15 +226,17 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
         // Invalid request/notification carrying response fields.
         (Presence::Present(_), _, _, _) => Err(ProtocolError::invalid(
             "invalid_request",
-            "JSON-RPC request or notification must not contain `result` or `error`",
-        )),
+            "JSON-RPC request or notification contains response fields (`result` or `error`)",
+        )
+        .with_fix("Omit `result` and `error` from requests and notifications.")),
         // Success response: id + result, no method/error/params.
         (Presence::Absent, Presence::Present(id), Presence::Present(result), Presence::Absent) => {
             if !matches!(wire.params, Presence::Absent) {
                 return Err(ProtocolError::invalid(
                     "invalid_response",
-                    "JSON-RPC response must not contain `params`",
-                ));
+                    "JSON-RPC response contains `params`",
+                )
+                .with_fix("Omit `params` from JSON-RPC responses."));
             }
             Ok(RpcFrame::Response(RpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -237,8 +250,9 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
             if !matches!(wire.params, Presence::Absent) {
                 return Err(ProtocolError::invalid(
                     "invalid_response",
-                    "JSON-RPC response must not contain `params`",
-                ));
+                    "JSON-RPC response contains `params`",
+                )
+                .with_fix("Omit `params` from JSON-RPC responses."));
             }
             Ok(RpcFrame::Response(RpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -251,20 +265,23 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
         (Presence::Absent, Presence::Present(_), Presence::Present(_), Presence::Present(_)) => {
             Err(ProtocolError::invalid(
                 "invalid_response",
-                "JSON-RPC response must contain either `result` or `error`, not both",
-            ))
+                "JSON-RPC response contains both `result` and `error`",
+            )
+            .with_fix("Include either `result` or `error`, not both."))
         }
         (Presence::Absent, Presence::Present(_), Presence::Absent, Presence::Absent) => {
             Err(ProtocolError::invalid(
                 "invalid_response",
-                "JSON-RPC response must contain either `result` or `error`",
-            ))
+                "JSON-RPC response contains neither `result` nor `error`",
+            )
+            .with_fix("Include either `result` or `error` in the response."))
         }
         // Neither method nor id.
         (Presence::Absent, Presence::Absent, _, _) => Err(ProtocolError::invalid(
             "invalid_frame",
-            "frame must carry `method` or `id`",
-        )),
+            "JSON-RPC frame carries neither `method` nor `id`",
+        )
+        .with_fix("Include `method` or `id` in the JSON-RPC frame.")),
     }
 }
 

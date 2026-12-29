@@ -249,8 +249,11 @@ impl GitHub {
             return Ok(json!({ "ok": true, "event": "ping" }));
         }
         let event: Event = serde_json::from_slice(body).map_err(|why| {
-            let why = format!("malformed GitHub webhook JSON: {why}");
-            ProtocolError::invalid("invalid_payload", why)
+            tracing::debug!(%why, "malformed GitHub webhook JSON");
+            ProtocolError::invalid(
+                "invalid_payload",
+                "The GitHub webhook payload is not valid JSON.",
+            )
         })?;
         let is_of_pull_request = matches!(kind, "pull_request" | "pull_request_review");
         if is_of_pull_request && delivery.is_none() {
@@ -283,17 +286,22 @@ impl GitHub {
     /// The repository of `event`, when this bridge is for it.
     fn repository_of(&self, event: &Event) -> Result<Repository, ProtocolError> {
         let sent = event.repository.as_ref().ok_or_else(|| {
-            let why = "GitHub webhook payload missing `repository`";
-            ProtocolError::invalid("missing_repository", why)
+            ProtocolError::invalid(
+                "missing_repository",
+                "GitHub webhook payload is missing `repository`.",
+            )
         })?;
         let sent = sent.named().ok_or_else(|| {
-            let why = "GitHub webhook `repository` must include non-empty owner and name";
-            ProtocolError::invalid("invalid_repository", why)
+            ProtocolError::invalid(
+                "invalid_repository",
+                "GitHub webhook `repository` must include non-empty owner and name.",
+            )
         })?;
         match &self.config.repository {
             Some(own) if *own != sent => {
-                let why =
-                    format!("GitHub webhook repository `{sent}` does not match configured `{own}`");
+                let why = format!(
+                    "GitHub webhook repository `{sent}` does not match configured `{own}`."
+                );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("repository_mismatch"),
@@ -444,8 +452,10 @@ impl GitHub {
 
 /// The refusal of an event that nothing tells from the same one sent again.
 fn without_a_name() -> ProtocolError {
-    let why = "GitHub webhook requires a non-empty X-GitHub-Delivery header";
-    ProtocolError::invalid("missing_delivery_id", why)
+    ProtocolError::invalid(
+        "missing_delivery_id",
+        "GitHub webhook requires a non-empty `X-GitHub-Delivery` header.",
+    )
 }
 
 #[cfg(test)]

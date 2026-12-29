@@ -2502,7 +2502,7 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                         GatewayStatusState::Configured => (Tone::Success, "configured"),
                         GatewayStatusState::Dynamic => (Tone::Info, "dynamic"),
                         GatewayStatusState::Invalid => (Tone::Danger, "invalid"),
-                        GatewayStatusState::PolicyDenied => (Tone::Danger, "policy_denied"),
+                        GatewayStatusState::PolicyDenied => (Tone::Danger, "policy denied"),
                     };
                     cells.push(cell_toned(
                         gw_tone,
@@ -2527,24 +2527,125 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     table_block(cols, rows)
 }
 
-/// Renders a structured [`ProtocolError`] with its rule and actionable fix. A start refused by
-/// its preflight report renders as that report does.
+/// Allowlisted diagnostic metadata extracted from a [`ProtocolError`] for copyable technical
+/// details. Never carries `ProtocolError::data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TechnicalDetails {
+    pub code: ErrorCode,
+    pub rule: Option<String>,
+    pub fault_id: Option<String>,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl TechnicalDetails {
+    /// Formats the allowlisted technical metadata as stable plain-text lines for clipboard copy
+    /// or `--verbose` output.
+    #[must_use]
+    pub fn copy_text(&self) -> String {
+        let mut lines = vec![format!("code: {}", self.code.as_str())];
+        if let Some(rule) = &self.rule {
+            lines.push(format!("rule: {rule}"));
+        }
+        if let Some(fault_id) = &self.fault_id {
+            lines.push(format!("fault_id: {fault_id}"));
+        }
+        if let Some(retry_after_ms) = self.retry_after_ms {
+            lines.push(format!("retry_after_ms: {retry_after_ms}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Human-facing error presentation produced by [`present_error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedError {
+    pub problem: String,
+    pub fix: Option<String>,
+    pub technical: TechnicalDetails,
+}
+
+impl PresentedError {
+    /// Formats `problem` and optional `fix` on one line without technical prefixes.
+    #[must_use]
+    pub fn inline_text(&self) -> String {
+        match &self.fix {
+            Some(fix) => format!("{} {fix}", self.problem),
+            None => self.problem.clone(),
+        }
+    }
+}
+
+const fn default_problem_for_code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::Invalid => "The request is invalid.",
+        ErrorCode::NotFound => "The requested item was not found.",
+        ErrorCode::Conflict => "The state changed before this action finished.",
+        ErrorCode::Refused => "Yunta refused this action.",
+        ErrorCode::Forbidden => "You do not have permission to do this.",
+        ErrorCode::Unauthenticated => "Authentication is required.",
+        ErrorCode::Incompatible => "This client is incompatible with the daemon.",
+        ErrorCode::Unavailable => "The daemon is unavailable.",
+        ErrorCode::Internal => "An internal daemon error occurred.",
+    }
+}
+
+/// Extracts a clean human headline, optional recovery guidance, and allowlisted technical
+/// metadata from `err`. Unknown `rule` values fall back gracefully by [`ErrorCode`], and
+/// `err.data` never enters [`TechnicalDetails`].
+#[must_use]
+pub fn present_error(err: &ProtocolError) -> PresentedError {
+    let trimmed_problem = err.problem.trim();
+    let problem = if trimmed_problem.is_empty() {
+        default_problem_for_code(err.code).to_owned()
+    } else {
+        trimmed_problem.to_owned()
+    };
+    let fix = err
+        .fix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rule = err
+        .rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let fault_id = err
+        .fault_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    PresentedError {
+        problem,
+        fix,
+        technical: TechnicalDetails {
+            code: err.code,
+            rule,
+            fault_id,
+            retry_after_ms: err.retry_after_ms,
+        },
+    }
+}
+
+/// Renders a structured [`ProtocolError`] with its plain-English headline and optional fix. A
+/// start refused by its preflight report renders as that report does.
 #[must_use]
 pub fn render_error(err: &ProtocolError) -> Document {
     if let Some(report) = PreflightReport::of_refusal(err) {
         return render_preflight(&report);
     }
-    Document::new().with(problem_callout(error_title(err), Some(&err.fix)))
-}
-
-/// `refused [parallel_runs]`: the kind of `err` and its rule, as every surface titles it.
-#[must_use]
-pub(crate) fn error_title(err: &ProtocolError) -> String {
-    let kind = error_code_label(err.code);
-    match &err.rule {
-        Some(rule) => format!("{kind} [{rule}]"),
-        None => kind.to_owned(),
+    let presented = present_error(err);
+    let mut doc = Document::new().with(problem_callout(
+        &presented.problem,
+        presented.fix.as_deref(),
+    ));
+    if let Some(fault_id) = &presented.technical.fault_id {
+        doc = doc.with(note(format!("Fault ID: {fault_id}")));
     }
+    doc
 }
 
 /// How a decision stands, for its reader: `needs you`, `waiting for an approver`, `resolved
@@ -2940,5 +3041,98 @@ mod tests {
         assert!(pr_text.contains("audited changes (observed)"), "{pr_text}");
         assert!(pr_text.contains("delivery conditions"), "{pr_text}");
         assert!(pr_text.contains("protected paths"), "{pr_text}");
+    }
+
+    #[test]
+    fn present_error_formats_cleanly_and_excludes_raw_data() {
+        let with_fix = ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("workflow_save"),
+            "The workflow changed since you loaded it.",
+        )
+        .with_fix("Reload the latest revision before saving.")
+        .with_fault_id("flt_deadbeef")
+        .with_retry_after_ms(2_500)
+        .with_data(serde_json::json!({
+            "secret_workspace": "private-finance",
+            "hidden_project": "top-secret-repo",
+        }));
+
+        let presented = present_error(&with_fix);
+        assert_eq!(
+            presented.problem,
+            "The workflow changed since you loaded it."
+        );
+        assert_eq!(
+            presented.fix.as_deref(),
+            Some("Reload the latest revision before saving.")
+        );
+        assert_eq!(presented.technical.code, ErrorCode::Conflict);
+        assert_eq!(presented.technical.rule.as_deref(), Some("workflow_save"));
+        assert_eq!(
+            presented.technical.fault_id.as_deref(),
+            Some("flt_deadbeef")
+        );
+        assert_eq!(presented.technical.retry_after_ms, Some(2_500));
+
+        let copy = presented.technical.copy_text();
+        assert_eq!(
+            copy,
+            "code: conflict\nrule: workflow_save\nfault_id: flt_deadbeef\nretry_after_ms: 2500"
+        );
+        assert!(!copy.contains("private-finance"));
+        assert!(!copy.contains("top-secret-repo"));
+
+        let without_fix = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("unrecognized_future_rule"),
+            "  Upstream provider rejected the request.  ",
+        )
+        .with_fix("   ");
+        let presented_no_fix = present_error(&without_fix);
+        assert_eq!(
+            presented_no_fix.problem,
+            "Upstream provider rejected the request."
+        );
+        assert_eq!(presented_no_fix.fix, None);
+        assert_eq!(
+            presented_no_fix.technical.copy_text(),
+            "code: unavailable\nrule: unrecognized_future_rule"
+        );
+
+        let empty_problem =
+            ProtocolError::new(ErrorCode::Forbidden, Some("unrecognized_future_rule"), "  ");
+        let fallback = present_error(&empty_problem);
+        assert_eq!(fallback.problem, "You do not have permission to do this.");
+        assert_eq!(fallback.fix, None);
+        assert_eq!(
+            fallback.technical.rule.as_deref(),
+            Some("unrecognized_future_rule")
+        );
+    }
+
+    #[test]
+    fn render_error_never_prefixes_symptom_with_fix_or_rule_in_headline() {
+        let without_fix = ProtocolError::new(
+            ErrorCode::Refused,
+            Some("parallel_runs"),
+            "All parallel run slots are busy.",
+        );
+        let md_no_fix = surco_markdown::page(&render_error(&without_fix));
+        assert!(md_no_fix.contains("All parallel run slots are busy."));
+        assert!(!md_no_fix.contains("parallel_runs"));
+        assert!(!md_no_fix.contains("[parallel_runs]"));
+        assert!(!md_no_fix.contains("refused (parallel_runs):"));
+        assert!(!md_no_fix.contains("fix:"));
+
+        let with_fix = ProtocolError::internal("An internal daemon error occurred.")
+            .with_fix("Retry the operation. If it persists, check daemon logs with this fault ID.")
+            .with_fault_id("flt_9911");
+        let md_with_fix = surco_markdown::page(&render_error(&with_fix));
+        assert!(md_with_fix.contains("An internal daemon error occurred."));
+        assert!(md_with_fix.contains("fix: Retry the operation."));
+        assert!(md_with_fix.contains("Fault ID: flt_9911"));
+        assert!(!md_with_fix.contains("fix: An internal daemon error occurred."));
+        assert!(!md_with_fix.contains("[internal]"));
     }
 }

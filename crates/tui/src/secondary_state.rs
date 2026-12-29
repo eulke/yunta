@@ -675,7 +675,7 @@ pub struct PaletteState {
 }
 
 /// Preserved recovery buffer after an external `$EDITOR` edit fails validation,
-/// exits non-zero, or encounters a `409 Conflict` CAS error.
+/// exits non-zero, or encounters a revision conflict CAS error.
 #[derive(Debug, Clone)]
 pub struct EditorRecoveryState {
     pub target: EditorTarget,
@@ -708,25 +708,58 @@ impl EditorRecoveryState {
         let visible_h = usize::from(viewport.1.saturating_sub(5)).max(1);
         let mut total = 0usize;
         if let Some(conflict) = &self.conflict_notice {
-            total += crate::geometry::hard_wrap_tokens(conflict, inner_w).len() + 2;
+            total += hard_wrap_tokens(conflict, inner_w).len()
+                + 1
+                + hard_wrap_tokens(
+                    "Your edited buffer is preserved. Press e to reopen, r to reload latest revision, or q to discard.",
+                    inner_w,
+                )
+                .len();
         } else if let Some(err_msg) = &self.editor_error {
-            total += crate::geometry::hard_wrap_tokens(err_msg, inner_w).len() + 2;
+            total += hard_wrap_tokens(err_msg, inner_w).len()
+                + 1
+                + hard_wrap_tokens(
+                    "Your edited buffer is preserved. Press w to retry save, e to reopen in $EDITOR, or q to discard.",
+                    inner_w,
+                )
+                .len();
         } else if self.ready_to_save && self.diagnostics.is_empty() {
-            total += 2;
+            total += hard_wrap_tokens(
+                "Latest revision loaded and your unsaved edits are preserved.",
+                inner_w,
+            )
+            .len()
+                + 1
+                + hard_wrap_tokens(
+                    "Press w to save your preserved buffer now, e to review in $EDITOR, or q to discard.",
+                    inner_w,
+                )
+                .len();
         }
         if !self.diagnostics.is_empty() {
             total += 2;
             for diag in &self.diagnostics {
-                total += crate::editor::format_diagnostic_snippet(&self.label, &self.source, diag)
-                    .len()
-                    + 1;
+                for raw_line in
+                    crate::editor::format_diagnostic_snippet(&self.label, &self.source, diag)
+                {
+                    if raw_line.starts_with("error[") || raw_line.starts_with("help:") {
+                        total += hard_wrap_tokens(&raw_line, inner_w).len();
+                    } else {
+                        total += 1;
+                    }
+                }
+                total += 1;
             }
         }
         if self.first_error_line().is_some() {
-            total += 1;
+            total += 2;
         }
         if self.confirm_discard {
-            total += 2;
+            total += 1 + hard_wrap_tokens(
+                "Discard unsaved edits? Press Enter to confirm discard or Esc to keep editing.",
+                inner_w,
+            )
+            .len();
         }
         total.saturating_sub(visible_h)
     }

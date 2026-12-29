@@ -211,8 +211,9 @@ impl Engine {
         let plan = self.checked_workflow_for_run(run).ok_or_else(|| {
             ProtocolError::refused(
                 "run_workflow_gone",
-                "The workflow this run started with can no longer be read, so nobody can tell its steps. `yunta status <run>` shows where it is.",
+                "the workflow this run started with can no longer be read",
             )
+            .with_fix("Run `yunta status <run>` to inspect the run.")
         })?;
         let request = self.request_of(run, &events);
         if *remote {

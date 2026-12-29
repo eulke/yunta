@@ -143,8 +143,8 @@ pub(crate) fn plan(
             let refusal = validate_launches_against_policy(&judged, cfg, org, request.remote);
             let refusal = refusal.err()?;
             Some(LaunchIssueView {
-                code: refusal.rule.unwrap_or_else(|| "policy".to_owned()),
-                message: refusal.fix,
+                code: refusal.rule.as_deref().unwrap_or("policy").to_owned(),
+                message: refusal.problem,
                 fix: POLICY_REFUSAL_FIX.to_owned(),
             })
         };

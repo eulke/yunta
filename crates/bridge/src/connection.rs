@@ -19,7 +19,7 @@ use yunta_domain::event::Surface;
 use yunta_domain::id::{BridgeName, RunId};
 use yunta_domain::ingestion::WorkItemSource;
 use yunta_protocol::bridges::OnBehalfOf;
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{AckResult, RunIdParams, RunLinkParams, RunListParams};
 use yunta_protocol::views::{Page, RunView};
 
@@ -206,12 +206,18 @@ impl Person {
         method: &str,
         params: &P,
     ) -> Result<R, ProtocolError> {
-        let mut params = serde_json::to_value(params)
-            .map_err(|error| ProtocolError::invalid("serialize_params", error.to_string()))?;
+        let mut params = serde_json::to_value(params).map_err(|error| {
+            tracing::warn!(method, %error, "failed to serialize RPC parameters for bridge call");
+            ProtocolError::invalid(
+                "serialize_params",
+                "Could not serialize the request parameters.",
+            )
+        })?;
         self.on_behalf_of.say_in(&mut params)?;
         let answer = self.bridge.client.call_raw(method, params).await?;
         serde_json::from_value(answer).map_err(|error| {
-            ProtocolError::new(ErrorCode::Internal, Some("decode"), error.to_string())
+            tracing::warn!(method, %error, "failed to decode RPC response for bridge call");
+            ProtocolError::internal("Received an unexpected response from the Yunta server.")
         })
     }
 
@@ -244,6 +250,7 @@ pub(crate) mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::{json, Value};
+    use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::PROTOCOL_VERSION;
     use yunta_protocol::rpc::{RpcRequest, RpcResponse};
 

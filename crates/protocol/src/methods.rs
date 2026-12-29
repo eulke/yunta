@@ -60,11 +60,12 @@ use crate::views::{
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `8` because a version `7`
-/// peer reads how a step, a task or a session stands from fields that this protocol does not send,
-/// and counts attempts where this one numbers the visits of a run; a breaking wire change
-/// increments it, so such a peer fails at `initialize`, not on the first run it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// Current wire protocol version negotiated during `initialize`. It is `9` because earlier
+/// peers expect a single required `fix` field on `ProtocolError` instead of a plain-English
+/// `problem` statement with optional `fix`, `fault_id`, and `retry_after_ms` fields; a breaking
+/// wire change increments it, so an incompatible peer fails at `initialize`, not on the first
+/// error it cannot decode.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1222,8 +1223,9 @@ pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), Protocol
     let (passage, part) = Passage::parse_address(raw).map_err(|e| {
         ProtocolError::invalid(
             "invalid_note_address",
-            format!("invalid note address `{raw}`: {e}"),
+            format!("note address `{raw}` is invalid: {e}"),
         )
+        .with_fix("Use a note address such as `plan`, `task:id`, or `line@path`.")
     })?;
     Ok((part, passage))
 }

@@ -14,6 +14,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `--server <url>` | `YUNTA_SERVER` | Connect to a remote HTTPS team server |
 | `--token <token>` | `YUNTA_TOKEN` | Authenticate to a remote server with a bearer token |
 | `--no-tui` | `YUNTA_NO_TUI` | Stay in plain CLI mode instead of launching the full-screen TUI |
+| `--verbose` | — | Show allowlisted technical metadata (`code`, `rule`, `fault_id`, `retry_after_ms`) on errors |
 
 ## Core workflow and run commands
 

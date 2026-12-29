@@ -521,13 +521,35 @@ impl MaintenanceRuntime {
         SecretRedactor::new(secrets)
     }
 
+    fn sanitize_error(&self, auth: &AuthContext, error: ProtocolError) -> ProtocolError {
+        let db_parent = self.ctx.db_path.parent();
+        let folders = [
+            Some(self.ctx.host_paths.home.as_path()),
+            Some(self.ctx.data_dir.as_path()),
+            Some(self.ctx.person_dir.as_path()),
+            Some(self.ctx.project_root.as_path()),
+            Some(self.ctx.db_path.as_path()),
+            db_parent,
+        ]
+        .into_iter()
+        .flatten();
+        sanitize_error_for_caller(
+            auth,
+            yunta_domain::spend::Prices::Shown,
+            &self.redactor(),
+            folders,
+            error,
+        )
+    }
+
     fn maintenance_unavailable_error(&self) -> ProtocolError {
         let pending_count = self.current_plan().items.len();
         ProtocolError::new(
             ErrorCode::Unavailable,
             Some("migration_required"),
-            "pending storage migration required; run `yunta migrate --apply` or apply it from the Migration view",
+            "pending storage migration required",
         )
+        .with_fix("Run `yunta migrate --apply` or apply it from the Migration view.")
         .with_data(json!({
             "reason": self.ctx.reason,
             "pending_count": pending_count,
@@ -1051,7 +1073,7 @@ impl DaemonService {
                     .await;
                 match res {
                     Ok(value) => RpcResponse::ok(id, value),
-                    Err(err) => RpcResponse::err(id, err),
+                    Err(err) => RpcResponse::err(id, maint.sanitize_error(auth, err)),
                 }
             }
         }
@@ -1408,10 +1430,17 @@ impl DaemonService {
                                         &db_path, backup,
                                     )
                                 {
-                                    err.fix = format!(
-                                        "{}; rollback from `{}` also failed: {rb_err}",
-                                        err.fix,
-                                        backup.display()
+                                    tracing::error!(
+                                        backup = %backup.display(),
+                                        error = %rb_err,
+                                        "SQLite rollback from backup failed after maintenance failure"
+                                    );
+                                    err.problem = format!(
+                                        "{}; rollback from backup also failed",
+                                        err.problem
+                                    );
+                                    err = err.with_fix(
+                                        "Inspect daemon logs and restore from a verified backup.",
                                     );
                                 }
                             }
@@ -1429,7 +1458,7 @@ impl DaemonService {
                                     )
                                     .ok()
                                 });
-                            return Err((err, refreshed.map(Box::new)));
+                            return Err(Box::new((err, refreshed)));
                         }
                     }
                     Ok(out)
@@ -1443,24 +1472,26 @@ impl DaemonService {
                         build_sqlite_migration_plan(&db_path, &data_dir, true, &insp, kp.as_ref())
                             .ok()
                     });
-                    Err((store_error_to_protocol(store_err), refreshed.map(Box::new)))
+                    Err(Box::new((store_error_to_protocol(store_err), refreshed)))
                 }
             }
         })
         .await
         .map_err(|err| {
+            tracing::error!(error = %err, "maintenance task panicked or cancelled");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("maintenance_join"),
-                format!("maintenance task failed: {err}"),
+                "maintenance task failed",
             )
         })?;
 
         let outcome = match apply_res {
             Ok(out) => out,
-            Err((err, refreshed)) => {
+            Err(boxed) => {
+                let (err, refreshed) = *boxed;
                 if let Some(plan) = refreshed {
-                    maint.set_plan(*plan);
+                    maint.set_plan(plan);
                 }
                 return Err(err);
             }
@@ -1506,8 +1537,8 @@ impl DaemonService {
         // Re-inspect strictly read-only to confirm whether any blocking items still remain.
         let reinspect_db = maint.ctx.db_path.clone();
         let reinspect_data = maint.ctx.data_dir.clone();
-        let post_plan =
-            tokio::task::spawn_blocking(move || -> Result<MigrationPlanView, ProtocolError> {
+        let post_plan = tokio::task::spawn_blocking(
+            move || -> Result<MigrationPlanView, ProtocolError> {
                 let insp =
                     inspect_sqlite_readonly(&reinspect_db).map_err(store_error_to_protocol)?;
                 let kp = PolicyManager::load_existing_keypair(&reinspect_data)?;
@@ -1518,15 +1549,17 @@ impl DaemonService {
                     &insp,
                     kp.as_ref(),
                 )
-            })
-            .await
-            .map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("maintenance_join"),
-                    format!("post-maintenance inspection task failed: {err}"),
-                )
-            })??;
+            },
+        )
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "post-maintenance inspection task panicked or cancelled");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("maintenance_join"),
+                "post-maintenance inspection task failed",
+            )
+        })??;
 
         let still_blocking = post_plan
             .items
@@ -1603,10 +1636,11 @@ impl DaemonService {
         )
         .await
         .map_err(|err| {
+            tracing::error!(error = %err, "ready transition task panicked or cancelled");
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("maintenance_join"),
-                format!("ready transition task failed: {err}"),
+                "ready transition task failed",
             )
         })??;
 
@@ -1663,6 +1697,86 @@ impl DaemonService {
             maintenance_cleared: true,
         })
     }
+}
+
+fn is_actionable_internal_rule(rule: Option<&str>) -> bool {
+    matches!(
+        rule,
+        Some("store_migration" | "digest_mismatch" | "unreadable_record" | "store")
+    )
+}
+
+fn next_fault_id() -> String {
+    /// Number of random entropy bytes (`64` bits) embedded in each `flt_<hex>` fault ID.
+    const FAULT_ID_ENTROPY_BYTES: usize = 8;
+    let mut bytes = [0u8; FAULT_ID_ENTROPY_BYTES];
+    if getrandom::fill(&mut bytes).is_ok() {
+        format!("flt_{}", const_hex::encode(bytes))
+    } else {
+        let hi = RandomState::new().build_hasher().finish();
+        format!("flt_{hi:016x}")
+    }
+}
+
+/// Scrubs unexpected [`ErrorCode::Internal`] faults into a safe generic message with a logged
+/// CSPRNG `fault_id`, while preserving actionable storage migration/recovery rules.
+pub(crate) fn scrub_unexpected_internal(mut error: ProtocolError) -> ProtocolError {
+    if error.code == ErrorCode::Internal
+        && !is_actionable_internal_rule(error.rule.as_deref())
+        && (error.fault_id.is_none() || error.problem != "An internal daemon error occurred.")
+    {
+        let fault_id = error
+            .fault_id
+            .take()
+            .map(String::from)
+            .unwrap_or_else(next_fault_id);
+        tracing::error!(
+            fault_id = %fault_id,
+            code = %error.code.as_str(),
+            rule = ?error.rule,
+            problem = %error.problem,
+            fix = ?error.fix,
+            "internal server fault"
+        );
+        error = error
+            .with_problem("An internal daemon error occurred.")
+            .with_fix("Retry the operation. If it persists, check daemon logs with this fault ID.")
+            .with_fault_id(fault_id);
+    }
+    error
+}
+
+/// Sanitizes an outbound [`ProtocolError`] for `auth`: applies price visibility, scrubs
+/// unexpected `ErrorCode::Internal` faults into a generic message with a logged `fault_id`,
+/// and redacts server filesystem paths and active secrets for remote and bridge callers.
+pub(crate) fn sanitize_error_for_caller<'a>(
+    auth: &AuthContext,
+    prices: yunta_domain::spend::Prices,
+    secret_redactor: &SecretRedactor,
+    folders: impl IntoIterator<Item = &'a Path>,
+    error: ProtocolError,
+) -> ProtocolError {
+    let mut error = scrub_unexpected_internal(error.for_prices(prices));
+
+    if auth.remote || auth.role == Role::BridgeRelay {
+        let expanded_folders = folders.into_iter().flat_map(|folder| {
+            let real = std::fs::canonicalize(folder).ok();
+            [Some(folder.to_path_buf()), real].into_iter().flatten()
+        });
+        let path_redactor = SecretRedactor::of_folders(expanded_folders);
+        let redact_text = |text: &str| {
+            let without_paths = path_redactor.redact(text);
+            secret_redactor.redact(&without_paths)
+        };
+        error.problem = redact_text(&error.problem);
+        if let Some(fix) = &mut error.fix {
+            *fix = redact_text(fix);
+        }
+        crate::outbox::redact_json_value(&mut error.data, &path_redactor);
+        crate::outbox::redact_json_value(&mut error.data, secret_redactor);
+    }
+
+    error
 }
 
 /// Applies remote hygiene to a [`MigrationPlanView`]: removes `config.person.*` items,
@@ -1723,13 +1837,22 @@ fn now_epoch_ms() -> i64 {
 
 fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
     let normalized = if val.is_null() { json!({}) } else { val };
-    serde_json::from_value(normalized)
-        .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
+    serde_json::from_value(normalized).map_err(|e| {
+        tracing::warn!(error = %e, "invalid maintenance RPC parameters");
+        ProtocolError::invalid("invalid_params", "invalid request parameters")
+            .with_fix("Check the parameter names and types and try again.")
+    })
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {
-    serde_json::to_value(v)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+    serde_json::to_value(v).map_err(|e| {
+        tracing::error!(error = %e, "failed serializing maintenance RPC response");
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("serde"),
+            "failed encoding server response",
+        )
+    })
 }
 
 #[cfg(test)]

@@ -43,6 +43,8 @@ use yunta_render::views::{run_mark, run_word};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::clock::Clock;
+use crate::errors::present_protocol_inline;
+pub use crate::errors::{DaemonProblem, ProblemInfo};
 use crate::geometry::{
     PersistedWorkspaceGeometry, WindowGeometry, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX,
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
@@ -544,8 +546,8 @@ impl ConfigScope {
             Self::Project => Scope::Project,
             Self::Person => Scope::Person,
             Self::Organization => {
-                let values: serde_json::Value =
-                    serde_json::from_str(source).map_err(|error| error.to_string())?;
+                let values: serde_json::Value = serde_json::from_str(source)
+                    .map_err(|_| "Enter valid JSON for organization policy data.".to_string())?;
                 return Ok(yunta_domain::settings::ConfigForm {
                     source: source.into(),
                     fields: limits_of_policy(&values),
@@ -734,16 +736,16 @@ pub enum ConnectionState {
     Connecting,
     Connected,
     Preview,
-    Disconnected(String),
+    Disconnected(DaemonProblem),
 }
 
-/// Workstation operational mode across all seven supported states.
+/// Workstation operational mode across all supported states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationalState {
     Normal,
     Empty,
     Loading,
-    Error(String),
+    Error(DaemonProblem),
     ReadOnly(String),
     PolicyOff(String),
 }
@@ -756,7 +758,7 @@ impl OperationalState {
             Self::Normal => None,
             Self::Empty => Some("Empty"),
             Self::Loading => Some("Loading"),
-            Self::Error(_) => Some("Error"),
+            Self::Error(problem) => Some(problem.badge_label()),
             Self::ReadOnly(_) => Some("Read-only"),
             Self::PolicyOff(_) => Some("Policy off"),
         }
@@ -1120,6 +1122,26 @@ pub struct StatusNotice {
     pub is_error: bool,
 }
 
+impl StatusNotice {
+    /// Constructs a plain-English error notice from a [`yunta_protocol::error::ProtocolError`].
+    #[must_use]
+    pub fn of_protocol_error(err: &yunta_protocol::error::ProtocolError) -> Self {
+        Self {
+            message: present_protocol_inline(err),
+            is_error: true,
+        }
+    }
+
+    /// Constructs an error notice from a [`DaemonProblem`].
+    #[must_use]
+    pub fn of_problem(problem: &DaemonProblem) -> Self {
+        Self {
+            message: problem.inline_text(),
+            is_error: true,
+        }
+    }
+}
+
 /// Group classification inside the `Cmd+K` Raycast-style palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteGroup {
@@ -1349,7 +1371,9 @@ impl DesktopStore {
             connection_state: if is_preview {
                 ConnectionState::Preview
             } else if is_unconfigured {
-                ConnectionState::Disconnected("No remote server configured".to_string())
+                ConnectionState::Disconnected(DaemonProblem::offline(
+                    "No remote server configured.",
+                ))
             } else {
                 ConnectionState::Connecting
             },
@@ -2803,8 +2827,9 @@ impl DesktopStore {
         if daemon.is_preview {
             self.load_preview_dataset();
         } else if daemon.is_unconfigured() {
-            self.connection_state =
-                ConnectionState::Disconnected("No remote server configured".to_string());
+            self.connection_state = ConnectionState::Disconnected(DaemonProblem::offline(
+                "No remote server configured.",
+            ));
             self.operational_state = OperationalState::Normal;
         } else {
             self.open_inbox();

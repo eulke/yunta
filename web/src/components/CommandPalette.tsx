@@ -11,6 +11,7 @@ import { useTheme } from "../lib/theme";
 import { useRuns } from "../protocol/queries";
 import { Sign } from "./count/Sign";
 import { deliveryTabs, preferences, primary, systemLinks, workspaceLinks } from "./Navigation";
+import { ErrorBanner } from "./StateNotice";
 import { UsageMeter } from "./UsageMeter";
 
 /** Whose answer a decision needs, the reader first. */
@@ -31,8 +32,13 @@ export function CommandPalette({
   const navigate = useNavigate();
   const { activeProject, activeWorkspace } = useActiveProject();
   const enabled = open && available;
-  const { data: runsData } = useRuns(false, enabled, activeProject, activeWorkspace);
-  const { items, recentItems } = useWorkflowCatalog(enabled);
+  const {
+    data: runsData,
+    isError: runsIsError,
+    error: runsError,
+    refetch: refetchRuns,
+  } = useRuns(false, enabled, activeProject, activeWorkspace);
+  const { items, recentItems, workflowsQuery } = useWorkflowCatalog(enabled);
   const workflows = [
     ...recentItems,
     ...items.filter((wf) => !wf.unavailable && !recentItems.includes(wf)),
@@ -73,6 +79,17 @@ export function CommandPalette({
             </div>
 
             <Command.List className="max-h-[60dvh] overflow-y-auto p-2">
+              {enabled && (runsIsError || workflowsQuery.isError) ? (
+                <div className="px-2 py-1.5">
+                  <ErrorBanner
+                    error={runsIsError ? runsError : workflowsQuery.error}
+                    onRetry={() => {
+                      if (runsIsError) void refetchRuns();
+                      if (workflowsQuery.isError) void workflowsQuery.refetch();
+                    }}
+                  />
+                </div>
+              ) : null}
               <Command.Empty className="py-6 text-center text-body text-ink-muted">
                 No matches.
               </Command.Empty>

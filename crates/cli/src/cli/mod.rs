@@ -76,6 +76,10 @@ pub struct Cli {
     /// Stay in non-interactive CLI output instead of auto-opening the TUI.
     #[arg(long = "no-tui", global = true)]
     pub no_tui: bool,
+
+    /// Show allowlisted technical details on errors.
+    #[arg(long, global = true)]
+    pub verbose: bool,
 }
 
 impl Cli {
@@ -91,6 +95,7 @@ impl Cli {
             server: self.server.clone(),
             token: self.token.clone(),
             no_tui: self.no_tui,
+            verbose: self.verbose,
         }
     }
 }
@@ -106,6 +111,7 @@ pub struct GlobalFlags {
     pub server: Option<String>,
     pub token: Option<String>,
     pub no_tui: bool,
+    pub verbose: bool,
 }
 
 /// All top-level commands of the `yunta` CLI.

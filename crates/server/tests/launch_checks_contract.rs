@@ -1527,7 +1527,11 @@ async fn every_gateway_rule_the_start_refuses_with_is_in_the_launch_report() {
             matches!(kind, PreflightIssueKind::ConfigInvalid { .. })
         })
         .await;
-        assert!(alone.fix.contains(read_as), "{alone:?}");
+        assert!(
+            alone.problem.contains(read_as)
+                || alone.fix.as_deref().is_some_and(|f| f.contains(read_as)),
+            "{alone:?}"
+        );
     }
 }
 
@@ -1906,7 +1910,11 @@ async fn a_start_the_policy_refuses_is_audited_under_the_policy_rule() {
         refused_start_audited_under(&fx).await.as_deref(),
         Some("policy_provider_denied")
     );
-    assert_eq!(err.fix, report.issues[1].fix, "{err:?}");
+    assert_eq!(
+        err.fix.as_deref(),
+        Some(report.issues[1].fix.as_str()),
+        "{err:?}"
+    );
 }
 
 /// The rule the audit records the last `run.start` under, after checking that it records it
@@ -1994,7 +2002,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
         assert!(kinds(&report).into_iter().any(is_policy), "{report:#?}");
         let leading = report.leading_issue().unwrap();
         assert!(is_policy(&leading.kind), "{report:#?}");
-        assert_eq!(err.fix, leading.fix, "{err:?}");
+        assert_eq!(err.fix.as_deref(), Some(leading.fix.as_str()), "{err:?}");
         assert_eq!(
             refused_start_audited_under(fx).await.as_deref(),
             Some("policy_remote_only")

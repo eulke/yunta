@@ -160,6 +160,9 @@ From then on, put `on_behalf_of` in the `params` of a request and it is that per
 | `delivery_required` | Send the name of the event in `delivery`. |
 | `trusted_identity_mapping` | The [organization's policy](organizations.md) does not take from a bridge an approval, a note or more of a limit. Send a link to the run. |
 | `workspace_required`, `project_required` | Ask which one. `data` has the names, which only that person may read. |
+| `run_not_found` | No Yunta run matches the target reference or run ID. |
+
+Remote and bridge callers receive `[REDACTED]` for server filesystem paths in error `problem`, `fix`, and `data`, and unexpected daemon faults are scrubbed with a `fault_id` logged server-side.
 
 ## Act by itself
 

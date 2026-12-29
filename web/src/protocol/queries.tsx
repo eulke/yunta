@@ -179,7 +179,9 @@ export const queryKeys = {
 export interface RealtimeContextValue {
   connectionState: WsConnectionState;
   authError: YuntaRpcError | null;
+  wsError: YuntaRpcError | null;
   clearAuthError: () => void;
+  reconnectRealtime: () => void;
   subscribeTopic: (topic: string, sinceRevision?: number) => () => void;
   /** Calls `listener` with every event the daemon pushes, until the function it returns is called. */
   onEvent: (listener: (event: SubscriptionEvent) => void) => () => void;
@@ -295,6 +297,7 @@ export function RealtimeProvider({
   const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const [connectionState, setConnectionState] = useState<WsConnectionState>("disconnected");
   const [authError, setAuthError] = useState<YuntaRpcError | null>(null);
+  const [wsError, setWsError] = useState<YuntaRpcError | null>(null);
   const [wsEnabled, setWsEnabled] = useState(false);
 
   // Gate WebSocket startup on an authenticated `initialize` handshake so
@@ -441,9 +444,15 @@ export function RealtimeProvider({
         onEvent: (event, gap) => handleEventRef.current(event, gap),
         onStateChange: (next) => {
           setConnectionState(next);
+          if (next === "connected") {
+            setWsError(null);
+          }
           if (next === "unauthenticated") {
             void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
           }
+        },
+        onInitializeError: (err) => {
+          setWsError(err);
         },
         onReconnected: () => {
           invalidateAllRealtimeCaches(queryClient, true);
@@ -502,15 +511,28 @@ export function RealtimeProvider({
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
+    setWsError(null);
     void queryClient.invalidateQueries();
   }, [queryClient]);
+
+  const reconnectRealtime = useCallback(() => {
+    setWsError(null);
+    const stream = streamRef.current;
+    if (!stream || !wsEnabled || authError) {
+      return;
+    }
+    stream.stop();
+    stream.start();
+  }, [wsEnabled, authError]);
 
   return (
     <RealtimeContext.Provider
       value={{
         connectionState: online ? connectionState : "disconnected",
         authError,
+        wsError,
         clearAuthError,
+        reconnectRealtime,
         subscribeTopic,
         onEvent,
       }}
@@ -603,7 +625,7 @@ export function useRun(runId: string, enabled = true) {
         (run, told) => {
           const since = told.get(runId);
           if (since === null) {
-            throw new YuntaRpcError({ code: "not_found", fix: `Run ${runId} was deleted.` });
+            throw new YuntaRpcError({ code: "not_found", problem: `Run ${runId} was deleted.` });
           }
           // What is told at the same revision says that the run's pull request moved.
           return since && !isOlder(since, run) ? since : run;

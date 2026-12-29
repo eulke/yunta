@@ -121,10 +121,12 @@ fn which_one<'a>(rule: &str, kind: &str, ids: impl IntoIterator<Item = &'a str>)
     let ids: BTreeSet<&str> = ids.into_iter().collect();
     let named: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
     let named = named.join(", ");
-    let fix = format!("Several {kind} fit this request: {named}. Say which one it is for.");
+    let problem = format!("Several {kind} fit this request: {named}.");
     let mut data = serde_json::Map::new();
     data.insert(kind.to_owned(), json!(ids));
-    ProtocolError::invalid(rule, fix).with_data(Value::Object(data))
+    ProtocolError::invalid(rule, problem)
+        .with_fix("Say which one it is for.")
+        .with_data(Value::Object(data))
 }
 
 /// `error` for whoever can repeat it where anybody reads. The teams and the projects that a question
@@ -135,9 +137,11 @@ pub(super) fn in_public(error: ProtocolError) -> ProtocolError {
         Some(rule::PROJECT_REQUIRED) => "projects",
         _ => return error,
     };
-    error.with_fix(format!(
+    let mut out = error.with_problem(format!(
         "Several {kind} fit this request. Say which one it is for."
-    ))
+    ));
+    out.fix = None;
+    out
 }
 
 pub(super) fn workflow_required() -> ProtocolError {

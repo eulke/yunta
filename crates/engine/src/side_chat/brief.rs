@@ -87,6 +87,8 @@ pub(super) struct RunRecord {
     pub(super) usual: BTreeMap<NodePath, i64>,
     /// Whether whoever asks may see what things cost. The rest of the record is worded for them.
     pub(super) prices: Prices,
+    /// Whether whoever reads is on another machine.
+    pub(super) remote: bool,
 }
 
 impl RunRecord {
@@ -1005,7 +1007,7 @@ impl Writer<'_> {
             self.line(&format!(
                 "- `{label}`, visit {visit}, {}: {}{after} {mark}",
                 self.ago(at),
-                failure_words(failure, self.quotes, record.prices),
+                failure_words(failure, self.quotes, record.prices, record.remote),
             ));
             let output = match failure {
                 Failure::Command { output, .. } => output.as_ref(),
@@ -1541,7 +1543,7 @@ fn base_words(status: BaseStatus) -> &'static str {
     }
 }
 
-fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices) -> String {
+fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices, remote: bool) -> String {
     let list = |items: &[String]| {
         let items: Vec<String> = items.iter().map(|item| quotes.of(item)).collect();
         items.join(" ")
@@ -1588,15 +1590,18 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices) -> Strin
             list(broken_criteria)
         ),
         Failure::Forge {
-            action, response, ..
+            action,
+            target,
+            response,
+            ..
         } => format!(
             "the forge refused to {}: {}",
-            quotes.of(action),
+            quotes.of(&action.describe(target.as_deref())),
             quotes.start_of(response, LONG_TEXT)
         ),
         Failure::Session { cause } => format!(
             "the agent's session ended: {}",
-            quotes.start_of(&cause.message(), LONG_TEXT)
+            quotes.start_of(&cause.message(remote), LONG_TEXT)
         ),
         Failure::Independence { reason } => format!(
             "its reviews do not count: {}",
@@ -1614,9 +1619,9 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices) -> Strin
         Failure::Interrupted { .. } => {
             "it was interrupted, and it is not safe to repeat by itself.".to_string()
         }
-        Failure::Infra { detail, .. } => format!(
+        Failure::Infra { cause, .. } => format!(
             "something around the step failed: {}",
-            quotes.start_of(detail, LONG_TEXT)
+            quotes.start_of(&cause.message(), LONG_TEXT)
         ),
         Failure::LaunchRefused { .. } => "the agent's CLI could not start.".to_string(),
     }

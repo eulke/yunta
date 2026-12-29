@@ -58,7 +58,7 @@ function Form({
 async function form(rule: AutomationRule | null, bridges: readonly KnownBridge[]) {
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
     if (method === "bridge.list") return { items: bridges } as never;
-    throw new YuntaRpcError({ code: "not_found", fix: `no ${method}` });
+    throw new YuntaRpcError({ code: "not_found", problem: `no ${method}` });
   });
   let held: AutomationRuleDraft = rule ? toAutomationDraft(rule) : createEmptyAutomationDraft();
   render(

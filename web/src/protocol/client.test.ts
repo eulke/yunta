@@ -7,8 +7,11 @@ import {
   hasMinimumRole,
   isConflictError,
   isForbiddenError,
+  isProtocolErrorShape,
   isReadOnlyRole,
   isUnauthenticatedError,
+  normalizeProtocolError,
+  YuntaRpcError,
   YuntaWebClient,
 } from "./client";
 import type { SubscriptionEvent } from "./generated";
@@ -56,6 +59,7 @@ describe("YuntaWebClient", () => {
             data: {
               code: "unauthenticated",
               rule: "missing_web_session",
+              problem: "missing web session",
               data: null,
               fix: "run yunta open",
             },
@@ -87,6 +91,7 @@ describe("YuntaWebClient", () => {
             data: {
               code: "conflict",
               rule: "stale_revision",
+              problem: "stale revision",
               data: { found: "abc1234567890" },
               fix: "reload and retry",
             },
@@ -119,6 +124,7 @@ describe("YuntaWebClient", () => {
             data: {
               code: "forbidden",
               rule: "role_denied",
+              problem: "forbidden",
               data: null,
               fix: "requires approver role",
             },
@@ -192,9 +198,234 @@ describe("YuntaWebClient", () => {
     expect(calls[1]?.method).toBe("POST");
 
     const failingClient = new YuntaWebClient({
-      fetchImpl: vi.fn(async () => new Response("err", { status: 500 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              code: "unavailable",
+              rule: "store_locked",
+              problem: "Opened places could not be read.",
+              fix: "Retry shortly.",
+              retry_after_ms: 250,
+            }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          ),
+      ) as unknown as typeof fetch,
     });
-    expect(await failingClient.getOpenedPlaces("D-001")).toEqual([]);
+    await expect(failingClient.getOpenedPlaces("D-001")).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "unavailable" &&
+        err.rule === "store_locked" &&
+        err.problem === "Opened places could not be read." &&
+        err.fix === "Retry shortly." &&
+        err.retryAfterMs === 250 &&
+        err.httpStatus === 503
+      );
+    });
+
+    const unauthClient = new YuntaWebClient({
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              code: "unauthenticated",
+              rule: "missing_web_session",
+              problem: "Web session is missing.",
+              fix: "Run `yunta open`.",
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } },
+          ),
+      ) as unknown as typeof fetch,
+    });
+    const authListener = vi.fn();
+    unauthClient.onAuthError(authListener);
+    await expect(unauthClient.getOpenedPlaces("D-001")).rejects.toSatisfy(isUnauthenticatedError);
+    expect(authListener).toHaveBeenCalledTimes(1);
+
+    const malformedClient = new YuntaWebClient({
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(JSON.stringify({ decision_id: "D-001" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      ) as unknown as typeof fetch,
+    });
+    await expect(malformedClient.getOpenedPlaces("D-001")).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError && err.code === "internal" && err.rule === "invalid_response"
+      );
+    });
+  });
+
+  it("validates ProtocolError shapes and normalizes v9 fields and HTTP/network failures", async () => {
+    expect(isProtocolErrorShape({ code: "invalid", problem: "Bad input." })).toBe(true);
+    expect(
+      isProtocolErrorShape({
+        code: "internal",
+        rule: "internal",
+        problem: "An internal daemon error occurred.",
+        fix: "Check logs.",
+        fault_id: "flt_1234",
+        retry_after_ms: 1000,
+      }),
+    ).toBe(true);
+    expect(isProtocolErrorShape({ code: "invalid", fix: "Missing problem field." })).toBe(false);
+    expect(isProtocolErrorShape({ code: "invalid", problem: "ok", fix: 42 })).toBe(false);
+    expect(isProtocolErrorShape({ code: "invalid", problem: "ok", fault_id: 99 })).toBe(false);
+    expect(isProtocolErrorShape({ code: "invalid", problem: "ok", retry_after_ms: "100" })).toBe(
+      false,
+    );
+    expect(isProtocolErrorShape({ code: "invalid", problem: "ok", retry_after_ms: -1 })).toBe(
+      false,
+    );
+
+    const direct = normalizeProtocolError(
+      {
+        code: "internal",
+        rule: "internal",
+        problem: "An internal daemon error occurred.",
+        fix: "Retry with fault ID.",
+        fault_id: "flt_abc",
+        retry_after_ms: 500,
+        data: { trace: false },
+      },
+      "unavailable",
+      "Fallback problem.",
+      500,
+    );
+    expect(direct.message).toBe("An internal daemon error occurred.");
+    expect(direct.problem).toBe("An internal daemon error occurred.");
+    expect(direct.fix).toBe("Retry with fault ID.");
+    expect(direct.faultId).toBe("flt_abc");
+    expect(direct.retryAfterMs).toBe(500);
+    expect(direct.rule).toBe("internal");
+    expect(direct.data).toEqual({ trace: false });
+    expect(direct.httpStatus).toBe(500);
+
+    const emptyProblemErr = new YuntaRpcError({
+      code: "refused",
+      rule: "policy_denied",
+      problem: "",
+      fix: "Ask an admin.",
+    });
+    expect(emptyProblemErr.message).toBe("Ask an admin.");
+
+    const networkClient = new YuntaWebClient({
+      fetchImpl: vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      }) as unknown as typeof fetch,
+    });
+    await expect(networkClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "unavailable" &&
+        err.rule === "network_unreachable" &&
+        err.problem === "Cannot reach the Yunta daemon." &&
+        Boolean(err.fix)
+      );
+    });
+
+    const forbiddenClient = new YuntaWebClient({
+      fetchImpl: vi.fn(
+        async () => new Response("Forbidden", { status: 403 }),
+      ) as unknown as typeof fetch,
+    });
+    await expect(forbiddenClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "forbidden" &&
+        err.rule === "http_status" &&
+        err.httpStatus === 403 &&
+        err.problem.length > 0 &&
+        Boolean(err.fix)
+      );
+    });
+
+    const badGatewayClient = new YuntaWebClient({
+      fetchImpl: vi.fn(
+        async () => new Response("<html>Bad Gateway</html>", { status: 502 }),
+      ) as unknown as typeof fetch,
+    });
+    await expect(badGatewayClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "unavailable" &&
+        err.rule === "http_status" &&
+        err.httpStatus === 502 &&
+        err.problem === "Daemon returned HTTP 502." &&
+        Boolean(err.fix)
+      );
+    });
+
+    const truncatedPayloadClient = new YuntaWebClient({
+      fetchImpl: vi.fn(
+        async () => new Response('{"jsonrpc":"2.0","id":1', { status: 200 }),
+      ) as unknown as typeof fetch,
+    });
+    await expect(truncatedPayloadClient.call("daemon.status", {})).rejects.toSatisfy(
+      (err: unknown) => {
+        return (
+          err instanceof YuntaRpcError &&
+          err.code === "unavailable" &&
+          err.rule === "http_body" &&
+          err.httpStatus === 200 &&
+          err.problem === "Daemon response could not be read." &&
+          Boolean(err.fix)
+        );
+      },
+    );
+
+    const bodyReadFailClient = new YuntaWebClient({
+      fetchImpl: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new TypeError("stream aborted");
+        },
+      })) as unknown as typeof fetch,
+    });
+    await expect(bodyReadFailClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "unavailable" &&
+        err.rule === "http_body" &&
+        err.httpStatus === 200
+      );
+    });
+
+    for (const status of [408, 504] as const) {
+      const timeoutClient = new YuntaWebClient({
+        fetchImpl: vi.fn(
+          async () => new Response("<html>Timeout</html>", { status }),
+        ) as unknown as typeof fetch,
+      });
+      await expect(timeoutClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+        return (
+          err instanceof YuntaRpcError &&
+          err.code === "unavailable" &&
+          err.rule === "request_timeout" &&
+          err.httpStatus === status &&
+          err.problem === "The request timed out before the daemon responded." &&
+          Boolean(err.fix)
+        );
+      });
+    }
+
+    const nonObjectRpcClient = new YuntaWebClient({
+      fetchImpl: vi.fn(async () => new Response("[]", { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(nonObjectRpcClient.call("daemon.status", {})).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof YuntaRpcError &&
+        err.code === "internal" &&
+        err.rule === "invalid_rpc_response" &&
+        err.httpStatus === 200 &&
+        err.problem === "Daemon returned an invalid JSON-RPC payload." &&
+        Boolean(err.fix)
+      );
+    });
   });
 });
 
@@ -362,10 +593,64 @@ describe("YuntaWsStream", () => {
     sock?.receive({
       jsonrpc: "2.0",
       id: init.id,
-      error: { code: -32005, message: "unauth", data: { code: "unauthenticated" } },
+      error: {
+        code: -32005,
+        message: "unauth",
+        data: { code: "unauthenticated", problem: "Session missing or expired." },
+      },
     });
     expect(stream.getState()).toBe("unauthenticated");
     expect(states).toContain("unauthenticated");
+  });
+
+  it("surfaces non-401 initialize errors via onInitializeError and stops reconnecting on incompatible/forbidden", () => {
+    const sockets: FakeWebSocket[] = [];
+    const initErrors: YuntaRpcError[] = [];
+    if (typeof globalThis.WebSocket === "undefined") {
+      (globalThis as unknown as { WebSocket: typeof FakeWebSocket }).WebSocket = FakeWebSocket;
+    }
+
+    const stream = new YuntaWsStream(
+      {
+        onEvent: () => {},
+        onInitializeError: (err) => initErrors.push(err),
+      },
+      {
+        urlFactory: () => "ws://127.0.0.1:8787/ws",
+        wsFactory: () => {
+          const sock = new FakeWebSocket();
+          sockets.push(sock);
+          return sock as unknown as WebSocket;
+        },
+      },
+    );
+
+    stream.start();
+    const sock = sockets[0];
+    sock?.open();
+    const init = JSON.parse(sock?.sent[0] ?? "{}") as { id: number };
+    sock?.receive({
+      jsonrpc: "2.0",
+      id: init.id,
+      error: {
+        code: -32006,
+        message: "Protocol version mismatch.",
+        data: {
+          code: "incompatible",
+          rule: "protocol_version_mismatch",
+          problem: "Client protocol version is incompatible with this daemon.",
+          fix: "Reload the page.",
+        },
+      },
+    });
+
+    expect(initErrors).toHaveLength(1);
+    expect(initErrors[0]?.code).toBe("incompatible");
+    expect(initErrors[0]?.problem).toBe(
+      "Client protocol version is incompatible with this daemon.",
+    );
+    expect(initErrors[0]?.fix).toBe("Reload the page.");
+    expect(stream.getState()).toBe("disconnected");
   });
 });
 

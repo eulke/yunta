@@ -61,12 +61,12 @@ impl OrganizationRoom {
         )
     }
 
-    /// A refusal that says `fix`, and `without_prices` to who may not see prices when the amounts
-    /// of `fix` are dollars.
-    fn refused(&self, rule: &str, fix: &str, without_prices: &str) -> ProtocolError {
-        let refusal = ProtocolError::refused(rule, fix);
+    /// A refusal that says `problem`, and `without_prices` to who may not see prices when the
+    /// amounts of `problem` are dollars.
+    fn refused(&self, rule: &str, problem: &str, without_prices: &str) -> ProtocolError {
+        let refusal = ProtocolError::refused(rule, problem);
         match self.measure {
-            Measure::Cost => refusal.or_without_prices(without_prices),
+            Measure::Cost => refusal.with_problem_without_prices(without_prices),
             Measure::Tokens => refusal,
         }
     }
@@ -94,7 +94,7 @@ impl OfferedGrant {
             written: written.map(|grant| match grant {
                 Ok(grant) => WrittenAmount::grants(&grant, now),
                 Err(refusal) => WrittenAmount::Refused {
-                    reason: refusal.for_prices(prices).fix,
+                    reason: refusal.for_prices(prices).problem,
                 },
             }),
             ..GrantProposalView::of(&self.proposal, now, self.most)
@@ -227,11 +227,9 @@ impl Engine {
                 let allowed = limit_in_force(&state, cap, node, step).ok_or_else(|| {
                     ProtocolError::refused(
                         "grant_scope",
-                        format!(
-                            "each step has its own limit of {}; name the step to raise",
-                            cap.noun()
-                        ),
+                        format!("each step has its own limit of {}", cap.noun()),
                     )
+                    .with_fix("Name the step whose limit to raise.")
                 })?;
                 let used = self.used_of(run_id, &state, &events, &live, cap, node);
                 GrantProposal::ahead(cap, used, allowed, node.cloned())
@@ -296,8 +294,9 @@ impl Engine {
             };
             return Err(ProtocolError::refused(
                 "grant_scope",
-                format!("`{cap}` limits the whole run and no step of it; {instead}"),
-            ));
+                format!("`{cap}` limits the whole run and no step of it"),
+            )
+            .with_fix(instead));
         }
         let workflow = match node {
             Some(node) => Some(
@@ -306,10 +305,9 @@ impl Engine {
                     .ok_or_else(|| {
                         ProtocolError::invalid(
                             "unknown_node",
-                            format!(
-                                "run `{run_id}` has no node `{node}`; name a node of its workflow"
-                            ),
+                            format!("run `{run_id}` has no node `{node}`"),
                         )
+                        .with_fix("Name a node of its workflow.")
                     })?,
             ),
             None => self.workflow_for_run(run_id),
@@ -368,10 +366,9 @@ impl Engine {
         let proposal = proposed_at_stop(events, node).ok_or_else(|| {
             ProtocolError::refused(
                 "grant_without_cap",
-                format!(
-                    "no limit stopped `{node}`, so there is nothing to grant; choose another option"
-                ),
+                format!("no limit stopped `{node}`, so there is nothing to grant"),
             )
+            .with_fix("Choose another option.")
         })?;
         self.offer(run_id, state, events, live, proposal)
     }

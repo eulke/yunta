@@ -415,7 +415,11 @@ describe("ProvidersPage", () => {
       if (method === "provider.probe") {
         probeCalls.push(params);
         if ((params as { provider: string }).provider === "claude") return answer as never;
-        throw new YuntaRpcError({ code: "forbidden", fix: "ask an admin to probe" });
+        throw new YuntaRpcError({
+          code: "forbidden",
+          problem: "Probing is not permitted for this session.",
+          fix: "Ask an admin to probe.",
+        });
       }
       return {} as never;
     });
@@ -462,7 +466,8 @@ describe("ProvidersPage", () => {
       ["failed", "failed: the organization's helper fails inside the sandbox and works outside it"],
       ["not_started", "not run: no turn sent: a step above failed"],
     ]);
-    expect(await screen.findByText("Probe failed: ask an admin to probe")).toBeTruthy();
+    expect(await screen.findByText("Probing is not permitted for this session.")).toBeTruthy();
+    expect(screen.getByText("Ask an admin to probe.")).toBeTruthy();
 
     const press = (name: string) =>
       fireEvent.click(screen.getAllByRole("button", { name })[0] as HTMLElement);

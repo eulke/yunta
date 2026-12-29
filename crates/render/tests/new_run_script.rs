@@ -289,7 +289,14 @@ impl<'a> Screen<'a> {
                         &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
-                    self.same_request(&params.run, sent)
+                    same(&params.run.idempotency_key.is_some(), &true)?;
+                    self.same_request(
+                        &RunRequest {
+                            idempotency_key: None,
+                            ..params.run
+                        },
+                        sent,
+                    )
                 }
                 other => Err(format!("the model sent {other:?}")),
             },

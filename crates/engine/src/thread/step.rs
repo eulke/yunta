@@ -290,7 +290,7 @@ impl Work {
                 match &self.lost {
                     Some(cause) => format!(
                         "{} · it starts again with the answer",
-                        from.clean(&words::session_failure(cause))
+                        from.clean(&words::session_failure(cause, from.remote))
                     ),
                     None => "It starts again with the answer".to_owned(),
                 }

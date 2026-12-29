@@ -266,11 +266,7 @@ impl RunTokenBudgetGuard {
                         entry.used = entry.used.saturating_add(self.reserved.max(observed));
                     }
                     self.settled = true;
-                    return Err(ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("gateway_accounting"),
-                        format!("failed settling gateway token usage: {err}"),
-                    ));
+                    return Err(yunta_engine::engine::store_error_to_protocol(err));
                 }
                 None => {
                     if let Ok(mut g) = self.tracker.lock() {
@@ -286,11 +282,7 @@ impl RunTokenBudgetGuard {
                         .add_gateway_run_usage(&self.run_id, observed, now_ms, None)
                         .map_err(|err| {
                             self.settled = true;
-                            ProtocolError::new(
-                                ErrorCode::Unavailable,
-                                Some("gateway_accounting"),
-                                format!("failed recording gateway token usage: {err}"),
-                            )
+                            yunta_engine::engine::store_error_to_protocol(err)
                         })?;
                     Some(total)
                 } else {
@@ -385,7 +377,13 @@ impl GatewayUpstreamResponse {
         let mut stream = self.response.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| {
-                ProtocolError::new(ErrorCode::Unavailable, Some("gateway_body"), e.to_string())
+                tracing::warn!(error = %e, "failed reading upstream gateway response stream");
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("gateway_body"),
+                    "failed reading response from upstream model gateway",
+                )
+                .with_fix("Retry the request.")
             })?;
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(ProtocolError::new(
@@ -765,13 +763,7 @@ impl GatewayState {
                 observed,
                 jiff::Timestamp::now().as_millisecond(),
             )
-            .map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("gateway_budget_store_unavailable"),
-                    err.to_string(),
-                )
-            })?;
+            .map_err(yunta_engine::engine::store_error_to_protocol)?;
         } else {
             let mut guard = self.usage_by_run.lock().map_err(|_| {
                 ProtocolError::new(
@@ -827,6 +819,7 @@ impl GatewayState {
         now_ms: i64,
     ) -> Result<RunTokenClaims, ProtocolError> {
         let header = jsonwebtoken::decode_header(token).map_err(|err| {
+            tracing::warn!(error = %err, "invalid gateway JWT header");
             let is_alg = matches!(
                 err.kind(),
                 jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
@@ -839,7 +832,7 @@ impl GatewayState {
                 } else {
                     "invalid_run_token"
                 }),
-                format!("invalid gateway JWT header: {err}"),
+                "invalid gateway run token header",
             )
         })?;
         if header.alg != Algorithm::EdDSA {
@@ -861,10 +854,11 @@ impl GatewayState {
 
         let x_b64 = URL_SAFE_NO_PAD.encode(public_key_bytes);
         let decoding_key = DecodingKey::from_ed_components(&x_b64).map_err(|err| {
+            tracing::warn!(error = %err, "invalid gateway verification key");
             ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_run_token_signature"),
-                format!("invalid gateway verification key: {err}"),
+                "invalid gateway verification key",
             )
         })?;
         let mut validation = Validation::new(Algorithm::EdDSA);
@@ -880,6 +874,7 @@ impl GatewayState {
             &validation,
         )
         .map_err(|err| {
+            tracing::warn!(error = %err, "gateway run token verification failed");
             let rule = match err.kind() {
                 jsonwebtoken::errors::ErrorKind::InvalidSignature => "invalid_run_token_signature",
                 jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
@@ -889,7 +884,7 @@ impl GatewayState {
             ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some(rule),
-                format!("gateway run token verification failed: {err}"),
+                "gateway run token verification failed",
             )
         })?;
         if token_data.claims.token_use != GATEWAY_JWT_TOKEN_USE {
@@ -1029,12 +1024,14 @@ impl GatewayState {
         let response = match req.send().await {
             Ok(resp) => resp,
             Err(e) => {
+                tracing::error!(url = %url, error = %e, "cannot reach gateway upstream");
                 budget_guard.cancel();
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
                     Some("gateway_upstream"),
-                    format!("cannot reach gateway upstream `{url}`: {e}"),
-                ));
+                    "cannot reach upstream model gateway",
+                )
+                .with_fix("Verify upstream gateway connectivity and retry."));
             }
         };
 
@@ -1111,13 +1108,9 @@ impl GatewayState {
         };
         if let Some(ref db) = attached_store {
             let now_ms = jiff::Timestamp::now().as_millisecond();
-            let durable_used = db.get_gateway_run_usage(&claims.run_id).map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("gateway_budget_store_unavailable"),
-                    format!("failed reading durable gateway run token usage: {err}"),
-                )
-            })?;
+            let durable_used = db
+                .get_gateway_run_usage(&claims.run_id)
+                .map_err(yunta_engine::engine::store_error_to_protocol)?;
             if durable_used >= cap {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -1143,13 +1136,7 @@ impl GatewayState {
             let reserve = requested_max.unwrap_or(remaining);
             let (after_total, allowed) = db
                 .add_gateway_run_usage(&claims.run_id, reserve, now_ms, Some(cap))
-                .map_err(|err| {
-                    ProtocolError::new(
-                        ErrorCode::Unavailable,
-                        Some("gateway_budget_store_unavailable"),
-                        format!("failed reserving durable gateway run token budget: {err}"),
-                    )
-                })?;
+                .map_err(yunta_engine::engine::store_error_to_protocol)?;
             if !allowed {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,

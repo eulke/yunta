@@ -37,9 +37,12 @@
 //! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every
 //! screen runs, this model included: a rule all of them share is a case there.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use yunta_domain::breakdown::counted;
 use yunta_domain::config::KnownCli;
@@ -49,7 +52,7 @@ use yunta_domain::id::{
 };
 use yunta_domain::model::{Model, ModelPick, ModelRule};
 use yunta_domain::spend::Measure;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{rule as error_rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     PreflightMode, ProviderModelsParams, Refresh, RunPreflightParams, RunRequest, RunStartParams,
     WorkflowUsageParams,
@@ -66,6 +69,7 @@ use crate::model_picker::{
     OtherReviewer, PickerAction, Provider, Starts, Taken, CHOOSE_A_MODEL, FALLBACK_CANNOT_LAUNCH,
     NOT_ALLOWED, NOT_IN_EVERY_STEP,
 };
+use crate::views::{present_error, PresentedError};
 use crate::words::{capital, listed, sentence, time_ago};
 
 pub use limit::{
@@ -353,14 +357,72 @@ pub struct NewRun {
     start: Start,
 }
 
+/// Monotonic counter so each [`NewRun`] draft instance gets a distinct idempotency prefix.
+static NEXT_DRAFT_SEED: AtomicU64 = AtomicU64::new(1);
+
+/// Lost-response headline and recovery guidance shown when `run.start` drops after transmission.
+pub(crate) const LOST_START_RESPONSE: &str =
+    "Yunta lost the connection before confirming whether the run started. Check runs.";
+
+/// Whether `error` represents a transport failure after `run.start` may have left the client,
+/// where the daemon may already have started the run.
+pub(crate) fn is_lost_start_response(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Unavailable
+        && matches!(
+            error.rule.as_deref(),
+            Some(error_rule::DAEMON_DISCONNECTED | error_rule::REQUEST_TIMEOUT | "http_body")
+        )
+}
+
 /// What the screen starts.
 #[derive(Debug, Clone)]
 enum Subject {
     /// A run of the workflow picked, or of the first offered.
     Draft {
         picked: Option<String>,
+        intent: DraftIntent,
     },
     Next(Followed),
+}
+
+/// Stable per-intent idempotency key state for an ordinary [`Subject::Draft`] start.
+#[derive(Debug, Clone)]
+struct DraftIntent {
+    sends_as: String,
+    next: u64,
+    current: Option<(RunRequest, String)>,
+}
+
+impl DraftIntent {
+    fn new(sends_as: Option<String>) -> Self {
+        let sends_as = sends_as.unwrap_or_else(|| {
+            let seq = NEXT_DRAFT_SEED.fetch_add(1, Ordering::Relaxed);
+            let entropy = RandomState::new().hash_one(seq);
+            format!("draft-{entropy:016x}-{seq}")
+        });
+        Self {
+            sends_as,
+            next: 0,
+            current: None,
+        }
+    }
+
+    fn key_for(&mut self, request: &RunRequest) -> String {
+        if let Some((prev, key)) = &self.current {
+            if prev == request {
+                return key.clone();
+            }
+        }
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        let key = format!("{}-{id}", self.sends_as);
+        self.current = Some((request.clone(), key.clone()));
+        key
+    }
+
+    fn reset(&mut self) {
+        self.current = None;
+    }
 }
 
 /// The earlier run this one follows. Its workflow is the one the screen starts.
@@ -471,6 +533,8 @@ enum Start {
     Failed {
         run: RunRequest,
         error: ProtocolError,
+        /// True when the error answered `run.start`, false when it answered preflight.
+        from_start: bool,
     },
 }
 
@@ -478,7 +542,27 @@ impl NewRun {
     /// The screen of `target` with nothing picked.
     #[must_use]
     pub fn new(target: Target) -> Self {
-        Self::of(target, Subject::Draft { picked: None }, String::new())
+        Self::of(
+            target,
+            Subject::Draft {
+                picked: None,
+                intent: DraftIntent::new(None),
+            },
+            String::new(),
+        )
+    }
+
+    /// The screen of `target` with nothing picked, naming its idempotency keys from `sends_as`.
+    #[must_use]
+    pub fn draft(target: Target, sends_as: String) -> Self {
+        Self::of(
+            target,
+            Subject::Draft {
+                picked: None,
+                intent: DraftIntent::new(Some(sends_as)),
+            },
+            String::new(),
+        )
     }
 
     /// The screen that follows `earlier`: a correction of a run that stopped, which starts from
@@ -568,16 +652,19 @@ impl NewRun {
                 return Reaction::default();
             }
             Action::Start => return self.send_start(),
-            Action::Take(remedy) => return self.take(remedy),
+            Action::Take(remedy) => {
+                let reaction = self.take(remedy);
+                self.invalidate_stale_draft_key();
+                return reaction;
+            }
             Action::Models(ModelsAction::Close) => {
                 self.picking = None;
                 None
             }
             Action::Models(action) => {
-                return Reaction {
-                    send: self.pick(action).map(list_models).into_iter().collect(),
-                    focus: None,
-                }
+                let send = self.pick(action).map(list_models).into_iter().collect();
+                self.invalidate_stale_draft_key();
+                return Reaction { send, focus: None };
             }
             Action::Open => self.first_to_write(),
             // Nobody waits for the last answer, and coming back asks again: what stopped the
@@ -620,9 +707,23 @@ impl NewRun {
                 None
             }
         };
+        self.invalidate_stale_draft_key();
         Reaction {
             send: self.ask().chain(reads).collect(),
             focus,
+        }
+    }
+
+    /// Drops the retained draft idempotency key once the current draft diverges from it so a
+    /// subsequent edit mints a fresh key instead of reusing an earlier intent's key.
+    fn invalidate_stale_draft_key(&mut self) {
+        let current = self.request();
+        if let Subject::Draft { intent, .. } = &mut self.subject {
+            if let Some((prev, _)) = &intent.current {
+                if current.as_ref() != Some(prev) {
+                    intent.reset();
+                }
+            }
         }
     }
 
@@ -675,7 +776,7 @@ impl NewRun {
     fn pick_workflow(&mut self, name: String) -> Option<Focus> {
         let offered = self.offers(&name);
         match &mut self.subject {
-            Subject::Draft { picked } if offered => *picked = Some(name),
+            Subject::Draft { picked, .. } if offered => *picked = Some(name),
             Subject::Draft { .. } | Subject::Next(_) => return None,
         }
         self.start = Start::Ready;
@@ -1147,7 +1248,7 @@ impl NewRun {
         }
         let idempotency_key = match &mut self.subject {
             Subject::Next(earlier) => Some(earlier.key_for(&run)),
-            Subject::Draft { .. } => None,
+            Subject::Draft { intent, .. } => Some(intent.key_for(&run)),
         };
         // The branch can move before the daemon has the start, so a correction names the commit it
         // checked.
@@ -1188,9 +1289,10 @@ impl NewRun {
             self.hold_typed();
         }
         self.workflows = Some(workflows);
-        if let (true, Subject::Draft { picked }) = (stays, &mut self.subject) {
+        if let (true, Subject::Draft { picked, .. }) = (stays, &mut self.subject) {
             picked.clone_from(&on_screen);
         }
+        self.invalidate_stale_draft_key();
         if self.is_starting() {
             return Reaction::default();
         }
@@ -1301,6 +1403,7 @@ impl NewRun {
         self.start = Start::Failed {
             run: run.clone(),
             error,
+            from_start: false,
         };
         Reaction {
             send: Vec::new(),
@@ -1324,6 +1427,9 @@ impl NewRun {
             return;
         };
         self.setups.remove(&run.workflow);
+        if let Subject::Draft { intent, .. } = &mut self.subject {
+            intent.reset();
+        }
         self.start = Start::Ready;
         self.text.clear();
         self.text_open = false;
@@ -1343,7 +1449,11 @@ impl NewRun {
             return Reaction::default();
         };
         let Some(report) = PreflightReport::of_refusal(&error) else {
-            self.start = Start::Failed { run, error };
+            self.start = Start::Failed {
+                run,
+                error,
+                from_start: true,
+            };
             return Reaction {
                 send: Vec::new(),
                 focus: self.first_way_out(),
@@ -1389,7 +1499,7 @@ impl NewRun {
     pub fn workflow(&self) -> Option<&str> {
         match &self.subject {
             Subject::Next(earlier) => Some(&earlier.workflow),
-            Subject::Draft { picked } => {
+            Subject::Draft { picked, .. } => {
                 let offered = self.workflows.as_ref()?;
                 let picked = picked.as_deref().filter(|name| self.offers(name));
                 picked.or_else(|| offered.first().map(|workflow| workflow.name.as_str()))
@@ -2392,8 +2502,23 @@ impl NewRun {
             }
         }
         match &self.start {
-            Start::Failed { run, error } if self.request().as_ref() == Some(run) => {
-                notice.say(sentence(&error.fix), "");
+            Start::Failed {
+                run,
+                error,
+                from_start,
+            } if self.request().as_ref() == Some(run) => {
+                if *from_start && is_lost_start_response(error) {
+                    notice.say(
+                        "Yunta lost the connection before confirming whether the run started.",
+                        "Check runs.",
+                    );
+                } else {
+                    let presented = present_error(error);
+                    notice.say(
+                        sentence(&presented.problem),
+                        presented.fix.as_deref().map(sentence).unwrap_or_default(),
+                    );
+                }
                 notice.offer(WayOut::Here(Remedy::TryAgain));
             }
             _ => {}
@@ -2456,6 +2581,18 @@ impl NewRun {
             notice.offer(WayOut::Here(Remedy::ClearModelsAndDecisions));
         }
         (!notice.says.is_empty()).then_some(notice)
+    }
+
+    /// Structured error presentation for the last failed start when the current request matches
+    /// what failed.
+    #[must_use]
+    pub fn failed_error(&self) -> Option<PresentedError> {
+        match &self.start {
+            Start::Failed { run, error, .. } if self.request().as_ref() == Some(run) => {
+                Some(present_error(error))
+            }
+            _ => None,
+        }
     }
 
     /// The name people know `provider` by, when this run can use it.

@@ -46,7 +46,7 @@ use self::writing_box::{line_tone, Desk};
 use super::model_picker::{self, Extras};
 use super::popup::paint_with_keys;
 use super::rail::rail_around_now;
-use super::{cell_at, error_line, render_key_bar, usage};
+use super::{cell_at, error_summary_line, render_key_bar, usage};
 use crate::geometry::display_width;
 use crate::state::model_picker::as_open;
 use crate::state::run::evidence::Sheet;
@@ -386,7 +386,7 @@ impl Window<'_, '_> {
                 .map(|says| (says.clone(), Tone::Default)),
             app.last_error
                 .as_ref()
-                .map(|error| (error_line(error), Tone::Danger)),
+                .map(|error| (error_summary_line(error, false), Tone::Danger)),
             app.notice
                 .as_ref()
                 .map(|notice| (notice.clone(), Tone::Default)),

@@ -124,7 +124,10 @@ pub fn decision(
 
 /// `path` at `public_url`, with nothing else of it: what a person pasted can hold a token.
 fn page(public_url: &str, path: &str) -> Result<Url, ProtocolError> {
-    let refused = |fix| ProtocolError::invalid("invalid_public_url", fix);
+    let refused = |fix: &str| {
+        ProtocolError::invalid("invalid_public_url", "The bridge public URL is invalid.")
+            .with_fix(fix)
+    };
     let mut url = Url::parse(public_url.trim())
         .map_err(|_| refused("Set an HTTP or HTTPS public URL for the bridge."))?;
     let has_credentials = !url.username().is_empty() || url.password().is_some();

@@ -93,6 +93,12 @@ function RunReader() {
   return null;
 }
 
+function WsErrorProbe({ onValue }: { onValue: (rt: ReturnType<typeof useRealtime>) => void }) {
+  const rt = useRealtime();
+  onValue(rt);
+  return <p>{rt.wsError?.problem ?? "ok"}</p>;
+}
+
 /** `RunReader` on screen, before the daemon answers its two questions, and what is said to it. */
 async function aPageThatWaits() {
   (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
@@ -478,6 +484,76 @@ describe("RealtimeProvider", () => {
     expect(shown()).toEqual({ list: [], run: undefined });
     expect(queryClient.getQueryState(queryKeys.run(RUN_A.id))?.error).toMatchObject({
       code: "not_found",
+    });
+  });
+
+  it("exposes non-401 WebSocket initialize errors as wsError and clears them on reconnect", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    const sockets: MockWebSocket[] = [];
+    let latestRealtime: ReturnType<typeof useRealtime> | null = null;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <WsErrorProbe
+            onValue={(rt) => {
+              latestRealtime = rt;
+            }}
+          />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => {
+      sockets[0]?.open();
+      const initFrame = JSON.parse(sockets[0]?.sent[0] ?? "{}") as { id: number };
+      sockets[0]?.receive({
+        jsonrpc: "2.0",
+        id: initFrame.id,
+        error: {
+          code: -32006,
+          message: "Protocol mismatch",
+          data: {
+            code: "incompatible",
+            rule: "protocol_version_mismatch",
+            problem: "Client protocol version is incompatible.",
+            fix: "Reload the page.",
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.container.textContent).toBe("Client protocol version is incompatible.");
+    });
+
+    act(() => {
+      latestRealtime?.reconnectRealtime();
+    });
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    act(() => {
+      sockets[1]?.open();
+      const init2 = JSON.parse(sockets[1]?.sent[0] ?? "{}") as { id: number };
+      sockets[1]?.receive({
+        jsonrpc: "2.0",
+        id: init2.id,
+        result: { protocol_version: PROTOCOL_VERSION },
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.container.textContent).toBe("ok");
     });
   });
 });

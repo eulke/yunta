@@ -78,9 +78,9 @@ pub fn runs_of_teams() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Refused,
         Some("runs_of_teams"),
-        "The runs of this server belong to teams, so a command written here cannot reach them. \
-         Open the run in Yunta.",
+        "The runs of this server belong to teams, so a command written here cannot reach them.",
     )
+    .with_fix("Open the run in Yunta.")
 }
 
 /// Why `/yunta status` says nothing, for a bridge whose answers more people read than whoever wrote
@@ -89,8 +89,9 @@ pub fn runs_of_teams() -> ProtocolError {
 pub fn status_is_private() -> ProtocolError {
     ProtocolError::refused(
         "status_is_private",
-        "Everybody here would read the answer, and it says what the run used. Open the run in Yunta.",
+        "Everybody here would read the answer, and it says what the run used.",
     )
+    .with_fix("Open the run in Yunta.")
 }
 
 /// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
@@ -197,11 +198,19 @@ fn for_a_person(refused: &ProtocolError) -> ProtocolError {
     if is_about_the_command(refused) {
         return refused.clone();
     }
-    let why = match refused.code {
-        ErrorCode::Forbidden => "You or this bridge cannot start work there.",
-        _ => "Yunta cannot take it now. If nothing starts in a few minutes, send this command.",
-    };
-    ProtocolError::new(refused.code, refused.rule.as_deref(), why)
+    match refused.code {
+        ErrorCode::Forbidden => ProtocolError::new(
+            refused.code,
+            refused.rule.as_deref(),
+            "You or this bridge cannot start work there.",
+        ),
+        _ => ProtocolError::new(
+            refused.code,
+            refused.rule.as_deref(),
+            "Yunta cannot take it now.",
+        )
+        .with_fix("If nothing starts in a few minutes, send this command."),
+    }
 }
 
 /// Whether what was `refused` can be had by asking for it again later: Yunta is away, or gives no more
@@ -294,7 +303,12 @@ mod tests {
     /// Reached by: `crates/server/src/dispatch/routing.rs`
     #[test]
     fn a_question_names_its_places_only_where_nobody_else_reads() {
-        let refused = |command: &str, error: &ProtocolError| format!("{command}: {}", error.fix);
+        let refused = |command: &str, error: &ProtocolError| {
+            format!(
+                "{command}: {}",
+                error.fix.as_deref().unwrap_or(&error.problem)
+            )
+        };
         let question = |rule, listed: &str| {
             let places = json!({ listed: ["payments", "web shop"] });
             ProtocolError::new(ErrorCode::Invalid, Some(rule), "payments or web shop")

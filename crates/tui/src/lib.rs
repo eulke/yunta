@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_loaded_preserves_newer_revisions_and_user_action_clears_last_error() {
+    fn runs_loaded_preserves_newer_revisions_and_error_is_persistent_expandable_and_dismissible() {
         let mut app = seeded_app();
         // Seeded run[0] has revision 4.
         let mut older = app.runs[0].clone();
@@ -644,17 +644,78 @@ mod tests {
         );
         assert_eq!(app.runs[0].workflow, "fragua");
 
-        // Setting last_error displays error; subsequent handled key clears it cleanly.
-        let _ = app.apply_news(News::Error(ProtocolError::new(
-            ErrorCode::Conflict,
-            Some("stale"),
-            "conflict",
-        )));
+        // Setting last_error persists across unrelated handled keys (`j`, `k`, tab switches),
+        // expands on `E` (showing problem, optional fix, and allowlisted technical metadata without
+        // raw `err.data`), and clears only on explicit dismiss (`Esc` / `X`) or operation success.
+        let long_problem = "Could not schedule the workflow run because every worker slot in the finance pool is currently occupied.";
+        let _ = app.apply_news(News::Error(
+            ProtocolError::new(ErrorCode::Conflict, Some("worker_pool_full"), long_problem)
+                .with_fix("Wait for a running job to finish or expand pool capacity.")
+                .with_fault_id("flt_tui_123")
+                .with_data(serde_json::json!({ "hidden_repo": "secret-finance-repo" })),
+        ));
         assert!(app.last_error.is_some());
+        assert!(!app.error_expanded);
+
+        // Unrelated navigation keys do NOT clear the active error.
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         assert!(
+            app.last_error.is_some(),
+            "unrelated key `j` must not clear persistent last_error"
+        );
+        let collapsed = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(
+            collapsed.contains("every worker")
+                && collapsed.contains("finance pool is currently occupied."),
+            "full problem must wrap cleanly at 60 cols instead of truncating at 28 chars:\n{collapsed}"
+        );
+        assert!(!collapsed.contains("[worker_pool_full]"));
+        assert!(!collapsed.contains("secret-finance-repo"));
+
+        // `E` expands error details with fix and allowlisted technical metadata (no raw `err.data`).
+        app.handle_key(KeyEvent::plain(KeyCode::Char('E')), false);
+        assert!(app.error_expanded);
+        let expanded = assert_exact_grid_geometry(&mut app, 80, 24, &TuiTheme::plain_unicode());
+        assert!(expanded.contains("Error Details"), "{expanded}");
+        assert!(
+            expanded.contains("Expand pool capacity") || expanded.contains("expand pool capacity"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("code: conflict"), "{expanded}");
+        assert!(expanded.contains("rule: worker_pool_full"), "{expanded}");
+        assert!(expanded.contains("fault_id: flt_tui_123"), "{expanded}");
+        assert!(!expanded.contains("secret-finance-repo"), "{expanded}");
+
+        // `E` collapses without dismissing.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('E')), false);
+        assert!(!app.error_expanded);
+        assert!(app.last_error.is_some());
+
+        // `X` explicitly dismisses the active error.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('X')), false);
+        assert!(app.last_error.is_none());
+
+        // `Esc` also dismisses an active error when no inner overlay/filter owns it, and
+        // successful `RunsLoaded` auto-clears it.
+        let _ = app.apply_news(News::Error(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_offline"),
+            "The daemon is temporarily unreachable.",
+        )));
+        assert!(app.last_error.is_some());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(app.last_error.is_none(), "Esc must dismiss active error");
+
+        let _ = app.apply_news(News::Error(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_offline"),
+            "The daemon is temporarily unreachable.",
+        )));
+        let runs_copy = app.runs.clone();
+        let _ = app.apply_news(News::RunsLoaded(runs_copy));
+        assert!(
             app.last_error.is_none(),
-            "handled operator action must clear stale last_error banner"
+            "successful RunsLoaded must auto-clear the active error"
         );
     }
 
@@ -1187,7 +1248,7 @@ nodes:
             expected_revision: Some("rev-old".into()),
             diagnostics: Vec::new(),
             editor_error: None,
-            conflict_notice: Some("Save conflict (409)".into()),
+            conflict_notice: Some("Save conflict".into()),
             ready_to_save: false,
             confirm_discard: false,
             scroll: 0,
@@ -2261,13 +2322,307 @@ nodes:
         let prov_txt = assert_exact_grid_geometry(&mut app, 100, 28, &uni);
         assert!(
             prov_txt.contains("Gateway: declared (http://127.0.0.1:18787, private)")
-                && prov_txt.contains("[policy_denied]"),
+                && prov_txt.contains("[policy denied]"),
             "TUI Providers screen must render gateway summary:\n{prov_txt}"
         );
         assert!(
             prov_txt.contains("forbidden by policy (policy_host_denied)")
                 && prov_txt.contains("fix: ask an administrator"),
             "TUI Providers screen must render the provider's launch issue:\n{prov_txt}"
+        );
+    }
+
+    #[test]
+    fn connection_detail_and_offline_daemon_status_render_clearly() {
+        let uni = TuiTheme::plain_unicode();
+        let mut app = TuiApp::new();
+        app.screen = ScreenId::Daemon;
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: false,
+            resyncing: false,
+            detail: Some("Daemon socket missing; start with yunta daemon start.".into()),
+        });
+
+        let daemon_offline = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(
+            !daemon_offline.contains("Loading daemon status..."),
+            "offline daemon view must not spin on loading:\n{daemon_offline}"
+        );
+        assert!(
+            daemon_offline.contains("Daemon offline."),
+            "{daemon_offline}"
+        );
+        assert!(
+            daemon_offline.contains("Daemon socket missing"),
+            "offline view must render app.connection.detail:\n{daemon_offline}"
+        );
+        assert!(
+            daemon_offline.contains("Press r to retry connecting."),
+            "{daemon_offline}"
+        );
+
+        // Header on other cockpit screens also shows connection detail when disconnected/resyncing.
+        app.screen = ScreenId::Health;
+        let header_offline = assert_exact_grid_geometry(&mut app, 100, 24, &uni);
+        assert!(
+            header_offline.contains("Daemon socket missing"),
+            "cockpit header must surface app.connection.detail:\n{header_offline}"
+        );
+
+        // Reconnecting state on Daemon view when daemon_status is still absent.
+        app.screen = ScreenId::Daemon;
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: true,
+            detail: Some("Catching up on missed events.".into()),
+        });
+        let reconnecting = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(
+            reconnecting.contains("Reconnecting to daemon...")
+                && reconnecting.contains("Catching up on missed events."),
+            "{reconnecting}"
+        );
+    }
+
+    #[test]
+    fn cockpit_error_bar_wraps_without_28_char_truncation_and_local_conflicts_omit_409() {
+        let uni = TuiTheme::plain_unicode();
+        let mut app = seeded_app();
+        app.connected_role = Some(yunta_protocol::methods::Role::Admin);
+
+        // 1. Long error on a cockpit-header screen renders via the full-width docked message area.
+        app.screen = ScreenId::Health;
+        let msg =
+            "Could not load workspace telemetry because the analytics storage file is locked.";
+        let _ = app.apply_news(News::Error(
+            ProtocolError::new(ErrorCode::Unavailable, Some("store_locked"), msg)
+                .with_fix("Wait a moment and press r to refresh."),
+        ));
+        let narrow = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(
+            narrow.contains("analytics") && narrow.contains("storage file is locked."),
+            "full problem must wrap cleanly at 60 cols:\n{narrow}"
+        );
+        assert!(!narrow.contains("[store_locked]"));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')), false);
+        assert!(
+            app.last_error.is_some(),
+            "navigation on Health must not drop persistent error"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('E')), false);
+        let expanded = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(expanded.contains("Error Details"), "{expanded}");
+        assert!(expanded.contains("press r to refresh."), "{expanded}");
+        assert!(expanded.contains("rule: store_locked"), "{expanded}");
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(app.last_error.is_none());
+
+        // 2. Local save conflicts never expose raw HTTP (409).
+        app.project_config.loaded = true;
+        app.project_config.source = "version: 1\n".into();
+        app.project_config.revision = Some("rev-1".into());
+        let _ = app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Project,
+            message: "expected rev-1, found rev-2".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        let conflict_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(!conflict_txt.contains("409"), "{conflict_txt}");
+        assert!(conflict_txt.contains("Save conflict"), "{conflict_txt}");
+        // Verify recovery instructions are wrapped (never cut off with ellipsis).
+        assert!(
+            conflict_txt.contains("Press e to reopen, r to")
+                && conflict_txt.contains("reload latest revision, or q to discard."),
+            "recovery instructions must hard-wrap at 60 cols:\n{conflict_txt}"
+        );
+
+        // 3. Conflicting workflow save while another recovery buffer is active also omits (409).
+        let _ = app.apply_news(News::WorkflowSaveConflict {
+            name: "ship".into(),
+            message: "revision changed".into(),
+        });
+        let conflict_bar = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(!conflict_bar.contains("409"), "{conflict_bar}");
+    }
+
+    #[test]
+    fn decode_and_io_failures_never_leak_raw_serde_or_os_error_strings() {
+        let malformed = crate::intent::Effect::GetDaemonStatus
+            .decode_response(serde_json::json!({ "unexpected": 1 }));
+        let News::Error(err) = malformed else {
+            panic!("expected News::Error, got {malformed:?}");
+        };
+        assert_eq!(err.rule.as_deref(), Some("decode_response"));
+        assert!(!err.problem.contains("missing field"));
+        assert!(!err.problem.contains("serde"));
+
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            crate::editor::describe_io_error(&missing),
+            "file or command was not found"
+        );
+        let outcome = crate::editor::run_external_editor_with_argv(
+            &EditorRequest {
+                target: EditorTarget::Workflow {
+                    name: "demo".into(),
+                    place: yunta_protocol::views::WorkflowPlace::Project,
+                },
+                label: "demo.yaml".into(),
+                initial_source: "version: 1\n".into(),
+                expected_revision: None,
+                jump_line: None,
+                save_unchanged: false,
+            },
+            &["yunta-definitely-missing-editor-bin".to_string()],
+        );
+        let EditorOutcome::Failed { message, .. } = outcome else {
+            panic!("expected Failed outcome, got {outcome:?}");
+        };
+        assert!(
+            message.contains("file or command was not found"),
+            "{message}"
+        );
+        assert!(!message.contains("os error"), "{message}");
+    }
+
+    #[test]
+    fn unrelated_success_events_never_clear_active_error_from_another_operation() {
+        let mut app = seeded_app();
+        let runs_copy = app.runs.clone();
+
+        // 1. MigrationFailed persists across RunsLoaded, ConfigSaved, WorkflowSaved, and ProjectInitialized,
+        //    and clears only when migration operations succeed.
+        let _ = app.apply_news(News::MigrationFailed(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("store_locked"),
+            "Migration failed because the store is locked.",
+        )));
+        assert!(app.last_error.is_some());
+        let _ = app.apply_news(News::RunsLoaded(runs_copy.clone()));
+        assert!(
+            app.last_error.is_some(),
+            "RunsLoaded must not clear MigrationFailed"
+        );
+        let _ = app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n".into(),
+        });
+        assert!(
+            app.last_error.is_some(),
+            "ConfigSaved must not clear MigrationFailed"
+        );
+        let _ = app.apply_news(News::WorkflowSaved(
+            yunta_protocol::methods::WorkflowSaveResult {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                revision: "wf-rev-2".into(),
+            },
+        ));
+        assert!(
+            app.last_error.is_some(),
+            "WorkflowSaved must not clear MigrationFailed"
+        );
+        let _ = app.apply_news(News::ProjectInitialized {
+            project: None,
+            view: yunta_protocol::views::ProjectInitView {
+                ok: true,
+                dry_run: false,
+                wrote_config: true,
+                project_root: "/tmp/proj".into(),
+                primary_provider: "claude".into(),
+                secondary_provider: None,
+                detected_providers: vec!["claude".into()],
+                test_command: "cargo test".into(),
+                read_allow: Vec::new(),
+                config_yaml: "version: 1\n".into(),
+                starter_pack: None,
+                detail: None,
+            },
+        });
+        assert!(
+            app.last_error.is_some(),
+            "ProjectInitialized must not clear MigrationFailed"
+        );
+        let _ = app.apply_news(News::MigrationPlanLoaded(
+            yunta_protocol::views::MigrationPlanView {
+                ready: true,
+                maintenance_mode: false,
+                schema_version: 1,
+                supported_schema_version: 1,
+                projection_version: 1,
+                supported_projection_version: 1,
+                items: Vec::new(),
+            },
+        ));
+        assert!(
+            app.last_error.is_none(),
+            "MigrationPlanLoaded must clear MigrationFailed"
+        );
+
+        // 2. ProviderModelsFailed persists across RunsLoaded and clears only when models load.
+        let _ = app.apply_news(News::ProviderModelsFailed {
+            refresh: yunta_protocol::methods::Refresh::Now,
+            error: ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_unreachable"),
+                "Could not refresh provider models.",
+            ),
+        });
+        assert!(app.last_error.is_some());
+        let _ = app.apply_news(News::RunsLoaded(runs_copy.clone()));
+        assert!(
+            app.last_error.is_some(),
+            "RunsLoaded must not clear ProviderModelsFailed"
+        );
+        let _ = app.apply_news(News::ProviderModelsLoaded {
+            refresh: yunta_protocol::methods::Refresh::Now,
+            lists: Vec::new(),
+        });
+        assert!(
+            app.last_error.is_none(),
+            "ProviderModelsLoaded must clear ProviderModelsFailed"
+        );
+
+        // 3. Different-scope ConfigSaved / different-workflow WorkflowSaved must not clear another conflict error.
+        let _ = app.apply_news(News::WorkflowSaveConflict {
+            name: "ship".into(),
+            message: "expected rev-1, found rev-2".into(),
+        });
+        assert!(app.last_error.is_some());
+        let _ = app.apply_news(News::WorkflowSaved(
+            yunta_protocol::methods::WorkflowSaveResult {
+                name: "other".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                revision: "wf-rev-3".into(),
+            },
+        ));
+        assert!(
+            app.last_error.is_some(),
+            "saving `other.yaml` must not clear `ship.yaml` conflict error"
+        );
+        let _ = app.apply_news(News::WorkflowSaved(
+            yunta_protocol::methods::WorkflowSaveResult {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                revision: "wf-rev-4".into(),
+            },
+        ));
+        assert!(
+            app.last_error.is_none(),
+            "saving `ship.yaml` must clear `ship.yaml` conflict error"
+        );
+
+        // 4. Connection error via News::Error still auto-clears on RunsLoaded.
+        let _ = app.apply_news(News::Error(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some(yunta_protocol::error::rule::DAEMON_UNREACHABLE),
+            "Could not reach daemon.",
+        )));
+        assert!(app.last_error.is_some());
+        let _ = app.apply_news(News::RunsLoaded(runs_copy));
+        assert!(
+            app.last_error.is_none(),
+            "RunsLoaded must clear connection errors"
         );
     }
 }

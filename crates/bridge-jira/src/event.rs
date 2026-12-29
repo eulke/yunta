@@ -132,7 +132,11 @@ pub(crate) fn parse_jira_webhook_payload(
 
 fn parse_native_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, ProtocolError> {
     let val: Value = serde_json::from_slice(raw_body).map_err(|e| {
-        ProtocolError::invalid("invalid_jira_payload", format!("malformed Jira JSON: {e}"))
+        tracing::debug!(%e, "malformed Jira webhook JSON");
+        ProtocolError::invalid(
+            "invalid_jira_payload",
+            "The Jira webhook payload is not valid JSON.",
+        )
     })?;
     let Some(issue) = val.get("issue") else {
         return Err(ProtocolError::invalid(

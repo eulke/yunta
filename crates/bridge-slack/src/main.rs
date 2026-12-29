@@ -103,8 +103,8 @@ async fn api_of(options: &Options) -> Result<Option<SlackApiClient>, NotStarted>
     };
     let http = program::http_client().await?;
     let api = SlackApiClient::new(address, token, http).map_err(|why| match why.code {
-        ErrorCode::Invalid => NotStarted::option(format!("`--slack-api-url`: {}", why.fix)),
-        _ => NotStarted::failure(why),
+        ErrorCode::Invalid => NotStarted::option(format!("`--slack-api-url`: {}", why.problem)),
+        _ => NotStarted::failure(yunta_bridge::render::views::present_error(&why).inline_text()),
     })?;
     Ok(Some(api))
 }

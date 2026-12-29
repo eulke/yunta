@@ -537,7 +537,12 @@ impl PolicyManager {
                 .keypair
                 .sign_bundle(clamped, effective_issued_ms, expires_at_ms);
             let bundle_json = serde_json::to_string(&bundle).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+                tracing::error!(error = %e, "failed serializing policy bundle");
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("serde"),
+                    "failed serializing policy bundle",
+                )
             })?;
             if let Some((ref data_dir, seed)) = guard.pending_key_persist {
                 persist_ephemeral_signing_seed(data_dir, seed)?;
@@ -580,10 +585,14 @@ impl PolicyManager {
     ) -> Result<(), ProtocolError> {
         let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         verify_policy_bundle(&bundle, public_key_bytes, now_ms).map_err(|err| {
+            tracing::warn!(error = %err, "policy bundle verification failed");
             ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_bundle_invalid"),
-                err.to_string(),
+                "signed organization policy bundle verification failed",
+            )
+            .with_fix(
+                "Ensure the policy bundle signature matches the trusted signing key and has not expired.",
             )
         })?;
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -822,16 +831,18 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before running commands",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before running commands."));
         }
         let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
         if policy.sandbox_external_forbid && external_sandbox {
             return Err(ProtocolError::new(
@@ -881,16 +892,18 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before running provider probes",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before running provider probes."));
         }
         let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
         if policy.sandbox_external_forbid && external_sandbox {
             return Err(ProtocolError::new(
@@ -934,8 +947,9 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before starting new runs",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before starting new runs."));
         }
         let policy = &bundle.policy;
 
@@ -943,8 +957,9 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
 
         let host = &config.host;
@@ -1118,13 +1133,11 @@ fn load_existing_from_file_or_data_dir(
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
             let raw = std::fs::read(&path).map_err(|err| {
+                tracing::error!(path = %path.display(), error = %err, "cannot read YUNTA_SIGNING_KEY_FILE");
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("signing_key_io"),
-                    format!(
-                        "cannot read YUNTA_SIGNING_KEY_FILE `{}`: {err}",
-                        path.display()
-                    ),
+                    format!("cannot read YUNTA_SIGNING_KEY_FILE `{}`", path.display()),
                 )
             })?;
             let seed = parse_signing_seed_file(&raw).ok_or_else(|| {
@@ -1161,13 +1174,11 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
             let raw = std::fs::read(&path).map_err(|err| {
+                tracing::error!(path = %path.display(), error = %err, "cannot read YUNTA_SIGNING_KEY_FILE");
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("signing_key_io"),
-                    format!(
-                        "cannot read YUNTA_SIGNING_KEY_FILE `{}`: {err}",
-                        path.display()
-                    ),
+                    format!("cannot read YUNTA_SIGNING_KEY_FILE `{}`", path.display()),
                 )
             })?;
             return parse_signing_seed_file(&raw).ok_or_else(|| {
@@ -1188,13 +1199,11 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
     }
 
     std::fs::create_dir_all(data_dir).map_err(|err| {
+        tracing::error!(path = %data_dir.display(), error = %err, "cannot create data directory for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!(
-                "cannot create data directory `{}` for signing key: {err}",
-                data_dir.display()
-            ),
+            format!("cannot create data directory `{}` for signing key", data_dir.display()),
         )
     })?;
 
@@ -1205,11 +1214,14 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             read_persisted_signing_key(&key_path)
         }
-        Err(err) => Err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("signing_key_io"),
-            format!("cannot write signing key `{}`: {err}", key_path.display()),
-        )),
+        Err(err) => {
+            tracing::error!(path = %key_path.display(), error = %err, "cannot write signing key");
+            Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("signing_key_io"),
+                format!("cannot write signing key `{}`", key_path.display()),
+            ))
+        }
     }
 }
 
@@ -1219,13 +1231,11 @@ fn persist_ephemeral_signing_seed(
 ) -> Result<(), ProtocolError> {
     let key_path = data_dir.join(SIGNING_KEY_FILENAME);
     std::fs::create_dir_all(data_dir).map_err(|err| {
+        tracing::error!(path = %data_dir.display(), error = %err, "cannot create data directory for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!(
-                "cannot create data directory `{}` for signing key: {err}",
-                data_dir.display()
-            ),
+            format!("cannot create data directory `{}` for signing key", data_dir.display()),
         )
     })?;
     let encoded = format!("{}\n", const_hex::encode(seed));
@@ -1240,36 +1250,42 @@ fn persist_ephemeral_signing_seed(
                     ErrorCode::Conflict,
                     Some("signing_key_conflict"),
                     format!(
-                        "signing key `{}` already exists with a different key; restart the daemon before saving policy",
+                        "signing key `{}` already exists with a different key",
                         key_path.display()
                     ),
-                ))
+                )
+                .with_fix("Restart the daemon before saving policy."))
             }
         }
-        Err(err) => Err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("signing_key_io"),
-            format!("cannot write signing key `{}`: {err}", key_path.display()),
-        )),
+        Err(err) => {
+            tracing::error!(path = %key_path.display(), error = %err, "cannot write signing key");
+            Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("signing_key_io"),
+                format!("cannot write signing key `{}`", key_path.display()),
+            ))
+        }
     }
 }
 
 fn read_persisted_signing_key(key_path: &Path) -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
     let text = std::fs::read_to_string(key_path).map_err(|err| {
+        tracing::error!(path = %key_path.display(), error = %err, "cannot read signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!("cannot read signing key `{}`: {err}", key_path.display()),
+            format!("cannot read signing key `{}`", key_path.display()),
         )
     })?;
     parse_signing_seed_text(text.trim()).ok_or_else(|| {
         ProtocolError::invalid(
             "invalid_signing_key",
             format!(
-                "persisted signing key `{}` is corrupted; remove or replace with a valid 64-char hex or base64 Ed25519 seed",
+                "persisted signing key `{}` is corrupted",
                 key_path.display()
             ),
         )
+        .with_fix("Remove or replace it with a valid 64-char hex or base64 Ed25519 seed.")
     })
 }
 
@@ -1293,10 +1309,11 @@ fn write_signing_key_atomic(data_dir: &Path, key_path: &Path, bytes: &[u8]) -> s
 fn random_signing_seed() -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
     let mut seed = [0u8; SIGNING_SEED_BYTES];
     getrandom::fill(&mut seed).map_err(|err| {
+        tracing::error!(error = %err, "OS cryptographic randomness unavailable for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
-            format!("OS cryptographic randomness unavailable for signing key: {err}"),
+            "OS cryptographic randomness unavailable for signing key",
         )
     })?;
     Ok(seed)
@@ -1478,7 +1495,7 @@ mod tests {
             let checked = mgr.check_run_start_for_project(project, &config, false, at(moment));
             let refused = checked.err()?;
             assert_eq!(refused.rule.as_deref(), Some(PROJECT_LIMIT));
-            Some(refused.fix)
+            Some(refused.problem)
         };
         let evening = "2026-12-30T21:30:00Z";
         mgr.record_spend("shop", &used("49.99", 30_000_000), at(evening))
@@ -1519,7 +1536,7 @@ mod tests {
         mgr.record_spend("shop", &used("60", 9), now).unwrap();
         let config = resolve_layers(&[]);
         let refused = mgr.check_run_start_for_project("shop", &config, false, now);
-        let says = refused.unwrap_err().fix;
+        let says = refused.unwrap_err().problem;
         assert_eq!(
             says,
             "The project reached its daily limit: 120% of the project's limit for a day. It starts again 2026-12-31 00:00 UTC."

@@ -2125,11 +2125,12 @@ fn next_of<T: Ord>(all: BTreeSet<T>, held: Option<T>) -> Option<T> {
 }
 
 fn decoded<T: DeserializeOwned>(answer: Result<Value, ProtocolError>) -> Result<T, ProtocolError> {
-    serde_json::from_value(answer?).map_err(|error| {
+    serde_json::from_value(answer?).map_err(|_| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("decode_response"),
-            format!("The daemon's answer could not be read: {error}"),
+            "The daemon's answer could not be read.",
         )
+        .with_fix("Retry or check daemon compatibility.")
     })
 }

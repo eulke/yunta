@@ -110,6 +110,16 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
     if app.space_chord && app.screen == ScreenId::Runs {
         render_space_which_key(frame, area, app, theme);
     }
+    if app.last_error.is_some() {
+        if app.error_expanded {
+            render_error_detail_overlay(frame, area, app, theme);
+        } else if !matches!(
+            app.screen,
+            ScreenId::Inbox | ScreenId::Runs | ScreenId::NewRun | ScreenId::Run
+        ) {
+            render_active_error_bar(frame, area, app, theme);
+        }
+    }
     render_lifecycle_confirm(frame, area, app, theme);
     if app.show_help {
         palette::render_keymap_overlay(frame, area, app, theme);
@@ -185,9 +195,110 @@ pub(crate) fn render_canonical_dag_lines(
         .collect()
 }
 
-/// How the message line says a refused request: the engine's fix, which carries its words.
-pub(crate) fn error_line(err: &yunta_protocol::error::ProtocolError) -> String {
-    format!("error: {}", err.fix)
+/// Maximum width in cells for the expanded error detail modal.
+const ERROR_MODAL_MAX_WIDTH: u16 = 72;
+
+/// Formats a compact single-sentence error summary with its expand/dismiss hints.
+pub(crate) fn error_summary_line(
+    err: &yunta_protocol::error::ProtocolError,
+    can_esc_dismiss: bool,
+) -> String {
+    let presented = yunta_render::views::present_error(err);
+    let dismiss = if can_esc_dismiss { "Esc/X" } else { "X" };
+    format!("{} [E details · {dismiss} dismiss]", presented.problem)
+}
+
+fn render_active_error_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let Some(err) = &app.last_error else {
+        return;
+    };
+    let can_esc_dismiss = app.screen != ScreenId::EditorDiagnostics;
+    let presented = yunta_render::views::present_error(err);
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let wrapped = hard_wrap_tokens(&presented.problem, inner_w);
+    let max_body_rows = usize::from((area.height / 3).max(2));
+    let mut lines: Vec<Line<'static>> = wrapped
+        .into_iter()
+        .take(max_body_rows)
+        .map(|row| Line::from(Span::styled(row, theme.tone(Tone::Danger))))
+        .collect();
+    let box_h = u16::try_from(lines.len() + 2)
+        .unwrap_or(4)
+        .min(area.height.saturating_sub(3));
+    if box_h < 3 {
+        return;
+    }
+    let y = area.y.saturating_add(area.height.saturating_sub(1 + box_h));
+    let rect = Rect::new(area.x, y, area.width, box_h);
+    frame.render_widget(Clear, rect);
+    let title = if can_esc_dismiss {
+        " Error (E details, Esc/X dismiss) "
+    } else {
+        " Error (E details, X dismiss) "
+    };
+    let block = Block::default()
+        .title(truncate_to_width(
+            title,
+            usize::from(area.width.saturating_sub(2)),
+            theme.ellipsis(),
+        ))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.tone(Tone::Danger))
+        .style(theme.overlay());
+    if lines.is_empty() {
+        lines.push(Line::default());
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_error_detail_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let Some(err) = &app.last_error else {
+        return;
+    };
+    let presented = yunta_render::views::present_error(err);
+    let modal_w = ERROR_MODAL_MAX_WIDTH
+        .min(area.width.saturating_sub(2))
+        .max(28);
+    let inner_w = usize::from(modal_w.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for chunk in hard_wrap_tokens(&presented.problem, inner_w) {
+        lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+    }
+    if let Some(fix) = &presented.fix {
+        lines.push(Line::default());
+        for chunk in hard_wrap_tokens(fix, inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.body())));
+        }
+    }
+    lines.push(Line::default());
+    for tech_line in presented.technical.copy_text().lines() {
+        for chunk in hard_wrap_tokens(tech_line, inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        truncate_to_width("E collapse  Esc/X dismiss", inner_w, theme.ellipsis()),
+        theme.tone(Tone::Accent),
+    )));
+    let modal_h = u16::try_from(lines.len() + 2)
+        .unwrap_or(8)
+        .min(area.height.saturating_sub(2))
+        .max(5);
+    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(" Error Details ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.tone(Tone::Danger))
+        .style(theme.overlay());
+    let inner_h = usize::from(modal_h.saturating_sub(2)).max(1);
+    let visible: Vec<Line<'static>> = lines.into_iter().take(inner_h).collect();
+    frame.render_widget(Paragraph::new(visible).block(block), rect);
 }
 
 /// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Packs [4] Health [5] Knowledge [6] Initiatives [7] Providers [8] Daemon [t] Inbox [S] Settings`
@@ -269,10 +380,12 @@ pub(crate) fn render_cockpit_header(
             app.connection.last_revision
         )
     };
-    let left_info = if let Some(err) = &app.last_error {
-        error_line(err)
-    } else if let Some(reason) = app.maintenance_reason() {
+    let left_info = if let Some(reason) = app.maintenance_reason() {
         format!("MAINTENANCE: {reason} (M migrations)")
+    } else if (!app.connection.connected || app.connection.resyncing)
+        && app.connection.detail.is_some()
+    {
+        app.connection.detail.clone().unwrap_or_default()
     } else if let Some(stale) = &app.connection.stale_notice {
         stale.clone()
     } else if let Some(notice) = &app.notice {
@@ -292,7 +405,7 @@ pub(crate) fn render_cockpit_header(
     let conn_w = display_width(&conn_status);
     let left_budget = w.saturating_sub(conn_w + 2);
     let left_str = pad_to_width(&left_info, left_budget, theme.ellipsis());
-    let status_tone = if app.last_error.is_some() || !app.connection.connected {
+    let status_tone = if !app.connection.connected {
         Tone::Danger
     } else if app.is_in_maintenance()
         || app.connection.resyncing

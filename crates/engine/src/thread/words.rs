@@ -275,9 +275,29 @@ pub(super) fn failure(failure: &Failure, remote: bool, prices: Prices) -> String
             (conflicts, _) => format!("Does not join the rest: {}", some_of(conflicts)),
         },
         Failure::Forge {
-            action, response, ..
-        } => format!("The forge refused to {action}: {response}"),
-        Failure::Session { cause } => session_failure(cause),
+            action,
+            target,
+            response,
+            no_changes,
+        } => {
+            if *no_changes {
+                format!(
+                    "Could not {}: {response}",
+                    action.describe(target.as_deref())
+                )
+            } else {
+                let first_line = response
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or(response.as_str());
+                format!(
+                    "The forge refused to {}: {first_line}",
+                    action.describe(target.as_deref())
+                )
+            }
+        }
+        Failure::Session { cause } => session_failure(cause, remote),
         Failure::Independence { reason } => reason.clone(),
         Failure::Contested { criterion, reason } => format!("Contests {criterion}: {reason}"),
         Failure::Cap(stop) => at_cap(stop, prices),
@@ -287,7 +307,7 @@ pub(super) fn failure(failure: &Failure, remote: bool, prices: Prices) -> String
         Failure::Interrupted { .. } => {
             "Interrupted in the middle of a step that cannot run twice by itself".to_owned()
         }
-        Failure::Infra { detail, .. } => format!("Its checks could not run: {detail}"),
+        Failure::Infra { cause, .. } => cause.message(),
         Failure::LaunchRefused { issues } => issues.first().map_or_else(
             || "Could not start".to_owned(),
             |issue| format!("Could not start: {}", issue.message(remote)),
@@ -295,15 +315,16 @@ pub(super) fn failure(failure: &Failure, remote: bool, prices: Prices) -> String
     }
 }
 
-pub(super) fn session_failure(cause: &SessionFailureCause) -> String {
-    capital(&cause.message())
+pub(super) fn session_failure(cause: &SessionFailureCause, remote: bool) -> String {
+    capital(&cause.message(remote))
 }
 
 /// What a person does about it, when the cause knows, after [`failure`] said the first one. A
 /// launch can be refused for several reasons at once, and mending one of them starts nothing.
 pub(super) fn fix(failure: &Failure, remote: bool) -> Option<String> {
     match failure {
-        Failure::Session { cause } => cause.fix().map(|fix| sentence(&fix)),
+        Failure::Session { cause } => cause.fix(remote).map(|fix| sentence(&fix)),
+        Failure::Infra { cause, .. } => cause.fix().map(|fix| sentence(&fix)),
         Failure::LaunchRefused { issues } => {
             let (first, others) = issues.split_first()?;
             let others = others
@@ -611,5 +632,43 @@ mod tests {
             assert_eq!(findings(found.clone()), reads);
             assert_eq!(open_findings(&found), open);
         }
+    }
+
+    #[test]
+    fn infra_variants_render_distinct_messages_and_fixes() {
+        use yunta_domain::event::{ForgeAction, InfraCause};
+
+        let mismatch = Failure::Infra {
+            cause: InfraCause::CheckoutMismatch {
+                detail: "dirty checkout".into(),
+            },
+            retries: 0,
+        };
+        let headline = failure(&mismatch, false, Prices::Shown);
+        assert_eq!(headline, "Review checkout does not match the run candidate");
+        assert!(!headline.contains("Its checks could not run"));
+        assert_eq!(
+            fix(&mismatch, false).as_deref(),
+            Some("Restore the checkout to the candidate commit before retrying.")
+        );
+
+        let workspace = Failure::Infra {
+            cause: InfraCause::WorkspacePrepFailed {
+                detail: "Cannot resolve workspace sources".into(),
+            },
+            retries: 0,
+        };
+        assert!(!failure(&workspace, false, Prices::Shown).contains("Its checks could not run"));
+
+        let forge = Failure::Forge {
+            action: ForgeAction::PushBranch,
+            target: Some("yunta/1".into()),
+            response: "protected branch\nremote hook failed".into(),
+            no_changes: false,
+        };
+        assert_eq!(
+            failure(&forge, false, Prices::Shown),
+            "The forge refused to push `yunta/1`: protected branch"
+        );
     }
 }

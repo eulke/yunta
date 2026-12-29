@@ -39,6 +39,7 @@
 
 import type { ProjectChoice } from "../../components/projectChoices";
 import { shortRunId } from "../../lib/format";
+import { type PresentedError, presentError } from "../../lib/presentError";
 import { counted } from "../../lib/words";
 import {
   type EarlyAnswer,
@@ -60,6 +61,7 @@ import {
   type PreflightIssueKind,
   type PreflightReport,
   type ProjectView,
+  type ProtocolError,
   type ProviderModelsView,
   type Refresh,
   type RemediationAction,
@@ -331,10 +333,23 @@ export function wayOutLabel(wayOut: WayOut): string {
 }
 
 /** What the daemon answered instead of what it was asked for. */
-export interface DaemonError {
-  readonly rule?: string | undefined;
-  readonly fix: string;
-  readonly data?: unknown;
+export type DaemonError = ProtocolError;
+
+/** Lost-response headline and recovery guidance shown when `run.start` drops after transmission. */
+export const LOST_START_RESPONSE =
+  "Yunta lost the connection before confirming whether the run started. Check runs.";
+
+/**
+ * Whether `error` represents a transport failure after `run.start` may have left the client,
+ * where the daemon may already have started the run.
+ */
+export function isLostStartResponse(error: DaemonError): boolean {
+  return (
+    error.code === "unavailable" &&
+    (error.rule === "daemon_disconnected" ||
+      error.rule === "request_timeout" ||
+      error.rule === "http_body")
+  );
 }
 
 /** A run's request and workflow, to start another like it. */
@@ -343,10 +358,42 @@ export interface RecentRun {
   readonly workflow: string;
 }
 
+/** Stable per-intent idempotency key state for an ordinary draft start. */
+interface DraftIntent {
+  readonly sendsAs: string;
+  next: number;
+  current: { readonly request: RunRequest; readonly key: string } | null;
+}
+
+let nextDraftSeed = 1;
+
+function newDraftIntent(sendsAs?: string): DraftIntent {
+  const seq = nextDraftSeed++;
+  const entropy =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(16).slice(2, 10);
+  return {
+    sendsAs: sendsAs ?? `draft-${entropy}-${seq}`,
+    next: 0,
+    current: null,
+  };
+}
+
+function draftKeyFor(intent: DraftIntent, request: RunRequest): string {
+  if (intent.current && same(intent.current.request, request)) {
+    return intent.current.key;
+  }
+  const id = intent.next++;
+  const key = `${intent.sendsAs}-${id}`;
+  intent.current = { request, key };
+  return key;
+}
+
 /** What the screen starts. */
 type Subject =
   /** A run of the workflow picked, or of the first offered. */
-  { readonly kind: "draft"; picked: string | null } | Followed;
+  { readonly kind: "draft"; picked: string | null; readonly intent: DraftIntent } | Followed;
 
 /** The earlier run this one follows. Its workflow is the one the screen starts. */
 interface Followed {
@@ -447,7 +494,13 @@ type Start =
   /** It was not sent: this field needs a value. */
   | { readonly kind: "unfilled"; readonly field: Field }
   /** The daemon answered it with an error that carries no report. */
-  | { readonly kind: "failed"; readonly run: RunRequest; readonly error: DaemonError };
+  | {
+      readonly kind: "failed";
+      readonly run: RunRequest;
+      readonly error: DaemonError;
+      /** True when the error answered `run.start`, false when it answered preflight. */
+      readonly fromStart: boolean;
+    };
 
 const NOTHING: Reaction = { send: [], focus: null };
 
@@ -497,7 +550,12 @@ export class NewRun {
 
   /** The screen of `target` with nothing picked. */
   static of(target: Target): NewRun {
-    return new NewRun(target, { kind: "draft", picked: null }, "");
+    return new NewRun(target, { kind: "draft", picked: null, intent: newDraftIntent() }, "");
+  }
+
+  /** The screen of `target` with nothing picked, naming its idempotency keys from `sendsAs`. */
+  static draft(target: Target, sendsAs: string): NewRun {
+    return new NewRun(target, { kind: "draft", picked: null, intent: newDraftIntent(sendsAs) }, "");
   }
 
   /**
@@ -552,11 +610,16 @@ export class NewRun {
         return NOTHING;
       case "start":
         return this.sendStart();
-      case "take":
-        return this.take(action.remedy);
+      case "take": {
+        const reaction = this.take(action.remedy);
+        this.invalidateStaleDraftKey();
+        return reaction;
+      }
       case "models":
         if (action.action.kind !== "close") {
-          return { send: listModels(this.pickModel(action.action)), focus: null };
+          const reaction = { send: listModels(this.pickModel(action.action)), focus: null };
+          this.invalidateStaleDraftKey();
+          return reaction;
         }
         this.picking = null;
         break;
@@ -605,7 +668,22 @@ export class NewRun {
         this.uncommitted = action.on;
         break;
     }
+    this.invalidateStaleDraftKey();
     return { send: [...this.ask(), ...reads], focus };
+  }
+
+  /**
+   * Drops the retained draft idempotency key once the current draft diverges from it so a
+   * subsequent edit mints a fresh key instead of reusing an earlier intent's key.
+   */
+  private invalidateStaleDraftKey(): void {
+    if (this.subject.kind !== "draft" || this.subject.intent.current === null) {
+      return;
+    }
+    const current = this.request();
+    if (!same(current, this.subject.intent.current.request)) {
+      this.subject.intent.current = null;
+    }
   }
 
   private typeText(field: Field, text: string): void {
@@ -1050,12 +1128,21 @@ export class NewRun {
     }
     this.start = { kind: "in_flight", run };
     const earlier = this.followed();
-    const follows = earlier ? { follows: earlier.run, idempotency_key: keyFor(earlier, run) } : {};
+    const idempotency_key =
+      this.subject.kind === "next"
+        ? keyFor(this.subject, run)
+        : draftKeyFor(this.subject.intent, run);
+    const follows = earlier ? { follows: earlier.run } : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
     // checked.
     const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
     return {
-      send: [{ kind: "start", params: { ...run, ...follows, base, return_after_commit: true } }],
+      send: [
+        {
+          kind: "start",
+          params: { ...run, ...follows, idempotency_key, base, return_after_commit: true },
+        },
+      ],
       focus: null,
     };
   }
@@ -1113,6 +1200,7 @@ export class NewRun {
     if (stays && this.subject.kind === "draft") {
       this.subject.picked = onScreen;
     }
+    this.invalidateStaleDraftKey();
     if (this.isStarting()) {
       return NOTHING;
     }
@@ -1213,7 +1301,7 @@ export class NewRun {
     if (this.start.kind !== "asking") {
       return NOTHING;
     }
-    this.start = { kind: "failed", run: this.start.run, error };
+    this.start = { kind: "failed", run: this.start.run, error, fromStart: false };
     return { send: [], focus: this.firstWayOut() };
   }
 
@@ -1235,6 +1323,9 @@ export class NewRun {
       return;
     }
     this.setups.delete(this.start.run.workflow);
+    if (this.subject.kind === "draft") {
+      this.subject.intent.current = null;
+    }
     this.start = { kind: "ready" };
     this.text = "";
     this.textOpen = false;
@@ -1258,7 +1349,7 @@ export class NewRun {
     const { run } = this.start;
     const report = refusedReport(error);
     if (!report) {
-      this.start = { kind: "failed", run, error };
+      this.start = { kind: "failed", run, error, fromStart: true };
       return { send: [], focus: this.firstWayOut() };
     }
     this.start = { kind: "ready" };
@@ -2215,7 +2306,12 @@ export class NewRun {
       }
     }
     if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
-      say(sentence(this.start.error.fix));
+      if (this.start.fromStart && isLostStartResponse(this.start.error)) {
+        say("Yunta lost the connection before confirming whether the run started.", "Check runs.");
+      } else {
+        const presented = presentError(this.start.error);
+        say(sentence(presented.problem), presented.fix ? sentence(presented.fix) : "");
+      }
       offerHere({ kind: "try_again" });
     }
     const issues = this.issues().filter((issue) => this.fieldNamed(issue) === null);
@@ -2265,6 +2361,17 @@ export class NewRun {
       offerHere({ kind: "clear_models_and_decisions" });
     }
     return says.length > 0 ? { says, waysOut } : null;
+  }
+
+  /**
+   * Structured error presentation for the last failed start when the current request matches what
+   * failed.
+   */
+  failedError(): PresentedError | null {
+    if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
+      return presentError(this.start.error);
+    }
+    return null;
   }
 
   /** The name people know `provider` by, when this run can use it. */

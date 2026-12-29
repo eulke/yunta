@@ -54,7 +54,8 @@ Each step, check, task and run starts with its sign. The [states](web.md#what-ea
 - [When another model answers](web.md#when-another-model-answers), `⇄` starts the line where it came in and `┆` runs beside what it does. Press `Enter` on that line to read what happened, and `f` to choose who takes over the next time, which an administrator can. `Esc` comes back. A terminal without those signs shows `~`, `:` and `->`.
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
-- When the daemon stops, nothing can be signed. Yunta looks for it every second, and the run catches up when it is back.
+- When the daemon stops, nothing can be signed. The header displays the connection error detail, and Yunta looks for it every second so the run catches up when it is back.
+- Errors stay visible in a persistent status area until you dismiss them (`Esc` or `X`) or the failed operation succeeds; press `E` to expand full problem, recovery hint, and technical metadata (`code`, `rule`, `fault_id`, `retry_after_ms`).
 - What you write stays while `yunta tui` runs.
 
 ### Keys while you read a run
@@ -110,7 +111,7 @@ An option shows when there is something to choose. The line under the box says w
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
-- The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same.
+- The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same. Draft starts keep a stable `idempotency_key` across retries and warn you to check runs if the connection drops after sending.
 - The start checks the run once more and can warn of something New run had not shown, such as a model its provider does not list. The run says it over the box: `Claude Code does not list claude-opus-6-0. Yunta passes it as you wrote it.`
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
