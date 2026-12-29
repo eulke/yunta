@@ -265,8 +265,7 @@ impl ProtocolError {
             .with_fix("Use matching versions of the client and daemon, then restart the daemon.")
     }
 
-    /// Says `problem` to who may not see prices, in the place of one that holds an amount of
-    /// dollars.
+    /// Replaces the problem for readers who cannot see prices.
     #[must_use]
     pub fn with_problem_without_prices(mut self, problem: impl Into<Box<str>>) -> Self {
         self.without_prices
@@ -275,29 +274,14 @@ impl ProtocolError {
         self
     }
 
-    /// Says `fix` to who may not see prices, in the place of one that holds an amount of dollars.
+    /// Replaces the recovery step for readers who cannot see prices.
     #[must_use]
-    pub fn or_without_prices(mut self, fix: impl Into<Box<str>>) -> Self {
+    pub fn with_fix_without_prices(mut self, fix: impl Into<Box<str>>) -> Self {
         self.without_prices.get_or_insert_with(Default::default).fix = Some(fix.into());
         self
     }
 
-    /// Sets both price-hidden `problem` and optional price-hidden `fix` variants at once.
-    #[must_use]
-    pub fn without_prices_text(
-        mut self,
-        problem: impl Into<Box<str>>,
-        fix: Option<Box<str>>,
-    ) -> Self {
-        self.without_prices = Some(Box::new(WithoutPricesText {
-            problem: Some(problem.into()),
-            fix,
-        }));
-        self
-    }
-
-    /// The same for who may not see prices. The report a start is refused with keeps no price
-    /// either.
+    /// Omits prices from the problem, the recovery step and any preflight report.
     #[must_use]
     pub fn without_prices(mut self) -> Self {
         if let Some(alt) = self.without_prices.take() {
@@ -446,7 +430,7 @@ mod tests {
         let priced = ProtocolError::refused(rule::POLICY_DENIED, "run limit $25.00 exceeded")
             .with_fix("Increase limit above $25.00.")
             .with_problem_without_prices("run limit exceeded")
-            .or_without_prices("Ask an administrator to raise the limit.")
+            .with_fix_without_prices("Ask an administrator to raise the limit.")
             .with_retry_after_ms(5_000)
             .with_fault_id("flt_abc123");
 

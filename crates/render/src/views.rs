@@ -2616,37 +2616,20 @@ const fn default_problem_for_code(code: ErrorCode) -> &'static str {
 /// `err.data` never enters [`TechnicalDetails`].
 #[must_use]
 pub fn present_error(err: &ProtocolError) -> PresentedError {
-    let trimmed_problem = err.problem.trim();
-    let problem = if trimmed_problem.is_empty() {
-        default_problem_for_code(err.code).to_owned()
-    } else {
-        trimmed_problem.to_owned()
+    let text = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
-    let fix = err
-        .fix
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let rule = err
-        .rule
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let fault_id = err
-        .fault_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     PresentedError {
-        problem,
-        fix,
+        problem: text(Some(&err.problem))
+            .unwrap_or_else(|| default_problem_for_code(err.code).to_owned()),
+        fix: text(err.fix.as_deref()),
         technical: TechnicalDetails {
             code: err.code,
-            rule,
-            fault_id,
+            rule: text(err.rule.as_deref()),
+            fault_id: text(err.fault_id.as_deref()),
             retry_after_ms: err.retry_after_ms,
         },
     }

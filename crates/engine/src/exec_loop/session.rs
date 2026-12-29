@@ -188,8 +188,7 @@ fn told_until(events: &[Event], last: &SessionId) -> Vec<Digest> {
     told.flatten().cloned().collect()
 }
 
-/// The text of the instruction `digest` that a person gave a session.
-/// Maximum character length kept from a raw provider error in a user-facing session headline.
+/// A headline fits in three 80-column lines for a typical provider message.
 const MAX_SESSION_HEADLINE_CHARS: usize = 240;
 
 fn summarize_session_error(raw: &str) -> String {
@@ -197,8 +196,7 @@ fn summarize_session_error(raw: &str) -> String {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
     if first_line.chars().count() <= MAX_SESSION_HEADLINE_CHARS {
         return first_line.to_string();
     }
@@ -209,6 +207,7 @@ fn summarize_session_error(raw: &str) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+/// The text of the instruction `digest` that a person gave a session.
 fn instruction(engine: &Engine, digest: &Digest) -> Result<String, ProtocolError> {
     let bytes = engine.blobs().get(digest).ok();
     bytes
