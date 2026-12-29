@@ -18,7 +18,7 @@ A pack directory contains:
 
 ## Install, update, and audit packs
 
-Five official packs (`starter`, `fragua`, `bugfix-repro`, `merge-repair`, and `test-coverage`) ship directly inside the `yunta` binary and install by name or from a local directory. Both `yunta/fix` and `yunta/fragua` offer a local-branch completion option alongside PR publication, and `bugfix-repro` confines reproduction edits to `workspace.test_paths` (auto-detected by `yunta init`).
+The `yunta` binary includes the [official packs](../gallery.md#bundled-workflows). `yunta init` installs `starter` and `workflow-builder` by default. Use `yunta pack add` with a bundled name or a local directory to install a pack yourself.
 
 ```sh
 yunta pack add fragua

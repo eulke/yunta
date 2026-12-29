@@ -1,5 +1,25 @@
 # Write and test a workflow
 
+## Build a workflow from an example
+
+`yunta init` includes the official `workflow-builder` pack. In an existing project, add it with `yunta pack add workflow-builder`. Connect a [provider for the `builder` runner](configure.md#connect-a-provider-and-a-real-test), then describe a routine in your own words.
+
+```sh
+yunta run yunta/workflow-builder "When I add a command, check that it has a usage example and report what's missing."
+```
+
+Open the run with `yunta open <run-id>` and answer the questions. The builder can read the project. It leaves your files alone. Review the proposed steps, permissions, and YAML. You can also read the draft in the terminal with `yunta read <run-id> --step draft`.
+
+Choose **Request changes** and add a note such as “Include the file and line for each example.” Review the revised draft. **Accept the draft** records it in the receipt. To keep it as a project workflow, choose an unused name and save it with the ID of the completed run.
+
+```sh
+yunta new check-examples --from-run <run-id>
+```
+
+Yunta verifies the receipt and checks the YAML before writing `.yunta/workflows/check-examples.yaml`. Saving never runs the workflow. Inspect its inputs with `yunta show check-examples` before you try it.
+
+## Write a workflow by hand
+
 Build a multi-phase workflow that investigates a webhook retry bug in read-only mode, restricts code edits to `src/**`, runs a protected test invariant outside the agent, and opens human review only when every boundary case passes. This exercise runs locally without pushing a pull request.
 
 ## 1. Give the engine a test it can trust

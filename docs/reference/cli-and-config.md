@@ -19,9 +19,10 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 
 | Command | What it does |
 | --- | --- |
-| `yunta init [--dry-run] [--force]` | Detect providers and tests, create `.yunta/config.yaml`, and install the starter pack |
+| `yunta init [--dry-run] [--force]` | Detect providers and tests, create `.yunta/config.yaml`, and install `starter` and `workflow-builder`. Repeating the command keeps existing configuration and packs unless you pass `--force` |
 | `yunta list [--runs] [--all]` | List available workflows, or active and finished runs with `--runs --all` |
 | `yunta new <name> [--shape <shape>]` | Scaffold a new workflow YAML file (`one-node`, `tasks`, etc.) |
+| `yunta new <name> --from-run <run-id>` | Verify the receipt, check its `workflow_outputs.workflow` text as YAML, and save it under an unused name. Incompatible with `--shape` and `--force`. [Build a workflow from an example](../guides/writing-workflows.md#build-a-workflow-from-an-example) |
 | `yunta show <workflow>` | Inspect a workflow's declared inputs, gates, and revision |
 | `yunta check <workflow> [--profile untrusted-safe]` | Validate workflow references, routes, permissions, and expressions statically |
 | `yunta check --config [path] [--scope project\|person]` | Validate configuration YAML layers without starting a run |

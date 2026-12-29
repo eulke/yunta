@@ -768,13 +768,7 @@ pub async fn execute_parsed(
         Command::Project { action } => workflows::handle_project(&ctx, action).await,
         Command::Organization { action } => organizations::handle_organization(&ctx, action).await,
         Command::Team { action } => organizations::handle_team(&ctx, action).await,
-        Command::New {
-            workflow,
-            shape,
-            force,
-            global,
-            project,
-        } => workflows::handle_new(&ctx, &workflow, shape.as_str(), force, global, project).await,
+        Command::New(args) => workflows::handle_new(&ctx, args).await,
         Command::Show {
             workflow,
             global,

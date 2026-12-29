@@ -1,11 +1,36 @@
-//! Argument structs for workflow checks, run execution, decisions, and event streams.
+//! Argument structs for workflow creation and checks, run execution, decisions, and event streams.
 
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use yunta_domain::id::RunRef;
 use yunta_domain::model::ModelPick;
 
-use super::args::{parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue};
+use super::args::{
+    parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue, WorkflowShape,
+};
+
+/// Arguments for `yunta new`.
+#[derive(Debug, Clone, Args)]
+pub struct NewArgs {
+    /// Workflow name without `.yaml` extension.
+    pub workflow: String,
+    /// Skeleton shape to generate.
+    #[arg(long, value_enum, default_value_t = WorkflowShape::OneNode)]
+    pub shape: WorkflowShape,
+    /// Check and save a run's `workflow` output, such as a draft from `yunta/workflow-builder`.
+    #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["shape", "force"])]
+    pub from_run: Option<RunRef>,
+    /// Overwrite an existing workflow via checked save.
+    #[arg(short, long)]
+    pub force: bool,
+    /// Save in the personal layer (`~/.yunta/workflows`).
+    #[arg(short, long, conflicts_with = "project")]
+    pub global: bool,
+    /// Save in another registered project.
+    #[arg(long, value_name = "NAME")]
+    pub project: Option<String>,
+}
 
 /// Arguments for `yunta check`.
 #[derive(Debug, Clone, Args)]

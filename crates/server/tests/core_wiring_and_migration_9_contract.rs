@@ -2369,13 +2369,8 @@ nodes:
     assert!(!merged.run.network_hosts.iter().any(|h| h == "evil.example"));
 
     // 2. Bundled official packs install by name, `--yes` required on update, `pack.audit --run` wired.
-    for pack_name in [
-        "starter",
-        "fragua",
-        "bugfix-repro",
-        "merge-repair",
-        "test-coverage",
-    ] {
+    let bundled = yunta_engine::packs::PackManager::bundled_pack_slugs();
+    for &pack_name in bundled {
         let _: Value = rpc_ok(
             &disp,
             &admin,
@@ -2405,7 +2400,7 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(packs_page["items"].as_array().unwrap().len(), 5);
+    assert_eq!(packs_page["items"].as_array().unwrap().len(), bundled.len());
 
     // Updating an existing pack without `yes: true` must fail closed with `pack_confirmation_required`.
     let confirm_err = rpc_call(

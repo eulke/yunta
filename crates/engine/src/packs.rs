@@ -577,8 +577,7 @@ impl PackManager {
         self.install_bundled_pack("starter", false, force, None)
     }
 
-    /// Returns the embedded file table for any of the five official bundled packs
-    /// (`starter`, `fragua`, `bugfix-repro`, `merge-repair`, `test-coverage`).
+    /// Returns the embedded files for an official pack by slug or qualified name.
     #[must_use]
     pub fn bundled_pack_files(
         name: &str,
@@ -612,6 +611,33 @@ impl PackManager {
                     (
                         "prompts/review.md",
                         include_str!("../../../packs/starter/prompts/review.md"),
+                    ),
+                ],
+            )),
+            "workflow-builder" => Some((
+                "workflow-builder",
+                &[
+                    (
+                        "pack.yaml",
+                        include_str!("../../../packs/workflow-builder/pack.yaml"),
+                    ),
+                    (
+                        "README.md",
+                        include_str!("../../../packs/workflow-builder/README.md"),
+                    ),
+                    (
+                        "workflows/workflow-builder.yaml",
+                        include_str!(
+                            "../../../packs/workflow-builder/workflows/workflow-builder.yaml"
+                        ),
+                    ),
+                    (
+                        "prompts/brief.md",
+                        include_str!("../../../packs/workflow-builder/prompts/brief.md"),
+                    ),
+                    (
+                        "prompts/draft.md",
+                        include_str!("../../../packs/workflow-builder/prompts/draft.md"),
                     ),
                 ],
             )),
@@ -730,6 +756,7 @@ impl PackManager {
     pub const fn bundled_pack_slugs() -> &'static [&'static str] {
         &[
             "starter",
+            "workflow-builder",
             "fragua",
             "bugfix-repro",
             "merge-repair",
@@ -737,8 +764,7 @@ impl PackManager {
         ]
     }
 
-    /// Installs one embedded official pack (`starter`, `fragua`, `bugfix-repro`, `merge-repair`,
-    /// or `test-coverage`) into the target pack scope and locks its content digest in `packs.lock`.
+    /// Installs a bundled pack in the target scope and records its content digest in `packs.lock`.
     pub fn install_bundled_pack(
         &self,
         name: &str,

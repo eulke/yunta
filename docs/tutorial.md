@@ -67,7 +67,7 @@ yunta init
 yunta list
 ```
 
-`yunta init --dry-run` previews every file before writing. Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). Those starter workflows invoke an agent; the workflow below runs purely with a shell command and a gate.
+`yunta init --dry-run` previews the configuration and names the default packs. Initialization creates `.yunta/config.yaml` and installs `starter` and [`workflow-builder`](guides/writing-workflows.md#build-a-workflow-from-an-example). Their workflows use an agent. The workflow below needs only a shell command and a gate.
 
 ### 2. Add a check and a human gate
 
