@@ -1167,9 +1167,10 @@ async fn an_answer_that_wakes_a_run_at_rest_needs_a_place() {
     let refused = rpc(&fx.disp, "decision.resolve", answer.clone()).await;
     let refused = refused.expect_err("another run holds the place");
     assert_eq!(refused.rule.as_deref(), Some("parallel_runs"));
+    assert_eq!(refused.problem, "All parallel run slots are busy.");
     assert_eq!(
-        refused.fix,
-        "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
+        refused.fix.as_deref(),
+        Some("Wait for an active run to pause or finish, or raise `limits.parallel_runs`.")
     );
     assert_eq!(fx.engine.events_for_run(&run).unwrap(), before);
 
@@ -1731,7 +1732,7 @@ async fn a_stage_that_cannot_start_fails_and_holds_up_no_other() {
 
         for once_more in ["initiative.resume", "initiative.start"] {
             let refused = asks(once_more).await.expect_err("nothing of it works");
-            assert!(refused.fix.contains(lacks), "{refused:?}");
+            assert!(refused.problem.contains(lacks), "{refused:?}");
             assert!(heard_of_the_rollout(&mut told));
             assert_eq!(rollout(&fx), over);
         }
@@ -1768,7 +1769,7 @@ async fn an_initiative_that_failed_at_its_start_starts_once_it_can() {
     within("a round of the initiatives", fx.disp.tick_initiatives()).await;
     assert_eq!(rollout(&fx).0, InitiativeState::Completed);
     let refused = starts().await.expect_err("it is over");
-    assert!(refused.fix.contains("define it again"), "{refused:?}");
+    assert!(refused.problem.contains("define it again"), "{refused:?}");
     assert_eq!(rollout(&fx).0, InitiativeState::Completed);
 }
 

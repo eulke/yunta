@@ -3157,7 +3157,7 @@ pub(crate) fn collect_carried_notes(
                     ),
                     Ok(_) => None,
                     Err(err) if key.passage.is_some() => {
-                        Some(format!("[passage unavailable: {}]", err.fix))
+                        Some(format!("[passage unavailable: {}]", err.problem))
                     }
                     Err(_) => None,
                 };

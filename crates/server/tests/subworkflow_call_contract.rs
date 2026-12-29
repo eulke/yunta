@@ -600,7 +600,7 @@ nodes:
     .await
     .expect_err("dynamic call cycle must be rejected at runtime");
     assert!(
-        err.fix.contains("cycle"),
+        err.problem.contains("cycle"),
         "expected cycle rejection message, got {err:?}"
     );
     let stopped: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": paused.id })).await;
@@ -766,7 +766,7 @@ nodes:
     .await
     .expect_err("dynamic call_depth overflow must fail closed");
     assert!(
-        err.fix.contains("call_depth"),
+        err.problem.contains("call_depth"),
         "expected call_depth refusal, got {err:?}"
     );
     let stopped: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": paused.id })).await;

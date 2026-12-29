@@ -123,7 +123,7 @@ impl KnowledgeRunToolHandler {
                     )
                     .map_err(|e| ToolRefusal {
                         rule: RuleId::Shape,
-                        why: e.fix,
+                        why: e.into_inner().problem,
                         remedy: "check source_id and query arguments".to_string(),
                     })?;
                 serde_json::to_value(res).map_err(|e| ToolRefusal {
@@ -166,7 +166,7 @@ impl KnowledgeRunToolHandler {
                     )
                     .map_err(|e| ToolRefusal {
                         rule: RuleId::Shape,
-                        why: e.fix,
+                        why: e.into_inner().problem,
                         remedy: "pass a valid authorized source_id and relative document path"
                             .to_string(),
                     })?;

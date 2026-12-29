@@ -370,6 +370,29 @@ pub enum SessionFailureCause {
         stand_in: StandInView,
         detail: String,
     },
+    /// Opening or handshaking with the provider CLI timed out before the session became ready.
+    StartupTimeout,
+    /// Spawning the provider CLI child process failed (missing or non-executable binary).
+    ProcessSpawnFailed,
+    /// The execution sandbox refused to start the session.
+    SandboxRefused {
+        detail: String,
+    },
+    /// Organization policy refused the configured provider or model for this session.
+    PolicyRefused {
+        rule: String,
+        detail: String,
+    },
+    /// The provider turn stopped at `max_tokens` before finishing the step.
+    TurnTruncated,
+    /// Rendering the step prompt failed before starting or continuing the session.
+    PromptRenderFailed {
+        detail: String,
+    },
+    /// The provider process exited unexpectedly with an optional numeric status code.
+    ProcessExited {
+        exit_code: Option<i32>,
+    },
     /// The CLI's own words for why it stopped, as it said them, followed by what the egress
     /// proxy recorded for the provider's hosts. Nothing in the words decides a cause.
     RefusedFinal {
@@ -411,6 +434,13 @@ impl SessionFailureCause {
             | Self::DisallowedModel { .. } => true,
             Self::Died
             | Self::Silent
+            | Self::StartupTimeout
+            | Self::ProcessSpawnFailed
+            | Self::SandboxRefused { .. }
+            | Self::PolicyRefused { .. }
+            | Self::TurnTruncated
+            | Self::PromptRenderFailed { .. }
+            | Self::ProcessExited { .. }
             | Self::RefusedFinal { .. }
             | Self::Unreachable
             | Self::ContextExhausted
@@ -420,38 +450,147 @@ impl SessionFailureCause {
         }
     }
 
-    /// What happened, as every screen shows it.
+    /// What happened, as every screen shows it. `remote` redacts host paths, private endpoints,
+    /// and internal rule identifiers.
     #[must_use]
-    pub fn message(&self) -> String {
+    pub fn message(&self, remote: bool) -> String {
         match self {
             Self::Died => "the provider process exited".to_string(),
             Self::Silent => "the provider stopped responding".to_string(),
             Self::RefusedAuthentication => "the provider refused the credential".to_string(),
             Self::RefusedModel => "the provider refused the model".to_string(),
             Self::FlaggedRequest => format!("the model {}", RelayCause::Flagged.words()),
-            Self::DisallowedModel { detail, .. } | Self::RefusedFinal { detail } => detail.clone(),
+            Self::DisallowedModel { detail, .. } => detail.clone(),
+            Self::StartupTimeout => "the provider session timed out while starting".to_string(),
+            Self::ProcessSpawnFailed => "the provider process could not start".to_string(),
+            Self::SandboxRefused { detail } => {
+                if remote {
+                    "the execution sandbox refused to start the session".to_string()
+                } else {
+                    format!("the execution sandbox refused to start the session: {detail}")
+                }
+            }
+            Self::PolicyRefused { detail, .. } => {
+                if remote {
+                    "organization policy does not allow this session".to_string()
+                } else {
+                    detail.clone()
+                }
+            }
+            Self::TurnTruncated => {
+                "the provider stopped because the response reached the token limit before finishing"
+                    .to_string()
+            }
+            Self::PromptRenderFailed { detail } => {
+                if remote {
+                    "the step prompt could not be rendered".to_string()
+                } else {
+                    format!("the step prompt could not be rendered: {detail}")
+                }
+            }
+            Self::ProcessExited { exit_code } => match exit_code {
+                Some(code) => format!("the provider process exited unexpectedly (code {code})"),
+                None => "the provider process exited unexpectedly".to_string(),
+            },
+            Self::RefusedFinal { .. } if remote => "the provider session failed".to_string(),
+            Self::RefusedFinal { detail } => detail
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("the provider session failed")
+                .to_string(),
             Self::Unreachable => "the provider could not be reached".to_string(),
             Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
             Self::ContextExhausted => "the session's context window is exhausted".to_string(),
             Self::Limit { .. } => "the provider's rate limit was reached".to_string(),
-            Self::UntrustedCertificate { host, .. } => format!(
-                "`{host}` presents a certificate whose issuer the roots the session was given do not hold"
-            ),
+            Self::UntrustedCertificate { host, gateway } => {
+                let shown = if remote && *gateway == Some(crate::launch::GatewaySource::Dynamic) {
+                    crate::launch::REDACTED_ORIGIN
+                } else {
+                    host.as_str()
+                };
+                format!(
+                    "`{shown}` presents a certificate whose issuer the roots the session was given do not hold"
+                )
+            }
             Self::LoginAccountChanged { provider } => {
                 format!("the account of the `{provider}` login changed while the session ran")
             }
         }
     }
 
-    /// What the person does about it, when the source knows; `None` when only the CLI's words
-    /// say what happened.
-    #[must_use]
-    pub fn fix(&self) -> Option<String> {
+    /// Scrubs the stored fields too, since event readers can inspect more than the headline.
+    fn redact_for_remote(&mut self) {
         match self {
-            Self::UntrustedCertificate { .. } => Some(
-                "point `network.ca_bundle` in machine, organization, or person config at a PEM file holding that issuer, then retry"
+            Self::UntrustedCertificate {
+                host,
+                gateway: Some(crate::launch::GatewaySource::Dynamic),
+            } => *host = crate::launch::REDACTED_ORIGIN.to_string(),
+            Self::SandboxRefused { detail } => {
+                *detail = "sandbox policy refused session launch".to_string();
+            }
+            Self::PromptRenderFailed { detail } => {
+                *detail = "step prompt rendering failed".to_string();
+            }
+            Self::PolicyRefused { .. } => {
+                *self = Self::PolicyRefused {
+                    rule: "policy_denied".into(),
+                    detail: self.message(true),
+                };
+            }
+            Self::RefusedFinal { .. } => {
+                *self = Self::RefusedFinal {
+                    detail: self.message(true),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// What the person does about it, when the source knows; `None` when only the CLI's words
+    /// say what happened. `remote` omits machine-local guidance.
+    #[must_use]
+    pub fn fix(&self, remote: bool) -> Option<String> {
+        match self {
+            Self::StartupTimeout => Some(
+                "check provider connectivity and authentication, then retry".to_string(),
+            ),
+            Self::ProcessSpawnFailed => Some(if remote {
+                "ask the daemon operator to verify the provider binary installation, then retry"
+                    .to_string()
+            } else {
+                "verify the provider binary is installed and executable (`yunta doctor`), then retry"
+                    .to_string()
+            }),
+            Self::SandboxRefused { .. } => Some(if remote {
+                "ask the daemon operator to check sandbox configuration, then retry".to_string()
+            } else {
+                "check sandbox configuration and permissions (`yunta doctor`), then retry"
+                    .to_string()
+            }),
+            Self::PolicyRefused { .. } => Some(
+                "choose an allowed provider or model, or ask an administrator to update organization policy"
                     .to_string(),
             ),
+            Self::TurnTruncated => Some(
+                "retry to continue from the current worktree, or split the step into smaller tasks"
+                    .to_string(),
+            ),
+            Self::PromptRenderFailed { .. } => {
+                Some("fix the workflow prompt template or missing input, then retry".to_string())
+            }
+            Self::ProcessExited { .. } => Some(if remote {
+                "retry the step, or ask the daemon operator to inspect daemon logs".to_string()
+            } else {
+                "retry the step, or inspect daemon logs for process output".to_string()
+            }),
+            Self::UntrustedCertificate { .. } => Some(if remote {
+                "ask the daemon operator to configure `network.ca_bundle` for that issuer, then retry"
+                    .to_string()
+            } else {
+                "point `network.ca_bundle` in machine, organization, or person config at a PEM file holding that issuer, then retry"
+                    .to_string()
+            }),
             Self::LoginAccountChanged { provider } => Some(format!(
                 "log the `{provider}` CLI in as the account the run should use, then retry; `providers.{provider}.secrets` keeps a session off the login"
             )),
@@ -610,6 +749,146 @@ pub struct NoteKey {
     pub author: String,
 }
 
+/// Closed set of forge or branch push operations recorded in [`Failure::Forge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeAction {
+    OpenPullRequest,
+    UpdatePullRequest,
+    RenderPullRequestTitle,
+    PushBranch,
+}
+
+impl ForgeAction {
+    /// Plain-English action phrase for user-facing failure sentences.
+    #[must_use]
+    pub fn describe(self, target: Option<&str>) -> String {
+        match self {
+            Self::OpenPullRequest => "open a pull request".to_string(),
+            Self::UpdatePullRequest => match target {
+                Some(target) if !target.trim().is_empty() => {
+                    format!("update pull request {target}")
+                }
+                _ => "update the pull request".to_string(),
+            },
+            Self::RenderPullRequestTitle => "render the pull request title".to_string(),
+            Self::PushBranch => match target {
+                Some(target) if !target.trim().is_empty() => format!("push `{target}`"),
+                _ => "push the branch".to_string(),
+            },
+        }
+    }
+}
+
+fn deserialize_forge_action<'de, D>(deserializer: D) -> Result<ForgeAction, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if raw == "push" || raw.starts_with("push ") {
+        return Ok(ForgeAction::PushBranch);
+    }
+    ForgeAction::deserialize(serde::de::IntoDeserializer::into_deserializer(raw))
+}
+
+/// Typed infrastructure failure cause recorded on [`Failure::Infra`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum InfraCause {
+    CheckUnavailable {
+        detail: String,
+    },
+    CheckoutMismatch {
+        detail: String,
+    },
+    UsageUnconfirmed {
+        detail: String,
+    },
+    WorkspacePrepFailed {
+        detail: String,
+    },
+    BudgetUnavailable {
+        detail: String,
+    },
+    RunnerMissing,
+    /// Fallback for historical event-log records lacking a typed `cause`.
+    Other {
+        detail: String,
+    },
+}
+
+impl InfraCause {
+    /// Plain-English headline rendered in run threads.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::CheckUnavailable { detail } => format!("Its checks could not run: {detail}"),
+            Self::CheckoutMismatch { .. } => {
+                "Review checkout does not match the run candidate".to_string()
+            }
+            Self::UsageUnconfirmed { .. } => {
+                "Provider usage was not confirmed before interruption".to_string()
+            }
+            Self::WorkspacePrepFailed { detail } => {
+                if detail.trim().is_empty() {
+                    "Could not prepare workspace sources or knowledge".to_string()
+                } else {
+                    format!("Could not prepare workspace sources or knowledge: {detail}")
+                }
+            }
+            Self::BudgetUnavailable { detail } => detail.clone(),
+            Self::RunnerMissing => "The step has no runner to launch.".to_string(),
+            Self::Other { detail } => detail.clone(),
+        }
+    }
+
+    /// Optional plain-English recovery instruction.
+    #[must_use]
+    pub fn fix(&self) -> Option<String> {
+        match self {
+            Self::CheckoutMismatch { .. } => {
+                Some("Restore the checkout to the candidate commit before retrying.".to_string())
+            }
+            Self::UsageUnconfirmed { .. } => Some(
+                "The reservation and undelivered instructions are saved; retry to continue."
+                    .to_string(),
+            ),
+            Self::WorkspacePrepFailed { .. } => Some(
+                "Verify workspace sources and knowledge configuration, then retry.".to_string(),
+            ),
+            Self::BudgetUnavailable { .. } => {
+                Some("Check active run limits and turn status, then retry.".to_string())
+            }
+            Self::RunnerMissing => {
+                Some("Configure a runner for this step, then retry.".to_string())
+            }
+            Self::CheckUnavailable { .. } | Self::Other { .. } => None,
+        }
+    }
+
+    /// Decision question shown for a failure decision on `node`.
+    #[must_use]
+    pub fn decision_question(&self, node: &NodePath) -> String {
+        match self {
+            Self::CheckUnavailable { detail } => format!("Check unavailable on {node}. {detail}"),
+            Self::CheckoutMismatch { .. } => format!(
+                "Review checkout does not match the run candidate on {node}. Restore the checkout to the candidate commit before retrying."
+            ),
+            Self::UsageUnconfirmed { .. } => format!(
+                "Provider usage was not confirmed before interruption on {node}. The reservation and undelivered instructions are saved; retry to continue."
+            ),
+            Self::WorkspacePrepFailed { detail } => {
+                format!("Could not prepare workspace sources or knowledge on {node}: {detail}")
+            }
+            Self::BudgetUnavailable { detail } => {
+                format!("Could not confirm turn budget on {node}: {detail}")
+            }
+            Self::RunnerMissing => format!("{node} has no runner to launch."),
+            Self::Other { detail } => format!("Infrastructure failure on {node}. {detail}"),
+        }
+    }
+}
+
 /// Closed typed failure enum carried by `node_failed`. Never text-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -654,7 +933,10 @@ pub enum Failure {
         broken_criteria: Vec<String>,
     },
     Forge {
-        action: String,
+        #[serde(deserialize_with = "deserialize_forge_action")]
+        action: ForgeAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
         response: String,
         no_changes: bool,
     },
@@ -682,8 +964,9 @@ pub enum Failure {
         network: Vec<String>,
         secrets: Vec<String>,
     },
+    #[serde(deserialize_with = "deserialize_infra_failure")]
     Infra {
-        detail: String,
+        cause: InfraCause,
         retries: u32,
     },
     /// A launch of the step was refused before any process started: a configuration layer,
@@ -694,6 +977,27 @@ pub enum Failure {
     LaunchRefused {
         issues: Vec<crate::launch::LaunchIssue>,
     },
+}
+
+/// An infrastructure failure in the log can carry a plain `detail` in place of a typed `cause`.
+fn deserialize_infra_failure<'de, D>(deserializer: D) -> Result<(InfraCause, u32), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct InfraFailure {
+        cause: Option<InfraCause>,
+        detail: Option<String>,
+        retries: u32,
+    }
+
+    let failure = InfraFailure::deserialize(deserializer)?;
+    let cause = match (failure.cause, failure.detail) {
+        (Some(cause), _) => cause,
+        (None, Some(detail)) => InfraCause::Other { detail },
+        (None, None) => return Err(serde::de::Error::missing_field("cause")),
+    };
+    Ok((cause, failure.retries))
 }
 
 impl Failure {
@@ -2055,7 +2359,7 @@ impl EventBody {
 
     /// Takes out of this event what a remote reader may not see: an origin a host command
     /// printed, the paths, command output and source detail of an issue that stopped a launch,
-    /// the gateway host a host command printed that a session's certificate cause names, and
+    /// session diagnostics that name a private gateway, a provider path or a local policy, and
     /// unredacted repository URLs or unsafe remote names in historical `run_created` config.
     /// An issue keeps the code, message and fix written for a remote reader.
     pub fn redact_launch_for_remote(&mut self) {
@@ -2073,16 +2377,17 @@ impl EventBody {
                 }
             }
             Self::NodeFailed {
-                failure:
-                    Failure::Session {
-                        cause:
-                            SessionFailureCause::UntrustedCertificate {
-                                host,
-                                gateway: Some(crate::launch::GatewaySource::Dynamic),
-                            },
-                    },
+                failure: Failure::Session { cause },
                 ..
-            } => *host = crate::launch::REDACTED_ORIGIN.to_string(),
+            } => cause.redact_for_remote(),
+            Self::SessionLost {
+                refusal: Some(refusal),
+                cause,
+                ..
+            } => {
+                *cause = refusal.message(true);
+                refusal.redact_for_remote();
+            }
             _ => {}
         }
     }
@@ -2329,6 +2634,51 @@ mod tests {
         }
     }
 
+    /// Both events can carry the same failure. A remote page must also scrub the separate
+    /// message that records why the session ended.
+    /// Reached by: `crates/engine/src/exec_loop/integration.rs`, `crates/server/src/dispatch.rs`
+    #[test]
+    fn remote_session_failures_hide_local_details_in_events_and_headlines() {
+        for cause in [
+            SessionFailureCause::PolicyRefused {
+                rule: "private-rule".into(),
+                detail: "Provider blocked by /private/policy.yaml".into(),
+            },
+            SessionFailureCause::RefusedFinal {
+                detail: "Cannot open /private/provider.json".into(),
+            },
+            SessionFailureCause::UntrustedCertificate {
+                host: "private-gateway".into(),
+                gateway: Some(crate::launch::GatewaySource::Dynamic),
+            },
+        ] {
+            let local = cause.message(false);
+            assert!(local.contains("private"));
+            assert!(!cause.message(true).contains("private"));
+            for mut body in [
+                EventBody::NodeFailed {
+                    node: NodePath::parse("work").unwrap(),
+                    visit: 1,
+                    failure: Failure::Session {
+                        cause: cause.clone(),
+                    },
+                },
+                EventBody::SessionLost {
+                    session: SessionId::parse("00000000000000000000000001").unwrap(),
+                    cause: local.clone(),
+                    refusal: Some(cause.clone()),
+                },
+            ] {
+                assert!(serde_json::to_string(&body).unwrap().contains("private"));
+                body.redact_launch_for_remote();
+                let remote = serde_json::to_string(&body).unwrap();
+                assert!(!remote.contains("private"), "{remote}");
+                body.redact_launch_for_remote();
+                assert_eq!(serde_json::to_string(&body).unwrap(), remote);
+            }
+        }
+    }
+
     /// A session's certificate cause names the host to this machine's readers; a remote reader
     /// sees the host only when the configuration shows it (a literal or built-in gateway, or a
     /// CLI's public host), never one a host command printed.
@@ -2361,11 +2711,11 @@ mod tests {
                 panic!("the event keeps its kind");
             };
             assert_eq!(
-                cause.message().contains("gw.corp.internal"),
+                cause.message(false).contains("gw.corp.internal"),
                 visible,
                 "{gateway:?}"
             );
-            assert!(cause.fix().unwrap().contains("network.ca_bundle"));
+            assert!(cause.fix(false).unwrap().contains("network.ca_bundle"));
         }
     }
 
@@ -2581,5 +2931,129 @@ mod tests {
         for (name, val) in schemas {
             assert!(val.is_object(), "schema {name} should be a JSON object");
         }
+    }
+
+    #[test]
+    fn a_failed_node_keeps_the_tests_owed_and_the_cause_of_an_infrastructure_failure() {
+        for failure in [
+            Failure::TestsOwed {
+                paths: vec!["tests/checkout.rs".into()],
+            },
+            Failure::Infra {
+                cause: InfraCause::RunnerMissing,
+                retries: 2,
+            },
+        ] {
+            let event = EventBody::NodeFailed {
+                node: NodePath::parse("review").unwrap(),
+                visit: 1,
+                failure,
+            };
+            let bytes = serde_json::to_vec(&event).unwrap();
+            assert_eq!(serde_json::from_slice::<EventBody>(&bytes).unwrap(), event);
+        }
+        assert!(serde_json::from_str::<Failure>(r#"{"kind":"infra","retries":2}"#).is_err());
+    }
+
+    #[test]
+    fn historical_infra_and_forge_failures_deserialize_and_render_distinctly() {
+        let historical_infra = serde_json::json!({
+            "kind": "infra",
+            "detail": "check timeout",
+            "retries": 2
+        });
+        let decoded_infra: Failure = serde_json::from_value(historical_infra).unwrap();
+        assert_eq!(
+            decoded_infra,
+            Failure::Infra {
+                cause: InfraCause::Other {
+                    detail: "check timeout".to_string()
+                },
+                retries: 2,
+            }
+        );
+
+        let mismatch = InfraCause::CheckoutMismatch {
+            detail: "dirty tree".to_string(),
+        };
+        assert_eq!(
+            mismatch.message(),
+            "Review checkout does not match the run candidate"
+        );
+        assert!(mismatch.fix().unwrap().contains("Restore the checkout"));
+        assert!(!mismatch.message().contains("Its checks could not run"));
+
+        let historical_push = serde_json::json!({
+            "kind": "forge",
+            "action": "push `yunta/1` to `origin`",
+            "response": "rejected",
+            "no_changes": false
+        });
+        let decoded_forge: Failure = serde_json::from_value(historical_push).unwrap();
+        assert_eq!(
+            decoded_forge,
+            Failure::Forge {
+                action: ForgeAction::PushBranch,
+                target: None,
+                response: "rejected".to_string(),
+                no_changes: false,
+            }
+        );
+
+        let roundtrip_forge = Failure::Forge {
+            action: ForgeAction::OpenPullRequest,
+            target: Some("main".to_string()),
+            response: "rate limit".to_string(),
+            no_changes: false,
+        };
+        let encoded_forge = serde_json::to_value(&roundtrip_forge).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Failure>(encoded_forge).unwrap(),
+            roundtrip_forge
+        );
+    }
+
+    #[test]
+    fn promoted_session_failure_causes_preserve_handover_and_redact_remote() {
+        for cause in [
+            SessionFailureCause::StartupTimeout,
+            SessionFailureCause::ProcessSpawnFailed,
+            SessionFailureCause::SandboxRefused {
+                detail: "/Users/alice/secret/path denied".to_string(),
+            },
+            SessionFailureCause::PolicyRefused {
+                rule: "policy_provider_denied".to_string(),
+                detail: "provider `codex` is not allowed".to_string(),
+            },
+            SessionFailureCause::TurnTruncated,
+            SessionFailureCause::PromptRenderFailed {
+                detail: "/Users/alice/prompt.md missing".to_string(),
+            },
+            SessionFailureCause::ProcessExited { exit_code: Some(2) },
+        ] {
+            assert!(!cause.hands_over(), "{cause:?}");
+            assert!(!cause.message(false).is_empty(), "{cause:?}");
+            assert!(cause.fix(false).is_some(), "{cause:?}");
+            let remote_msg = cause.message(true);
+            assert!(!remote_msg.contains("/Users/alice"), "{remote_msg}");
+            assert!(
+                !remote_msg.contains("policy_provider_denied"),
+                "{remote_msg}"
+            );
+            assert!(cause.fix(true).is_some(), "{cause:?}");
+        }
+        assert!(SessionFailureCause::QuotaExhausted.hands_over());
+        assert!(SessionFailureCause::RefusedAuthentication.hands_over());
+        assert!(SessionFailureCause::RefusedModel.hands_over());
+        assert!(SessionFailureCause::FlaggedRequest.hands_over());
+
+        let multiline = SessionFailureCause::RefusedFinal {
+            detail: "first line\nsecond stderr line".to_string(),
+        };
+        let local_msg = multiline.message(false);
+        assert_eq!(local_msg, "first line");
+        assert!(!local_msg.contains('\n'));
+        assert!(!local_msg.contains("second stderr line"));
+        assert_eq!(multiline.message(true), "the provider session failed");
     }
 }

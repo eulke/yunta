@@ -64,11 +64,8 @@ pub fn run_bridge(installed: &Installed, line: &[OsString], flags: &GlobalFlags)
 
 #[cfg(unix)]
 fn refused(why: &str, flags: &GlobalFlags) -> CliOutput {
-    if flags.json {
-        let error = ProtocolError::invalid("bridge", why);
-        return super::render_error_output(&error, flags, super::StreamContext::detect());
-    }
-    CliOutput::err(format!("yunta bridge: {why}\n"), 1)
+    let error = ProtocolError::refused("bridge", why);
+    super::render_error_output(&error, flags, super::StreamContext::detect())
 }
 
 /// Asks the server for what `action` wants of it. The bridges `installed` on this computer are told
@@ -85,12 +82,12 @@ pub(super) async fn handle_bridge(
                 .await
         }
         #[cfg(unix)]
-        BridgeAction::Install { .. } | BridgeAction::Remove { .. } | BridgeAction::Run(_) => {
-            CliOutput::err(
-                "bridges are installed, removed and run by the `yunta` binary\n".into(),
+        BridgeAction::Install { .. } | BridgeAction::Remove { .. } | BridgeAction::Run(_) => ctx
+            .render_usage_error(
+                "bridge_binary_required",
+                "Bridges are installed, removed, and run by the `yunta` binary.",
                 2,
-            )
-        }
+            ),
     }
 }
 

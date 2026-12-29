@@ -101,10 +101,14 @@ pub fn compute_jira_qsh(method: &str, raw_uri: &str) -> String {
 
 /// Signs a Jira Connect HS256 JWT using `jsonwebtoken`.
 pub fn sign_jira_jwt(secret: &str, claims: &JiraJwtClaims) -> Result<String, ProtocolError> {
-    let key = EncodingKey::from_secret(secret.as_bytes())
-        .map_err(|e| ProtocolError::internal(format!("invalid Jira JWT signing secret: {e}")))?;
-    jsonwebtoken::encode(&Header::new(Algorithm::HS256), claims, &key)
-        .map_err(|e| ProtocolError::internal(format!("failed to sign Jira JWT: {e}")))
+    let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| {
+        tracing::warn!(%e, "invalid Jira JWT signing secret");
+        ProtocolError::internal("Invalid Jira JWT signing secret.")
+    })?;
+    jsonwebtoken::encode(&Header::new(Algorithm::HS256), claims, &key).map_err(|e| {
+        tracing::warn!(%e, "failed to sign Jira JWT");
+        ProtocolError::internal("Could not sign the Jira Connect JWT.")
+    })
 }
 
 /// Verifies an Atlassian Connect HS256 JWT strictly:
@@ -157,17 +161,19 @@ pub(crate) fn verify_jira_jwt(
     }
 
     let key = DecodingKey::from_secret(secret.as_bytes()).map_err(|e| {
+        tracing::debug!(%e, "invalid Jira JWT decoding secret");
         ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("invalid_jira_jwt"),
-            format!("invalid Jira JWT secret: {e}"),
+            "The Jira JWT secret is invalid.",
         )
     })?;
     let data = jsonwebtoken::decode::<JiraJwtClaims>(raw, &key, &validation).map_err(|e| {
+        tracing::debug!(%e, "invalid Jira Connect JWT");
         ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("invalid_jira_jwt"),
-            format!("invalid Jira Connect JWT: {e}"),
+            "The Jira Connect JWT is invalid or expired.",
         )
     })?;
 

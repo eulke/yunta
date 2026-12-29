@@ -132,3 +132,71 @@ fn a_card_says_what_its_provider_runs(cx: &mut TestAppContext) {
     let checked = desk.card("codex").into_iter().nth(1);
     assert_eq!(checked, lines(&[("checked", "Checked 5 min ago")]).pop());
 }
+
+/// Real `provider.models` RPC failures on the active daemon surface a plain-English notice,
+/// whereas responses arriving after a daemon switch are silently discarded as stale.
+/// Reached by: `crates/desktop/src/connection/models.rs`
+#[gpui::test]
+fn provider_models_distinguishes_rpc_failure_from_stale_daemon_discard(cx: &mut TestAppContext) {
+    let by_step = CaseLists {
+        by_step: true,
+        ..CaseLists::default()
+    };
+    let daemon = ScriptDaemon::with_lists(script(), by_step);
+    let mut desk = Desk::on(cx, daemon);
+    desk.click("nav-system");
+    desk.models_were_asked(Refresh::Never);
+
+    // 1. Real RPC failure on active daemon surfaces StatusNotice without leaking raw error data.
+    let rpc_daemon = Arc::clone(&desk.daemon);
+    rpc_daemon.answer(&rpc_daemon.listings, 0, "provider.models", |_| {
+        Err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("provider_probe"),
+            "Provider CLI check failed.",
+        )
+        .with_data(json!({ "secret_stack": "raw_internal_trace" })))
+    });
+    desk.settle();
+    desk.store.read_with(&desk.cx, |s, _| {
+        let notice = s
+            .status_notice
+            .as_ref()
+            .expect("real RPC failure must surface a status notice");
+        assert!(notice.is_error);
+        assert!(
+            !notice.message.contains("raw_internal_trace")
+                && !notice.message.contains("internal (provider_probe):"),
+            "notice must not leak error.data or raw ProtocolError::Display: {}",
+            notice.message
+        );
+    });
+
+    // 2. Stale-daemon discard when active_daemon changed before response arrives does NOT set notice.
+    desk.store.update(&mut desk.cx, |s, cx| {
+        s.status_notice = None;
+        cx.notify();
+    });
+    desk.click("providers-look-for-new");
+    desk.models_were_asked(Refresh::Now);
+    desk.store.update(&mut desk.cx, |s, cx| {
+        s.active_daemon.id = OTHER_DAEMON.to_string();
+        cx.notify();
+    });
+    let stale_daemon = Arc::clone(&desk.daemon);
+    stale_daemon.answer(&stale_daemon.listings, 0, "provider.models", |_| {
+        Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            None,
+            "stale socket closed",
+        ))
+    });
+    desk.settle();
+    desk.store.read_with(&desk.cx, |s, _| {
+        assert!(
+            s.status_notice.is_none(),
+            "stale-daemon discard must not surface a status notice: {:?}",
+            s.status_notice
+        );
+    });
+}

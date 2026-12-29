@@ -4,6 +4,7 @@ import {
   type MethodName,
   type MethodParams,
   type MethodResult,
+  PROTOCOL_ERROR_CODES,
   PROTOCOL_VERSION,
   type ProtocolError,
   type ProtocolErrorCode,
@@ -20,88 +21,148 @@ const ROLE_ORDER: Record<Role, number> = {
   deployer: 0,
 };
 
-export interface JsonRpcErrorObject {
-  code: number;
-  message: string;
-  data?: unknown;
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface JsonRpcResponse {
-  jsonrpc?: string;
-  id?: number | string | null;
-  result?: unknown;
-  error?: JsonRpcErrorObject;
+export function isProtocolErrorCode(value: unknown): value is ProtocolErrorCode {
+  return PROTOCOL_ERROR_CODES.some((code) => code === value);
 }
 
 export class YuntaRpcError extends Error {
   readonly code: ProtocolErrorCode;
   readonly rule: string | undefined;
+  readonly problem: string;
+  readonly fix: string | undefined;
+  readonly faultId: string | undefined;
+  readonly retryAfterMs: number | undefined;
   readonly data: unknown;
-  readonly fix: string;
   readonly httpStatus: number | undefined;
 
   constructor(error: ProtocolError, httpStatus?: number) {
-    super(error.fix || error.rule || error.code);
+    super(error.problem || error.fix || error.rule || error.code);
     this.name = "YuntaRpcError";
     this.code = error.code;
-    this.rule = error.rule ?? undefined;
+    this.rule = error.rule || undefined;
+    this.problem = error.problem;
+    this.fix = error.fix || undefined;
+    this.faultId = error.fault_id || undefined;
+    this.retryAfterMs = error.retry_after_ms ?? undefined;
     this.data = error.data;
-    this.fix = error.fix;
     this.httpStatus = httpStatus;
   }
 }
 
-export function isProtocolErrorShape(value: unknown): value is ProtocolError {
-  if (typeof value !== "object" || value === null) {
+export function isProtocolErrorShape(obj: unknown): obj is ProtocolError {
+  if (!isRecord(obj)) return false;
+  if (!isProtocolErrorCode(obj.code) || typeof obj.problem !== "string") {
     return false;
   }
-  const obj = value as Record<string, unknown>;
-  return typeof obj.code === "string" && typeof obj.fix === "string";
+  if (obj.rule !== undefined && obj.rule !== null && typeof obj.rule !== "string") {
+    return false;
+  }
+  if (obj.fix !== undefined && obj.fix !== null && typeof obj.fix !== "string") {
+    return false;
+  }
+  if (obj.fault_id !== undefined && obj.fault_id !== null && typeof obj.fault_id !== "string") {
+    return false;
+  }
+  if (
+    obj.retry_after_ms !== undefined &&
+    obj.retry_after_ms !== null &&
+    (typeof obj.retry_after_ms !== "number" ||
+      !Number.isSafeInteger(obj.retry_after_ms) ||
+      obj.retry_after_ms < 0)
+  ) {
+    return false;
+  }
+  return true;
 }
 
-export function normalizeProtocolError(
-  raw: unknown,
-  fallbackCode: ProtocolErrorCode,
-  fallbackFix: string,
-  httpStatus?: number,
-): YuntaRpcError {
-  if (raw instanceof YuntaRpcError) {
-    return raw;
+function rpcFallbackCode(code: number): ProtocolErrorCode {
+  switch (code) {
+    case -32005:
+      return "unauthenticated";
+    case -32004:
+      return "forbidden";
+    case -32002:
+      return "conflict";
+    case -32001:
+      return "not_found";
+    case -32003:
+      return "refused";
+    case -32006:
+      return "incompatible";
+    case -32007:
+      return "unavailable";
+    case -32602:
+      return "invalid";
+    default:
+      return "internal";
   }
-  if (isProtocolErrorShape(raw)) {
-    return new YuntaRpcError(raw, httpStatus);
+}
+
+/** A null result is a complete response. A missing result needs an error. */
+export function readRpcReply(
+  frame: unknown,
+  id: number,
+  status?: number,
+): { result: unknown } | { error: YuntaRpcError } {
+  const failure = (error: ProtocolError) => ({ error: new YuntaRpcError(error, status) });
+  const invalid = () =>
+    failure({
+      code: "internal",
+      rule: "invalid_rpc_response",
+      problem: "Daemon returned an invalid JSON-RPC payload.",
+      fix: "Check whether the operation took effect before retrying.",
+    });
+  if (
+    !isRecord(frame) ||
+    frame.jsonrpc !== "2.0" ||
+    frame.id !== id ||
+    "method" in frame ||
+    "params" in frame
+  ) {
+    return invalid();
   }
-  if (typeof raw === "object" && raw !== null) {
-    const obj = raw as Record<string, unknown>;
-    if (isProtocolErrorShape(obj.data)) {
-      return new YuntaRpcError(obj.data, httpStatus);
-    }
-    if (typeof obj.error === "string") {
-      return new YuntaRpcError(
-        {
-          code: fallbackCode,
-          fix: obj.error,
-        },
-        httpStatus,
-      );
-    }
-    if (typeof obj.message === "string") {
-      return new YuntaRpcError(
-        {
-          code: fallbackCode,
-          fix: obj.message,
-        },
-        httpStatus,
-      );
-    }
+  if ("result" in frame) {
+    return "error" in frame ? invalid() : { result: frame.result };
   }
-  return new YuntaRpcError(
-    {
-      code: fallbackCode,
-      fix: fallbackFix,
-    },
-    httpStatus,
-  );
+  const error = frame.error;
+  if (
+    !isRecord(error) ||
+    typeof error.code !== "number" ||
+    !Number.isSafeInteger(error.code) ||
+    typeof error.message !== "string"
+  ) {
+    return invalid();
+  }
+  const { code, data } = error;
+  if (isProtocolErrorShape(data)) return failure(data);
+  if (
+    code === -32006 &&
+    isRecord(data) &&
+    data.code === "incompatible" &&
+    data.rule === "protocol_version" &&
+    typeof data.fix === "string" &&
+    !("problem" in data)
+  ) {
+    return failure({
+      code: "incompatible",
+      rule: "protocol_version",
+      problem: "The web app and daemon use different protocol versions.",
+      fix: "Use matching versions of the web app and daemon, then reload this page.",
+    });
+  }
+  return failure({ code: rpcFallbackCode(code), problem: "Daemon request failed." });
+}
+
+function httpError(body: unknown, status: number, fallback: ProtocolError): YuntaRpcError {
+  if (isProtocolErrorShape(body)) return new YuntaRpcError(body, status);
+  if (isRecord(body) && isRecord(body.error) && isProtocolErrorShape(body.error.data)) {
+    return new YuntaRpcError(body.error.data, status);
+  }
+  return new YuntaRpcError(fallback, status);
 }
 
 export function isUnauthenticatedError(error: unknown): boolean {
@@ -255,96 +316,46 @@ export class YuntaWebClient {
       if (err instanceof DOMException && err.name === "AbortError") {
         throw err;
       }
+      // A failed fetch can mean the daemon accepted the start and the reply never arrived.
+      if (method === "run.start") {
+        throw new YuntaRpcError({
+          code: "unavailable",
+          rule: "daemon_disconnected",
+          problem: "The daemon did not confirm whether the run started.",
+          fix: "Check runs before retrying.",
+        });
+      }
       throw new YuntaRpcError({
         code: "unavailable",
         rule: "network_unreachable",
-        fix: "Cannot reach the Yunta daemon. Check that the daemon is running and retry.",
+        problem: "Cannot reach the Yunta daemon.",
+        fix: "Check that the daemon is running and retry.",
       });
     }
 
-    let parsed: unknown = null;
-    try {
-      parsed = await response.json();
-    } catch {
-      parsed = null;
-    }
-
-    if (response.status === 401) {
-      const payload =
-        typeof parsed === "object" && parsed !== null && "error" in parsed
-          ? (parsed as JsonRpcResponse).error
-          : parsed;
-      const err = normalizeProtocolError(
-        payload,
-        "unauthenticated",
-        "Your web session expired. Run `yunta open` or open a fresh GateLink.",
-        401,
-      );
-      this.emitAuthError(err);
-      throw err;
-    }
-
-    if (response.status === 403) {
-      throw normalizeProtocolError(
-        parsed,
-        "forbidden",
-        "Request refused by origin or permission policy.",
-        403,
-      );
-    }
+    const body = await readJsonBody(response);
 
     if (!response.ok) {
-      throw normalizeProtocolError(
-        parsed,
-        "unavailable",
-        `Daemon returned HTTP ${response.status}.`,
-        response.status,
-      );
+      this.throwHttpError(response, body.ok ? body.value : null);
     }
 
-    const rpc = parsed as JsonRpcResponse | null;
-    if (!rpc || typeof rpc !== "object") {
+    if (!body.ok) {
       throw new YuntaRpcError(
         {
-          code: "internal",
-          rule: "invalid_rpc_response",
-          fix: "Daemon returned an invalid JSON-RPC payload.",
+          code: "unavailable",
+          rule: "http_body",
+          problem: "Daemon response could not be read.",
+          fix: "Check whether the operation took effect before retrying.",
         },
         response.status,
       );
     }
 
-    if (rpc.error) {
-      const fallbackCode: ProtocolErrorCode =
-        rpc.error.code === -32005
-          ? "unauthenticated"
-          : rpc.error.code === -32004
-            ? "forbidden"
-            : rpc.error.code === -32002
-              ? "conflict"
-              : rpc.error.code === -32001
-                ? "not_found"
-                : rpc.error.code === -32003
-                  ? "refused"
-                  : rpc.error.code === -32006
-                    ? "incompatible"
-                    : rpc.error.code === -32007
-                      ? "unavailable"
-                      : rpc.error.code === -32602
-                        ? "invalid"
-                        : "internal";
-      const err = normalizeProtocolError(
-        rpc.error,
-        fallbackCode,
-        rpc.error.message,
-        response.status,
-      );
-      if (err.code === "unauthenticated") {
-        this.emitAuthError(err);
-      }
-      throw err;
+    const rpc = readRpcReply(body.value, id, response.status);
+    if ("error" in rpc) {
+      if (isUnauthenticatedError(rpc.error)) this.emitAuthError(rpc.error);
+      throw rpc.error;
     }
-
     return rpc.result as MethodResult<M>;
   }
 
@@ -352,6 +363,7 @@ export class YuntaWebClient {
     if (!decisionId) {
       return [];
     }
+    let response: Response;
     try {
       const fetchInit: RequestInit = {
         method: "GET",
@@ -365,18 +377,110 @@ export class YuntaWebClient {
         fetchInit.signal = options.signal;
       }
       const url = `/internal/opened-places?decision_id=${encodeURIComponent(decisionId)}`;
-      const response = await this.fetchImpl(url, fetchInit);
-      if (!response.ok) {
-        return [];
+      response = await this.fetchImpl(url, fetchInit);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
       }
-      const parsed = (await response.json()) as { places?: unknown };
-      if (!Array.isArray(parsed.places)) {
-        return [];
-      }
-      return parsed.places.filter((p): p is string => typeof p === "string");
-    } catch {
-      return [];
+      throw new YuntaRpcError({
+        code: "unavailable",
+        rule: "network_unreachable",
+        problem: "Cannot reach the Yunta daemon.",
+        fix: "Check that the daemon is running and retry.",
+      });
     }
+
+    const body = await readJsonBody(response);
+    if (!response.ok) {
+      this.throwHttpError(response, body.ok ? body.value : null);
+    }
+    if (!body.ok) {
+      throw new YuntaRpcError(
+        {
+          code: "unavailable",
+          rule: "http_body",
+          problem: "Daemon response could not be read.",
+          fix: "Retry or refresh the page.",
+        },
+        response.status,
+      );
+    }
+    const parsed = body.value;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !Array.isArray((parsed as { places?: unknown }).places)
+    ) {
+      throw new YuntaRpcError(
+        {
+          code: "internal",
+          rule: "invalid_response",
+          problem: "Daemon returned an invalid opened-places payload.",
+          fix: "Retry or refresh the page.",
+        },
+        response.status,
+      );
+    }
+    const places = (parsed as { places: unknown[] }).places;
+    return places.filter((p): p is string => typeof p === "string");
+  }
+
+  private throwHttpError(response: Response, body: unknown): never {
+    const { status } = response;
+    const error = httpError(body, status, fallbackHttpError(status));
+    if (isUnauthenticatedError(error)) this.emitAuthError(error);
+    throw error;
+  }
+}
+
+function fallbackHttpError(status: number): ProtocolError {
+  switch (status) {
+    case 401:
+      return {
+        code: "unauthenticated",
+        rule: "http_status",
+        problem: "Your web session is missing or expired.",
+        fix: "Run `yunta open` or open a fresh GateLink.",
+      };
+    case 403:
+      return {
+        code: "forbidden",
+        rule: "http_status",
+        problem: "Request refused by origin or permission policy.",
+        fix: "Open the web UI from the daemon link or check your permissions.",
+      };
+    case 408:
+    case 504:
+      return {
+        code: "unavailable",
+        rule: "request_timeout",
+        problem: "The request timed out before the daemon responded.",
+        fix: "Check whether the operation took effect before retrying.",
+      };
+    default:
+      return {
+        code: "unavailable",
+        rule: "http_status",
+        problem: `Daemon returned HTTP ${status}.`,
+        fix: "Retry the request or check the daemon status.",
+      };
+  }
+}
+
+type JsonBody = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+
+async function readJsonBody(response: Response): Promise<JsonBody> {
+  try {
+    if (typeof response.text === "function") {
+      const text = await response.text();
+      if (text.trim().length === 0) {
+        return { ok: false };
+      }
+      return { ok: true, value: JSON.parse(text) as unknown };
+    }
+    return { ok: true, value: await response.json() };
+  } catch {
+    return { ok: false };
   }
 }
 

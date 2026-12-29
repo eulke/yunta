@@ -57,6 +57,14 @@ impl Computer {
         names.collect()
     }
 
+    fn words(stderr: &str) -> String {
+        stderr
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "┃" | "|" | "▲" | "!"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Writes a program in the folder where the commands run.
     fn program(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.home.path().join(name);
@@ -216,7 +224,10 @@ fn what_is_not_the_file_of_the_release_is_not_installed() {
     let releases = release(&changed, &[(name, archive("chat", TELLS))]);
     let (code, out, err) = computer.yunta(&releases, &["bridge", "install", "chat"]);
     assert_eq!((code, out.as_str()), (Some(1), ""));
-    assert!(err.contains("is not the one of the release"), "{err}");
+    assert!(
+        Computer::words(&err).contains("is not the one of the release"),
+        "{err}"
+    );
     assert!(computer.installed().is_empty());
 }
 
@@ -258,8 +269,9 @@ fn a_bridge_that_the_release_does_not_have_is_answered_with_the_ones_it_has() {
     let releases = release(&files, &files);
     let (code, _, err) = computer.yunta(&releases, &["bridge", "install", "pager"]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("It has chat, tracker."), "{err}");
-    assert!(err.contains("./yunta-bridge-pager"), "{err}");
+    let words = Computer::words(&err);
+    assert!(words.contains("It has chat, tracker."), "{err}");
+    assert!(words.contains("./yunta-bridge-pager"), "{err}");
 }
 
 /// The name of the file is the name of the bridge, so it has to be one that nothing else has.
@@ -286,7 +298,54 @@ fn a_program_of_anybody_is_installed_by_its_path() {
         let install = ["bridge", "install", &format!("./{file}")];
         let (code, _, err) = computer.yunta(NO_RELEASES, &install);
         assert_eq!(code, Some(1), "{file}");
-        assert!(err.contains(why), "{err}");
+        assert!(Computer::words(&err).contains(why), "{err}");
     }
     assert_eq!(computer.installed(), ["yunta-bridge-on-call"]);
+}
+
+#[test]
+fn bridge_errors_share_exit_code_and_render_json_and_verbose_consistently() {
+    let computer = Computer::new();
+
+    for args in [
+        &["bridge", "remove", "missing-bridge"][..],
+        &["bridge", "missing-bridge"][..],
+        &["bridge", "install", "http://releases.acme.test/yunta"][..],
+    ] {
+        let (text_code, text_out, text_err) = computer.yunta(NO_RELEASES, args);
+        assert_eq!(
+            text_code,
+            Some(1),
+            "text exit code for {args:?}: {text_err}"
+        );
+        assert!(text_out.is_empty());
+        assert!(
+            !text_err.contains("code:"),
+            "default text hides technical metadata: {text_err}"
+        );
+
+        let json_args: Vec<&str> = std::iter::once("--json")
+            .chain(args.iter().copied())
+            .collect();
+        let (json_code, json_out, json_err) = computer.yunta(NO_RELEASES, &json_args);
+        assert_eq!(
+            json_code, text_code,
+            "--json exit code must match text exit code for {args:?}: {json_err}"
+        );
+        assert!(json_out.is_empty());
+        let parsed: serde_json::Value = serde_json::from_str(&json_err).unwrap_or_else(|e| {
+            panic!("expected ProtocolError JSON on stderr for {args:?}: {e}\n{json_err}")
+        });
+        assert_eq!(parsed["code"], "refused");
+        assert_eq!(parsed["rule"], "bridge");
+
+        let verbose_args: Vec<&str> = std::iter::once("--verbose")
+            .chain(args.iter().copied())
+            .collect();
+        let (verbose_code, verbose_out, verbose_err) = computer.yunta(NO_RELEASES, &verbose_args);
+        assert_eq!(verbose_code, text_code);
+        assert!(verbose_out.is_empty());
+        assert!(verbose_err.contains("code: refused"), "{verbose_err}");
+        assert!(verbose_err.contains("rule: bridge"), "{verbose_err}");
+    }
 }

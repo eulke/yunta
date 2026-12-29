@@ -577,9 +577,7 @@ impl ClusterRuntimeHandle {
                 cancel.child_token(),
             )
             .await
-            .map_err(|err| {
-                ProtocolError::new(ErrorCode::Internal, Some("pubsub"), err.to_string())
-            })?;
+            .map_err(yunta_engine::engine::store_error_to_protocol)?;
 
             for (mut rx, voice) in [
                 (pubsub.subscribe(), false),

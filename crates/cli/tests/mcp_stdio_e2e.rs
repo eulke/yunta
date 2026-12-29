@@ -620,6 +620,13 @@ nodes:
             json!(-32004),
             "missing run must return -32004: {missing}"
         );
+        let missing_msg = missing["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !missing_msg.is_empty()
+                && !missing_msg.contains("not_found (")
+                && !missing_msg.contains("[not_found]"),
+            "missing run message must be human-readable without raw code/rule prefix: {missing_msg}"
+        );
         let missing_dec = mcp
             .call_tool(
                 json!("24b"),
@@ -636,6 +643,52 @@ nodes:
             missing_dec["error"]["code"],
             json!(-32004),
             "missing decision on decision_note must return -32004: {missing_dec}"
+        );
+
+        // 5c. Refused `run_start` preserves `-32602` / `-32003`, PreflightReport in `data`,
+        //     and readable summary in `message` without `{code} ({rule}):`.
+        let unknown_wf = mcp
+            .call_tool(
+                json!("24d"),
+                "run_start",
+                json!({ "workflow": "no-such-workflow" }),
+            )
+            .await;
+        assert_eq!(
+            unknown_wf["error"]["code"],
+            json!(-32602),
+            "unknown workflow start must return -32602: {unknown_wf}"
+        );
+        let unknown_wf_msg = unknown_wf["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !unknown_wf_msg.contains("invalid (preflight_blocked):")
+                && !unknown_wf_msg.contains("[preflight_blocked]")
+                && unknown_wf["error"]["data"]["data"]["issues"]
+                    .as_array()
+                    .is_some_and(|issues| !issues.is_empty()),
+            "refused run_start must carry PreflightReport data and clean message: {unknown_wf}"
+        );
+        let bad_base = mcp
+            .call_tool(
+                json!("24e"),
+                "run_start",
+                json!({ "workflow": "check", "base": "no-such-branch" }),
+            )
+            .await;
+        assert_eq!(
+            bad_base["error"]["code"],
+            json!(-32003),
+            "invalid base ref start must return -32003: {bad_base}"
+        );
+        let bad_base_msg = bad_base["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !bad_base_msg.is_empty()
+                && !bad_base_msg.contains("refused (preflight_blocked):")
+                && !bad_base_msg.contains("[preflight_blocked]")
+                && bad_base["error"]["data"]["data"]["issues"]
+                    .as_array()
+                    .is_some_and(|issues| !issues.is_empty()),
+            "refused run_start with bad base must carry PreflightReport data and clean message: {bad_base}"
         );
 
         // 5b. Short 6-character RunRef suffix works on workflow_graph and decision_note!
@@ -862,6 +915,13 @@ nodes:
             json!(-32005),
             "resolving closed decision with conflicting option must return -32005: {already_closed}"
         );
+        let closed_msg = already_closed["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !closed_msg.is_empty()
+                && !closed_msg.contains("refused (")
+                && !closed_msg.contains("[decision_already_resolved]"),
+            "closed decision error message must not expose raw code/rule prefix: {closed_msg}"
+        );
 
         // `workflow_graph` accepts `"dot"` format and emits Graphviz DOT output.
         let dot_graph = mcp
@@ -991,6 +1051,13 @@ nodes:
             json!(-32003),
             "Viewer token calling run_prune must fail with -32003: {denied}"
         );
+        let denied_msg = denied["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !denied_msg.is_empty()
+                && !denied_msg.contains("forbidden (")
+                && !denied_msg.contains("[forbidden]"),
+            "RBAC refusal message must not expose raw code/rule prefix: {denied_msg}"
+        );
 
         // 10. Live daemon disconnect returns -32005 (unavailable action).
         remote.stop().await;
@@ -1001,6 +1068,13 @@ nodes:
             disconnected["error"]["code"],
             json!(-32005),
             "live daemon disconnect must return -32005: {disconnected}"
+        );
+        let disc_msg = disconnected["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            !disc_msg.is_empty()
+                && !disc_msg.contains("unavailable (")
+                && !disc_msg.contains("[server_unreachable]"),
+            "disconnect error message must not expose raw code/rule prefix: {disc_msg}"
         );
         viewer_mcp.close().await;
 

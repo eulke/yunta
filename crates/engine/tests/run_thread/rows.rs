@@ -1389,6 +1389,10 @@ async fn an_unconfirmed_interrupt_ends_tool_access_for_just_one_turn() {
         .await
         .unwrap_err();
     assert_eq!(error.rule.as_deref(), Some("interrupt_unconfirmed"));
+    assert!(error.problem.contains("this turn"));
+    let fix = "Check the session before retrying.";
+    assert_eq!(error.fix.as_deref(), Some(fix));
+    assert!(!error.problem.contains(fix));
     at.cast.let_go("answer");
     at.settles().await;
     assert_eq!(at.cast.told("Count the retries.").len(), 1);

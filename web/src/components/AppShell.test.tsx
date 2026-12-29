@@ -130,7 +130,11 @@ const MAINT_STATUS: DaemonStatusView = {
 describe("AppShell maintenance gating and auth retry", () => {
   it("never polls daemon.status or run.list while unauthenticated, and awaits initialize refetch before clearing auth error", async () => {
     const authErr = new YuntaRpcError(
-      { code: "unauthenticated", fix: "Sign in with yunta open." },
+      {
+        code: "unauthenticated",
+        problem: "Authentication is required.",
+        fix: "Sign in with yunta open.",
+      },
       401,
     );
     let allowAuth = false;
@@ -643,5 +647,106 @@ describe("AppShell maintenance gating and auth retry", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("initiative.start", { id: "checkout", workspace: "shop" }),
     );
+  });
+
+  it("handles non-401 initialize errors explicitly with Retry instead of leaving workspaceReady false", async () => {
+    let failInit = true;
+    const initErr = new YuntaRpcError(
+      {
+        code: "unavailable",
+        rule: "daemon_unreachable",
+        problem: "Cannot reach the Yunta daemon.",
+        fix: "Start the daemon and retry.",
+      },
+      503,
+    );
+    vi.spyOn(yuntaClient, "initialize").mockImplementation(async () => {
+      if (failInit) {
+        throw initErr;
+      }
+      return ADMIN_INIT;
+    });
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "run.list") return { items: [] } as never;
+      return { items: [] } as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAppShell(queryClient, "/inbox", true);
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole("heading", { name: "Workspace unavailable" })).toBeTruthy();
+      },
+      { timeout: 3_000 },
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Cannot reach the Yunta daemon.");
+    expect(screen.getByRole("alert").textContent).toContain("Start the daemon and retry.");
+    expect(screen.queryByText("You're caught up")).toBeNull();
+
+    failInit = false;
+    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Inbox" })).toBeTruthy();
+    });
+    expect(screen.queryByRole("heading", { name: "Workspace unavailable" })).toBeNull();
+  });
+
+  it("surfaces CommandPalette run/workflow query failures inline instead of silent empty state", async () => {
+    if (typeof globalThis.ResizeObserver === "undefined") {
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+    }
+    Element.prototype.scrollIntoView = () => {};
+
+    let failRuns = true;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "run.list") {
+        if (failRuns) {
+          throw new YuntaRpcError({
+            code: "unavailable",
+            problem: "Could not load runs for palette.",
+            fix: "Retry shortly.",
+          });
+        }
+        return { items: [] } as never;
+      }
+      if (method === "workflow.list") return { items: [] } as never;
+      return { items: [] } as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAppShell(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Inbox workspace body")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Open command palette" }));
+    const dialog = await screen.findByRole("dialog", { name: "Command palette" });
+    await waitFor(() => {
+      expect(dialog.textContent).toContain("Could not load runs for palette.");
+    });
+
+    failRuns = false;
+    const retryBtn = Array.from(dialog.querySelectorAll("button")).find((b) =>
+      /retry/i.test(b.textContent ?? ""),
+    );
+    expect(retryBtn).toBeDefined();
+    fireEvent.click(retryBtn as HTMLElement);
+    await waitFor(() => {
+      expect(dialog.textContent).not.toContain("Could not load runs for palette.");
+    });
   });
 });

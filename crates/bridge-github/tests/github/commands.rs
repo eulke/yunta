@@ -220,56 +220,54 @@ async fn a_command_refused_on_github_is_answered_there_once() {
     let before = github.events();
 
     let early = "/yunta resume --model claude/claude-haiku-5-5";
-    let no_node = format!(
-        "fix: run '{}' has no node 'nowhere'; name a node of its workflow",
-        github.run
-    );
+    let no_node = format!("run '{}' has no node 'nowhere'", github.run);
     let refused = [
         (
             "/yunta stopp",
             vec![
-                "invalid [invalid_bridge_command]: /yunta stopp",
-                "fix: error: unrecognized subcommand 'stopp'",
-                "tip: a similar subcommand exists: 'stop'",
-                "Usage: /yunta [OPTIONS] <COMMAND>",
+                "invalid: /yunta stopp",
+                "Unknown '/yunta' subcommand 'stopp'.",
+                "fix: Did you mean '/yunta stop'?",
+                "Usage: /yunta stop [--run <id>]",
+                "Example: /yunta stop",
             ],
         ),
         (
             "Not that one.\n\n/yunta decide retry --model acme/haiku the quota is out",
             vec![
-                "invalid [unknown_provider]: /yunta decide retry --model acme/haiku the quota is \
-                 out",
-                "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+                "invalid: /yunta decide retry --model acme/haiku the quota is out",
+                "There is no provider 'acme'.",
+                "fix: Use one of: claude, codex, antigravity.",
             ],
         ),
         (
             "/yunta decide retry --model claude/claude-opus-5-6",
             vec![
-                "refused [policy_model_denied]: /yunta decide retry --model claude/claude-opus-5-6",
-                "fix: model 'claude-opus-5-6' is not allowed by organization policy (allowed: \
-                 haiku)",
+                "refused: /yunta decide retry --model claude/claude-opus-5-6",
+                "model 'claude-opus-5-6' is not allowed by organization policy (allowed: haiku)",
             ],
         ),
         (
             "/yunta grant 10m --cap wall_time --node nowhere",
             vec![
-                "invalid [unknown_node]: /yunta grant 10m --cap wall_time --node nowhere",
+                "invalid: /yunta grant 10m --cap wall_time --node nowhere",
                 &no_node,
+                "fix: Name a node of its workflow.",
             ],
         ),
         (
             early,
             vec![
-                "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5",
-                "fix: plan failed and waits for an answer. Answer it with retry and the model.",
+                "invalid: /yunta resume --model claude/claude-haiku-5-5",
+                "plan failed and waits for an answer. Answer it with retry and the model.",
             ],
         ),
         (
             "/yunta status",
             vec![
-                "refused [status_is_private]: /yunta status",
-                "fix: Everybody here would read the answer, and it says what the run used. Open \
-                 the run in Yunta.",
+                "refused: /yunta status",
+                "Everybody here would read the answer, and it says what the run used.",
+                "fix: Open the run in Yunta.",
             ],
         ),
     ];
@@ -300,8 +298,8 @@ async fn a_command_refused_on_github_is_answered_there_once() {
     github.works().await;
     let late = format!("/yunta decide --decision {decision} stop");
     assert_eq!(github.comments(22, &late).await, 200);
-    let title = format!("conflict [decision_already_resolved]: {late}");
-    let why = format!("fix: decision '{decision}' was already answered with 'retry' by 'alice'");
+    let title = format!("conflict: {late}");
+    let why = format!("decision '{decision}' was already answered with 'retry' by 'alice'");
     assert_eq!(
         within("GitHub getting who answered first", said.recv()).await,
         Some((42, answer(&[&title, &why])))
@@ -395,8 +393,8 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     assert_eq!(github.comments(3, refused).await, 200);
     let said = within("the bridge saying why the grant is refused", tried.recv()).await;
     let lines = [
-        "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
-        "fix: unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
+        "invalid: /yunta grant 5 --cap bananas",
+        "unknown cap 'bananas'; expected one of cost, tokens, session_cost, session_tokens, \
          wall_time, visits, memory, processes, disk",
     ];
     assert_eq!(said, Some(answer(&lines)));
@@ -437,5 +435,32 @@ async fn a_note_of_several_lines_is_not_added() {
         |event: &yunta_domain::event::Event| matches!(event.body, EventBody::DecisionNoted { .. });
     assert!(!events.iter().any(noted));
     assert!(said.try_recv().is_err(), "nothing else is said");
+    github.stop().await;
+}
+
+/// A command on an issue without a Yunta run fails with `not_found` + `run_not_found` and posts
+/// clean plain-English problem and fix guidance.
+#[tokio::test]
+async fn a_command_on_an_issue_without_a_run_reports_run_not_found() {
+    let (github, mut said) = RunOnGitHub::answering().await;
+    let issue = json!({"number": 999, "title": "Untracked issue"});
+    let event = comment("acme/app", &issue, 50, "/yunta stop", ALICE);
+    let (status, body) = github
+        .github
+        .sends(&github.bridge, "issue_comment", "delivery-no-run", &event)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["refused"]["code"], "not_found", "{body}");
+    assert_eq!(body["refused"]["rule"], "run_not_found", "{body}");
+
+    let expected = answer(&[
+        "not found: /yunta stop",
+        "No Yunta run belongs to 'acme/app#999'.",
+        "fix: Start a run with '/yunta run' or name a run with '--run <id>'.",
+    ]);
+    assert_eq!(
+        within("GitHub getting run_not_found refusal", said.recv()).await,
+        Some((999, expected))
+    );
     github.stop().await;
 }

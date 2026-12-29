@@ -297,9 +297,10 @@ impl PaletteOverlay {
                             s.operational_state = OperationalState::Loading;
                         }
                         PaletteCommand::SetStateError => {
-                            s.operational_state = OperationalState::Error(
-                                "Daemon unreachable: retrying connection".to_string(),
-                            );
+                            s.operational_state =
+                                OperationalState::Error(crate::workspace::DaemonProblem::offline(
+                                    "Daemon unreachable: retrying connection",
+                                ));
                         }
                         PaletteCommand::SetStateReadOnly => {
                             s.operational_state = OperationalState::ReadOnly(

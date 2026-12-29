@@ -75,6 +75,29 @@ pub struct TerminalSnapshot {
     pub shell_label: String,
 }
 
+/// Plain-English failure from allocating or starting a local Unix PTY session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtySpawnError {
+    pub problem: String,
+    pub fix: String,
+}
+
+impl PtySpawnError {
+    /// Formats `problem` and `fix` on a single line.
+    #[must_use]
+    pub fn inline_text(&self) -> String {
+        format!("{} {}", self.problem, self.fix)
+    }
+}
+
+impl std::fmt::Display for PtySpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.problem, self.fix)
+    }
+}
+
+impl std::error::Error for PtySpawnError {}
+
 /// Live Unix PTY session bound to a local worktree directory.
 pub struct UnixPtySession {
     cwd: PathBuf,
@@ -189,7 +212,7 @@ pub fn normalize_utf8_locale_env(
 impl UnixPtySession {
     /// Spawns the user's `$SHELL` (falling back to `/bin/sh`) as a login shell (`-l`)
     /// inside `cwd` at `(rows, cols)` with UTF-8 locale and enriched `PATH`.
-    pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Self, String> {
+    pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Self, PtySpawnError> {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
@@ -205,12 +228,13 @@ impl UnixPtySession {
         cwd: &Path,
         rows: u16,
         cols: u16,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PtySpawnError> {
         if !cwd.is_dir() {
-            return Err(format!(
-                "worktree directory does not exist: {}",
-                cwd.display()
-            ));
+            return Err(PtySpawnError {
+                problem: "The local worktree directory is unavailable.".to_string(),
+                fix: "Select an existing local project or open the file inspector instead."
+                    .to_string(),
+            });
         }
         let rows = rows.max(2);
         let cols = cols.max(10);
@@ -222,7 +246,14 @@ impl UnixPtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|err| format!("failed to open PTY: {err}"))?;
+            .map_err(|err| {
+                eprintln!("yunta-desktop: failed to allocate local PTY: {err}");
+                PtySpawnError {
+                    problem: "Could not allocate a local terminal session.".to_string(),
+                    fix: "Close unused terminal sessions or use the file inspector instead."
+                        .to_string(),
+                }
+            })?;
 
         let mut cmd = CommandBuilder::new(program);
         for arg in args {
@@ -255,10 +286,14 @@ impl UnixPtySession {
             enriched_pty_path(cur_path.as_deref(), home_dir.as_deref()),
         );
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| format!("failed to spawn `{program}` in PTY: {err}"))?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|err| {
+            eprintln!("yunta-desktop: failed to spawn `{program}` in PTY: {err}");
+            PtySpawnError {
+                problem: format!("Could not start `{program}` in the terminal."),
+                fix: "Check that the shell or editor is installed, then retry or open the file inspector."
+                    .to_string(),
+            }
+        })?;
         drop(pair.slave);
 
         let child_pgid = pair
@@ -278,15 +313,25 @@ impl UnixPtySession {
         let mut reader = match pair.master.try_clone_reader() {
             Ok(r) => r,
             Err(err) => {
+                eprintln!("yunta-desktop: failed to clone PTY reader: {err}");
                 cleanup_child(&mut child);
-                return Err(format!("failed to clone PTY reader: {err}"));
+                return Err(PtySpawnError {
+                    problem: "Could not attach output to the terminal session.".to_string(),
+                    fix: "Retry opening the terminal or use the file inspector instead."
+                        .to_string(),
+                });
             }
         };
         let writer = match pair.master.take_writer() {
             Ok(w) => w,
             Err(err) => {
+                eprintln!("yunta-desktop: failed to take PTY writer: {err}");
                 cleanup_child(&mut child);
-                return Err(format!("failed to take PTY writer: {err}"));
+                return Err(PtySpawnError {
+                    problem: "Could not attach input to the terminal session.".to_string(),
+                    fix: "Retry opening the terminal or use the file inspector instead."
+                        .to_string(),
+                });
             }
         };
 
@@ -335,8 +380,13 @@ impl UnixPtySession {
             }) {
             Ok(handle) => handle,
             Err(err) => {
+                eprintln!("yunta-desktop: failed to spawn PTY reader thread: {err}");
                 cleanup_child(&mut child);
-                return Err(format!("failed to spawn PTY reader thread: {err}"));
+                return Err(PtySpawnError {
+                    problem: "Could not start the terminal output reader.".to_string(),
+                    fix: "Retry opening the terminal or use the file inspector instead."
+                        .to_string(),
+                });
             }
         };
 
@@ -383,19 +433,21 @@ impl UnixPtySession {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| "PTY writer lock poisoned".to_string())?;
+        let mut guard = self.writer.lock().map_err(|err| {
+            eprintln!("yunta-desktop: PTY writer mutex failed: {err}");
+            "Terminal input is unavailable. Reopen the terminal to continue.".to_string()
+        })?;
         let Some(writer) = guard.as_mut() else {
-            return Err("PTY writer already closed".to_string());
+            return Err("The terminal session is closed.".to_string());
         };
-        writer
-            .write_all(bytes)
-            .map_err(|err| format!("PTY write failed: {err}"))?;
-        writer
-            .flush()
-            .map_err(|err| format!("PTY flush failed: {err}"))?;
+        writer.write_all(bytes).map_err(|err| {
+            eprintln!("yunta-desktop: PTY write failed: {err}");
+            "Could not write to the terminal session. Check whether it exited.".to_string()
+        })?;
+        writer.flush().map_err(|err| {
+            eprintln!("yunta-desktop: PTY flush failed: {err}");
+            "Could not flush output to the terminal session.".to_string()
+        })?;
         Ok(())
     }
 
@@ -412,7 +464,10 @@ impl UnixPtySession {
                         pixel_width: 0,
                         pixel_height: 0,
                     })
-                    .map_err(|err| format!("PTY resize failed: {err}"))?;
+                    .map_err(|err| {
+                        eprintln!("yunta-desktop: PTY resize failed: {err}");
+                        "Could not resize the terminal session.".to_string()
+                    })?;
             }
         }
         if let Ok(mut parser) = self.parser.lock() {
@@ -770,5 +825,74 @@ mod tests {
         let clamped = session.set_scrollback(99_999);
         assert_eq!(clamped, 0);
         drop(session);
+    }
+
+    #[test]
+    fn pty_io_and_poisoned_mutex_errors_hide_internal_diagnostics() {
+        struct FailingWriter {
+            fail_on_flush: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "write failed (os error 32)",
+                    ))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "flush failed (os error 32)",
+                ))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canonical dir");
+        let session = std::sync::Arc::new(
+            UnixPtySession::spawn_program("/bin/sh", &["-c", "sleep 2"], &canonical, 12, 40)
+                .expect("spawn pty"),
+        );
+
+        {
+            let mut guard = session.writer.lock().expect("writer lock");
+            *guard = Some(Box::new(FailingWriter {
+                fail_on_flush: false,
+            }));
+        }
+        let write_err = session
+            .write_bytes(b"ls\n")
+            .expect_err("write failure must return Err");
+        assert!(!write_err.contains("os error") && !write_err.contains("PTY write failed:"));
+
+        {
+            let mut guard = session.writer.lock().expect("writer lock");
+            *guard = Some(Box::new(FailingWriter {
+                fail_on_flush: true,
+            }));
+        }
+        let flush_err = session
+            .write_bytes(b"ls\n")
+            .expect_err("flush failure must return Err");
+        assert!(!flush_err.contains("os error") && !flush_err.contains("PTY flush failed:"));
+
+        let poison_target = std::sync::Arc::clone(&session);
+        let joined = std::thread::spawn(move || {
+            let _held = poison_target.writer.lock().expect("lock before panic");
+            panic!("intentional mutex poison for test");
+        })
+        .join();
+        assert!(joined.is_err());
+
+        let poison_err = session
+            .write_bytes(b"ls\n")
+            .expect_err("poisoned writer lock must return Err");
+        assert!(!poison_err.contains("lock poisoned"));
     }
 }

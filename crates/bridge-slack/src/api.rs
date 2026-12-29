@@ -75,15 +75,17 @@ impl SlackApiClient {
         http: ClientBuilder,
     ) -> Result<Self, ProtocolError> {
         let base_url = Url::parse(api_base_url.trim()).map_err(|e| {
+            tracing::debug!(%e, url = api_base_url, "invalid Slack API URL");
             ProtocolError::invalid(
                 "invalid_slack_api_url",
-                format!("invalid Slack API URL `{api_base_url}`: {e}"),
+                format!("`{api_base_url}` is not a valid Slack API URL."),
             )
+            .with_fix("Use an http:// or https:// Slack API URL.")
         })?;
         if !matches!(base_url.scheme(), "http" | "https") {
             return Err(ProtocolError::invalid(
                 "invalid_slack_api_url",
-                "Slack API URL must use http:// or https://",
+                "Slack API URL must use http:// or https://.",
             ));
         }
         let http = http
@@ -91,7 +93,8 @@ impl SlackApiClient {
             .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
             .build()
             .map_err(|e| {
-                ProtocolError::internal(format!("failed to build Slack HTTP client: {e}"))
+                tracing::warn!(%e, "failed to build Slack HTTP client");
+                ProtocolError::internal("Could not build the Slack HTTP client.")
             })?;
         Ok(Self {
             base_url,
@@ -173,9 +176,13 @@ impl SlackApiClient {
             let p = format!("{}/", base.path());
             base.set_path(&p);
         }
-        let url = base
-            .join(endpoint)
-            .map_err(|e| ProtocolError::invalid("invalid_slack_api_url", e.to_string()))?;
+        let url = base.join(endpoint).map_err(|e| {
+            tracing::debug!(%e, endpoint, "invalid Slack API endpoint URL");
+            ProtocolError::invalid(
+                "invalid_slack_api_url",
+                "The Slack API endpoint URL is invalid.",
+            )
+        })?;
 
         let mut backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(SLACK_API_RETRY_MIN_MS))
@@ -196,7 +203,8 @@ impl SlackApiClient {
             match resp {
                 Ok(r) if r.status().is_success() => {
                     let body: Value = r.json().await.map_err(|e| {
-                        ProtocolError::internal(format!("invalid Slack API JSON response: {e}"))
+                        tracing::warn!(%e, endpoint, "invalid Slack API JSON response");
+                        ProtocolError::internal("Slack returned an unexpected response.")
                     })?;
                     if body.get("ok").and_then(Value::as_bool) != Some(true) {
                         let err_code = body
@@ -249,6 +257,7 @@ impl SlackApiClient {
                 Ok(r) => {
                     let status = r.status();
                     let text = r.text().await.unwrap_or_default();
+                    tracing::warn!(%status, endpoint, %text, "Slack API request rejected");
                     let code = match status {
                         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                             ErrorCode::Invalid
@@ -262,7 +271,7 @@ impl SlackApiClient {
                     return Err(ProtocolError::new(
                         code,
                         Some("slack_api_rejected"),
-                        format!("Slack API request rejected ({status}): {text}"),
+                        format!("Slack API rejected the request with HTTP {status}."),
                     ));
                 }
                 Err(err) => {
@@ -270,11 +279,13 @@ impl SlackApiClient {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    tracing::warn!(%err, endpoint, "Slack API network error");
                     return Err(ProtocolError::new(
                         ErrorCode::Unavailable,
                         Some("slack_api_network"),
-                        format!("Slack API network error: {err}"),
-                    ));
+                        "Could not reach the Slack API.",
+                    )
+                    .with_fix("Check network connectivity to Slack and retry."));
                 }
             }
         }

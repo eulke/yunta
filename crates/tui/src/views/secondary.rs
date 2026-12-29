@@ -1254,7 +1254,7 @@ fn render_provider_detail(
                 GatewayStatusState::Configured => ("configured", Tone::Success),
                 GatewayStatusState::Dynamic => ("dynamic", Tone::Info),
                 GatewayStatusState::Invalid => ("invalid", Tone::Danger),
-                GatewayStatusState::PolicyDenied => ("policy_denied", Tone::Danger),
+                GatewayStatusState::PolicyDenied => ("policy denied", Tone::Danger),
             };
             for chunk in hard_wrap_tokens(
                 &format!(
@@ -1695,6 +1695,8 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
                 "Stream",
                 if app.connection.connected {
                     format!("connected (rev {})", app.connection.last_revision)
+                } else if let Some(detail) = &app.connection.detail {
+                    format!("offline ({detail})")
                 } else {
                     "offline".to_string()
                 },
@@ -1737,6 +1739,27 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
                 for chunk in hard_wrap_tokens(&format!("fix: {fix}"), w) {
                     lines.push(Line::from(Span::styled(chunk, theme.muted())));
                 }
+            }
+        }
+    } else if !app.connection.connected {
+        for chunk in hard_wrap_tokens("Daemon offline.", w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        if let Some(detail) = &app.connection.detail {
+            for chunk in hard_wrap_tokens(detail, w) {
+                lines.push(Line::from(Span::styled(chunk, theme.body())));
+            }
+        }
+        for chunk in hard_wrap_tokens("Press r to retry connecting.", w) {
+            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+        }
+    } else if app.connection.resyncing {
+        for chunk in hard_wrap_tokens("Reconnecting to daemon...", w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
+        if let Some(detail) = &app.connection.detail {
+            for chunk in hard_wrap_tokens(detail, w) {
+                lines.push(Line::from(Span::styled(chunk, theme.body())));
             }
         }
     } else {
@@ -1822,45 +1845,37 @@ pub(crate) fn render_editor_diagnostics(
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
         }
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Your edited buffer is preserved. Press e to reopen, r to reload latest revision, or q to discard.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.body(),
-        )));
+        for chunk in hard_wrap_tokens(
+            "Your edited buffer is preserved. Press e to reopen, r to reload latest revision, or q to discard.",
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.body())));
+        }
     } else if let Some(err_msg) = &recovery.editor_error {
         for chunk in hard_wrap_tokens(err_msg, w) {
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
         }
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Your edited buffer is preserved. Press w to retry save, e to reopen in $EDITOR, or q to discard.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.body(),
-        )));
+        for chunk in hard_wrap_tokens(
+            "Your edited buffer is preserved. Press w to retry save, e to reopen in $EDITOR, or q to discard.",
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.body())));
+        }
     } else if recovery.ready_to_save && recovery.diagnostics.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Latest revision loaded and your unsaved edits are preserved.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.tone(Tone::Info),
-        )));
+        for chunk in hard_wrap_tokens(
+            "Latest revision loaded and your unsaved edits are preserved.",
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Info))));
+        }
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Press w to save your preserved buffer now, e to review in $EDITOR, or q to discard.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.body(),
-        )));
+        for chunk in hard_wrap_tokens(
+            "Press w to save your preserved buffer now, e to review in $EDITOR, or q to discard.",
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.body())));
+        }
     }
 
     if !recovery.diagnostics.is_empty() {
@@ -1869,17 +1884,15 @@ pub(crate) fn render_editor_diagnostics(
         } else {
             "diagnostics"
         };
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                &format!(
-                    "Check failed: {} {diag_noun} - edited buffer retained",
-                    recovery.diagnostics.len()
-                ),
-                w,
-                theme.ellipsis(),
+        for chunk in hard_wrap_tokens(
+            &format!(
+                "Check failed: {} {diag_noun} - edited buffer retained",
+                recovery.diagnostics.len()
             ),
-            theme.tone(Tone::Warning),
-        )));
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
         lines.push(Line::default());
         for diag in &recovery.diagnostics {
             for raw_line in format_diagnostic_snippet(&recovery.label, &recovery.source, diag) {
@@ -1890,36 +1903,38 @@ pub(crate) fn render_editor_diagnostics(
                 } else {
                     theme.body()
                 };
-                lines.push(Line::from(Span::styled(
-                    truncate_to_width(&raw_line, w, theme.ellipsis()),
-                    style,
-                )));
+                if raw_line.starts_with("error[") || raw_line.starts_with("help:") {
+                    for chunk in hard_wrap_tokens(&raw_line, w) {
+                        lines.push(Line::from(Span::styled(chunk, style)));
+                    }
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(&raw_line, w, theme.ellipsis()),
+                        style,
+                    )));
+                }
             }
             lines.push(Line::default());
         }
     }
 
     if let Some(first_line) = recovery.first_error_line() {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                &format!("Press e to reopen the recovery buffer at line {first_line}."),
-                w,
-                theme.ellipsis(),
-            ),
-            theme.muted(),
-        )));
+        for chunk in hard_wrap_tokens(
+            &format!("Press e to reopen the recovery buffer at line {first_line}."),
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+        }
     }
 
     if recovery.confirm_discard {
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Discard unsaved edits? Press Enter to confirm discard or Esc to keep editing.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.tone(Tone::Danger),
-        )));
+        for chunk in hard_wrap_tokens(
+            "Discard unsaved edits? Press Enter to confirm discard or Esc to keep editing.",
+            w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
     }
 
     let max_scroll = lines.len().saturating_sub(h);

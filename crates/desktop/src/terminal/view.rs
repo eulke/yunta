@@ -24,7 +24,8 @@ use crate::workspace::FocusedPane;
 
 #[cfg(unix)]
 use crate::terminal::pty_unix::{
-    CellColor, TerminalSnapshot, UnixPtySession, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS,
+    CellColor, PtySpawnError, TerminalSnapshot, UnixPtySession, DEFAULT_TERMINAL_COLS,
+    DEFAULT_TERMINAL_ROWS,
 };
 
 /// Minimum repaint interval in milliseconds for coalescing high-throughput PTY output (`~60fps`).
@@ -69,7 +70,7 @@ pub struct TerminalPane {
     #[cfg(unix)]
     pending_editor_confirm: Option<crate::workspace::TerminalLaunchRequest>,
     #[cfg(unix)]
-    spawn_error: Option<String>,
+    spawn_error: Option<PtySpawnError>,
     #[cfg(unix)]
     scrollback_offset: usize,
     #[cfg(unix)]
@@ -227,7 +228,7 @@ impl TerminalPane {
                 if self.restore_saved_shell(cx) {
                     self.store.update(cx, |s, cx| {
                         s.status_notice = Some(crate::workspace::StatusNotice {
-                            message: format!("Failed to launch `{program}`: {err}"),
+                            message: err.inline_text(),
                             is_error: true,
                         });
                         cx.notify();
@@ -259,7 +260,7 @@ impl TerminalPane {
     fn attach_spawn_result(
         &mut self,
         dir: PathBuf,
-        res: Result<UnixPtySession, String>,
+        res: Result<UnixPtySession, PtySpawnError>,
         is_editor: bool,
         cx: &mut Context<Self>,
     ) {
@@ -484,14 +485,93 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// Returns the active local PTY spawn failure, if any.
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn spawn_error(&self) -> Option<&PtySpawnError> {
+        self.spawn_error.as_ref()
+    }
+
     fn render_remote_or_unsupported_fallback(
         &self,
         theme: &DesktopTheme,
         reason: &str,
-        _cx: &mut Context<Self>,
+        fix: Option<&str>,
+        can_retry: bool,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let store = self.store.clone();
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(theme.space(surco_tokens::Space::Sm));
+        if can_retry {
+            actions = actions.child(
+                div()
+                    .id("terminal-retry-spawn")
+                    .debug_selector(|| "terminal-retry-spawn".to_string())
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Xs))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .bg(theme.control_primary_bg())
+                    .hover(|s| s.bg(theme.control_primary_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.control_primary_ink())
+                    .child("Retry terminal")
+                    .on_click(cx.listener(
+                        |#[cfg_attr(not(unix), allow(unused_variables))] this,
+                         _,
+                         _,
+                         #[cfg_attr(not(unix), allow(unused_variables))] cx| {
+                            #[cfg(unix)]
+                            {
+                                this.spawn_error = None;
+                                this.sync_worktree_if_open(cx);
+                                cx.notify();
+                            }
+                        },
+                    )),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id("terminal-open-readonly-inspector")
+                .debug_selector(|| "terminal-open-readonly-inspector".to_string())
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xs))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                .border_1()
+                .border_color(theme.border_default())
+                .bg(theme.surface_raised())
+                .hover(|s| s.bg(theme.control_highlight()))
+                .text_size(theme.scaled(12.0))
+                .text_color(theme.tone_accent_fg())
+                .child("Open read-only file inspector ->")
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| {
+                        let first_file = s
+                            .file_trees
+                            .get(&s.active_session_id)
+                            .and_then(|files| files.first())
+                            .map(|f| f.path.clone())
+                            .unwrap_or_else(|| "README.md".to_string());
+                        s.open_file_tab(first_file, Some(1));
+                        s.bottom_dock_open = false;
+                        cx.notify();
+                    });
+                }),
+        );
         div()
+            .id("terminal-fallback")
+            .debug_selector(|| "terminal-fallback".to_string())
             .track_focus(&self.focus)
             .flex_1()
             .flex()
@@ -503,38 +583,22 @@ impl TerminalPane {
             .px(theme.space(surco_tokens::Space::Lg))
             .child(
                 div()
+                    .id("terminal-fallback-problem")
+                    .debug_selector(|| "terminal-fallback-problem".to_string())
                     .text_size(theme.scaled(12.5))
-                    .text_color(theme.ink_muted())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.ink_primary())
                     .child(SharedString::from(reason.to_string())),
             )
-            .child(
+            .children(fix.map(|fix_text| {
                 div()
-                    .id("terminal-open-readonly-inspector")
-                    .cursor_pointer()
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .py(theme.space(surco_tokens::Space::Xs))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .border_1()
-                    .border_color(theme.border_default())
-                    .bg(theme.surface_raised())
-                    .hover(|s| s.bg(theme.control_highlight()))
+                    .id("terminal-fallback-fix")
+                    .debug_selector(|| "terminal-fallback-fix".to_string())
                     .text_size(theme.scaled(12.0))
-                    .text_color(theme.tone_accent_fg())
-                    .child("Open read-only file inspector ->")
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            let first_file = s
-                                .file_trees
-                                .get(&s.active_session_id)
-                                .and_then(|files| files.first())
-                                .map(|f| f.path.clone())
-                                .unwrap_or_else(|| "README.md".to_string());
-                            s.open_file_tab(first_file, Some(1));
-                            s.bottom_dock_open = false;
-                            cx.notify();
-                        });
-                    }),
-            )
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(fix_text.to_string()))
+            }))
+            .child(actions)
             .into_any_element()
     }
 
@@ -941,14 +1005,22 @@ impl Render for TerminalPane {
         let body: gpui::AnyElement = if is_remote {
             self.render_remote_or_unsupported_fallback(
                 &theme,
-                "Embedded terminal requires a local worktree (connected to a remote server).",
+                "Embedded terminal requires a local worktree.",
+                Some("You are connected to a remote server; inspect files in the read-only viewer instead."),
+                false,
                 cx,
             )
         } else {
             #[cfg(unix)]
             {
                 if let Some(ref err) = self.spawn_error {
-                    self.render_remote_or_unsupported_fallback(&theme, err, cx)
+                    self.render_remote_or_unsupported_fallback(
+                        &theme,
+                        &err.problem,
+                        Some(&err.fix),
+                        true,
+                        cx,
+                    )
                 } else if let Some(ref session) = self.session {
                     let snap = session.snapshot();
                     self.render_unix_cells(&snap, &theme, cx)
@@ -956,6 +1028,8 @@ impl Render for TerminalPane {
                     self.render_remote_or_unsupported_fallback(
                         &theme,
                         "No local worktree available for this session.",
+                        Some("Open a local project or inspect files in the read-only viewer."),
+                        false,
                         cx,
                     )
                 }
@@ -964,7 +1038,9 @@ impl Render for TerminalPane {
             {
                 self.render_remote_or_unsupported_fallback(
                     &theme,
-                    "Embedded local worktree terminal is available on Unix hosts; remote file inspection is active.",
+                    "Embedded local worktree terminal is available on Unix hosts.",
+                    Some("Remote file inspection is active in the viewer."),
+                    false,
                     cx,
                 )
             }

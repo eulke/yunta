@@ -682,11 +682,14 @@ pub fn all_stories() -> Vec<Story> {
         },
         Story {
             name: "page/error",
-            doc: render_error(&ProtocolError::new(
-                ErrorCode::Conflict,
-                Some("workflow_save"),
-                "reload the latest revision before saving",
-            )),
+            doc: render_error(
+                &ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("workflow_save"),
+                    "The workflow changed since you loaded it.",
+                )
+                .with_fix("Reload the latest revision before saving."),
+            ),
         },
     ]
 }

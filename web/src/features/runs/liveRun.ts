@@ -86,6 +86,7 @@ export class LiveRun {
   private drops = 0;
   /** The places the daemon still has to be told were opened, after every try failed. */
   private unmarked: DecisionMarkOpenedParams[] = [];
+  private readonly openedPlacesFailures = new Map<string, ProtocolError>();
   private held: string | null = null;
 
   constructor(
@@ -187,6 +188,17 @@ export class LiveRun {
   /** Frames of what the agents say were lost on the way here. */
   lagged(): void {
     this.land(() => this.react(this.model.lagged()));
+  }
+
+  /** Returns the last non-404 error encountered while loading opened places for `decision`. */
+  openedPlacesError(decision: string | null): ProtocolError | null {
+    if (!decision) return null;
+    return this.openedPlacesFailures.get(decision) ?? null;
+  }
+
+  /** Retries loading opened places for `decision`. */
+  retryOpenedPlaces(decision: string): void {
+    void this.readOpenedPlaces(decision);
   }
 
   /** The daemon lost some of what it had to say here, or a decision moved with no new revision. */
@@ -524,10 +536,31 @@ export class LiveRun {
   }
 
   private async readOpenedPlaces(decision: string): Promise<void> {
-    const places = await yuntaClient.getOpenedPlaces(decision);
-    if (places.length === 0) return;
-    this.model.openedPlaces(decision, places);
-    this.changed();
+    try {
+      const places = await yuntaClient.getOpenedPlaces(decision);
+      const hadError = this.openedPlacesFailures.delete(decision);
+      if (places.length === 0) {
+        if (hadError) this.changed();
+        return;
+      }
+      this.model.openedPlaces(decision, places);
+      this.changed();
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      if (
+        error instanceof YuntaRpcError &&
+        (error.code === "not_found" || error.httpStatus === 404)
+      ) {
+        if (this.openedPlacesFailures.delete(decision)) {
+          this.changed();
+        }
+        return;
+      }
+      this.openedPlacesFailures.set(decision, protocolError(error));
+      this.changed();
+    }
   }
 
   private markOpened(params: DecisionMarkOpenedParams, tries = 0): void {
@@ -551,9 +584,17 @@ function mayPass(error: unknown): boolean {
 
 function protocolError(error: unknown): ProtocolError {
   if (error instanceof YuntaRpcError) {
-    const { code, fix, rule, data } = error;
-    return { code, fix, ...(rule === undefined ? {} : { rule }), data };
+    const { code, problem, fix, rule, faultId, retryAfterMs, data } = error;
+    return {
+      code,
+      problem,
+      ...(fix ? { fix } : {}),
+      ...(rule ? { rule } : {}),
+      ...(faultId ? { fault_id: faultId } : {}),
+      ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}),
+      data,
+    };
   }
-  const fix = error instanceof Error ? error.message : "An unexpected error occurred.";
-  return { code: "internal", fix };
+  const problem = error instanceof Error ? error.message : "An unexpected error occurred.";
+  return { code: "internal", problem };
 }

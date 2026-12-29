@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use yunta_bridge::command::BridgeCommand;
 use yunta_bridge::domain::ingestion::AskedWork;
-use yunta_bridge::protocol::error::ProtocolError;
+use yunta_bridge::protocol::error::{rule, ErrorCode, ProtocolError};
 use yunta_bridge::protocol::methods::IngestionSubmitResult;
 use yunta_bridge::refusal::{refusal_in_words, runs_of_teams, status_is_private, Commander};
 use yunta_bridge::render::plan::{lines_after_command, Applied};
@@ -61,8 +61,12 @@ impl CommentCommand<'_> {
         let is_restricted = self.event.comment_is_restricted;
         let lines = match outcome {
             Err(refused) if is_restricted => {
-                let why = "give it in Yunta to read why, because the reason can repeat it";
-                let refused = ProtocolError::new(refused.code, refused.rule.as_deref(), why);
+                let refused = ProtocolError::new(
+                    refused.code,
+                    refused.rule.as_deref(),
+                    "This command could not be run.",
+                )
+                .with_fix("Open it in Yunta to read why, because the reason can repeat it.");
                 lines_after_command(RESTRICTED_COMMAND, Err(&refused))
             }
             Ok(applied) if is_restricted && *applied != Applied::default() => vec![
@@ -139,8 +143,12 @@ impl Jira {
                 let known_by = [self.bridge.reference(issue)];
                 let choice = by.person.choose_run(&written, known_by).await?;
                 choice.ok_or_else(|| {
-                    let why = format!("no Yunta run associated with Jira issue `{}`", issue.key());
-                    ProtocolError::invalid("missing_run_id", why)
+                    ProtocolError::new(
+                        ErrorCode::NotFound,
+                        Some(rule::RUN_NOT_FOUND),
+                        format!("No Yunta run belongs to Jira issue `{}`.", issue.key()),
+                    )
+                    .with_fix("Start a run with `/yunta run` or name a run with `--run <id>`.")
                 })?
             }
         };

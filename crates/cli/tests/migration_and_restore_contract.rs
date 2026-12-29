@@ -528,10 +528,27 @@ fn restore_enforces_db_lock_accepts_healthy_pre_upgrade_rejects_drifted_and_clea
         .unwrap();
     assert_eq!(drifted_out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&drifted_out.stderr).contains("schema drift"),
+        String::from_utf8_lossy(&drifted_out.stderr).contains("failed integrity verification"),
         "drifted backup must fail schema contract verification; stderr: {}",
         String::from_utf8_lossy(&drifted_out.stderr)
     );
+
+    let drifted_json = Command::new(yunta_bin())
+        .args([
+            "--json",
+            "--socket",
+            &tmp.path().join("other.sock").to_string_lossy(),
+            "restore",
+            &drifted_backup.to_string_lossy(),
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(drifted_json.status.code(), Some(1));
+    assert!(drifted_json.stdout.is_empty());
+    let parsed: serde_json::Value = serde_json::from_slice(&drifted_json.stderr)
+        .expect("restore --json error must emit valid ProtocolError JSON on stderr");
+    assert_eq!(parsed["rule"], "corrupt_backup_db");
 
     // 3. Accepts valid healthy pre-upgrade schema-6 backup and removes stale signing.key!
     let ok_out = Command::new(yunta_bin())
@@ -553,6 +570,76 @@ fn restore_enforces_db_lock_accepts_healthy_pre_upgrade_rejects_drifted_and_clea
         !stale_key.exists(),
         "restore must remove stale signing.key when backup contains no signing.key"
     );
+}
+
+/// The server reads `run.start` and closes the connection before replying.
+/// The next call initializes again without repeating `run.start`.
+/// Reached by: `crates/cli/src/lib.rs`, `crates/client/src/http.rs`
+#[tokio::test]
+async fn a_lost_reply_renews_the_http_client_without_repeating_the_request() {
+    use tokio::io::AsyncReadExt;
+    use yunta_protocol::error::rule;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = async {
+        for expected in [
+            Method::Initialize,
+            Method::RunStart,
+            Method::Initialize,
+            Method::DaemonStatus,
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let RpcFrame::Request(request) = parse_frame(&body).unwrap() else {
+                panic!("expected an RPC request");
+            };
+            assert_eq!(request.method, expected.name());
+            if expected == Method::RunStart {
+                continue;
+            }
+            let result = if expected == Method::Initialize {
+                json!({
+                    "protocol_version": PROTOCOL_VERSION, "server_version": "test",
+                    "capabilities": [], "actor_id": "alice", "role": Role::Admin
+                })
+            } else {
+                json!({"ready": true})
+            };
+            let reply = serde_json::to_string(&RpcResponse::ok(request.id, result)).unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    };
+    let calls = async {
+        let tx = HttpRpcTransport::new(url, String::new(), Surface::Cli);
+        let error = CliTransport::invoke(&tx, Method::RunStart, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rule.as_deref(), Some(rule::DAEMON_DISCONNECTED));
+        let status = CliTransport::invoke(&tx, Method::DaemonStatus, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["ready"], true);
+    };
+    tokio::join!(peer, calls);
 }
 
 #[tokio::test]
@@ -620,8 +707,7 @@ async fn http_rpc_transport_pools_client_across_sequential_rpcs_and_caches_role(
         "pooled HttpRpcTransport must initialize exactly once across sequential RPC calls"
     );
 
-    // Stopping the server and invoking an RPC must fail with Unavailable(server_unreachable)
-    // and evict the dead pooled HttpClient so a restarted server triggers a fresh `initialize`!
+    // The connection can close before the next call or while it waits for a reply.
     let bound_addr = remote.local_addr();
     remote.stop().await;
     let err = CliTransport::invoke(&tx, Method::DaemonStatus, json!({}))

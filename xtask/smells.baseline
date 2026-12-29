@@ -1,7 +1,10 @@
+ad_hoc_error_json_in_http 0
 bridge_tool_outside_bridge 0
 command_new_outside_owner 0
 dash_in_prod_strings 0
 debug_format_reaching_reader 0
+dev_command_in_user_surface 0
+direct_rpc_error_object 0
 doc_reference 0
 home_lookup_outside_owner 0
 http_client_outside_owner 0

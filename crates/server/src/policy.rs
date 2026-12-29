@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use governor::clock::FakeRelativeClock;
+use governor::clock::{Clock, FakeRelativeClock};
 use governor::middleware::NoOpMiddleware;
 use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
@@ -41,7 +41,7 @@ use yunta_domain::policy::{
 use yunta_domain::project_limit::{LimitPeriod, ProjectLimit};
 use yunta_domain::spend::{Prices, SpendLimit, Used};
 use yunta_engine::limit_stops::project_stop;
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::{rule, ErrorCode, ProtocolError};
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
 use yunta_store::backend::ControlStore;
 
@@ -99,7 +99,7 @@ impl PolicyRateLimiter {
         }
     }
 
-    fn check(&mut self, actor_id: &str, now_ms: i64) -> bool {
+    fn check(&mut self, actor_id: &str, now_ms: i64) -> Result<(), Duration> {
         if now_ms > self.last_now_ms {
             let delta = u64::try_from(now_ms.saturating_sub(self.last_now_ms)).unwrap_or(0);
             self.clock.advance(Duration::from_millis(delta));
@@ -109,7 +109,9 @@ impl PolicyRateLimiter {
             self.limiter.retain_recent();
             self.limiter.shrink_to_fit();
         }
-        self.limiter.check_key(&actor_id.to_string()).is_ok()
+        self.limiter
+            .check_key(&actor_id.to_string())
+            .map_err(|until| until.wait_time_from(self.clock.now()))
     }
 }
 
@@ -537,7 +539,12 @@ impl PolicyManager {
                 .keypair
                 .sign_bundle(clamped, effective_issued_ms, expires_at_ms);
             let bundle_json = serde_json::to_string(&bundle).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+                tracing::error!(error = %e, "failed serializing policy bundle");
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("serde"),
+                    "failed serializing policy bundle",
+                )
             })?;
             if let Some((ref data_dir, seed)) = guard.pending_key_persist {
                 persist_ephemeral_signing_seed(data_dir, seed)?;
@@ -580,10 +587,14 @@ impl PolicyManager {
     ) -> Result<(), ProtocolError> {
         let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         verify_policy_bundle(&bundle, public_key_bytes, now_ms).map_err(|err| {
+            tracing::warn!(error = %err, "policy bundle verification failed");
             ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_bundle_invalid"),
-                err.to_string(),
+                "signed organization policy bundle verification failed",
+            )
+            .with_fix(
+                "Ensure the policy bundle signature matches the trusted signing key and has not expired.",
             )
         })?;
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -731,54 +742,42 @@ impl PolicyManager {
             guard.rate_limiter = None;
             return Ok(());
         };
-        let Some(nz) = NonZeroU32::new(limit) else {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("rate_limited"),
-                format!(
-                    "actor `{actor_id}` blocked by zero organization rate limit (0 requests/min)"
-                ),
-            ));
+        let Some(quota) = NonZeroU32::new(limit) else {
+            return Err(ProtocolError::refused(
+                rule::RATE_LIMITED,
+                "The organization allows no requests.",
+            )
+            .with_fix("Ask an administrator to raise the request limit."));
         };
-        if let Some(ref db) = guard.store {
-            let db_clone = Arc::clone(db);
+        let wait_ms = if let Some(db) = guard.store.clone() {
             drop(guard);
-            let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
-            let allowed = db_clone
-                .check_and_increment_rate_limit(actor_id, window_minute, limit)
-                .map_err(store_err)?;
-            if !allowed {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("rate_limited"),
-                    format!(
-                        "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
-                    ),
-                ));
+            let minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
+            if db
+                .check_and_increment_rate_limit(actor_id, minute, limit)
+                .map_err(store_err)?
+            {
+                return Ok(());
             }
-            return Ok(());
-        }
-        let needs_rebuild = guard
-            .rate_limiter
-            .as_ref()
-            .is_none_or(|rl| rl.limit_per_minute != limit);
-        if needs_rebuild {
-            guard.rate_limiter = Some(PolicyRateLimiter::new(nz, now_ms));
-        }
-        let allowed = guard
-            .rate_limiter
-            .as_mut()
-            .is_none_or(|rl| rl.check(actor_id, now_ms));
-        if !allowed {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("rate_limited"),
-                format!(
-                    "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
-                ),
-            ));
-        }
-        Ok(())
+            (RATE_LIMIT_WINDOW_MS - now_ms.rem_euclid(RATE_LIMIT_WINDOW_MS)).unsigned_abs()
+        } else {
+            let limiter = match &mut guard.rate_limiter {
+                Some(limiter) if limiter.limit_per_minute == limit => limiter,
+                slot => slot.insert(PolicyRateLimiter::new(quota, now_ms)),
+            };
+            let Err(wait) = limiter.check(actor_id, now_ms) else {
+                return Ok(());
+            };
+            // Round up so a retry never falls just short of the next available slot.
+            u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        let seconds = wait_ms.div_ceil(1_000);
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        Err(ProtocolError::refused(
+            rule::RATE_LIMITED,
+            format!("You reached the organization's request limit ({limit} per minute)."),
+        )
+        .with_retry_after_ms(wait_ms)
+        .with_fix(format!("Wait {seconds} {unit} before trying again.")))
     }
 
     /// Evaluates active organization policy ceilings for the default project before starting a run.
@@ -822,16 +821,18 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before running commands",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before running commands."));
         }
         let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
         if policy.sandbox_external_forbid && external_sandbox {
             return Err(ProtocolError::new(
@@ -881,16 +882,18 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before running provider probes",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before running provider probes."));
         }
         let policy = &bundle.policy;
         if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
         if policy.sandbox_external_forbid && external_sandbox {
             return Err(ProtocolError::new(
@@ -934,8 +937,9 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_expired"),
-                "signed organization policy bundle expired; refresh policy before starting new runs",
-            ));
+                "signed organization policy bundle has expired",
+            )
+            .with_fix("Refresh the organization policy before starting new runs."));
         }
         let policy = &bundle.policy;
 
@@ -943,8 +947,9 @@ impl PolicyManager {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("policy_remote_only"),
-                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
-            ));
+                "project requires remote execution (`execution: remote_only`)",
+            )
+            .with_fix("Re-run with `--server <host:port>`."));
         }
 
         let host = &config.host;
@@ -1118,13 +1123,11 @@ fn load_existing_from_file_or_data_dir(
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
             let raw = std::fs::read(&path).map_err(|err| {
+                tracing::error!(path = %path.display(), error = %err, "cannot read YUNTA_SIGNING_KEY_FILE");
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("signing_key_io"),
-                    format!(
-                        "cannot read YUNTA_SIGNING_KEY_FILE `{}`: {err}",
-                        path.display()
-                    ),
+                    format!("cannot read YUNTA_SIGNING_KEY_FILE `{}`", path.display()),
                 )
             })?;
             let seed = parse_signing_seed_file(&raw).ok_or_else(|| {
@@ -1161,13 +1164,11 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
             let raw = std::fs::read(&path).map_err(|err| {
+                tracing::error!(path = %path.display(), error = %err, "cannot read YUNTA_SIGNING_KEY_FILE");
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("signing_key_io"),
-                    format!(
-                        "cannot read YUNTA_SIGNING_KEY_FILE `{}`: {err}",
-                        path.display()
-                    ),
+                    format!("cannot read YUNTA_SIGNING_KEY_FILE `{}`", path.display()),
                 )
             })?;
             return parse_signing_seed_file(&raw).ok_or_else(|| {
@@ -1188,13 +1189,11 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
     }
 
     std::fs::create_dir_all(data_dir).map_err(|err| {
+        tracing::error!(path = %data_dir.display(), error = %err, "cannot create data directory for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!(
-                "cannot create data directory `{}` for signing key: {err}",
-                data_dir.display()
-            ),
+            format!("cannot create data directory `{}` for signing key", data_dir.display()),
         )
     })?;
 
@@ -1205,11 +1204,14 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             read_persisted_signing_key(&key_path)
         }
-        Err(err) => Err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("signing_key_io"),
-            format!("cannot write signing key `{}`: {err}", key_path.display()),
-        )),
+        Err(err) => {
+            tracing::error!(path = %key_path.display(), error = %err, "cannot write signing key");
+            Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("signing_key_io"),
+                format!("cannot write signing key `{}`", key_path.display()),
+            ))
+        }
     }
 }
 
@@ -1219,13 +1221,11 @@ fn persist_ephemeral_signing_seed(
 ) -> Result<(), ProtocolError> {
     let key_path = data_dir.join(SIGNING_KEY_FILENAME);
     std::fs::create_dir_all(data_dir).map_err(|err| {
+        tracing::error!(path = %data_dir.display(), error = %err, "cannot create data directory for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!(
-                "cannot create data directory `{}` for signing key: {err}",
-                data_dir.display()
-            ),
+            format!("cannot create data directory `{}` for signing key", data_dir.display()),
         )
     })?;
     let encoded = format!("{}\n", const_hex::encode(seed));
@@ -1240,36 +1240,42 @@ fn persist_ephemeral_signing_seed(
                     ErrorCode::Conflict,
                     Some("signing_key_conflict"),
                     format!(
-                        "signing key `{}` already exists with a different key; restart the daemon before saving policy",
+                        "signing key `{}` already exists with a different key",
                         key_path.display()
                     ),
-                ))
+                )
+                .with_fix("Restart the daemon before saving policy."))
             }
         }
-        Err(err) => Err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("signing_key_io"),
-            format!("cannot write signing key `{}`: {err}", key_path.display()),
-        )),
+        Err(err) => {
+            tracing::error!(path = %key_path.display(), error = %err, "cannot write signing key");
+            Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("signing_key_io"),
+                format!("cannot write signing key `{}`", key_path.display()),
+            ))
+        }
     }
 }
 
 fn read_persisted_signing_key(key_path: &Path) -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
     let text = std::fs::read_to_string(key_path).map_err(|err| {
+        tracing::error!(path = %key_path.display(), error = %err, "cannot read signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("signing_key_io"),
-            format!("cannot read signing key `{}`: {err}", key_path.display()),
+            format!("cannot read signing key `{}`", key_path.display()),
         )
     })?;
     parse_signing_seed_text(text.trim()).ok_or_else(|| {
         ProtocolError::invalid(
             "invalid_signing_key",
             format!(
-                "persisted signing key `{}` is corrupted; remove or replace with a valid 64-char hex or base64 Ed25519 seed",
+                "persisted signing key `{}` is corrupted",
                 key_path.display()
             ),
         )
+        .with_fix("Remove or replace it with a valid 64-char hex or base64 Ed25519 seed.")
     })
 }
 
@@ -1293,10 +1299,11 @@ fn write_signing_key_atomic(data_dir: &Path, key_path: &Path, bytes: &[u8]) -> s
 fn random_signing_seed() -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
     let mut seed = [0u8; SIGNING_SEED_BYTES];
     getrandom::fill(&mut seed).map_err(|err| {
+        tracing::error!(error = %err, "OS cryptographic randomness unavailable for signing key");
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
-            format!("OS cryptographic randomness unavailable for signing key: {err}"),
+            "OS cryptographic randomness unavailable for signing key",
         )
     })?;
     Ok(seed)
@@ -1386,6 +1393,8 @@ mod tests {
         assert!(mgr.check_rate_limit("alice", 10_000).is_ok());
         let err = mgr.check_rate_limit("alice", 10_000).unwrap_err();
         assert_eq!(err.rule.as_deref(), Some("rate_limited"));
+        assert_eq!(err.retry_after_ms, Some(30_000));
+        assert!(err.fix.is_some());
 
         // Distinct actor has independent bucket.
         assert!(mgr.check_rate_limit("bob", 10_000).is_ok());
@@ -1402,13 +1411,24 @@ mod tests {
         let zero_bundle = mgr.keypair().sign_bundle(zero_policy, 1_000, 10_000_000);
         mgr.install_verified_bundle(zero_bundle, &pub_key, 50_000)
             .expect("install 0");
-        assert_eq!(
-            mgr.check_rate_limit("charlie", 50_000)
-                .unwrap_err()
-                .rule
-                .as_deref(),
-            Some("rate_limited")
-        );
+        let blocked = mgr.check_rate_limit("charlie", 50_000).unwrap_err();
+        assert_eq!(blocked.rule.as_deref(), Some("rate_limited"));
+        assert_eq!(blocked.retry_after_ms, None);
+        assert!(blocked.fix.as_deref().unwrap().contains("administrator"));
+    }
+
+    /// A shared counter opens on the minute, even when the first request arrived late.
+    #[test]
+    fn stored_rate_limit_reports_the_time_until_the_window_opens() {
+        let (_tmp, manager) = under(OrgPolicy {
+            rate_limit_per_minute: Some(1),
+            ..Default::default()
+        });
+        manager.check_rate_limit("alice", 45_000).unwrap();
+        let error = manager.check_rate_limit("alice", 58_999).unwrap_err();
+        assert_eq!(error.retry_after_ms, Some(1_001));
+        assert!(error.fix.is_some());
+        assert!(manager.check_rate_limit("alice", 60_000).is_ok());
     }
 
     /// A runner can write the name of the CLI a profile binds, or that of the CLI's program. The
@@ -1434,7 +1454,7 @@ mod tests {
             );
             let layer = parse_config(&yaml, ConfigScope::Machine).unwrap();
             let checked = mgr.check_run_start(&resolve_layers(&[layer]), false, 3_000);
-            let rule = checked.err().and_then(|refusal| refusal.rule);
+            let rule = checked.err().and_then(|refusal| refusal.into_inner().rule);
             assert_eq!(rule.as_deref(), refused, "{provider}");
         }
     }
@@ -1478,7 +1498,7 @@ mod tests {
             let checked = mgr.check_run_start_for_project(project, &config, false, at(moment));
             let refused = checked.err()?;
             assert_eq!(refused.rule.as_deref(), Some(PROJECT_LIMIT));
-            Some(refused.fix)
+            Some(refused.into_inner().problem)
         };
         let evening = "2026-12-30T21:30:00Z";
         mgr.record_spend("shop", &used("49.99", 30_000_000), at(evening))
@@ -1519,7 +1539,7 @@ mod tests {
         mgr.record_spend("shop", &used("60", 9), now).unwrap();
         let config = resolve_layers(&[]);
         let refused = mgr.check_run_start_for_project("shop", &config, false, now);
-        let says = refused.unwrap_err().fix;
+        let says = refused.unwrap_err().into_inner().problem;
         assert_eq!(
             says,
             "The project reached its daily limit: 120% of the project's limit for a day. It starts again 2026-12-31 00:00 UTC."

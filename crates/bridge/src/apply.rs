@@ -39,8 +39,9 @@ impl Person {
         match command {
             BridgeCommand::Run(_) => Err(ProtocolError::invalid(
                 "run_command_requires_ingestion",
-                "`/yunta run` starts a run of its own, so it is not for one that is there already",
-            )),
+                "`/yunta run` starts a new run and cannot target an existing run.",
+            )
+            .with_fix("Send `/yunta run` without targeting an existing run.")),
             BridgeCommand::Status => Err(status_is_private()),
             BridgeCommand::Decide {
                 option,
@@ -172,17 +173,18 @@ impl Person {
             [only] => Ok(only.clone()),
             [] => Err(ProtocolError::invalid(
                 "no_open_decision",
-                format!("run `{run}` has no open decision"),
+                format!("Run `{run}` has no open decision."),
             )),
             several => {
                 let listed: Vec<_> = several.iter().map(DecisionId::as_str).collect();
                 Err(ProtocolError::invalid(
                     "ambiguous_decision",
                     format!(
-                        "run `{run}` has several open decisions; name one with `--decision`: {}",
+                        "Run `{run}` has several open decisions: {}.",
                         listed.join(", ")
                     ),
-                ))
+                )
+                .with_fix("Name one decision with `--decision <id>`."))
             }
         }
     }
@@ -210,18 +212,28 @@ impl Person {
             ([], None) => Ok(None),
             ([], Some(named)) => Err(ProtocolError::invalid(
                 "unknown_session",
+                if at_work.is_empty() {
+                    format!("No agent is currently at work in run `{run}`.")
+                } else {
+                    format!("No agent at work in run `{run}` matches `{named}`.")
+                },
+            )
+            .with_fix(if at_work.is_empty() {
+                "Wait for a step to start or inspect the run in Yunta.".to_owned()
+            } else {
                 format!(
-                    "no agent at work in run `{run}` is `{named}` (at work: {})",
+                    "Name an active session with `--session`: {}.",
                     listed(&mut at_work.iter())
-                ),
-            )),
+                )
+            })),
             (several, _) => Err(ProtocolError::invalid(
                 "ambiguous_session",
-                format!(
-                    "several agents are at work in run `{run}`; name one with `--session`: {}",
-                    listed(&mut several.iter().copied())
-                ),
-            )),
+                format!("Several agents are at work in run `{run}`."),
+            )
+            .with_fix(format!(
+                "Name one with `--session`: {}.",
+                listed(&mut several.iter().copied())
+            ))),
         }
     }
 

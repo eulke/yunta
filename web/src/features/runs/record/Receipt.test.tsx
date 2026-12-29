@@ -52,7 +52,7 @@ it("says that it verifies until the daemon answers, and then what it found", asy
   await user.click(screen.getByRole("button", { name: "Verify again" }));
   await settle();
   expect(verdict()).toBe("Verifying the receipt…");
-  await does("run.verify", (asked) => asked.refuse({ code: "unavailable", fix: "Try later." }));
+  await does("run.verify", (asked) => asked.refuse({ code: "unavailable", problem: "Try later." }));
   expect(verdict()).toBe("Could not verify the receipt");
   expect(screen.getByText("Try later.")).toBeTruthy();
 
@@ -90,7 +90,9 @@ it("does not call it unverified while nobody could ask", async () => {
 });
 
 it("says that a receipt could not be read, or that there is none yet", async () => {
-  await does("run.receipt", (asked) => asked.refuse({ code: "unavailable", fix: "Disk is full." }));
+  await does("run.receipt", (asked) =>
+    asked.refuse({ code: "unavailable", problem: "Disk is full." }),
+  );
   expect(screen.getByText("Disk is full.")).toBeTruthy();
   expect(screen.queryByText("No receipt yet")).toBeNull();
 });

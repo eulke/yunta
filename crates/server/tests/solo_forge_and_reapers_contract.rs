@@ -817,7 +817,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         .unwrap_err();
     assert_eq!(start_err.code, ErrorCode::Invalid);
     assert_eq!(start_err.rule.as_deref(), Some("unborn_repository"));
-    assert!(start_err.fix.contains("no commits yet"));
+    assert!(start_err.problem.contains("no commits yet"));
 
     // 7. Expanded solo toolchain allowlist accepts new toolchains in project scope while
     //    rejecting Maven and Gradle credential files.

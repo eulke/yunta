@@ -148,7 +148,7 @@ async fn api_of(options: &Options) -> Result<Option<JiraApiClient>, NotStarted> 
     api.map(Some).map_err(|why| match why.code {
         ErrorCode::Invalid => NotStarted::option(format!(
             "`--jira-url` is not the address of a site, such as `https://acme.atlassian.net`: {}",
-            why.fix
+            why.problem
         )),
         _ => why.into(),
     })

@@ -78,9 +78,9 @@ pub fn runs_of_teams() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Refused,
         Some("runs_of_teams"),
-        "The runs of this server belong to teams, so a command written here cannot reach them. \
-         Open the run in Yunta.",
+        "The runs of this server belong to teams, so a command written here cannot reach them.",
     )
+    .with_fix("Open the run in Yunta.")
 }
 
 /// Why `/yunta status` says nothing, for a bridge whose answers more people read than whoever wrote
@@ -89,8 +89,9 @@ pub fn runs_of_teams() -> ProtocolError {
 pub fn status_is_private() -> ProtocolError {
     ProtocolError::refused(
         "status_is_private",
-        "Everybody here would read the answer, and it says what the run used. Open the run in Yunta.",
+        "Everybody here would read the answer, and it says what the run used.",
     )
+    .with_fix("Open the run in Yunta.")
 }
 
 /// What the person who wrote `command` reads of its `refusal`, in the words of `refused`, which
@@ -110,12 +111,14 @@ pub fn refusal_in_words(
         };
         return in_each_place(&places, words.as_deref(), refused);
     }
-    let Some(place) = Place::asked_by(refusal) else {
+    let Some(Place { flag, what, .. }) = Place::asked_by(refusal) else {
         return refused(command, refusal);
     };
-    let Place { flag, what, .. } = place;
-    let why = format!("Several {what}s can take this. Name the one you mean with `{flag}`.");
-    refused(command, &refusal.clone().with_fix(why))
+    let question = refusal
+        .clone()
+        .with_problem(format!("Several {what}s can take this."))
+        .with_fix(format!("Name the one you mean with `{flag}`."));
+    refused(command, &question)
 }
 
 /// What the person who wrote `command` is asked when its `refusal` says that several workspaces, or
@@ -197,11 +200,19 @@ fn for_a_person(refused: &ProtocolError) -> ProtocolError {
     if is_about_the_command(refused) {
         return refused.clone();
     }
-    let why = match refused.code {
-        ErrorCode::Forbidden => "You or this bridge cannot start work there.",
-        _ => "Yunta cannot take it now. If nothing starts in a few minutes, send this command.",
-    };
-    ProtocolError::new(refused.code, refused.rule.as_deref(), why)
+    match refused.code {
+        ErrorCode::Forbidden => ProtocolError::new(
+            refused.code,
+            refused.rule.as_deref(),
+            "You or this bridge cannot start work there.",
+        ),
+        _ => ProtocolError::new(
+            refused.code,
+            refused.rule.as_deref(),
+            "Yunta cannot take it now.",
+        )
+        .with_fix("If nothing starts in a few minutes, send this command."),
+    }
 }
 
 /// Whether what was `refused` can be had by asking for it again later: Yunta is away, or gives no more
@@ -291,10 +302,12 @@ mod tests {
 
     /// The names of teams and of projects are for whoever may know them: a public answer says the
     /// flag alone, and a private one gives the command for each place.
-    /// Reached by: `crates/server/src/dispatch/routing.rs`
+    /// Reached by: `crates/server/src/dispatch/routing.rs`, `crates/render/src/plan.rs`
     #[test]
     fn a_question_names_its_places_only_where_nobody_else_reads() {
-        let refused = |command: &str, error: &ProtocolError| format!("{command}: {}", error.fix);
+        let refused = |command: &str, error: &ProtocolError| {
+            yunta_render::plan::lines_after_command(command, Err(error)).join("\n")
+        };
         let question = |rule, listed: &str| {
             let places = json!({ listed: ["payments", "web shop"] });
             ProtocolError::new(ErrorCode::Invalid, Some(rule), "payments or web shop")
@@ -304,8 +317,9 @@ mod tests {
         let command = "/yunta run fix the 'login page'";
         assert_eq!(
             refusal_in_words(command, &of_teams, refused),
-            "/yunta run fix the 'login page': Several workspaces can take this. Name the one you \
-             mean with `--workspace`."
+            "invalid: /yunta run fix the 'login page'\n\
+             Several workspaces can take this.\n\
+             fix: Name the one you mean with `--workspace`."
         );
         let private = which_place(command, &of_teams).unwrap();
         assert_eq!(
@@ -319,7 +333,10 @@ mod tests {
 
         let of_projects = question(rule::PROJECT_REQUIRED, "projects");
         let public = refusal_in_words("/yunta run", &of_projects, refused);
-        assert!(public.ends_with("with `--project`."), "{public}");
+        assert_eq!(
+            public,
+            "invalid: /yunta run\nSeveral projects can take this.\nfix: Name the one you mean with `--project`."
+        );
         let private = which_place("/yunta run", &of_projects).unwrap();
         assert!(
             private.contains(": `/yunta run --project payments`"),
@@ -332,6 +349,9 @@ mod tests {
         let other = question("workspace_access", "workspaces");
         assert_eq!(which_place(command, &other), None);
         let told = refusal_in_words(command, &other, refused);
-        assert!(told.ends_with(": payments or web shop"), "{told}");
+        assert_eq!(
+            told,
+            "invalid: /yunta run fix the 'login page'\npayments or web shop"
+        );
     }
 }

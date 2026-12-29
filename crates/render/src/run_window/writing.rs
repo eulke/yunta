@@ -1329,7 +1329,7 @@ impl RunWindow {
 
     /// The daemon did not take it. Its words stay, with why.
     pub fn message_refused(&mut self, ticket: Ticket, error: &ProtocolError) -> Reaction {
-        let reason = error.fix.clone();
+        let reason = saying::present_inline(error);
         self.message_is(ticket, MessageState::NotSent { reason });
         Reaction::default()
     }

@@ -66,13 +66,7 @@ pub fn ensure_no_symlink_escape_under(
     base: &Path,
     rel_components: &[&str],
 ) -> Result<PathBuf, ProtocolError> {
-    let canon_base = std::fs::canonicalize(base).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("io"),
-            format!("canonicalize root `{}`: {e}", base.display()),
-        )
-    })?;
+    let canon_base = std::fs::canonicalize(base).map_err(crate::engine::io_error_to_protocol)?;
     let mut cur = canon_base.clone();
     for seg in rel_components {
         if seg.is_empty()
@@ -96,13 +90,8 @@ pub fn ensure_no_symlink_escape_under(
                         format!("path `{}` must not be a symlink", cur.display()),
                     ));
                 }
-                let canon_cur = std::fs::canonicalize(&cur).map_err(|e| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("io"),
-                        format!("canonicalize `{}`: {e}", cur.display()),
-                    )
-                })?;
+                let canon_cur =
+                    std::fs::canonicalize(&cur).map_err(crate::engine::io_error_to_protocol)?;
                 if !canon_cur.starts_with(&canon_base) {
                     return Err(ProtocolError::refused(
                         "path_escape",
@@ -116,11 +105,7 @@ pub fn ensure_no_symlink_escape_under(
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("io"),
-                    format!("inspect `{}`: {err}", cur.display()),
-                ));
+                return Err(crate::engine::io_error_to_protocol(err));
             }
         }
     }
@@ -221,18 +206,17 @@ pub(crate) fn open_confined_regular_file(
         } else {
             #[cfg(unix)]
             if e.raw_os_error() == Some(nix::libc::ELOOP) {
-                return ProtocolError::refused("path_symlink", format!("cannot open `{rel}`: {e}"));
+                return ProtocolError::refused(
+                    "path_symlink",
+                    format!("cannot open `{rel}` through a symbolic link"),
+                );
             }
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot open `{rel}`: {e}"),
-            )
+            crate::engine::io_error_to_protocol(e)
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        .map_err(crate::engine::io_error_to_protocol)?;
     if !meta.is_file() {
         return Err(ProtocolError::not_found("file", rel));
     }
@@ -286,7 +270,7 @@ pub(crate) fn read_confined_text_file_bounded(
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        .map_err(crate::engine::io_error_to_protocol)?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(ProtocolError::refused(
             "file_too_large",
@@ -294,7 +278,7 @@ pub(crate) fn read_confined_text_file_bounded(
         ));
     }
     String::from_utf8(buf)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))
+        .map_err(|_| ProtocolError::invalid("utf8", format!("file `{rel}` is not valid UTF-8")))
 }
 
 /// Safely reads up to `max_bytes` of a confined file without rejecting oversized inputs so
@@ -310,7 +294,7 @@ pub(crate) fn read_confined_text_file_prefix(
     let mut buf = Vec::new();
     file.take(max_bytes)
         .read_to_end(&mut buf)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        .map_err(crate::engine::io_error_to_protocol)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -895,7 +879,8 @@ impl WorkflowStore {
                     ctx.called_workflows.insert(target, sub_wf);
                 }
                 Err(err) => {
-                    ctx.called_workflow_errors.insert(target, err.fix);
+                    ctx.called_workflow_errors
+                        .insert(target, err.into_inner().problem);
                 }
             }
         }
@@ -1029,8 +1014,7 @@ impl WorkflowStore {
         let source = String::from_utf8(bytes.clone()).map_err(|e| {
             ProtocolError::invalid("utf8", format!("workflow file must be UTF-8: {e}"))
         })?;
-        let wf = parse_workflow(&source)
-            .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
+        let wf = parse_workflow(&source).map_err(crate::engine::yaml_error_to_protocol)?;
 
         let inputs = WorkflowInputView::declared(&wf);
         let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1101,8 +1085,7 @@ impl WorkflowStore {
         expected: &ExpectedRevision,
     ) -> Result<String, ProtocolError> {
         let target = self.path_for(name, place)?;
-        let _parsed = parse_workflow(source)
-            .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
+        let _parsed = parse_workflow(source).map_err(crate::engine::yaml_error_to_protocol)?;
 
         let _guard = self.write_lock.lock().map_err(|_| {
             ProtocolError::new(
@@ -1113,13 +1096,7 @@ impl WorkflowStore {
         })?;
 
         let current_rev = if target.is_file() {
-            let existing = std::fs::read(&target).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("io"),
-                    format!("cannot read `{}`: {e}", target.display()),
-                )
-            })?;
+            let existing = std::fs::read(&target).map_err(crate::engine::io_error_to_protocol)?;
             Some(sha256_hex(&existing))
         } else {
             None
@@ -1131,58 +1108,34 @@ impl WorkflowStore {
                 return Err(ProtocolError::conflict(
                     "already_exists",
                     serde_json::json!({ "found": found }),
-                    format!("workflow `{name}` already exists; pass its revision or `--force`"),
-                ));
+                    format!("workflow `{name}` already exists"),
+                )
+                .with_fix("Pass the current revision or `--force` to overwrite."));
             }
             (ExpectedRevision::Revision { sha256 }, Some(found)) if sha256 == found => {}
             (ExpectedRevision::Revision { .. }, found) => {
                 return Err(ProtocolError::conflict(
                     "stale_revision",
                     serde_json::json!({ "found": found }),
-                    format!("workflow `{name}` changed on disk; reload and retry save"),
-                ));
+                    format!("workflow `{name}` changed on disk"),
+                )
+                .with_fix("Reload the workflow and retry saving."));
             }
         }
 
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot create workflow dir: {e}"),
-            )
-        })?;
+        std::fs::create_dir_all(parent).map_err(crate::engine::io_error_to_protocol)?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".workflow.yaml.tmp.")
             .tempfile_in(parent)
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("io"),
-                    format!("cannot create temp workflow file: {e}"),
-                )
-            })?;
-        tmp.write_all(source.as_bytes()).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot write temp workflow file: {e}"),
-            )
-        })?;
-        tmp.as_file().sync_all().map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot sync temp workflow file: {e}"),
-            )
-        })?;
-        tmp.persist(&target).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot persist workflow file into place: {}", e.error),
-            )
-        })?;
+            .map_err(crate::engine::io_error_to_protocol)?;
+        tmp.write_all(source.as_bytes())
+            .map_err(crate::engine::io_error_to_protocol)?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(crate::engine::io_error_to_protocol)?;
+        tmp.persist(&target)
+            .map_err(|e| crate::engine::io_error_to_protocol(e.error))?;
 
         Ok(sha256_hex(source.as_bytes()))
     }
@@ -1244,7 +1197,9 @@ impl WorkflowStore {
                     diagnostics: vec![WorkflowDiagnosticView {
                         rule: err.rule.to_string(),
                         message: err.message,
-                        fix: "fix YAML syntax or schema field".to_string(),
+                        fix: err
+                            .fix
+                            .unwrap_or_else(|| "fix YAML syntax or schema field".to_string()),
                         line: Some(line),
                         column: Some(column),
                         length: Some(length),
@@ -2115,6 +2070,23 @@ mod tests {
             !ctx.called_workflows.contains_key("h3")
                 && !ctx.called_workflow_errors.contains_key("h3"),
             "discovery with max_call_depth=2 must never load or parse depth-3 workflow `h3`"
+        );
+    }
+
+    #[test]
+    fn check_source_preserves_yaml_error_fix_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkflowStore::new(dir.path().join("project"), dir.path().join("person"));
+        let cfg = Config::default();
+        let view = store.check_source(
+            "version: 1\nnodes:\n  step:\n    kind: command\n    script: \"true\"\n    unknown_field: 1\n",
+            &cfg,
+        );
+        assert!(!view.ok);
+        assert_eq!(view.diagnostics.len(), 1);
+        assert_ne!(
+            view.diagnostics[0].fix, "fix YAML syntax or schema field",
+            "YamlError.fix should be preserved when provided"
         );
     }
 }

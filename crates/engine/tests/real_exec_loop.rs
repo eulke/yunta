@@ -1382,8 +1382,16 @@ nodes:
     );
     assert!(events.iter().any(|e| matches!(&e.body, EventBody::CriteriaJudged { results, .. }
         if results.iter().any(|r| matches!(&r.verdict, CriterionVerdict::NoResult { cause } if cause.contains("1s"))))));
-    assert!(events.iter().any(|e| matches!(&e.body, EventBody::NodeFailed { failure: Failure::Infra { detail, retries: 0 }, .. }
-        if detail.contains("draft:c1") && detail.contains("limits.judgment_timeout"))));
+    assert!(events.iter().any(|e| matches!(
+        &e.body,
+        EventBody::NodeFailed {
+            failure: Failure::Infra {
+                cause: yunta_domain::event::InfraCause::CheckUnavailable { .. },
+                retries: 0
+            },
+            ..
+        }
+    )));
 }
 
 /// A spent quota hands the visit to the next runner of the chain; once the chain is spent the node
@@ -7530,13 +7538,13 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("grant_amount"));
     assert_eq!(
-        refused.fix,
+        refused.problem,
         "`lots` is not a size; give a size such as 512MiB"
     );
     assert_eq!(
         would("lots"),
         Some(WrittenAmount::Refused {
-            reason: refused.fix
+            reason: refused.into_inner().problem
         })
     );
     assert_eq!(
@@ -7985,7 +7993,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     assert_eq!(
         would("10,001"),
         Some(WrittenAmount::Refused {
-            reason: refused.unwrap_err().fix
+            reason: refused.unwrap_err().into_inner().problem
         })
     );
     let after = engine
@@ -8130,7 +8138,7 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
         )
         .await
         .unwrap_err();
-    assert!(refused.fix.contains("`ghost`"), "{refused:?}");
+    assert!(refused.problem.contains("`ghost`"), "{refused:?}");
     assert_eq!(engine.events_for_run(&run).unwrap().len(), recorded);
     assert!(engine.get_decision(&run, &decision).unwrap().open);
 }
@@ -8195,7 +8203,7 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
         .await
         .unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
-    assert!(refused.fix.contains("`sonnet`"), "{refused:?}");
+    assert!(refused.problem.contains("`sonnet`"), "{refused:?}");
     assert_eq!(engine.events_for_run(&run).unwrap().len(), recorded);
     assert!(engine.get_decision(&run, &decision).unwrap().open);
 
@@ -8293,7 +8301,11 @@ async fn a_grant_of_a_cap_the_run_does_not_limit_is_refused() {
             )
             .unwrap_err();
         assert_eq!(refused.rule.as_deref(), Some("grant_no_limit"), "{cap}");
-        assert!(refused.fix.contains(words), "{cap}: {}", refused.fix);
+        assert!(
+            refused.problem.contains(words),
+            "{cap}: {}",
+            refused.problem
+        );
     }
     assert!(!engine
         .events_for_run(&run.id)
@@ -8716,12 +8728,12 @@ nodes:
             &e.body,
             EventBody::NodeFailed {
                 failure: yunta_domain::event::Failure::Session {
-                    cause: yunta_domain::event::SessionFailureCause::RefusedFinal { detail },
+                    cause: yunta_domain::event::SessionFailureCause::TurnTruncated,
                 },
                 ..
-            } if detail.contains("max_tokens")
+            }
         )),
-        "truncated MaxTokens review must emit NodeFailed(RefusedFinal) mentioning max_tokens: {evs_trunc:#?}"
+        "truncated MaxTokens review must emit NodeFailed(TurnTruncated): {evs_trunc:#?}"
     );
 }
 
@@ -8780,7 +8792,7 @@ nodes:
             .await
             .unwrap_err();
         assert_eq!(err.rule.as_deref(), Some("invalid_input"));
-        assert!(err.fix.contains(field), "{err:?}");
+        assert!(err.problem.contains(field), "{err:?}");
     }
 }
 
@@ -9220,7 +9232,7 @@ nodes:
         .await
         .unwrap_err();
     assert_eq!(start_err.rule.as_deref(), Some("invalid_input"));
-    assert!(start_err.fix.contains("blank-req"), "{start_err:?}");
+    assert!(start_err.problem.contains("blank-req"), "{start_err:?}");
 }
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
@@ -11450,8 +11462,12 @@ nodes:
             .unwrap_err();
         assert_eq!(refusal.rule.as_deref(), Some("reviewers_share_provider"));
         assert_eq!(
-            refusal.fix,
-            "logic and compatibility would both run on Claude Code in review, and this step asks for different providers. Pick another model for one of them."
+            refusal.problem,
+            "logic and compatibility would both run on Claude Code in review, and this step asks for different providers."
+        );
+        assert_eq!(
+            refusal.fix.as_deref(),
+            Some("Pick another model for one of them.")
         );
         assert!(engine.list_runs().unwrap().is_empty());
         assert!(trace.opened_providers.lock().unwrap().is_empty());

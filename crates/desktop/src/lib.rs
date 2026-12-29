@@ -6,6 +6,7 @@
 //! - `actions`: Native GPUI actions, cross-platform keybindings, and OS menu bars.
 //! - `clock`: The time of day the screens read, which a test can drive.
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
+//! - `errors`: Typed daemon error classification (`DaemonProblem`) and plain-English presentation helpers.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
 //! - `new_run`: the New run screens the app holds, one per daemon, workspace and project, and one per correction.
@@ -24,6 +25,7 @@
 pub mod actions;
 pub mod clock;
 pub mod connection;
+pub mod errors;
 pub mod geometry;
 pub mod inbox;
 pub mod new_run;
@@ -52,6 +54,7 @@ pub use actions::{build_app_menus, build_keybindings, PRIMARY_MOD_LABEL};
 pub use connection::{
     DaemonConnection, DaemonTarget, DesktopTransport, EpochNotification, TargetDesktopTransport,
 };
+pub use errors::{DaemonProblem, ProblemInfo};
 pub use geometry::{
     default_geometry_path, load_workspace_geometry, save_workspace_geometry,
     PersistedWorkspaceGeometry, WindowGeometry,

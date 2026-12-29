@@ -448,7 +448,7 @@ describe("SettingsPage", () => {
         throw new YuntaRpcError({
           code: "invalid",
           rule: "config_edit",
-          fix: "Invalid branch on line 2",
+          problem: "Invalid branch on line 2",
           data: { path: BASE.path },
         });
       return { source, fields: [BASE], values: {} };
@@ -589,7 +589,7 @@ describe("SettingsPage", () => {
           throw new YuntaRpcError({
             code: "invalid",
             rule: "config_edit",
-            fix: "This model is not allowed",
+            problem: "This model is not allowed",
             data: { path },
           });
         if (edits.length > 0) {
@@ -1133,7 +1133,8 @@ describe("SettingsPage", () => {
         throw new YuntaRpcError({
           code: "conflict",
           rule: "stale_revision",
-          fix: "Configuration changed on disk; reload migration plan and retry.",
+          problem: "Configuration changed on disk.",
+          fix: "Reload migration plan and retry.",
           data: { found: "sha-fresh" },
         });
       }
@@ -1164,9 +1165,8 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply migration" }));
 
     await waitFor(() => {
-      expect(
-        screen.getByText("Configuration changed on disk; reload migration plan and retry."),
-      ).toBeTruthy();
+      expect(screen.getByText("Configuration changed on disk.")).toBeTruthy();
+      expect(screen.getByText("Reload migration plan and retry.")).toBeTruthy();
     });
     await waitFor(() => {
       const planCallsAfter = callSpy.mock.calls.filter(([m]) => m === "migration.plan").length;
@@ -1236,7 +1236,10 @@ describe("SettingsPage", () => {
         } as never;
       }
       if (method === "config.check") {
-        throw new YuntaRpcError({ code: "invalid", fix: "Unknown key `bogus` in config.yaml." });
+        throw new YuntaRpcError({
+          code: "invalid",
+          problem: "Unknown key `bogus` in config.yaml.",
+        });
       }
       if (method === "adoption.promote") {
         return { ok: true } as never;

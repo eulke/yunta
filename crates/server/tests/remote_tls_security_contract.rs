@@ -2344,20 +2344,27 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
     let broken_layer = load(false).await.bundle().unwrap_err();
     assert_eq!(broken_layer.rule.as_deref(), Some("config_invalid"));
     assert!(
-        broken_layer.fix.contains("org-config.yaml")
-            && broken_layer.fix.contains("yunta daemon restart"),
-        "{}",
-        broken_layer.fix
+        broken_layer.problem.contains("org-config.yaml")
+            && broken_layer
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("yunta daemon restart"),
+        "{broken_layer:?}"
     );
     // A daemon that serves remote callers tells them no path of its configuration, and keeps
     // the path for its own log.
     let served_remotely = load(true).await;
     let told = served_remotely.bundle().unwrap_err();
     assert_eq!(told.rule.as_deref(), Some("config_invalid"));
-    assert!(!told.fix.contains("org-config.yaml"), "{}", told.fix);
+    assert!(
+        !told.problem.contains("org-config.yaml"),
+        "{}",
+        told.problem
+    );
     assert!(served_remotely
         .start_error()
-        .is_some_and(|cause| cause.fix.contains("org-config.yaml")));
+        .is_some_and(|cause| cause.problem.contains("org-config.yaml")));
     // `daemon.status` names the cause, with the path for a local reader only.
     let missing = load(false).await.view(false).missing.unwrap();
     assert_eq!(missing.code, "config_invalid");
@@ -2397,8 +2404,11 @@ async fn the_daemon_bundle_is_the_roots_of_its_layers_or_the_refusal_that_explai
         Some("network_ca_bundle_invalid".to_string())
     );
     assert!(
-        bad_bundle.fix.contains("yunta daemon restart"),
-        "{}",
-        bad_bundle.fix
+        bad_bundle
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .contains("yunta daemon restart"),
+        "{bad_bundle:?}"
     );
 }

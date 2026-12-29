@@ -57,7 +57,10 @@ impl BridgeOptions {
     pub async fn connect(&self, description: &BridgeDescription) -> Result<Bridge, NotStarted> {
         let Self { server, token, .. } = self;
         let connected = Bridge::connect(server, token, description).await;
-        connected.map_err(|why| NotStarted::failure(format!("cannot connect to `{server}`: {why}")))
+        connected.map_err(|why| {
+            let text = yunta_render::views::present_error(&why).inline_text();
+            NotStarted::failure(format!("cannot connect to `{server}`: {text}"))
+        })
     }
 
     /// The name of this program among the readers of events.
@@ -139,7 +142,7 @@ impl Error for NotStarted {}
 
 impl From<ProtocolError> for NotStarted {
     fn from(error: ProtocolError) -> Self {
-        Self::failure(error)
+        Self::failure(yunta_render::views::present_error(&error).inline_text())
     }
 }
 

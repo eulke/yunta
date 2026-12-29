@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use yunta_domain::event::{Actor, CapKind, Event, EventBody, Failure, LimitStop, TurnAllocation};
+use yunta_domain::event::{
+    Actor, CapKind, Event, EventBody, Failure, InfraCause, LimitStop, TurnAllocation,
+};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, DurationSpec, NodePath, RunId, SessionId, StepId};
 use yunta_domain::spend::{Measure, ReachedLimit, Spend, SpendLimit, Used};
@@ -418,8 +420,11 @@ impl Budgets {
                 })
             {
                 return Ok(Err(Failure::Infra {
-                    detail: "The turn has no current owner or another attempt is still unsettled"
-                        .into(),
+                    cause: InfraCause::BudgetUnavailable {
+                        detail:
+                            "The turn has no current owner or another attempt is still unsettled"
+                                .into(),
+                    },
                     retries: 0,
                 }));
             }
