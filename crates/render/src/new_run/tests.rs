@@ -2181,7 +2181,11 @@ fn draft_starts_retain_per_intent_idempotency_key_and_reset_on_edit_or_completio
 fn draft_start_distinguishes_lost_response_after_send_from_pre_send_and_preflight_errors() {
     use yunta_protocol::error::rule;
 
-    for lost_rule in [rule::DAEMON_DISCONNECTED, rule::REQUEST_TIMEOUT] {
+    for lost_rule in [
+        rule::DAEMON_DISCONNECTED,
+        rule::REQUEST_TIMEOUT,
+        rule::HTTP_BODY,
+    ] {
         let mut screen = Screen::on("tidy");
         screen.write(Field::Text, "Fix the crash");
         screen.act(Action::Start);
@@ -2210,6 +2214,7 @@ fn draft_start_distinguishes_lost_response_after_send_from_pre_send_and_prefligh
             .failed_error()
             .expect("failed_error exposes allowlisted technical metadata");
         assert_eq!(presented.technical.rule.as_deref(), Some(lost_rule));
+        assert_eq!(presented.fix.as_deref(), Some("Check runs."));
         assert_eq!(presented.technical.fault_id.as_deref(), Some("flt_lost_1"));
         assert!(!presented.technical.copy_text().contains("hidden"));
 

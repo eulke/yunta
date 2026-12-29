@@ -842,6 +842,66 @@ mod tests {
         assert_eq!(err.rule.as_deref(), Some("invalid_ca_cert"));
     }
 
+    /// A peer that reads the request and then drops or corrupts its reply may already
+    /// have acted on the request.
+    #[tokio::test]
+    async fn a_lost_or_unrelated_reply_is_not_a_failure_to_connect() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        for (body, expected_rule) in [
+            (None, rule::DAEMON_DISCONNECTED),
+            (Some("{"), rule::HTTP_BODY),
+            (
+                Some(r#"{"jsonrpc":"2.0","id":99,"result":null}"#),
+                rule::HTTP_BODY,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let peer = async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(stream);
+                let mut length = None;
+                loop {
+                    let mut header = String::new();
+                    assert!(socket.read_line(&mut header).await.unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = Some(value.trim().parse().unwrap());
+                    }
+                }
+                socket
+                    .read_exact(&mut vec![0; length.unwrap()])
+                    .await
+                    .unwrap();
+                if let Some(body) = body {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+            };
+            let connect = HttpClient::connect_with_tls_pem(
+                &endpoint,
+                "",
+                None,
+                None,
+                "test",
+                "test",
+                RunViewSurface::Cli,
+            );
+            let (result, ()) = tokio::join!(connect, peer);
+            let error = result.err().expect("the daemon never confirms the request");
+            assert!(!crate::reached_no_daemon(&error), "{error}");
+            assert_eq!(error.rule.as_deref(), Some(expected_rule), "{error}");
+            assert!(error.fix.is_some());
+        }
+    }
+
     #[test]
     fn map_http_status_error_parses_protocol_json_suppresses_html_and_maps_statuses() {
         // 1. Structured ProtocolError JSON is preserved directly.
