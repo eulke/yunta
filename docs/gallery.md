@@ -13,7 +13,7 @@ Start with the outcome you need. Every link in the table opens the real YAML def
 | Scale process to change risk | [`yunta/fragua`](../packs/fragua/workflows/fragua.yaml) | Adaptive depth (`quick`, `direct`, `thorough`) with optional spec gate and two independent reviewers. |
 | Repair a failing queued PR | [`yunta/merge-repair`](../packs/merge-repair/workflows/merge-repair.yaml) | Repaired commit against the merge-queue baseline; requires fresh human approval on the repaired SHA. |
 
-`yunta init` installs the `starter` pack (`yunta/fix`, `yunta/review`). Install other bundled packs by name (`yunta pack add fragua`) and [audit their capabilities](guides/writing-packs.md) before use.
+`yunta init` installs the `starter` pack (`yunta/fix`, `yunta/review`). Install other bundled packs by name (`yunta pack add fragua`) and [verify their contents](guides/writing-packs.md) before use.
 
 ## Explore Fragua's three depths
 
