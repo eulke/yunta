@@ -266,6 +266,8 @@ describe("YuntaWebClient", () => {
     for (const reply of [
       frame,
       { ...frame, error: null },
+      { ...frame, error: {} },
+      { ...frame, error: { code: -32602, message: 123 } },
       { ...frame, error: { code: -32602, message: "Bad input." }, result: null },
       { ...frame, result: true, id: 2 },
       { ...frame, result: true, jsonrpc: "1.0" },
@@ -282,6 +284,26 @@ describe("YuntaWebClient", () => {
     await expect(client.call("daemon.status", {})).rejects.toMatchObject({
       rule: "http_status",
       problem: "Daemon returned HTTP 502.",
+    });
+  });
+
+  it("explains a version refusal from a daemon that only sends a fix", async () => {
+    const client = new YuntaWebClient({
+      fetchImpl: async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32006,
+            message: "client protocol does not match server protocol",
+            data: { code: "incompatible", rule: "protocol_version", fix: "different protocol" },
+          },
+        }),
+    });
+    await expect(client.initialize()).rejects.toMatchObject({
+      code: "incompatible",
+      rule: "protocol_version",
+      fix: expect.stringContaining("reload"),
     });
   });
 
@@ -495,6 +517,22 @@ class FakeWebSocket {
 }
 
 describe("YuntaWsStream", () => {
+  it("never reports a connection after an incomplete initialize reply", () => {
+    const socket = new FakeWebSocket();
+    const failed = vi.fn();
+    const stream = new YuntaWsStream(
+      { onEvent: vi.fn(), onInitializeError: failed },
+      { urlFactory: () => "ws://localhost/ws", wsFactory: () => socket as unknown as WebSocket },
+    );
+    stream.start();
+    socket.open();
+    const request = JSON.parse(socket.sent[0] ?? "{}") as { id: number };
+    socket.receive({ jsonrpc: "2.0", id: request.id });
+    expect(stream.getState()).not.toBe("connected");
+    expect(failed).toHaveBeenCalledWith(expect.objectContaining({ rule: "invalid_rpc_response" }));
+    stream.stop();
+  });
+
   it("builds ws/wss URLs matching page protocol", () => {
     expect(buildWsUrl({ protocol: "http:", host: "127.0.0.1:8787" })).toBe(
       "ws://127.0.0.1:8787/ws",
