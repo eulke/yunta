@@ -1,13 +1,12 @@
-import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
-import { loadDomainWasm } from "../../lib/domainWasm";
 import { counted } from "../../lib/words";
 import type { WorkflowPlace } from "../../protocol/generated";
 import { useWorkflowSource } from "../../protocol/queries";
 import { connectionsFor } from "./StudioConnections";
+import { useStudioEngine } from "./studioEngine";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 export function StudioOutline({
@@ -22,12 +21,7 @@ export function StudioOutline({
   onOpen: () => void;
 }) {
   const source = useWorkflowSource(name, place);
-  const engine = useQuery({
-    queryKey: ["studio-preview-engine"],
-    queryFn: loadDomainWasm,
-    staleTime: Infinity,
-    retry: false,
-  });
+  const engine = useStudioEngine();
   const [yaml, setYaml] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const result = useMemo(
@@ -104,7 +98,7 @@ export function StudioOutline({
               spellCheck={false}
               value={source.data?.source ?? ""}
             />
-          ) : engine.isError ? (
+          ) : engine.error ? (
             <ErrorBanner error={engine.error} onRetry={() => void engine.refetch()} />
           ) : engine.isLoading ? (
             <LoadingSkeleton label="Loading workflow map" rows={5} />

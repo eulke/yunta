@@ -225,18 +225,15 @@ export function isChunkLoadError(error: unknown): boolean {
  * true when a reload was triggered and false when the loop guard prevents another reload.
  */
 export function tryChunkReloadRecovery(
-  storage: Pick<Storage, "getItem" | "setItem"> | undefined = typeof window !== "undefined"
-    ? window.sessionStorage
-    : undefined,
+  storage?: Pick<Storage, "getItem" | "setItem">,
   reload: () => void = () => window.location.reload(),
   now: number = Date.now(),
   currentHref: string = typeof window !== "undefined" ? window.location.href : "",
 ): boolean {
-  if (!storage) {
-    return false;
-  }
   try {
-    const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
+    const store = storage ?? (typeof window !== "undefined" ? window.sessionStorage : undefined);
+    if (!store) return false;
+    const raw = store.getItem(CHUNK_RELOAD_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as { at?: unknown; href?: unknown };
       if (
@@ -247,7 +244,7 @@ export function tryChunkReloadRecovery(
         return false;
       }
     }
-    storage.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ at: now, href: currentHref }));
+    store.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ at: now, href: currentHref }));
     reload();
     return true;
   } catch {
