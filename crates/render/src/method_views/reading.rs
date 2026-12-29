@@ -132,13 +132,43 @@ fn spoken_blocks(message: &VoiceMessage) -> Vec<Block> {
     if let Some(tool) = &message.tool_call {
         return vec![note(tool_line(tool, CallStatus::of(&message.kind)))];
     }
-    message
-        .text
-        .split("\n\n")
+    let mut blocks = Vec::new();
+    let mut text = message.text.as_str();
+    while let Some((plain, info, body)) = split_fence(text, |info| !info.contains('`')) {
+        let Some((code, _, rest)) = split_fence(body, str::is_empty) else {
+            break;
+        };
+        blocks.extend(paragraphs(plain));
+        blocks.push(Block::CodeBlock {
+            title: None,
+            caption: None,
+            language: info.split_whitespace().next().map(str::to_owned),
+            lines: code.lines().map(CodeLine::new).collect(),
+        });
+        text = rest;
+    }
+    blocks.extend(paragraphs(text));
+    blocks
+}
+
+/// The text before a fence, the label on its line, and the text after it.
+fn split_fence(text: &str, accepts: impl Fn(&str) -> bool) -> Option<(&str, &str, &str)> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(info) = line.trim().strip_prefix("```").filter(|info| accepts(info)) {
+            let (before, rest) = text.split_at(at);
+            return Some((before, info, rest.strip_prefix(line)?));
+        }
+        at += line.len();
+    }
+    None
+}
+
+fn paragraphs(text: &str) -> impl Iterator<Item = Block> + '_ {
+    text.split("\n\n")
         .map(str::trim)
         .filter(|paragraph| !paragraph.is_empty())
         .map(prose)
-        .collect()
 }
 
 /// `Bash  cargo test  failed, exit 101, 1.2 s`.
@@ -235,4 +265,49 @@ fn changed_line(line: &ChangedLine) -> CodeLine {
             ChangedLineKind::Added => CodeLineRole::Added,
             ChangedLineKind::Removed => CodeLineRole::Removed,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use surco_cli::{ColorDepth, GlyphSet, Terminal};
+    use surco_tokens::Theme;
+    use yunta_domain::id::{RunId, Timestamp};
+
+    use super::*;
+
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/blocks.rs`
+    #[test]
+    fn reading_an_agents_code_keeps_indentation_and_blank_lines() {
+        let yaml = "nodes:\n  check:\n    kind: command\n\n  review:\n    kind: gate";
+        let message = VoiceMessage {
+            run_id: RunId::example(),
+            session_id: SessionId::example(),
+            seq: 1,
+            first_seq: 1,
+            at: Timestamp::from_millis(0),
+            turn: Some(1),
+            tool_call: None,
+            kind: "voice".into(),
+            text: format!("Review this.\n```yaml\n{yaml}\n```\nDoes it fit?"),
+            stand_in: None,
+        };
+        let page = render_run_voice(&[message], &[], |_| true);
+        let terminal = Terminal::new(
+            80,
+            Theme::dark(),
+            ColorDepth::Plain,
+            GlyphSet::Unicode,
+            false,
+        );
+        let text = terminal.draw(&page);
+        assert!(
+            text.contains(&format!("Review this.\n\nyaml\n{yaml}\n\nDoes it fit?")),
+            "{text}"
+        );
+        let markdown = surco_markdown::page(&page);
+        assert!(
+            markdown.contains(&format!("```yaml\n{yaml}\n```")),
+            "{markdown}"
+        );
+    }
 }
