@@ -7,7 +7,7 @@ pub(super) mod code;
 mod finding;
 mod plan;
 mod round;
-mod task;
+mod step;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -15,16 +15,21 @@ use std::sync::Arc;
 
 use gpui::SharedString;
 use yunta_domain::document::Part;
-use yunta_domain::id::Digest;
-use yunta_protocol::thread::{RunChanges, ThreadEntry, ThreadEntryBody};
-use yunta_render::run_window::evidence::{cut_says, CHOOSE_A_LINE, NO_CHANGE, NO_LINES, NO_PLAN};
+use yunta_domain::id::{Digest, TaskId};
+use yunta_domain::plan::card::PlanPanes;
+use yunta_domain::plan::{PlannedFile, PlannedPiece};
+use yunta_protocol::thread::RunChanges;
+use yunta_render::run_window::evidence::{
+    cut_says, heading, name_of_the_cost, CHOOSE_A_LINE, NO_CHANGE, NO_LINES, NO_PLAN,
+};
 use yunta_render::run_window::{moved_says, reading_says, unread_says, Quoting};
 
 use super::piece::{Does, Piece, Telling, Voice};
 use super::record;
 use super::roll::Row;
 use super::thread::talk::Talks;
-use crate::run_window::{Evidence, Paper, RunScreen};
+use crate::run_window::plan::PlanInThread;
+use crate::run_window::{Evidence, Paper, PlanPage, RunScreen};
 use crate::workspace::DesktopStore;
 use code::{Block, CodeLine, Folds};
 
@@ -33,6 +38,9 @@ const FIRST: f32 = 12.;
 
 /// Under the last row, so it does not end against the window.
 const LAST: f32 = 20.;
+
+/// Between two pieces of a file: more than between a piece and what is said of it.
+const NEXT_PIECE: f32 = 12.;
 
 /// The code of the page on show, read and colored once.
 #[derive(Default)]
@@ -43,6 +51,7 @@ pub(super) struct Codes {
 enum Source {
     Change(Arc<RunChanges>),
     Text(String),
+    Planned(PlannedFile),
 }
 
 impl Codes {
@@ -81,6 +90,25 @@ impl Codes {
         lines
     }
 
+    /// The lines of all that a step does to `file`, for as long as it does the same.
+    fn of_a_planned_file(
+        &mut self,
+        name: &str,
+        file: &PlannedFile,
+        part: &Part,
+    ) -> Rc<Vec<CodeLine>> {
+        if let Some((Source::Planned(held), lines)) = self.held.get(name) {
+            if held == file {
+                return Rc::clone(lines);
+            }
+        }
+        let lines = code::lines_of_a_planned_file(file, part);
+        let source = Source::Planned(file.clone());
+        self.held
+            .insert(name.to_string(), (source, Rc::clone(&lines)));
+        lines
+    }
+
     pub(super) fn clear(&mut self) {
         self.held.clear();
     }
@@ -98,20 +126,48 @@ pub(super) struct Desk<'a> {
 }
 
 pub(super) fn title(screen: &RunScreen, evidence: &Evidence) -> SharedString {
-    let entries = entries(screen);
+    let plan = evidence.plan_in(screen.entries());
     let title = match evidence {
-        Evidence::Task { task, .. } => evidence
-            .task_in(entries)
-            .map_or_else(|| task.to_string(), |held| held.title.clone()),
-        Evidence::Choice { choice, .. } => choice_in(entries, evidence)
-            .map_or_else(|| choice.to_string(), |(_, held)| held.question.clone()),
-        Evidence::Plan { .. } => "The rest of the plan".to_string(),
+        Evidence::Step { step, .. } => plan
+            .and_then(|plan| name_of_the_step(screen, plan, step))
+            .unwrap_or_else(|| step.to_string()),
+        Evidence::Plan { page, .. } => match page {
+            PlanPage::Proofs => heading::PROOFS.to_string(),
+            PlanPage::Touches => heading::TOUCHES.to_string(),
+            PlanPage::Cost => {
+                (plan.and_then(|plan| title_of_the_cost(screen, plan))).unwrap_or_default()
+            }
+            PlanPage::Sources => heading::SOURCES.to_string(),
+        },
         Evidence::File { path } => path.clone(),
         Evidence::Finding { .. } => "Finding".to_string(),
-        Evidence::RoundBefore { .. } => "The round before".to_string(),
+        Evidence::RoundBefore { .. } => heading::ROUND.to_string(),
         Evidence::Record(_) => "Record".to_string(),
     };
     title.into()
+}
+
+/// The panes of `plan`, once they are read.
+fn panes_of<'a>(screen: &'a RunScreen, plan: PlanInThread) -> Option<&'a PlanPanes> {
+    let paper = screen.shelf.plans.get(plan.document)?;
+    Some(&paper.here.as_ref()?.panes)
+}
+
+/// What its page calls a step of a plan, or what its card does until the page is read.
+fn name_of_the_step(screen: &RunScreen, plan: PlanInThread, step: &TaskId) -> Option<String> {
+    let panes = panes_of(screen, plan).into_iter();
+    let mut panes = panes.flat_map(|panes| &panes.steps);
+    let of_pane = panes.find(|pane| pane.step.id == *step);
+    of_pane.map(|pane| pane.title.clone()).or_else(|| {
+        let line = plan.card.steps().find(|line| line.step.id == *step)?;
+        Some(format!("{}. {}", line.step.number, line.title.text))
+    })
+}
+
+/// What its page calls the cost of a plan, or what its card does until the page is read.
+fn title_of_the_cost(screen: &RunScreen, plan: PlanInThread) -> Option<String> {
+    let of_pane = panes_of(screen, plan).map(|panes| panes.cost.title.clone());
+    of_pane.or_else(|| name_of_the_cost(plan.card))
 }
 
 pub(super) fn rows(
@@ -120,22 +176,15 @@ pub(super) fn rows(
     quoting: Option<&Quoting>,
     desk: &mut Desk,
 ) -> Vec<Row<Piece>> {
-    let mut tell = Telling::new(screen, quoting);
+    let notes = screen.window.notes(evidence.document());
+    let mut tell = Telling::new(screen, quoting).with(notes);
     tell.part("page");
-    let entries = entries(screen);
+    let entries = screen.entries();
     match evidence {
-        Evidence::Task { document, .. } => match evidence.task_in(entries) {
-            Some(task) => task::task(&mut tell, desk, document, task),
-            None => nowhere(&mut tell),
+        Evidence::Step { .. } | Evidence::Plan { .. } => match evidence.plan_in(entries) {
+            Some(of) => plan::beside(&mut tell, desk, of, evidence),
+            None => tell.say("nowhere", 0., Voice::Soft, NO_PLAN),
         },
-        Evidence::Choice { .. } => match choice_in(entries, evidence) {
-            Some((document, choice)) => {
-                tell.say("chose", 0., Voice::Strong, choice.choice.clone());
-                super::thread::why(&mut tell, "choice", document, choice);
-            }
-            None => nowhere(&mut tell),
-        },
-        Evidence::Plan { document } => plan::rest(&mut tell, desk, document),
         Evidence::File { path } => file(&mut tell, desk, path),
         Evidence::Finding { .. } => match evidence.finding_in(entries, screen.window.run()) {
             Some(finding) => finding::finding(&mut tell, finding),
@@ -151,36 +200,12 @@ pub(super) fn rows(
     rows
 }
 
-pub(super) fn entries(screen: &RunScreen) -> &[ThreadEntry] {
-    (screen.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
-}
-
-fn choice_in<'a>(
-    entries: &'a [ThreadEntry],
-    evidence: &Evidence,
-) -> Option<(&'a Digest, &'a yunta_domain::document::PlanChoice)> {
-    let Evidence::Choice { document, choice } = evidence else {
-        return None;
-    };
-    entries.iter().rev().find_map(|entry| match &entry.body {
-        ThreadEntryBody::Plan {
-            document: at,
-            choices,
-            ..
-        } if at == document => {
-            let held = choices.iter().find(|held| held.id == *choice)?;
-            Some((at, held))
-        }
-        _ => None,
-    })
-}
-
-fn nowhere(tell: &mut Telling) {
-    tell.say("nowhere", 0., Voice::Soft, NO_PLAN);
-}
-
 /// The document of `paper`, or how its reading goes. `what` names it: `the plan`.
-pub(super) fn read<T>(tell: &mut Telling, paper: Option<&Paper<T>>, what: &str) -> Option<Arc<T>> {
+pub(super) fn read<T, V>(
+    tell: &mut Telling,
+    paper: Option<&Paper<T, V>>,
+    what: &str,
+) -> Option<Arc<T>> {
     let unread = paper.and_then(|paper| paper.unread.as_ref());
     if let Some(error) = unread {
         tell.say("unread", 8., Voice::Bad, unread_says(what, error));
@@ -236,11 +261,16 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
     let block = Block {
         name: "code",
         lines: &lines,
+        whole: &lines,
         folds: Folds::Unchanged,
         split: desk.split,
         document: None,
     };
     tell.spaced(8., |tell| code::code(tell, &block));
+    let part = Part::ChangedFile {
+        path: path.to_string(),
+    };
+    tell.notes_on("code", 6., &part, None);
     if file.cut > 0 {
         tell.say("cut", 8., Voice::Soft, cut_says(file.cut));
     }
@@ -256,16 +286,18 @@ fn planned_code(
     path: &str,
 ) {
     let proof = matches!(part, Part::ProofFile { .. });
+    let of = part.clone();
     let lines = desk.codes.of_text(name, text, |text| {
         if proof {
-            code::lines_of_text(path, text, part)
+            code::lines_of_text(path, text, of)
         } else {
-            code::lines_of_planned_code(path, text, part)
+            code::lines_of_planned_code(path, text, of)
         }
     });
     let block = Block {
         name,
         lines: &lines,
+        whole: &lines,
         folds: if proof {
             Folds::Helpers { path, source: text }
         } else {
@@ -275,4 +307,53 @@ fn planned_code(
         document: Some(document),
     };
     tell.spaced(4., |tell| code::code(tell, &block));
+    tell.notes_on(name, 6., &part, None);
+}
+
+/// What a step does to a file: each piece with what it changes, where nothing over it says so. The
+/// pieces read as one text, whose lines go on counting from one to the next.
+fn planned_file(
+    tell: &mut Telling,
+    desk: &mut Desk,
+    name: &str,
+    document: &Digest,
+    file: &PlannedFile,
+    part: &Part,
+) {
+    let whole = desk.codes.of_a_planned_file(name, file, part);
+    let mut rest = whole.as_slice();
+    for (at, piece) in file.pieces.iter().enumerate() {
+        let (lines, after) = rest
+            .split_at_checked(piece.lines().count())
+            .unwrap_or((rest, &[]));
+        rest = after;
+        // The first one is under the name of the file, and the others stand apart.
+        let above = if at == 0 { 4. } else { NEXT_PIECE };
+        let block = Block {
+            name,
+            lines,
+            whole: &whole,
+            folds: Folds::Unchanged,
+            split: false,
+            document: Some(document),
+        };
+        match piece {
+            PlannedPiece::Code { from, what, .. } => {
+                if let Some(what) = what {
+                    tell.say(
+                        &format!("{name}/what:{from}"),
+                        above,
+                        Voice::Body,
+                        what.clone(),
+                    );
+                }
+                let above = if what.is_some() { 4. } else { above };
+                tell.spaced(above, |tell| code::code(tell, &block));
+            }
+            PlannedPiece::Words { .. } => {
+                tell.spaced(above, |tell| code::words(tell, &block));
+            }
+        }
+    }
+    tell.notes_on(name, 6., part, None);
 }

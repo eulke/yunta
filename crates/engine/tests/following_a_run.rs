@@ -294,6 +294,7 @@ impl Shop {
             model: None,
             answers: Default::default(),
             expected_revision: Some(run.revision),
+            outside_plan: None,
         };
         let alice = Actor::person("alice", Surface::Cli);
         self.engine.resolve_decision(&approve, alice).await.unwrap()

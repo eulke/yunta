@@ -749,7 +749,7 @@ mod tests {
             line: String::new(),
             meter: of_25("15.6", "0", "0"),
             expected: dollars("11.2").cost.micros(),
-            tasks: 4,
+            steps: 4,
         };
         let bar = plan_fit_bar(&fit).unwrap();
         let last = bar.parts.last().unwrap();

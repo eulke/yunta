@@ -10,6 +10,7 @@ use gpui::SharedString;
 use yunta_domain::code_folds::{self, planned_lines, Fold, LineKind};
 use yunta_domain::document::{split_lines, Part, Passage};
 use yunta_domain::id::Digest;
+use yunta_domain::plan::{PlannedFile, PlannedPiece};
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind};
 use yunta_render::run_window::Quoted;
 
@@ -121,19 +122,48 @@ pub(super) fn lines_of_change(path: &str, lines: &[ChangedLine]) -> Rc<Vec<CodeL
 
 /// The lines of the code a plan proposes, which can be a patch.
 pub(super) fn lines_of_planned_code(path: &str, code: &str, part: Part) -> Rc<Vec<CodeLine>> {
-    let lines = planned_lines(code).into_iter().enumerate();
-    let lines = lines.map(|(at, line)| {
+    Rc::new(planned(path, code, 1, part))
+}
+
+/// The lines of all that a step does to a file, piece after piece, each with the number it has in
+/// the file. A piece with no code has the lines of its words.
+pub(super) fn lines_of_a_planned_file(file: &PlannedFile, part: &Part) -> Rc<Vec<CodeLine>> {
+    let lines = file.pieces.iter().flat_map(|piece| match piece {
+        PlannedPiece::Code { from, code, .. } => {
+            planned(&file.path, code, *from as usize, part.clone())
+        }
+        PlannedPiece::Words { .. } => {
+            let part = Rc::new(part.clone());
+            let lines = piece.lines().map(|(number, text)| CodeLine {
+                kind: DiffLineKind::Context,
+                number: number as usize,
+                old: None,
+                text: text.to_string().into(),
+                spans: Vec::new(),
+                emphasis: None,
+                part: Rc::clone(&part),
+            });
+            lines.collect()
+        }
+    });
+    Rc::new(lines.collect())
+}
+
+/// The lines of `code`, whose first one is the number `from`.
+fn planned(path: &str, code: &str, from: usize, part: Part) -> Vec<CodeLine> {
+    let lines = planned_lines(code).into_iter().zip(from..);
+    let lines = lines.map(|(line, number)| {
         let kind = match line.kind {
             LineKind::Context => DiffLineKind::Context,
             LineKind::Added => DiffLineKind::Added,
             LineKind::Removed => DiffLineKind::Removed,
             LineKind::Hunk => DiffLineKind::HunkHeader,
         };
-        (kind, at + 1, None, line.text)
+        (kind, number, None, line.text)
     });
     let mut lines = colored(path, lines.collect(), part);
     mark_what_changed(&mut lines);
-    Rc::new(lines)
+    lines
 }
 
 type Line<'a> = (DiffLineKind, usize, Option<usize>, &'a str);
@@ -252,6 +282,9 @@ fn side_by_side(lines: &[CodeLine]) -> Vec<(Option<CodeLine>, Option<CodeLine>)>
 pub(super) struct Block<'a> {
     pub(super) name: &'a str,
     pub(super) lines: &'a [CodeLine],
+    /// The lines of all the blocks a person reads as one text, this one among them: what they
+    /// choose can go from one to the next.
+    pub(super) whole: &'a [CodeLine],
     pub(super) folds: Folds<'a>,
     /// Side by side, which only a change can be.
     pub(super) split: bool,
@@ -279,7 +312,26 @@ pub(super) fn code(tell: &mut Telling, block: &Block) {
     }
     let rest = block.lines.get(shown_to..).unwrap_or_default();
     shown(tell, block, rest);
-    tell.notes_on(block.name, 6., &part, None);
+}
+
+/// The words of a block that has no code: a person points at all of them at once.
+pub(super) fn words(tell: &mut Telling, block: &Block) {
+    let Some(first) = block.lines.first() else {
+        return;
+    };
+    let name = format!("{}/{}", block.name, name_of(first));
+    tell.put(&name, 0., Piece::Told(block.lines.to_vec()));
+    let pointed = tell.screen.pointed();
+    let pointed = pointed.filter(|pointed| block.lines.iter().any(|line| line.ends(pointed)));
+    if let Some(pointed) = pointed {
+        acts_on(tell, block, &name, pointed, 0.);
+    }
+    for line in block.lines {
+        if let Some(place) = line.place() {
+            let name = format!("{}/{}", block.name, name_of(line));
+            tell.notes_on(&name, 4., &place.part, place.passage);
+        }
+    }
 }
 
 /// A line a person chose, or that has a note, stays in sight.
@@ -355,28 +407,33 @@ fn under_a_line(tell: &mut Telling, block: &Block, line: &CodeLine) {
     let name = format!("{}/{}", block.name, name_of(line));
     let screen = tell.screen;
     if let Some(pointed) = screen.pointed().filter(|pointed| line.ends(pointed)) {
-        let words: Vec<&str> = (block.lines.iter())
-            .filter(|line| line.is_in(pointed))
-            .map(|line| &*line.text)
-            .collect();
-        let quoted = Quoted {
-            part: pointed.part.clone(),
-            passage: pointed.passage,
-            document: block.document.cloned(),
-            removed: pointed.removed,
-            words: words.join("\n"),
-        };
-        tell.chosen(|tell| {
-            tell.inside(CODE_STARTS, |tell| {
-                tell.acts(&format!("{name}/acts"), 0., quoted);
-            });
-        });
+        acts_on(tell, block, &name, pointed, CODE_STARTS);
     }
     if !place.removed && tell.has_notes_on(&place.part) {
         tell.inside(CODE_STARTS, |tell| {
             tell.notes_on(&name, 4., &place.part, place.passage);
         });
     }
+}
+
+/// What a person does with the lines they chose, under the last one.
+fn acts_on(tell: &mut Telling, block: &Block, name: &str, pointed: &Pointed, inset: f32) {
+    let words: Vec<&str> = (block.whole.iter())
+        .filter(|line| line.is_in(pointed))
+        .map(|line| &*line.text)
+        .collect();
+    let quoted = Quoted {
+        part: pointed.part.clone(),
+        passage: pointed.passage,
+        document: block.document.cloned(),
+        removed: pointed.removed,
+        words: words.join("\n"),
+    };
+    tell.chosen(|tell| {
+        tell.inside(inset, |tell| {
+            tell.acts(&format!("{name}/acts"), 0., quoted);
+        });
+    });
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{
     AcceptedDeviation, DocumentKind, FindingsDocument, QuestionsDocument, Receipt, ReceiptSession,
-    SpecDocument, TasksDocument,
+    SpecDocument,
 };
 use yunta_domain::event::{
     Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
@@ -31,6 +31,7 @@ use yunta_domain::naming::{
     WorktreeNamingConfig,
 };
 use yunta_domain::network::NetworkSpec;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::protected::{is_rule_of_a_run, OpenedSettings};
 use yunta_domain::relay::conversations;
 use yunta_domain::spend::Prices;
@@ -48,7 +49,7 @@ use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 use yunta_workspace::run_tree::ClaimError;
 
-use crate::engine::Engine;
+use crate::engine::{refuse_while_shutting_down, Engine};
 use crate::exec_loop::confinement::{
     bind_session_proxy_with_policy, build_command_confinement, resolve_declared_secrets,
     unconditional_protected_patterns, CommandConfinementInput, ProxyBindError,
@@ -58,6 +59,7 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::left_out::{files_not_in_the_plan, steps_left_out};
 use crate::model_views::{models_run, sessions_that_went_on};
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
@@ -297,9 +299,8 @@ pub async fn execute_run_command(
             (String::new(), Vec::new())
         };
 
-    engine.append_next_event(
+    engine.append_node_start(
         run_id,
-        Actor::engine(),
         EventBody::NodeStarted {
             node: node.clone(),
             visit,
@@ -595,6 +596,7 @@ pub async fn execute_run_command(
                     Actor::engine(),
                     EventBody::TreeAudited {
                         node: node.clone(),
+                        task: None,
                         changed_paths: changed,
                         out_of_scope: out_of_scope.clone(),
                         silencers: Vec::new(),
@@ -770,6 +772,7 @@ pub(crate) fn build_open_gate_events(
             parked_session: None,
             discarded_auto,
             allowed_approvers,
+            about: None,
         },
     ));
     let waited = if let Some((opt, how)) = auto_answer {
@@ -781,6 +784,7 @@ pub(crate) fn build_open_gate_events(
                 text: None,
                 checked_revision: None,
                 how,
+                outside_plan: None,
             },
         ));
         batch.push((
@@ -1485,6 +1489,7 @@ fn open_delivery_failure_decision(
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         },
     )?;
     Ok(())
@@ -1554,9 +1559,8 @@ pub async fn execute_open_pull_request(
     visit: u32,
 ) -> Result<(), ProtocolError> {
     let head_commit = state.head_commit.clone();
-    engine.append_next_event(
+    engine.append_node_start(
         run_id,
-        Actor::engine(),
         EventBody::NodeStarted {
             node: node.clone(),
             visit,
@@ -1818,6 +1822,11 @@ pub async fn execute_open_pull_request(
         .unwrap_or_else(|| {
             render_receipt_markdown(&receipt_read, &pr_receipt, &wf_name, &fresh_events)
         });
+    let read = |digest: &Digest| engine.blobs().get(digest).ok();
+    let not_in_the_plan = files_not_in_the_plan(&engine.not_in_the_plan(run_id));
+    let left_out = steps_left_out(&fresh_events, &read);
+    let parts = left_out.into_iter().chain(not_in_the_plan).chain([body]);
+    let body = parts.collect::<Vec<_>>().join("\n\n");
 
     let forge = engine.forge_arc();
     let head_commit_for_pr = head_commit.clone();
@@ -2288,7 +2297,7 @@ fn render_receipt_markdown(
         }
     }
     if !task_phases.is_empty() {
-        out.push_str("\n### Task Verification (base -> proof -> head -> delivered)\n");
+        out.push_str("\n### Step Verification (base -> proof -> head -> delivered)\n");
         for ((owner, task_id), phases) in &task_phases {
             let duplicate = task_phases.keys().filter(|(_, tid)| tid == task_id).count() > 1;
             let label = if duplicate || owner.parent().is_some() {
@@ -2555,8 +2564,8 @@ fn build_and_store_receipt(
                     (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
                 if *doc_kind == DocumentKind::Tasks && seen_unproven_plans.insert(plan_id) {
                     if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(plan) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            for task in plan.tasks {
+                        if let Ok(plan) = serde_json::from_slice::<PlanDocument>(&bytes) {
+                            for task in plan.steps {
                                 if let Some(reason) = task.unproven {
                                     if !reason.trim().is_empty() {
                                         accepted_without_evidence.push(AcceptedDeviation {
@@ -2972,7 +2981,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         (super::DocIdentity, Option<yunta_domain::id::SessionId>),
     > = BTreeMap::new();
     let mut plan_order: Vec<super::DocIdentity> = Vec::new();
-    let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
+    let mut plan_docs: BTreeMap<Digest, PlanDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
     let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, super::DocLineageId> = BTreeMap::new();
     let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (super::DocLineageId, SpecDocument)> =
@@ -3093,7 +3102,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             let loaded = if plan_docs.contains_key(&doc_ref.digest) {
                                 true
                             } else if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
-                                if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                                if let Ok(doc) = serde_json::from_slice::<PlanDocument>(&bytes) {
                                     plan_docs.insert(doc_ref.digest.clone(), doc);
                                     true
                                 } else {
@@ -3261,7 +3270,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .filter(|(d, _)| {
                             plan_docs
                                 .get(d)
-                                .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
+                                .is_some_and(|p| p.steps.iter().any(|t| t.id == *task))
                         })
                         .map(|(d, _)| {
                             let resolved = super::infer_scoped_historical_doc_lineage(
@@ -3313,7 +3322,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 origin_seq,
                 ..
             } => match engine.blobs().get(digest) {
-                Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
+                Ok(bytes) => match serde_json::from_slice::<PlanDocument>(&bytes) {
                     Ok(doc) => {
                         let key = (node.clone(), output.clone());
                         let orig = origin_seq.unwrap_or(ev.seq.get());
@@ -3567,13 +3576,7 @@ pub fn emit_run_stopped(
     run_id: &RunId,
     reason: StopReason,
 ) -> Result<(), ProtocolError> {
-    if engine.is_shutting_down() {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_shutting_down"),
-            "daemon is shutting down",
-        ));
-    }
+    refuse_while_shutting_down(engine.is_shutting_down())?;
     engine.release_all_leases_for_run(run_id);
     engine.stop_and_fence_workers(run_id, &Actor::engine().into(), reason)
 }
@@ -3675,6 +3678,8 @@ async fn run_single_base_flake_pass(
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use yunta_domain::event::TaskCloser;
+    use yunta_testkit::plans;
 
     /// A receipt labels each session's box from what its launch recorded, so a read mode, a
     /// sandbox or a service opened on the machine afterwards, or a receipt read on another
@@ -4202,7 +4207,7 @@ mod tests {
             OutputType::Document(DocumentKind::Tasks),
         );
         let restricted_path = tmp.path().join("restricted.json");
-        std::fs::write(&restricted_path, r#"{"plan":{"summary":"x","tasks":[]}}"#).unwrap();
+        std::fs::write(&restricted_path, r#"{"plan":{"claim":"x","steps":[]}}"#).unwrap();
         let restricted_err = load_and_validate_command_outputs(
             &engine,
             &run_id,
@@ -4457,17 +4462,10 @@ mod tests {
         .unwrap();
 
         let task_id = yunta_domain::id::TaskId::parse("edit").unwrap();
-        let plan = TasksDocument {
-            summary: "Plan".into(),
-            description: None,
-            design: None,
-            choices: Vec::new(),
-            shapes: Vec::new(),
-            risks: Vec::new(),
-            out_of_scope: Vec::new(),
-            tasks: vec![yunta_domain::document::TaskItem {
+        let plan = plans::plan(
+            "Plan",
+            vec![yunta_domain::plan::PlanStep {
                 id: task_id.clone(),
-                title: "Edit".into(),
                 scope: vec!["src/**".into()],
                 criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
                     cmd: "true".into(),
@@ -4476,14 +4474,9 @@ mod tests {
                     guard: false,
                     environment: None,
                 }],
-                changes: Vec::new(),
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("step", "Edit")
             }],
-        };
+        );
         let plan_bytes = serde_json::to_vec(&plan).unwrap();
         let plan_digest = engine.blobs().put(&plan_bytes, 1_000_000).unwrap();
 
@@ -4547,6 +4540,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
         ];
@@ -4593,17 +4587,9 @@ mod tests {
         )
         .unwrap();
 
-        let plan = TasksDocument {
-            summary: "Shared plan".into(),
-            description: None,
-            design: None,
-            choices: Vec::new(),
-            shapes: Vec::new(),
-            risks: Vec::new(),
-            out_of_scope: Vec::new(),
-            tasks: vec![yunta_domain::document::TaskItem {
-                id: yunta_domain::id::TaskId::parse("edit").unwrap(),
-                title: "Edit".into(),
+        let plan = plans::plan(
+            "Shared plan",
+            vec![yunta_domain::plan::PlanStep {
                 scope: vec!["README.md".into()],
                 criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
                     cmd: "true".into(),
@@ -4612,14 +4598,10 @@ mod tests {
                     guard: true,
                     environment: None,
                 }],
-                changes: Vec::new(),
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
                 unproven: Some("verified manually".into()),
+                ..plans::step("edit", "Edit")
             }],
-        };
+        );
         let plan_bytes = serde_json::to_vec(&plan).unwrap();
         let plan_digest = engine.blobs().put(&plan_bytes, 1_000_000).unwrap();
         let mk_ev = |seq: u64, body: EventBody| Event {
@@ -4750,17 +4732,10 @@ mod tests {
         .unwrap();
 
         let task_id = yunta_domain::id::TaskId::parse("edit").unwrap();
-        let plan = TasksDocument {
-            summary: "Shared plan".into(),
-            description: None,
-            design: None,
-            choices: Vec::new(),
-            shapes: Vec::new(),
-            risks: Vec::new(),
-            out_of_scope: Vec::new(),
-            tasks: vec![yunta_domain::document::TaskItem {
+        let plan = plans::plan(
+            "Shared plan",
+            vec![yunta_domain::plan::PlanStep {
                 id: task_id.clone(),
-                title: "Edit".into(),
                 scope: vec!["src/**".into()],
                 criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
                     cmd: "true".into(),
@@ -4769,14 +4744,9 @@ mod tests {
                     guard: false,
                     environment: None,
                 }],
-                changes: Vec::new(),
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("step", "Edit")
             }],
-        };
+        );
         let plan_digest = engine
             .blobs()
             .put(&serde_json::to_vec(&plan).unwrap(), 1_000_000)
@@ -4861,6 +4831,7 @@ mod tests {
                         plan_origin: None,
                         spec_digest: None,
                         spec_origin: None,
+                        closed_by: TaskCloser::Engine,
                     },
                 ),
                 mk_ev(
@@ -4891,6 +4862,7 @@ mod tests {
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: None,
+                        about: None,
                     },
                 ),
                 mk_ev(
@@ -5084,11 +5056,12 @@ mod tests {
     #[test]
     fn same_scope_and_multi_input_byte_identical_siblings_preserve_ambiguity() {
         use crate::exec_loop::DocLineage;
-        use yunta_domain::document::{DocumentKind, TaskCriterion, TaskItem, TasksDocument};
+        use yunta_domain::document::{DocumentKind, TaskCriterion};
         use yunta_domain::event::{CallInputDocument, Event, EventBody};
         use yunta_domain::id::{
             DecisionId, Digest, NodePath, OutputName, RunId, Seq, TaskId, Timestamp,
         };
+        use yunta_domain::plan::PlanStep;
 
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
@@ -5118,13 +5091,10 @@ mod tests {
         .unwrap();
 
         let task_id = TaskId::parse("edit").unwrap();
-        let plan = TasksDocument {
-            summary: "shared plan".into(),
-            description: None,
-            design: None,
-            tasks: vec![TaskItem {
+        let plan = plans::plan(
+            "shared plan",
+            vec![PlanStep {
                 id: task_id.clone(),
-                title: "Edit".into(),
                 scope: vec!["**".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "true".into(),
@@ -5133,18 +5103,10 @@ mod tests {
                     guard: false,
                     environment: None,
                 }],
-                changes: vec![],
-                uses: vec![],
-                depends_on: vec![],
-                invariants: vec![],
-                notes: None,
                 unproven: Some("test".into()),
+                ..plans::step("step", "Edit")
             }],
-            shapes: vec![],
-            choices: vec![],
-            risks: vec![],
-            out_of_scope: vec![],
-        };
+        );
         let plan_digest = engine
             .blobs()
             .put(&serde_json::to_vec(&plan).unwrap(), 65_536)
@@ -5198,6 +5160,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5228,6 +5191,7 @@ mod tests {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -5323,6 +5287,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5353,6 +5318,7 @@ mod tests {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             mk_ev(
@@ -5441,6 +5407,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
         ]);
@@ -5497,6 +5464,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5590,6 +5558,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5631,6 +5600,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             mk_ev(
@@ -5710,6 +5680,7 @@ mod tests {
                     plan_origin: None,
                     spec_digest: None,
                     spec_origin: None,
+                    closed_by: TaskCloser::Engine,
                 },
             ),
             // Call re-enters (visit 2) and accepts a brand-new spec `spec2_digest`.

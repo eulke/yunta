@@ -5,7 +5,7 @@ use yunta_domain::config::KnownCli;
 use yunta_domain::id::{NodePath, SessionId};
 use yunta_domain::outline::SessionStanding;
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
-use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody, ThreadTask};
+use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{SessionView, ToolCallView, VoiceMessage};
 
 use super::run_window::RecordedRun;
@@ -102,7 +102,7 @@ fn came_and_went(run: &mut RecordedRun) {
         after(
             &first,
             2,
-            "The first task now proves that the short waits stay as they are.",
+            "The first step now proves that the short waits stay as they are.",
             None,
         ),
     ];
@@ -172,21 +172,7 @@ fn hands_over(run: &mut RecordedRun) {
     if let Some(ThreadEntryBody::Step { sessions, .. }) = body_of(run, at) {
         sessions.push(next.id.clone());
     }
-    let before = next.goes_on_from.as_ref();
-    for task in tasks(run).filter(|task| task.sessions.last() == before) {
-        task.sessions.push(next.id.clone());
-    }
     run.run.sessions.push(next);
-}
-
-/// The tasks of each plan of `run`.
-fn tasks(run: &mut RecordedRun) -> impl Iterator<Item = &mut ThreadTask> {
-    let entries = run.thread.entries.iter_mut();
-    let plans = entries.filter_map(|entry| match &mut entry.body {
-        ThreadEntryBody::Plan { tasks, .. } => Some(tasks),
-        _ => None,
-    });
-    plans.flatten()
 }
 
 fn body_of<'a>(run: &'a mut RecordedRun, at: &str) -> Option<&'a mut ThreadEntryBody> {
@@ -195,7 +181,7 @@ fn body_of<'a>(run: &'a mut RecordedRun, at: &str) -> Option<&'a mut ThreadEntry
     entries.find(is_it).map(|entry| &mut entry.body)
 }
 
-/// The session of the step `at`, with what it said. `by` is who works in that step and in its task.
+/// The session of the step `at`, with what it said. `by` is who works in that step.
 fn says<'a>(
     run: &'a mut RecordedRun,
     at: &str,
@@ -213,9 +199,6 @@ fn says<'a>(
     *works = Some(by.to_owned());
     *model_changed = true;
     let id = sessions.first()?.clone();
-    for task in tasks(run).filter(|task| task.sessions.contains(&id)) {
-        task.by = Some(by.to_owned());
-    }
     let mut held = run.run.sessions.iter_mut();
     let session = held.find(|session| session.id == id)?;
     Some((session, run.voice.get_mut(&id)?))

@@ -44,6 +44,7 @@ use yunta_render::method_views::{
     render_grant_preview, render_metrics_summary, render_policy_status, render_provider_prices,
     render_provider_quotas, render_workflow_usage,
 };
+use yunta_render::plan::card::Reading;
 use yunta_render::plan::{
     format_confirm_consequences, limit_to_raise, render_decision, review_brief,
 };
@@ -200,7 +201,7 @@ fn usage(models: Vec<ModelUsageView>, more: Metered) -> UsageView {
 
 fn run(short: &str, status: RunStatus, request: &str, usage: UsageView) -> RunView {
     let last = match status {
-        RunStatus::Running => StepStanding::Running,
+        RunStatus::Running | RunStatus::Held => StepStanding::Running,
         RunStatus::Waiting => StepStanding::Waiting {
             on: DecisionKind::Cap,
         },
@@ -595,11 +596,11 @@ fn held_by_its_project() -> RunView {
 /// A plan whose rest may not fit in what its run has left.
 fn tight_plan() -> DecisionView {
     let mut view = sample_limit_decision();
-    view.kind = yunta_domain::event::DecisionKind::Scope;
-    view.question = "Task retry-cap wants to change src/worker.rs. Allow it?".into();
+    view.kind = yunta_domain::event::DecisionKind::OutsidePlan;
+    view.question = "Let step 2 change src/worker.rs?\nThe worker has a wait of its own.".into();
     view.menu.remove(0);
     view.may_not_fit = Some(PlanFitView {
-        line: "$9.40 left. At the average so far, the 4 tasks that did not start may use about \
+        line: "$9.40 left. At the average so far, the 4 steps that did not start may use about \
                $11.20."
             .into(),
         meter: Meter::read(Metered {
@@ -609,7 +610,7 @@ fn tight_plan() -> DecisionView {
         })
         .unwrap(),
         expected: usd("11.2").micros(),
-        tasks: 4,
+        steps: 4,
     });
     view
 }
@@ -971,9 +972,12 @@ fn commands() -> Vec<(&'static str, Document)> {
         ),
         (
             "a run that reached its limit",
-            render_decision(&sample_limit_decision()),
+            render_decision(&sample_limit_decision(), Reading::at(NOON)),
         ),
-        ("a plan that may not fit", render_decision(&tight_plan())),
+        (
+            "a plan that may not fit",
+            render_decision(&tight_plan(), Reading::at(NOON)),
+        ),
         ("/yunta status, in a chat", render_run_in_brief(&run, None)),
         (
             "/yunta status, in a chat, with prices hidden",
@@ -1156,7 +1160,7 @@ fn a_confirmation_says_the_amount_that_was_picked() {
     let mut view = sample_limit_decision();
     let mut confirms = |written| {
         view.menu[0].grant = Some(grant(written));
-        format_confirm_consequences(1, &view.menu[0], &view, &[])
+        format_confirm_consequences(1, &view.menu[0], &view, None, &[])
     };
     let picked = WrittenAmount::Grants {
         label: "Grant the run $12 more".into(),

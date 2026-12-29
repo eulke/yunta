@@ -5,6 +5,7 @@ use yunta_domain::cluster::{worker_project, WorkerLeaseRecord, WorkerNodeRecord}
 use yunta_domain::id::Digest;
 
 use crate::postgres::{get_client, pg_err, PostgresStore};
+use crate::standing::{read_status, LIVE};
 use crate::traits::{ActiveWorkerLeaseRow, StoreError, WorkerQueueRow};
 
 async fn active_worker_slots(
@@ -270,7 +271,7 @@ impl PostgresStore {
                 return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
             };
             let run_status: String = rr.get(0);
-            if run_status != "running" && run_status != "waiting" {
+            if !read_status(&run_status).is_live() {
                 return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(run_status));
             }
             let existing = tx
@@ -458,7 +459,8 @@ impl PostgresStore {
                 .map_err(pg_err)?;
                 let rows = tx
                     .query(
-                        "SELECT wq.run_id,
+                        &format!(
+                            "SELECT wq.run_id,
                                 COALESCE(rs.project_id, ''),
                                 wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
                                 wq.source_bundle_digest, wq.work_spec_json
@@ -467,13 +469,14 @@ impl PostgresStore {
                          LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
                          LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
                          WHERE wq.pool = $1
-                           AND r.status IN ('running', 'waiting')
+                           AND r.status IN {LIVE}
                            AND COALESCE(wl.active, FALSE) = FALSE
                            AND NOT EXISTS (
                                SELECT 1 FROM decisions d
                                WHERE d.run_id = wq.run_id AND d.kind = 'failure'
                            )
-                         ORDER BY wq.enqueued_at_ms ASC, wq.run_id ASC",
+                         ORDER BY wq.enqueued_at_ms ASC, wq.run_id ASC"
+                        ),
                         &[&p_name],
                     )
                     .await
@@ -562,7 +565,7 @@ impl PostgresStore {
                     .map_err(pg_err)?;
                 let eligible_status = live_run.is_some_and(|r| {
                     let s: String = r.get(0);
-                    s == "running" || s == "waiting"
+                    read_status(&s).is_live()
                 });
                 if !eligible_status {
                     tx.rollback().await.map_err(pg_err)?;
@@ -772,7 +775,7 @@ impl PostgresStore {
                         .map_err(pg_err)?
                         .is_some_and(|r| {
                             let s: String = r.get(0);
-                            s == "running" || s == "waiting"
+                            read_status(&s).is_live()
                         });
                     if run_active {
                         let prio_s = serde_json::to_string(&wq_row.priority)?;

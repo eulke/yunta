@@ -1698,12 +1698,8 @@ pub async fn connect_local_daemon_with_handoff(
                 serde_json::json!({ "only_if_idle": true }),
             )
             .await;
-        match stop_res {
-            Ok(_)
-            | Err(ProtocolError {
-                code: ErrorCode::Unavailable,
-                ..
-            }) => {
+        match stop_res.as_ref().map_err(|err| err.code) {
+            Ok(_) | Err(ErrorCode::Unavailable) => {
                 drop(fresh);
                 let spawn_allowed = match wait_for_local_daemon_stop(
                     &opts.socket_path,
@@ -1754,7 +1750,7 @@ pub async fn connect_local_daemon_with_handoff(
                     },
                 ));
             }
-            Err(err) if err.code == ErrorCode::Conflict => {
+            Err(ErrorCode::Conflict) => {
                 return Ok((
                     fresh,
                     HandoffOutcome::SkippedWarning {

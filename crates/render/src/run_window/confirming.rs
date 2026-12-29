@@ -25,6 +25,7 @@
 //! guesses: once the decision is closed it sends the very same answer again, see
 //! [`RunWindow::ask_after_answers`].
 
+use yunta_domain::plan::approval::PlanApproval;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, PartNote, RunGrantResult,
     RunResumeParams, RunResumeResult,
@@ -34,6 +35,7 @@ use yunta_protocol::views::{
     NoteDestination, WrittenAmount,
 };
 
+use super::approving::approved_by;
 use super::deciding::{
     drift_lines, open_major_findings, proposes, repeats_its_step, written_by, Place,
 };
@@ -106,6 +108,7 @@ enum Asking {
 struct Offer {
     entry: DecisionMenuEntry,
     drift: Option<ConfigDriftView>,
+    approval: Option<PlanApproval>,
 }
 
 impl Offer {
@@ -121,6 +124,7 @@ impl Offer {
                 ..entry.clone()
             },
             drift: view.config_drift.clone(),
+            approval: approved_by(view, option).cloned(),
         })
     }
 }
@@ -643,10 +647,19 @@ impl RunWindow {
         let Asking::Answer { decision, option } = &confirming.asks else {
             return None;
         };
-        let held = || self.desks.get(decision)?.view.as_ref();
-        let view = confirming.shown.as_ref().or_else(held)?;
+        let view = self.view_to_sign(confirming, decision)?;
         let entry = view.menu.iter().find(|entry| entry.option == *option)?;
         Some((decision, entry))
+    }
+
+    /// The decision as `open` read it, and as the box had it until then.
+    fn view_to_sign<'a>(
+        &'a self,
+        open: &'a Confirming,
+        decision: &DecisionId,
+    ) -> Option<&'a DecisionView> {
+        let held = || self.desks.get(decision)?.view.as_ref();
+        open.shown.as_ref().or_else(held)
     }
 
     /// What the daemon says that the amount a person wrote would do. Only the confirmation's own
@@ -1003,6 +1016,8 @@ impl RunWindow {
             Asking::Answer { option, .. } => {
                 let (decision, entry) = self.chosen_entry()?;
                 let (text, notes) = self.what_goes(decision, entry);
+                let view = self.view_to_sign(confirming, decision)?;
+                let picked = self.picked_with(view, option);
                 let submission = DecisionSubmission {
                     answer: DecisionResolveParams {
                         run_id,
@@ -1013,6 +1028,7 @@ impl RunWindow {
                         notes,
                         model,
                         expected_revision: confirming.revision(),
+                        outside_plan: picked.map(|picked| picked.value.clone()),
                     },
                     return_after_commit: true,
                     supports_criterion_scopes: true,
@@ -1325,7 +1341,7 @@ impl RunWindow {
     fn answer_says(&self, it: &mut Confirmation, run: &RunView, open: &Confirming) -> Option<()> {
         let (decision, entry) = self.chosen_entry()?;
         let desk = self.desks.get(decision)?;
-        let view = open.shown.as_ref().or(desk.view.as_ref())?;
+        let view = self.view_to_sign(open, decision)?;
         let (text, notes) = self.what_goes(decision, entry);
         let written = self.written_amount();
         let refused = matches!(written, Some(WrittenAmount::Refused { .. }));
@@ -1344,6 +1360,9 @@ impl RunWindow {
         // Who may not see prices is not told the amount. The name of the answer says its share.
         let adds = adds.filter(|amount| !amount.is_empty());
         it.lines = what_follows(view, entry, run, adds);
+        let picked = self.picked_with(view, &entry.option);
+        let how_far = picked.map(|picked| picked.how_far.to_string());
+        it.lines.extend(how_far.map(TonedLine::plain));
         if let Some(with) = &open.with {
             it.title = format!("Confirm: Continue with {}", with.name);
             it.confirm = "Continue".to_string();
@@ -1700,9 +1719,9 @@ fn what_follows(
             )));
             lines.extend(view.config_drift.iter().flat_map(drift_lines));
         }
-        (DecisionKind::Scope | DecisionKind::Contest, _) => {
+        (DecisionKind::OutsidePlan | DecisionKind::Contest, _) => {
             lines.push(TonedLine::plain(view.question.clone()));
-            let resumes = "The agent receives your answer when the task resumes.";
+            let resumes = "The agent receives your answer when the step resumes.";
             lines.push(TonedLine::plain(resumes));
         }
         _ => {}
@@ -1726,14 +1745,15 @@ fn what_follows(
         lines.push(TonedLine::plain(format!("Goes back to {back}.{left}")));
     } else if !entry.next_nodes.is_empty() && !is_said {
         let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
-        let tasks = entry.next_task_count;
-        let tasks = tasks.map(|count| format!(" ({})", counted(count, "task", "tasks")));
+        let steps = entry.next_task_count;
+        let steps = steps.map(|count| format!(" ({})", counted(count, "step", "steps")));
         lines.push(TonedLine::plain(format!(
             "Goes on to {}{}.",
             next.join(", "),
-            tasks.unwrap_or_default()
+            steps.unwrap_or_default()
         )));
     }
+    lines.extend(entry.leaves_undone.clone().map(TonedLine::plain));
     if !entry.settles_findings.is_empty() {
         let settled = entry.settles_findings.iter();
         let settled: Vec<String> = settled.map(|(kind, n)| format!("{n} {kind}")).collect();
@@ -1796,7 +1816,7 @@ fn notes_going(
 /// `by` wrote it, or the reader did.
 fn note_going(to: &NoteDestination, by: Option<&str>, words: &str) -> NoteGoing {
     let mut goes = match (to.target_kind.as_str(), &to.target_name) {
-        ("task", Some(name)) => TonedLine::plain(format!("Goes to task {name}.")),
+        ("task", Some(name)) => TonedLine::plain(format!("Goes to step {name}.")),
         ("no_session" | "none", _) | (_, None) => TonedLine::caution("Reaches nobody."),
         (_, Some(name)) => TonedLine::plain(format!("Goes to {name}.")),
     };

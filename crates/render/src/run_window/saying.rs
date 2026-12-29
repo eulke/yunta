@@ -8,7 +8,7 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::mark::Marked;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::{
-    ChangedFile, CheckFailure, ChecksState, DecisionState, PlanStanding, ThreadEntryBody,
+    ChangedFile, CheckFailure, ChecksState, DecisionState, ThreadEntryBody,
 };
 use yunta_protocol::views::PullRequestView;
 
@@ -53,7 +53,8 @@ fn about(ms: u64) -> String {
 }
 
 /// When something that is to come comes: `in 3 h`, or `any moment` once its time is past.
-pub(super) fn due(at: Timestamp, now: Timestamp) -> String {
+#[must_use]
+pub fn due(at: Timestamp, now: Timestamp) -> String {
     match u64::try_from(at.as_millis().saturating_sub(now.as_millis())) {
         Ok(left) if left > 0 => format!("in {}", about(left)),
         _ => "any moment".to_string(),
@@ -134,21 +135,6 @@ pub fn lines_changed(files: &[ChangedFile]) -> (usize, usize) {
     let added = files.iter().map(|file| file.added).sum();
     let removed = files.iter().map(|file| file.removed).sum();
     (added, removed)
-}
-
-/// The title of a plan's card and, for a plan another round took the place of, its one line.
-#[must_use]
-pub fn plan_says(standing: PlanStanding, round: u32) -> String {
-    // by hand: the title of a card, whose subject is the plan
-    match standing {
-        PlanStanding::Proposed => "Plan".to_string(),
-        PlanStanding::Building => "Building the plan".to_string(),
-        PlanStanding::Built => "Plan built".to_string(),
-        PlanStanding::Replaced => format!(
-            "Plan, round {round} · replaced by round {}",
-            round.saturating_add(1)
-        ),
-    }
 }
 
 /// The line of a run of the checks: `tests · 1 check passed`, `Checks · 1 of 3 failed`.

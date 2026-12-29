@@ -260,6 +260,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
         parked_session: Some(session.clone()),
         discarded_auto: None,
         allowed_approvers: None,
+        about: None,
     });
     for (seq, body) in (1..).zip(bodies) {
         engine
@@ -299,7 +300,7 @@ async fn clients_must_distinguish_base_proof_from_full_approval() {
             )
             .await;
         assert_eq!(
-            reply.error.and_then(|e| e.data.rule).as_deref(),
+            reply.error.and_then(|e| e.data.into_inner().rule).as_deref(),
             Some("criterion_scopes_required")
         );
         assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, rev);
@@ -2128,6 +2129,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         })
         .unwrap();

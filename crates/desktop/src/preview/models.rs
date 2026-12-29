@@ -60,6 +60,8 @@ runners:
     effort: low
   auditor:
     provider: acme-agent
+permissions:
+  outside_plan: { go_on_in: [docs/**, CHANGELOG.md] }
 commands:
   test:
     cmd: cargo test

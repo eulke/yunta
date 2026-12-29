@@ -2,9 +2,9 @@
 //! words, and under them what the person sent and the run does not have yet.
 //!
 //! An entry is painted as [`Piece`]s, which keep their names while the run goes on: the card of a
-//! plan is one piece for each task, and an open step one for each thing its agent said. A piece
-//! that says what it said in the last frame is not painted again, so a run of hundreds of entries
-//! costs what changed in it.
+//! plan is one piece for each of its rows, and an open step one for each thing its agent said. A
+//! piece that says what it said in the last frame is not painted again, so a run of hundreds of
+//! entries costs what changed in it.
 //!
 //! What repeated by itself is inside the row of its last visit. The words of the visits, which an
 //! open row says last, open those rows one line each, and each line opens what it had inside.
@@ -18,23 +18,22 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use surco_tokens::Tone;
 use yunta_domain::breakdown::{counted, Breakdown};
-use yunta_domain::document::{FindingSeverity, PlanChoice};
+use yunta_domain::document::FindingSeverity;
 use yunta_domain::event::RunFollows;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
-use yunta_domain::mark::{Answerer, Mark, Marked};
+use yunta_domain::mark::{Mark, Marked};
 use yunta_protocol::thread::{
-    ChangedFile, ChecksState, DecisionState, PlanStanding, TaskState, ThreadEntry, ThreadEntryBody,
-    ThreadTask, VisitState, VisitsSign,
+    ChangedFile, ChecksState, DecisionState, ThreadEntry, ThreadEntryBody, VisitState, VisitsSign,
 };
 use yunta_protocol::views::FindingView;
-use yunta_render::mark::{tone_of, who_answers_a_task};
+use yunta_render::mark::tone_of;
 use yunta_render::relay::{Along, Relay, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::evidence::{
-    choice_adds, empty_says, recovery_says, rest_says, short_commit, PRINTED_NOTHING,
+    empty_says, recovery_says, short_commit, PRINTED_NOTHING,
 };
 use yunta_render::run_window::{
     checks_say, decision_says, failure_says, files_say, followed_says, follows_say, lines_changed,
-    message_says, moved_says, opened_says, outcome_rows, plan_says, span, visits_say, EarlierRow,
+    message_says, moved_says, opened_says, outcome_rows, span, visits_say, EarlierRow, KeptNote,
     LineTone, MessageState, QuestionControl, QuestionRow, QuestionsCard, Said, StepAmount,
     TalkLine, Ticket, TonedLine, ToolGroup, ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK, TOOLS,
 };
@@ -44,10 +43,12 @@ use super::super::figure::{explained, Inks};
 use super::super::text_box::written_text;
 use super::super::usage;
 use super::pen::{
-    after, behind, flow, indented, pressing, rows, Pen, RowInk, SIDES_GAP, SIGN_CELLS,
+    after, behind, flow, indented, pressing, rows, warning, Pen, RowInk, SIDES_GAP, SIGN_CELLS,
 };
+use super::plan;
 use crate::geometry::{display_width, keep_end};
 use crate::state::run::laid::{How, Memo, Piece, PieceId, RelayAt, Roll, Row, StepColumns, Stop};
+use crate::state::run::plan::PlanEntry;
 use crate::state::run::{has_something_inside, Fold, RunScreen};
 
 /// The rows of a request or a message that show before anybody asks for the rest: what it is
@@ -63,7 +64,7 @@ const INSIDE: usize = 2;
 /// The cells of the number of a visit: `1st`.
 const ORDINAL: usize = 3;
 
-/// The cells the words of a task and of a choice start at, after its number.
+/// The cells the words of a row start at, after its sign.
 const NUMBERED: usize = 3;
 
 /// The cells of the names of what an outcome says: the longest is `Pull request`.
@@ -122,12 +123,12 @@ pub(super) fn why_there_is_none(screen: &RunScreen) -> Vec<TonedLine> {
     if screen.window.thread().is_some() {
         return Vec::new();
     }
-    let header = screen.window.header(screen.now).into_iter();
+    let header = screen.header().into_iter();
     let lines = header.flat_map(|header| header.lines);
     lines.filter(|line| line.tone == LineTone::Bad).collect()
 }
 
-/// What one session said and did, for whoever reads about the task it worked on with the others
+/// What one session said and did, for whoever reads about the step it worked on with the others
 /// of `row`.
 pub(super) fn talk(
     screen: &RunScreen,
@@ -215,7 +216,7 @@ impl Telling<'_> {
             ThreadEntryBody::Step { .. } | ThreadEntryBody::Checks { .. } => {
                 self.screen.is_entry_open(entry)
             }
-            ThreadEntryBody::Plan { standing, .. } => *standing != PlanStanding::Replaced,
+            ThreadEntryBody::Plan { card, .. } => !self.screen.is_card_folded(&entry.id, card),
             ThreadEntryBody::Decision { state, .. } => match state {
                 DecisionState::Open { .. } => true,
                 DecisionState::Answered { text, notes, .. } => text.is_some() || !notes.is_empty(),
@@ -268,17 +269,20 @@ impl Telling<'_> {
                     memo.entry(entry, How::Step(self.columns), paint).to_vec()
                 }
             }
-            ThreadEntryBody::Plan { choices, tasks, .. } => {
-                let is_open =
-                    |choice: &PlanChoice| open(Fold::Choice(id.clone(), choice.id.clone()));
-                let how = How::Plan {
-                    answerers: tasks.iter().map(|it| self.who_answers(it.state)).collect(),
-                    choices: choices.iter().map(is_open).collect(),
-                    quotes: choices.iter().map(|it| self.quotes(id, it)).collect(),
-                    rest: self.rest_of_the_plan(id),
-                    notes: self.screen.window.notes(),
-                };
-                memo.entry(entry, how, || self.plan(entry)).to_vec()
+            ThreadEntryBody::Plan {
+                document,
+                card,
+                sessions,
+                ..
+            } => {
+                let now = self.screen.card_now(PlanEntry {
+                    id,
+                    document,
+                    card,
+                    sessions,
+                });
+                let paint = || plan::paint(self.pen, id, card, &now);
+                memo.entry(entry, How::Card(now.clone()), paint).to_vec()
             }
             ThreadEntryBody::Checks { state, .. } => {
                 let is_open = self.screen.is_entry_open(entry);
@@ -906,186 +910,6 @@ impl Telling<'_> {
 
     // The cards.
 
-    fn plan(&self, entry: &ThreadEntry) -> Vec<Piece> {
-        let ThreadEntryBody::Plan {
-            round,
-            standing,
-            decision,
-            headline,
-            summary,
-            tasks,
-            choices,
-            ..
-        } = &entry.body
-        else {
-            return Vec::new();
-        };
-        let id = &entry.id;
-        let theme = self.pen.theme;
-        let title = plan_says(*standing, *round);
-        if *standing == PlanStanding::Replaced {
-            return vec![self.fact(id, "", &title, standing.mark())];
-        }
-        let mut pieces = Vec::new();
-        let mut left = self.pen.row().say(title, theme.primary()).gap(1);
-        let is_counted = *standing != PlanStanding::Proposed;
-        let before = decision.as_ref().filter(|_| *round > 1);
-        let says = match before {
-            // The count takes the place of the words that say what changed.
-            Some(_) if is_counted => format!("round {round}"),
-            _ if is_counted => String::new(),
-            _ => self.pen.clean(headline),
-        };
-        left = match before {
-            Some(decision) => {
-                let stop = Stop::RoundBefore(decision.clone());
-                left.stop(stop, says, theme.tone(Tone::Accent))
-            }
-            None => left.say(says, theme.muted()),
-        };
-        if is_counted {
-            // One cell stands after the title already.
-            let gap = if before.is_some() { SIDES_GAP } else { 1 };
-            let states = tasks.iter().map(|task| task.state);
-            let built = Breakdown::read_by(|state| self.who_answers(*state), states);
-            left = left.gap(gap).then(self.pen.filled(&built));
-        }
-        let mut head = vec![self.pen.end(left)];
-        head.extend(rows(self.pen.body(summary)));
-        pieces.push(Piece::new(PieceId::Entry(id.clone()), head).counted());
-        for (at, task) in tasks.iter().enumerate() {
-            let name = PieceId::part(id, format!("task {}", task.id));
-            pieces.push(Piece::new(name, self.task(id, at + 1, task)));
-        }
-        if !choices.is_empty() {
-            let title = vec![
-                Row::default(),
-                self.pen
-                    .end(self.pen.row().say("Choices made for you", theme.primary())),
-            ];
-            pieces.push(Piece::new(PieceId::part(id, "choices"), title));
-        }
-        for choice in choices {
-            let name = PieceId::part(id, format!("choice {}", choice.id));
-            pieces.push(Piece::new(name, self.choice(id, choice)));
-        }
-        if let Some(rest) = self.rest_of_the_plan(id) {
-            let row = self.pen.row().gap(NUMBERED).stop(
-                Stop::RestOfPlan(id.clone()),
-                self.pen.clean(&rest),
-                theme.muted(),
-            );
-            let rows = vec![Row::default(), self.pen.end(row)];
-            pieces.push(Piece::new(PieceId::part(id, "rest"), rows));
-        }
-        pieces
-    }
-
-    fn task(&self, entry: &str, number: usize, task: &ThreadTask) -> Vec<Row> {
-        let theme = self.pen.theme;
-        let mark = task.state.mark();
-        // Its number is what it is called by until somebody works on it.
-        let sign = match mark {
-            Mark::NotStarted => number.to_string(),
-            mark => theme.glyph(mark).to_string(),
-        };
-        let stop = Stop::Task {
-            entry: entry.to_string(),
-            task: task.id.clone(),
-        };
-        let gap = NUMBERED.saturating_sub(sign.chars().count()).max(1);
-        let left = (self.pen.row()).say(sign, theme.sign(mark)).gap(gap).stop(
-            stop,
-            self.pen.clean(&task.title),
-            theme.body(),
-        );
-        let works = task.by.as_deref();
-        let works = works.filter(|_| task.state == TaskState::Running);
-        let works = works.map(|by| self.pen.clean(by));
-        // Who builds it goes under a title that it would cut.
-        let room = self.pen.cells.saturating_sub(left.used + SIDES_GAP);
-        let (beside, under) = match works {
-            Some(by) if display_width(&by) > room => (None, by),
-            by => (by, String::new()),
-        };
-        let at = task.commit.as_deref().map(short_commit).or(beside);
-        let right = match (at, &task.change) {
-            (Some(at), _) => self.pen.row().say(at, theme.muted()),
-            (None, Some(_)) => self.pen.row().say("changed", theme.changed()),
-            (None, None) => self.pen.row(),
-        };
-        let mut painted = vec![self.pen.between(left, right)];
-        // `changed` stands where the eye goes for what is new, and the rest of it reads after.
-        let covers = task.change.as_ref().filter(|change| *change != "changed");
-        let paths = task.paths.join(", ");
-        let facts = [under.as_str(), &paths, task.proof.words()];
-        let facts = facts.into_iter().chain(covers.map(String::as_str));
-        let facts: Vec<&str> = facts.filter(|fact| !fact.is_empty()).collect();
-        let pen = self.pen.narrower(NUMBERED);
-        painted.extend(indented(NUMBERED, pen.muted(&facts.join(" · "))));
-        painted
-    }
-
-    fn choice(&self, entry: &str, choice: &yunta_domain::document::PlanChoice) -> Vec<Row> {
-        let theme = self.pen.theme;
-        let pen = self.pen.narrower(NUMBERED);
-        let fold = Fold::Choice(entry.to_string(), choice.id.clone());
-        let open = self.screen.is_open(&fold, false);
-        let mut painted = indented(NUMBERED, pen.muted(&choice.question));
-        let stop = Stop::Choice {
-            entry: entry.to_string(),
-            choice: choice.id.clone(),
-        };
-        let left = self.pen.row().gap(NUMBERED);
-        let left = left.stop(stop, pen.clean(&choice.choice), theme.body());
-        let right = self.pen.row().say(self.fold_sign(open), theme.muted());
-        painted.push(self.pen.between(left, right));
-        let part = yunta_domain::document::Part::Choice {
-            id: choice.id.clone(),
-        };
-        if open {
-            painted.extend(indented(NUMBERED, choice_words(pen, choice)));
-        }
-        painted.extend(shifted_by(
-            NUMBERED,
-            notes_on(self.screen, pen, &part, None),
-        ));
-        if open {
-            let link = theme.tone(Tone::Accent);
-            let mut acts = self.pen.row().gap(NUMBERED);
-            if let Some(words) = self.quotes(entry, choice) {
-                let quote = Stop::QuoteChoice {
-                    entry: entry.to_string(),
-                    choice: choice.id.clone(),
-                };
-                acts = acts.stop(quote, words, link).gap(INSIDE);
-            }
-            let ask = Stop::AskChoice {
-                entry: entry.to_string(),
-                choice: choice.id.clone(),
-            };
-            painted.push(self.pen.end(acts.stop(ask, "Ask about this", link)));
-        }
-        painted
-    }
-
-    /// The last row of a plan's card, once the plan is here.
-    fn rest_of_the_plan(&self, entry: &str) -> Option<String> {
-        let document = self.screen.document_of(entry)?;
-        let read = self.screen.reads.plan(&document)?;
-        // Every plan can be read whole, which is where a person says something about all of it.
-        Some(rest_says(&read.plan).unwrap_or_else(|| "The whole plan".to_string()))
-    }
-
-    fn who_answers(&self, task: TaskState) -> Answerer {
-        who_answers_a_task(self.screen.window.run(), task)
-    }
-
-    fn quotes(&self, entry: &str, choice: &PlanChoice) -> Option<String> {
-        let quoted = self.screen.quoted_choice(entry, &choice.id)?;
-        Some(self.screen.window.quoting()?.words(&quoted))
-    }
-
     /// The run's own checks over a commit: a line, with what the ones that failed printed inside,
     /// or a card while that is what matters.
     fn checks(&self, entry: &ThreadEntry, open: bool) -> Vec<Piece> {
@@ -1249,11 +1073,10 @@ impl Telling<'_> {
             let pen = self.pen.narrower(INSIDE);
             let mut painted = self.pen.with_sign(state.mark(), pen.bold(&waits.question));
             painted.extend(indented(INSIDE, pen.muted(&waits.detail)));
-            if let Some(caution) = &waits.caution {
-                painted.extend(indented(
-                    INSIDE,
-                    pen.prose(caution, theme.tone(Tone::Warning)),
-                ));
+            let warns = |says: &str| indented(INSIDE, pen.prose(says, theme.tone(Tone::Warning)));
+            painted.extend(waits.caution.iter().flat_map(|says| warns(says)));
+            if let Some(files) = &waits.not_in_the_plan {
+                painted.extend(warning(warns(&files.says), &files.opens));
             }
             if waits.answerable {
                 let stop = Stop::Answer(waits.decision);
@@ -1561,28 +1384,16 @@ pub(super) fn finding_rows(pen: Pen<'_>, entry: &str, finding: &FindingView) -> 
     painted
 }
 
-/// Why an agent chose what it chose for the person, and what it passed over.
-pub(super) fn choice_words(
-    pen: Pen<'_>,
-    choice: &yunta_domain::document::PlanChoice,
-) -> Vec<ratatui::text::Line<'static>> {
-    let mut lines = pen.body(&choice.why);
-    for says in choice_adds(choice) {
-        lines.extend(pen.muted(&says));
-    }
-    lines
-}
-
-/// The notes of the person on a place, where the place is shown.
+/// Those of `notes` on a place, where the place is shown.
 pub(super) fn notes_on(
-    screen: &RunScreen,
+    notes: Vec<KeptNote>,
     pen: Pen<'_>,
     part: &yunta_domain::document::Part,
     line: Option<u32>,
 ) -> Vec<Row> {
     let theme = pen.theme;
     let mut painted = Vec::new();
-    for note in screen.window.notes() {
+    for note in notes {
         let ends = note.passage.map(|passage| passage.end);
         if note.part != *part || ends != line {
             continue;

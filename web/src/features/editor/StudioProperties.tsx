@@ -13,6 +13,7 @@ const labels: Record<string, string> = {
   spec: "Specification",
   when: "Run when",
   knowledge_rag: "Knowledge sources",
+  outside_plan: "Outside the plan",
 };
 
 const choices: Record<string, string[]> = {
@@ -56,6 +57,7 @@ export type ApplyEdit = (edit: WorkflowEditOp, then?: WorkflowEditOp) => boolean
 
 export function StudioProperties({
   runners,
+  outsidePlan,
   connections,
   node,
   properties,
@@ -68,6 +70,8 @@ export function StudioProperties({
 }: {
   /** Who runs it, which is chosen among the runners of the project. */
   runners: ReactNode;
+  /** How far it goes by itself, in a control of its own. `null` leaves it a field of text. */
+  outsidePlan: ReactNode;
   connections: ReactNode;
   node: WasmGraphNode | null;
   properties: [string, string | null][];
@@ -84,7 +88,10 @@ export function StudioProperties({
   const limitDraft = open?.kind === "limit" ? open : null;
   const values = new Map(properties);
   const fields = properties.filter(
-    ([key]) => !LIMIT_KEYS.includes(key) && (!node || !hasRunner(node) || !RUNNER_KEYS.has(key)),
+    ([key]) =>
+      !LIMIT_KEYS.includes(key) &&
+      (!node || !hasRunner(node) || !RUNNER_KEYS.has(key)) &&
+      (outsidePlan === null || key !== "outside_plan"),
   );
   const keys = new Map(fields);
   const first = mainFields[node?.kind ?? ""] ?? [];
@@ -232,6 +239,7 @@ export function StudioProperties({
         />
       ) : null}
       <section className="space-y-3">
+        {outsidePlan}
         {remaining.map(field)}
         {!readOnly && absent.length > 0 && (
           <select

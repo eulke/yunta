@@ -1,6 +1,6 @@
 import { ArrowRightLeft } from "lucide-react";
 import { UsageMeter } from "../../../components/UsageMeter";
-import { markOf, wordOf } from "../../../lib/marks";
+import { markOf } from "../../../lib/marks";
 import type { ThreadEntry } from "../../../protocol/generated";
 import { spoken } from "../../models/relay";
 import type { Step } from "../evidenceWords";
@@ -27,9 +27,7 @@ export function StepRow({
   const { live } = useRunScreen();
   const { state } = step;
   // One that waits says who must answer, which only the run knows.
-  const word = useOfWindow(live, ({ run }) =>
-    run ? visitStands(run, step.node, state).word : wordOf("VisitState", state),
-  );
+  const word = useOfWindow(live, ({ run }) => visitStands(run, step).word);
   const shows = open ?? opensByItself(step);
   const says = shows ? (step.by ?? step.summary) : step.summary || step.by;
   return (

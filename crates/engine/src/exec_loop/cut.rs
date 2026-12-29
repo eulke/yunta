@@ -7,7 +7,8 @@
 //! that something cut instead: the answer to what its session asked, and a run that goes on by
 //! itself after a restart of the daemon. They go on with the last session of that work, with the
 //! same one of the line, or with the next one when that session was lost to a cause that hands
-//! over.
+//! over. A failure of its node ends the work of a session, except that of one that asked a person
+//! about a step: another step failed, and this one goes on with the answer.
 //!
 //! The log says which of the two a visit is and where the line was, because the process that was
 //! walking it is gone. The rejected alternative, starting every visit at the top, asks the first
@@ -15,7 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use yunta_domain::event::{ActorKind, DecisionKind, Event, EventBody, SessionFailureCause};
+use yunta_domain::event::{
+    ActorKind, DecisionKind, Event, EventBody, SessionFailureCause, PLAN_REPLACED,
+};
 use yunta_domain::id::{DecisionId, ProviderId, RunnerName, SessionId};
 
 use crate::exec_loop::prompt::{events_of_this_call, ResolvedRunner};
@@ -128,7 +131,17 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
     for event in events {
         let body = &event.body;
         if ends(body, work) {
-            last = None;
+            // What a step beside this one came to takes nothing from what a person is asked, or
+            // answered with nobody there to read it.
+            let of_a_step_beside = work.task.is_some()
+                && matches!(
+                    body,
+                    EventBody::NodeFailed { .. } | EventBody::NodeRouted { .. }
+                );
+            let is_asked = |open: &Open<'_>| !open.asks.is_empty() || open.answered;
+            if !(of_a_step_beside && last.as_ref().is_some_and(is_asked)) {
+                last = None;
+            }
             continue;
         }
         if let EventBody::SessionOpened {
@@ -202,7 +215,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
                 decision,
                 decision_kind:
                     kind @ (DecisionKind::Questions
-                    | DecisionKind::Scope
+                    | DecisionKind::OutsidePlan
                     | DecisionKind::Contest
                     | DecisionKind::JudgeChange
                     | DecisionKind::Reopen),
@@ -216,6 +229,7 @@ fn last_open<'e>(events: &'e [Event], work: Work<'_>) -> Option<Open<'e>> {
             } => match open.asks.remove(decision) {
                 // The run goes back to an earlier step, and this one begins again after it.
                 Some(DecisionKind::Reopen) if option.as_str() != "keep" => last = None,
+                Some(_) if option.as_str() == PLAN_REPLACED => last = None,
                 Some(_) => open.answered = true,
                 None => {
                     let asked_nothing = open.asks.is_empty() && !open.answered;
@@ -368,6 +382,7 @@ mod tests {
             parked_session: Some(id(number)),
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         }
     }
 
@@ -382,6 +397,7 @@ mod tests {
             text: None,
             checked_revision: None,
             how: DecisionResolutionHow::Person,
+            outside_plan: None,
         }
     }
 
@@ -422,6 +438,7 @@ mod tests {
             plan_origin: None,
             spec_digest: None,
             spec_origin: None,
+            closed_by: yunta_domain::event::TaskCloser::Engine,
         }
     }
 
@@ -505,7 +522,7 @@ mod tests {
     /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`
     #[test]
     fn a_line_goes_on_where_the_log_says_its_work_was_cut() {
-        use DecisionKind::{Questions, Reopen};
+        use DecisionKind::{OutsidePlan, Questions, Reopen};
         let opus = |number| opens(number, "builder claude opus high");
         let astra = |number| opens(number, "spare codex astra low");
         let fails = || EventBody::NodeFailed {
@@ -597,6 +614,42 @@ mod tests {
                 "a step that failed",
                 daemon,
                 vec![opus(1), turn(1), lost(1, Some(FLAGGED)), fails()],
+                "begins",
+            ),
+            (
+                "a step beside it that failed while the question waits",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    fails(),
+                    answer("approve"),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "a step beside it that failed before anybody read the answer",
+                person,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    answer("approve"),
+                    fails(),
+                    routed(),
+                ],
+                "0 handle-1, answered",
+            ),
+            (
+                "a question of a plan that another one replaced",
+                daemon,
+                vec![
+                    opus(1),
+                    turn(1),
+                    asks(1, OutsidePlan),
+                    answer(PLAN_REPLACED),
+                ],
                 "begins",
             ),
             (

@@ -10,14 +10,6 @@ yunta_domain::marks! {
         SentBack => SentBack,
         Asked => Asked,
     }
-    crate::thread::TaskState, asks in Waiting {
-        Proposed => NotStarted,
-        Pending => NotStarted,
-        Running => Running,
-        Stopped => Stopped,
-        Done => Done,
-        Failed => Failed,
-    }
     crate::thread::ChecksState {
         Running => Running,
         Passed => Done as "passed",
@@ -28,13 +20,6 @@ yunta_domain::marks! {
         Answered => Done as "answered",
         Closed => NotNeeded as "closed",
     }
-    // Nobody builds a plan that is only proposed. The gate that shows it is what asks.
-    crate::thread::PlanStanding {
-        Proposed => NotStarted as "proposed",
-        Building => Running,
-        Built => Done as "built",
-        Replaced => NotNeeded as "replaced",
-    }
     crate::side_chat::ExchangeState {
         Answering => Running as "answering",
         Answered => Done as "answered",
@@ -43,7 +28,7 @@ yunta_domain::marks! {
     }
     crate::views::NoteState {
         Pending => NotStarted as "not carried yet",
-        WaitingForTask => NotStarted as "waits for its task",
+        WaitingForTask => NotStarted as "waits for its step",
         Carried => Done as "carried",
         ReachedNoSession => Failed as "reached no session",
     }

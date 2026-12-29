@@ -44,9 +44,10 @@ use yunta_domain::environment::{
     DEFAULT_ENV_MAX_TTL_SECS,
 };
 use yunta_domain::event::{
-    Actor, CapKind, DecisionResolutionHow, Event, EventBody, RunStatus, StopReason, Surface,
+    Actor, CapKind, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, StopReason,
+    Surface, TaskRef,
 };
-use yunta_domain::id::{OptionId, RunId, Timestamp};
+use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, Seq, TaskId, Timestamp};
 use yunta_domain::initiative::{
     InitiativeSpec, InitiativeStageRuntime, InitiativeStageSpec, InitiativeStageStatus,
     InitiativeState, UpstreamNoChangesPolicy,
@@ -69,7 +70,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{
-    PreflightIssueKind, PreflightReport, PullRequestView, RunView, SubscriptionEvent,
+    ExpectedRevision, PreflightIssueKind, PreflightReport, PullRequestView, RunView,
+    SubscriptionEvent, WorkflowPlace,
 };
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
@@ -449,6 +451,14 @@ fn fixture_of(places: u32, mode: ProtocolTestMode) -> Fixture {
         hold,
         now,
         at_the_next_look,
+    }
+}
+
+impl Fixture {
+    fn has_workflow(&self, name: &str, text: &str) {
+        let (place, absent) = (WorkflowPlace::Project, ExpectedRevision::Absent);
+        let workflows = self.engine.workflows();
+        workflows.save(name, &place, text, &absent).unwrap();
     }
 }
 
@@ -1092,6 +1102,84 @@ async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
     assert_eq!(again.rule.as_deref(), Some("delivery_seen"));
 }
 
+/// A run whose steps all wait holds none of `limits.parallel_runs`, so another starts meanwhile.
+/// The answer that sets it going is refused as any other start with no place, changes nothing, and
+/// goes in once there is one.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`, `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn an_answer_that_wakes_a_run_at_rest_needs_a_place() {
+    let (fx, run) = stopped_on_its_first_session().await;
+    let work = NodePath::parse("work").unwrap();
+    let decision = DecisionId::from_parts(1_780_000_000_000, 1);
+    let rests = vec![
+        EventBody::RunResumed {
+            runner_override: None,
+            step: None,
+            versions: BTreeMap::new(),
+        },
+        EventBody::NodeStarted {
+            node: work.clone(),
+            visit: 2,
+            base_commit: "a".repeat(40),
+            reads: vec![],
+            run_changed_digest: None,
+        },
+        EventBody::DecisionOpened {
+            decision: decision.clone(),
+            decision_kind: DecisionKind::StartStep,
+            node: work.clone(),
+            menu: vec![],
+            commit: None,
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+            allowed_approvers: None,
+            about: Some(TaskRef {
+                node: work.clone(),
+                task: TaskId::parse("release").unwrap(),
+                plan: Seq::FIRST,
+            }),
+        },
+        EventBody::TasksRested {
+            node: work,
+            visit: 2,
+        },
+    ];
+    let rests = rests.into_iter().map(|body| (Actor::engine(), body));
+    let at = Timestamp::from_millis(NOW_MS);
+    let store = fx.engine.store_arc();
+    let written = store.append_next_batch(&run, at, rests.collect()).unwrap();
+    assert!(written.is_some());
+    assert_eq!(fx.engine.get_run(&run).unwrap().status, RunStatus::Waiting);
+
+    let mut told = fx.disp.subscribe_notifications();
+    let held = json!({"workflow": "held", "request": "the notes", "return_after_commit": true});
+    let active = start(&fx.disp, held).await.unwrap();
+    opened(&fx.hold).await;
+    let answer = json!({
+        "run_id": run,
+        "decision_id": decision,
+        "option": "approve",
+        "return_after_commit": true,
+    });
+    let before = fx.engine.events_for_run(&run).unwrap();
+    let refused = rpc(&fx.disp, "decision.resolve", answer.clone()).await;
+    let refused = refused.expect_err("another run holds the place");
+    assert_eq!(refused.rule.as_deref(), Some("parallel_runs"));
+    assert_eq!(
+        refused.problem,
+        "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
+    );
+    assert_eq!(fx.engine.events_for_run(&run).unwrap(), before);
+
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &active.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+    let goes_on = rpc(&fx.disp, "decision.resolve", answer).await.unwrap();
+    assert_eq!(goes_on["run"]["status"], "running", "{goes_on:#}");
+}
+
 /// Releases the agent `run` waits for, and sees the daemon drive the run to its end.
 async fn goes_on_to_its_end(fx: &Fixture, run: &RunId) {
     opened(&fx.hold).await;
@@ -1161,6 +1249,101 @@ async fn a_deadline_answers_its_gate_without_waiting_for_the_run() {
     assert_eq!(applied, 1);
     nothing_waits(&mut told, &waiting.id).await;
     goes_on_to_its_end(&fx, &waiting.id).await;
+}
+
+/// Plans one step that somebody lets start a day after the plan is there, and builds it.
+const TOMORROW_WORKFLOW: &str = r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    permissions: read
+    prompt: Plan it
+    outputs:
+      tasks: tasks
+  work:
+    kind: tasks
+    after: [plan]
+    plan: nodes.plan.tasks
+    prompt: Build one step
+"#;
+
+fn steps_asked_about(fx: &Fixture, run: &RunId) -> usize {
+    let events = fx.engine.events_for_run(run).unwrap();
+    let asks = events.iter().filter(|event| {
+        matches!(
+            event.body,
+            EventBody::DecisionOpened {
+                decision_kind: DecisionKind::StartStep,
+                ..
+            }
+        )
+    });
+    asks.count()
+}
+
+/// The day a step waits for comes once, at the round after it and not before, and the question
+/// that waits behind it is asked once however many rounds follow. A daemon that starts days later
+/// finds the day in the log as the one before it would have.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`,
+/// `crates/engine/src/exec_loop/steps.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn a_step_is_asked_about_once_when_its_day_comes() {
+    const A_DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+    let mut step = yunta_testkit::plans::step("release", "Let go of the old table");
+    step.scope = vec!["old.sql".into()];
+    step.criteria = vec![yunta_domain::document::TaskCriterion::Cmd {
+        cmd: "test -f old.sql".into(),
+        proves: "The old table is let go of".into(),
+        proof: Vec::new(),
+        guard: false,
+        environment: None,
+    }];
+    step.changes = vec![yunta_domain::plan::PlannedChange {
+        at: "old.sql".into(),
+        what: "Drop the old table".into(),
+        code: None,
+    }];
+    step.ask_first = Some(yunta_domain::plan::AskFirst {
+        what: "Let go of the old table".into(),
+        when: None,
+        wait: Some(yunta_domain::id::DurationSpec(24 * 60 * 60)),
+        on: None,
+    });
+    let plan = yunta_testkit::plans::plan("The old table goes", vec![step]);
+    for days_late in [0, 3] {
+        let plan = Box::new(plan.clone());
+        let mode = ProtocolTestMode::AutoFulfillWithPlan { plan };
+        let mut fx = fixture_whose_sessions(mode);
+        fx.has_workflow("tomorrow", TOMORROW_WORKFLOW);
+        let mut told = fx.disp.subscribe_notifications();
+        let asked = json!({"workflow": "tomorrow", "return_after_commit": true});
+        let run = start(&fx.disp, asked).await.unwrap().id;
+        opened(&fx.hold).await;
+        fx.hold.release.notify_one();
+        let rests = settled(&mut told, &run).await;
+        assert_eq!(rests.status, RunStatus::Held, "{rests:#?}");
+
+        let comes = NOW_MS + A_DAY_MS;
+        assert_eq!(fx.disp.tick_due_steps_at(comes - 60_000).await, 0);
+        assert_eq!(steps_asked_about(&fx, &run), 0, "at 23:59");
+        if days_late > 0 {
+            fx.disp = serves(&fx.engine, fx.tmp.path());
+        }
+        let mut told = fx.disp.subscribe_notifications();
+        let now = comes + days_late * A_DAY_MS;
+        fx.now.store(now, Ordering::SeqCst);
+        assert_eq!(fx.disp.tick_due_steps_at(now).await, 1);
+        let waits = settled(&mut told, &run).await;
+        assert_eq!(waits.status, RunStatus::Waiting, "{waits:#?}");
+        for later in 1..=10 {
+            assert_eq!(fx.disp.tick_due_steps_at(now + later).await, 0);
+        }
+        assert_eq!(steps_asked_about(&fx, &run), 1, "{days_late} days late");
+    }
 }
 
 /// An approved pull request moves its run in a round that ends while the agent after the gate is

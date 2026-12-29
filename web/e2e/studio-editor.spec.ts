@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AxeBuilder } from "@axe-core/playwright";
 import { test as base, expect, type Page } from "@playwright/test";
+import { capture } from "./capture";
 import {
   buildIsolatedEnv,
   initGitRepo,
@@ -82,14 +83,6 @@ const choose = (page: Page, id: string) =>
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const tab = (page: Page, name: string) => page.getByRole("tab", { name });
 const yaml = (page: Page) => page.getByRole("region", { name: "Workflow YAML editor" });
-const shot = async (page: Page, name: string) => {
-  const dir = process.env.YUNTA_E2E_SCREENSHOT_DIR;
-  if (dir)
-    await page.screenshot({
-      path: path.join(dir, `studio-${test.info().project.name}-${name}.png`),
-      animations: "disabled",
-    });
-};
 
 test("protects pending changes through rename, undo, save and reopen", async ({ page, studio }) => {
   await page.goto(studio.url);
@@ -104,7 +97,7 @@ test("protects pending changes through rename, undo, save and reopen", async ({ 
   await expect(script).toHaveValue("echo next");
   await expect(id).toHaveValue("changed");
   await expect(button(page, "Save")).toBeDisabled();
-  await shot(page, "pending");
+  await capture(page, "studio-pending");
   await button(page, "Apply").click();
   await button(page, "Rename").click();
   await expect(page.getByLabel("Select node", { exact: true })).toHaveValue("changed");
@@ -167,7 +160,7 @@ test("prevents a cycle in either direction and restores every connection", async
       return true;
     })
     .toBe(true);
-  await shot(page, "connection");
+  await capture(page, "studio-connection");
   await button(page, "Disconnect check").press("Enter");
   await expect(edges).toHaveCount(3);
 });

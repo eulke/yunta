@@ -6,7 +6,7 @@ import { RouteRail } from "../../components/RouteRail";
 import { markOf } from "../../lib/marks";
 import { copyText } from "../../lib/ui-helpers";
 import { useRunScreen } from "./runScreen";
-import { type MenuAct, RESUME_FROM_CHECKPOINT, type Standing, standingSays } from "./runWindow";
+import { type MenuAct, RESUME_FROM_CHECKPOINT, type Header as TopOfTheRun } from "./runWindow";
 import { HeaderMeter } from "./UsageCard";
 import { useClock, useWindow } from "./useLiveRun";
 
@@ -46,7 +46,7 @@ export function Header({
         {header ? (
           <>
             <div className="run-meta">
-              <Status standing={header.standing} calm={header.calm} />
+              <Status {...header} />
               {header.meter ? <HeaderMeter meter={header.meter} now={now} /> : null}
               <button
                 type="button"
@@ -102,11 +102,11 @@ export function Header({
 /** The id of the button that opens the side chat, which takes the focus back from it. */
 export const SIDE_CHAT_BUTTON = "run-side-chat-button";
 
-export function Status({ standing, calm }: { standing: Standing; calm: string }) {
+export function Status({ standing, says, calm }: Pick<TopOfTheRun, "standing" | "says" | "calm">) {
   return (
     <>
       <span className="run-status" data-toned data-mark={markOf("Standing", standing)}>
-        {standingSays(standing)}
+        {says}
       </span>
       {calm ? <span className="run-calm">{calm}</span> : null}
     </>

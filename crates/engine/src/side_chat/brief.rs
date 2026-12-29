@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use yunta_domain::breakdown::counted;
-use yunta_domain::document::{split_lines, FindingSeverity, PlanChoice, TaskItem};
+use yunta_domain::document::{split_lines, FindingSeverity};
 use yunta_domain::event::{
     CriterionJudgment, CriterionVerdict, DecisionKind, Event, EventBody, Failure, RunStatus,
     StopReason,
@@ -24,10 +24,12 @@ use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::model::capital;
 use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, SessionStanding, StepStanding};
+use yunta_domain::plan::card::PlanStepState;
+use yunta_domain::plan::{PlanChoice, PlanStep};
 use yunta_domain::spend::Prices;
 use yunta_domain::visits::{StepOutcome, StepVisit, VisitTarget, Visits};
 use yunta_protocol::side_chat::ReferenceTarget;
-use yunta_protocol::thread::{RunPlan, RunThread, TaskState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{RunPlan, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
     BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionView, RunView, SessionView,
     VoiceMessage,
@@ -36,7 +38,9 @@ use yunta_workspace::diff::{DiffLine, FileDiff};
 
 use super::references::{choice_label, line_label, task_label, MarkerKey, References};
 use super::rows::Rows;
+use crate::exec_loop::steps::{IT_IS_DONE, START_IT};
 use crate::model_views::{workers, Worker};
+use crate::working_time::WorkingTime;
 
 /// 40 lines: the end of an output, where a failure says why. The whole of it is a file beside
 /// the page.
@@ -76,6 +80,8 @@ pub(super) struct RunRecord {
     /// The run as whoever asks sees it on their screen.
     pub(super) thread: RunThread,
     pub(super) now: Timestamp,
+    /// How its time went, for how long it waited.
+    pub(super) time: WorkingTime,
     pub(super) steps: BTreeMap<NodePath, StepWords>,
     pub(super) plan: Option<StandingPlan>,
     pub(super) decisions: Vec<DecisionView>,
@@ -161,7 +167,6 @@ impl Brief {
             references: References::new(key),
             visits: run.visits,
             workers: workers(&record.events),
-            stood_still: StoodStill::of(&record.events, record.now),
         };
         writer.run();
         writer.request();
@@ -328,7 +333,6 @@ struct Writer<'a> {
     references: References,
     visits: Visits,
     workers: BTreeMap<SessionId, Worker>,
-    stood_still: StoodStill,
 }
 
 impl Writer<'_> {
@@ -406,9 +410,15 @@ impl Writer<'_> {
         let due = thread.outlook.at.map_or_else(String::new, |at| {
             format!(" in {}", span(since(self.record.now, at)))
         });
+        let says = thread.moment.trim_end_matches('.');
+        let outlook = thread.outlook.text.trim_end_matches('.');
+        // One line says both when a step asks and others go on.
+        let outlook = match says == outlook {
+            true => String::new(),
+            false => format!(" {outlook}{due}."),
+        };
         self.line(&format!(
-            "At this moment, as this person reads it: {}. {}{due}.",
-            thread.moment, thread.outlook.text
+            "At this moment, as this person reads it: {says}.{outlook}"
         ));
         let doing: Vec<String> = view
             .sessions
@@ -417,11 +427,13 @@ impl Writer<'_> {
             .map(|session| format!("{} works on `{}`", session.runner, step_name(&session.node)))
             .collect();
         if view.status == RunStatus::Waiting {
-            self.line(if self.stood_still.now {
+            self.line(if self.record.time.waits() {
                 "It waits for a person. Nothing goes on until somebody answers."
             } else {
                 "It waits for a person, and what does not need the answer goes on meanwhile."
             });
+        } else if view.status == RunStatus::Held {
+            self.line("Every step left waits for its day. The run goes on by itself then.");
         }
         if !doing.is_empty() {
             self.line(&format!("{}.", doing.join(", ")));
@@ -594,31 +606,27 @@ impl Writer<'_> {
         };
         self.line(&format!(
             "Written by `{by}`: {} and {}.{round} {mark}",
-            counted(plan.tasks.len(), "task", "tasks"),
+            counted(plan.steps.len(), "step", "steps"),
             counted(plan.choices.len(), "choice", "choices"),
         ));
-        self.line(&self.quotes.start_of(&plan.summary, LONG_TEXT));
-        for (what, text) in [
-            ("Described as", &plan.description),
-            ("Its design", &plan.design),
-        ] {
-            if let Some(text) = text {
-                self.line(&format!(
-                    "{what}: {}",
-                    self.quotes.start_of(text, LONG_TEXT)
-                ));
-            }
+        self.line(&self.quotes.start_of(&plan.claim, LONG_TEXT));
+        let how = plan.how.as_ref().and_then(|how| how.text.as_ref());
+        if let Some(how) = how {
+            self.line(&format!(
+                "Its design: {}",
+                self.quotes.start_of(how, LONG_TEXT)
+            ));
         }
         for choice in &plan.choices {
             self.choice(&standing.document, choice);
         }
-        for task in &plan.tasks {
-            self.task(&standing.document, told, task);
+        for (number, task) in (1..).zip(&plan.steps) {
+            self.task(&standing.document, told, number, task);
         }
-        for (what, items) in [
-            ("Risks it names", &plan.risks),
-            ("What it leaves out", &plan.out_of_scope),
-        ] {
+        let risks: Vec<&str> = plan.risks.iter().map(|risk| &*risk.what).collect();
+        let left_out = plan.limits.left_out.iter();
+        let left_out: Vec<&str> = left_out.map(|left| &*left.what).collect();
+        for (what, items) in [("Risks it names", risks), ("What it leaves out", left_out)] {
             if !items.is_empty() {
                 let items: Vec<String> = items.iter().map(|item| self.quotes.of(item)).collect();
                 self.line(&format!("{what}: {}", items.join(" ")));
@@ -626,6 +634,11 @@ impl Writer<'_> {
         }
         let whole = serde_json::to_string_pretty(plan).unwrap_or_default();
         self.file("plan.json".to_string(), "the plan".to_string(), whole);
+        // What the agent did not write, and the person has in front of them: the times, the cost,
+        // the stops and how each step goes.
+        let card = serde_json::to_string_pretty(&told.card).unwrap_or_default();
+        let called = "the plan as the person sees it on their screen".to_string();
+        self.file("plan-on-screen.json".to_string(), called, card);
     }
 
     fn choice(&mut self, document: &Digest, choice: &PlanChoice) {
@@ -636,24 +649,30 @@ impl Writer<'_> {
                 choice: choice.id.clone(),
             },
         );
+        let picked = &choice.picked;
+        let because = if picked.says.is_empty() {
+            String::new()
+        } else {
+            let says = self.quotes.start_of(&picked.says, LONG_TEXT);
+            format!(" because {says}")
+        };
         self.line(&format!(
-            "- Choice `{}`: {} It chose {} because {} {mark}",
+            "- Choice `{}`: {} It chose {}{because} {mark}",
             choice.id,
             self.quotes.of(&choice.question),
-            self.quotes.of(&choice.choice),
-            self.quotes.start_of(&choice.why, LONG_TEXT),
+            self.quotes.of(&picked.name),
         ));
-        if !choice.alternatives.is_empty() {
+        if !choice.others.is_empty() {
             let others: Vec<String> = choice
-                .alternatives
+                .others
                 .iter()
-                .map(|a| self.quotes.of(a))
+                .map(|other| self.quotes.of(&other.name))
                 .collect();
             self.line(&format!("  It did not choose: {}", others.join(" ")));
         }
     }
 
-    fn task(&mut self, document: &Digest, told: &RunPlan, task: &TaskItem) {
+    fn task(&mut self, document: &Digest, told: &RunPlan, number: usize, task: &PlanStep) {
         let record = self.record;
         let mark = self.task_mark(document, &task.id);
         let state = record
@@ -662,7 +681,7 @@ impl Writer<'_> {
             .iter()
             .find(|seen| seen.id == task.id.as_str())
             .map_or_else(
-                || stands(&TaskState::Proposed),
+                || stands(&PlanStepState::Proposed),
                 |seen| {
                     let state = stands(&seen.state);
                     let commit = seen.commit.as_deref().map(short_commit);
@@ -674,7 +693,7 @@ impl Writer<'_> {
             );
         let paths: Vec<String> = task.scope.iter().map(|path| self.quotes.of(path)).collect();
         self.line(&format!(
-            "- Task `{}`: {} State: {state}. It may change {} {mark}",
+            "- Step {number}, `{}`: {} State: {state}. It may change {} {mark}",
             task.id,
             self.quotes.of(&task.title),
             paths.join(" "),
@@ -744,7 +763,7 @@ impl Writer<'_> {
         let label = step_name(&session.node);
         let mark = self.worker_mark(session, task);
         let state = stands(&session.standing);
-        let on = task.map_or_else(String::new, |task| format!(", task `{task}`"));
+        let on = task.map_or_else(String::new, |task| format!(", step `{task}` of the plan"));
         let worker = self.workers.get(&session.id);
         let model = worker.map_or_else(
             || session.model_name.clone(),
@@ -801,7 +820,7 @@ impl Writer<'_> {
             return self.mark(label, Some(row));
         }
         let built = self.record.plan.as_ref().and_then(|standing| {
-            let tasks = &standing.plan.as_ref()?.plan.tasks;
+            let tasks = &standing.plan.as_ref()?.plan.steps;
             let built = tasks.iter().find(|known| Some(known.id.as_str()) == task)?;
             Some((&standing.document, &built.id))
         });
@@ -882,6 +901,9 @@ impl Writer<'_> {
             "- `{label}`, {what}: {} {state} {mark}",
             self.quotes.start_of(&decision.question, LONG_TEXT)
         ));
+        if let Some(detail) = &decision.detail {
+            self.line(&format!("  {}", self.quotes.start_of(detail, LONG_TEXT)));
+        }
         if let Some(text) = &decision.resolved_text {
             self.line(&format!(
                 "  Written with the answer: {}",
@@ -899,10 +921,15 @@ impl Writer<'_> {
             return;
         }
         if let Some(ThreadEntryBody::Decision {
-            detail, caution, ..
+            detail,
+            caution,
+            not_in_the_plan,
+            ..
         }) = row.map(|row| &row.body)
         {
-            let said = [Some(detail), caution.as_ref()].into_iter().flatten();
+            let beside = not_in_the_plan.as_ref().map(|files| &files.says);
+            let said = [Some(detail), caution.as_ref(), beside];
+            let said = said.into_iter().flatten();
             for said in said.filter(|said| !said.is_empty()) {
                 self.line(&format!(
                     "  This person reads under it: {}",
@@ -1000,9 +1027,10 @@ impl Writer<'_> {
                 matches!(&event.body, EventBody::NodeFinished { node: done, visit: v, .. }
                     if done == node && *v > visit)
             });
-            let after = match ran_again {
-                true => " A later visit of the step finished.",
-                false => "",
+            let after = if ran_again {
+                " A later visit of the step finished."
+            } else {
+                ""
             };
             self.line(&format!(
                 "- `{label}`, visit {visit}, {}: {}{after} {mark}",
@@ -1246,7 +1274,7 @@ impl Writer<'_> {
                 "{} {}, {} of it waiting for a person. {mark}",
                 if ended { "It took" } else { "So far it is" },
                 span(since(first.at, until)),
-                span(self.stood_still.for_ms),
+                span(record.time.waited(record.now)),
             ));
         }
         let usage = &record.view.usage;
@@ -1355,13 +1383,15 @@ fn decision_words(decision: &DecisionView) -> &'static str {
     match decision.kind {
         DecisionKind::Gate => "a decision the workflow asks",
         DecisionKind::Questions => "questions of an agent",
-        DecisionKind::Scope => "an agent asks to change more files",
+        DecisionKind::OutsidePlan => "an agent asks to change more files",
         DecisionKind::Contest => "an agent says a check is wrong",
         DecisionKind::JudgeChange => "an agent changed a file that judges it",
         DecisionKind::Failure if decision.about_the_checks => "the checks of the run failed",
         DecisionKind::Failure => "a step failed",
         DecisionKind::Cap => "a limit was reached",
         DecisionKind::Reopen => "a decision the workflow asks again",
+        DecisionKind::StartStep => "a step of the plan starts with a person's yes",
+        DecisionKind::StepDone => "a person does a step of the plan, and says when it is done",
     }
 }
 
@@ -1385,6 +1415,7 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
         words.push(format!("it raises the limit by {}", grant.amount));
     }
     if option.to_node.is_none() {
+        // by hand: what each answer does
         let known = match (decision.kind, option.option.as_str()) {
             (DecisionKind::Failure, "retry") if decision.about_the_checks => {
                 Some("it runs the checks again on the same commit, and the work done so far stays")
@@ -1395,9 +1426,17 @@ fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quo
             (_, "stop" | "stop_run") => {
                 Some("it stops the run, and what is committed stays on its branch")
             }
+            (DecisionKind::StartStep, START_IT) => Some("the step starts"),
+            (DecisionKind::StepDone, IT_IS_DONE) => {
+                Some("the step counts as done, and the ones that wait for it go on")
+            }
             _ => None,
         };
         words.extend(known.map(str::to_string));
+        words.extend(option.leaves_undone.as_ref().map(|undone| {
+            let undone = undone.trim_end_matches('.');
+            undone.replacen("Step", "step", 1)
+        }));
         if !option.next_nodes.is_empty() {
             let next: Vec<String> = option
                 .next_nodes
@@ -1438,43 +1477,6 @@ fn answer_of(
         }
         _ => None,
     })
-}
-
-/// How long a run did nothing but wait for a person, in milliseconds, and whether it does now.
-struct StoodStill {
-    for_ms: i64,
-    now: bool,
-}
-
-impl StoodStill {
-    fn of(events: &[Event], now: Timestamp) -> Self {
-        let next = events.iter().skip(1).map(|event| event.at).chain([now]);
-        let mut state = RunState::default();
-        let mut for_ms = 0;
-        for (event, next) in events.iter().zip(next) {
-            state = fold(state, event);
-            if stands_still(&state) {
-                for_ms += since(event.at, next);
-            }
-        }
-        Self {
-            for_ms,
-            now: stands_still(&state),
-        }
-    }
-}
-
-/// Whether nothing goes on until a person answers: one agent of a step can ask while another
-/// works, and a branch can stop at a gate while the other runs a command.
-fn stands_still(state: &RunState) -> bool {
-    let mut agents = state.active_sessions.keys();
-    let mut steps = state.nodes.iter();
-    let asks = |path: &NodePath| state.open_decisions.values().any(|open| open.node == *path);
-    state.status == RunStatus::Waiting
-        && agents.all(|session| state.parked_sessions.contains_key(session))
-        && steps.all(|(path, step)| {
-            !step.in_flight || state.active_calls.contains_key(path) || asks(path)
-        })
 }
 
 fn is_red(judgment: &CriterionJudgment) -> bool {
@@ -1576,6 +1578,9 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>, prices: Prices, remote: 
                 "{} not answered.",
                 counted(unanswered.len(), "note", "notes")
             )
+        }
+        Failure::TestsOwed { paths } => {
+            format!("it said nothing of tests that changed: {}", list(paths))
         }
         Failure::Command { exit_code, .. } => exit_code.map_or_else(
             || "the command ended without an exit code.".to_string(),
@@ -1698,36 +1703,6 @@ mod tests {
         let (shown, cut) = tail(&format!("{}the end", "é".repeat(OUTPUT_BYTES)));
         assert!(cut);
         assert!(shown.ends_with("the end") && shown.len() <= OUTPUT_BYTES);
-    }
-
-    /// One agent of a step can wait for an answer while another works, and one branch while the
-    /// other runs a command.
-    #[test]
-    fn a_run_stands_still_only_while_nothing_goes_on() {
-        let (check, build) = (
-            NodePath::parse("check").unwrap(),
-            NodePath::parse("build").unwrap(),
-        );
-        let session = |id: &str| SessionId::parse(id).unwrap();
-        let (asks, works) = (
-            session("01J0000000000000000000ASKS"),
-            session("01J000000000000000000W0RKS"),
-        );
-        let decision = DecisionId::parse("01J00000000000000000ANSWER").unwrap();
-        let mut run = RunState {
-            status: RunStatus::Waiting,
-            ..RunState::default()
-        };
-        run.active_sessions.insert(asks.clone(), check.clone());
-        run.parked_sessions.insert(asks, decision);
-        assert!(stands_still(&run));
-
-        run.active_sessions.insert(works.clone(), check);
-        assert!(!stands_still(&run), "another agent of the step works");
-        run.active_sessions.remove(&works);
-
-        run.nodes.entry(build).or_default().in_flight = true;
-        assert!(!stands_still(&run), "a step of another branch runs");
     }
 
     #[test]

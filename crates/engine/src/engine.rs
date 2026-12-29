@@ -20,9 +20,9 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason,
+    LimitStop, RouteRule, RoutingDecision, RunFollows, RunStatus, StopReason, TaskCloser, TaskRef,
 };
-use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
+use yunta_domain::fold::{fold, ActiveCallFrame, OpenDecision, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
     BridgeName, DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName,
@@ -45,6 +45,9 @@ use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, R
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::network::NetworkSpec;
 use yunta_domain::outline::{Judgment, Route};
+use yunta_domain::outside_plan::{AnsweredBy, OutsideAnswer, OutsidePlan, PickedForPlan};
+use yunta_domain::plan::telling::{Around, Stands, Telling};
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::project_limit::ProjectLimit;
 use yunta_domain::rag::RagReplayKey;
@@ -84,22 +87,25 @@ use yunta_sandbox::process::ProcessMark;
 use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
-use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
+use yunta_store::traits::{BlobStore, DueTask, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::git::WorkspaceError;
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorktreeManager;
 
 use crate::exec_loop::budget::{run_limit, LiveSpends, NO_EXACT_LIMIT};
-use crate::exec_loop::prompt::ResolvedRunner;
+use crate::exec_loop::prompt::{plan_shown_at, ResolvedRunner};
+use crate::exec_loop::steps::{IT_IS_DONE, LEAVE_OUT};
 use crate::exec_loop::witness::LoginChange;
 use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::follow::{self, FollowedRun, NoStartPoint};
+use crate::gap::{Gap, Gaps, InTheGap};
 use crate::grants::{granted_on_resume, OfferedGrant};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
+use crate::left_out::steps_nobody_does;
 use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
@@ -118,7 +124,10 @@ use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::recent::Recent;
+use crate::run_wake::RunWakes;
 use crate::thread::words::option_name;
+use crate::thread::RunReader;
+use crate::tools::validate::PlanGoes;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -571,7 +580,7 @@ fn read_project_config_layer_raw(project_root: &Path) -> ConfigLayerRawRead {
     match crate::workflows::ensure_no_symlink_escape_under(project_root, &[".yunta", "config.yaml"])
     {
         Ok(safe_path) => read_config_layer_raw(&safe_path),
-        Err(err) => ConfigLayerRawRead::IoError(err.problem),
+        Err(err) => ConfigLayerRawRead::IoError(err.into_inner().problem),
     }
 }
 
@@ -1047,6 +1056,46 @@ const MS_PER_SECOND: i64 = 1_000;
 
 /// Four attempts absorb racing checkpoints while bounding a contended worker transition.
 const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
+
+/// The last thing the log says of `question` itself, by its sequence: that somebody asks it, or a
+/// note on it. Zero for one nobody asked.
+fn last_word_on(events: &[Event], question: &DecisionId) -> u64 {
+    let of_the_question = events.iter().rev().find(|event| {
+        let (EventBody::DecisionOpened { decision, .. }
+        | EventBody::DecisionNoted { decision, .. }) = &event.body
+        else {
+            return false;
+        };
+        decision == question
+    });
+    of_the_question.map_or(0, |event| event.seq.get())
+}
+
+/// What says that whoever answered `decision` has `step` done. Nothing is judged: the run has no
+/// proof of what somebody does outside it.
+fn closed_by_a_person(events: &[Event], step: TaskRef, decision: DecisionId) -> EventBody {
+    let mut accepted = events.iter().filter(|event| event.seq == step.plan);
+    let plan_digest = accepted.find_map(|event| match &event.body {
+        EventBody::DocumentAccepted { digest, .. } => Some(digest.clone()),
+        _ => None,
+    });
+    EventBody::TaskClosed {
+        node: step.node,
+        task: step.task,
+        passed: true,
+        commit: None,
+        plan_digest,
+        plan_origin: Some(step.plan.get()),
+        spec_digest: None,
+        spec_origin: None,
+        closed_by: TaskCloser::Person { decision },
+    }
+}
+
+/// Whether what `err` refuses waits for one of the places the runs share, and nothing is wrong.
+fn finds_no_place(err: &ProtocolError) -> bool {
+    err.rule.as_deref() == Some("parallel_runs")
+}
 
 /// How often a write looks at its run before it gives up. It looks again only when another write
 /// was recorded first, so as many as this can arrive at once and each of them gets its turn.
@@ -1862,6 +1911,8 @@ pub struct Engine {
     pub(crate) model_lists: Arc<crate::model_lists::ModelLists>,
     pub(crate) quotas: Arc<crate::quotas::Quotas>,
     run_drivers: RunDrivers,
+    run_wakes: Arc<RunWakes>,
+    gaps: Arc<Gaps>,
     pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
     host_paths: HostPaths,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
@@ -1882,8 +1933,12 @@ pub struct Engine {
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
+    pub(crate) recently_found: Arc<crate::changes::RecentlyFound>,
+    pub(crate) recent_texts: Arc<crate::changes::RecentTexts>,
     recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
     pub(crate) threads: Arc<crate::thread::KeptThreads>,
+    /// Where the days of a plan begin. Absent for the zone of this machine.
+    time_zone: Arc<Mutex<Option<jiff::tz::TimeZone>>>,
 }
 
 enum SteeringTarget {
@@ -2093,6 +2148,8 @@ impl Engine {
             model_lists,
             quotas,
             run_drivers: Arc::default(),
+            run_wakes: Arc::default(),
+            gaps: Arc::default(),
             budgets: Arc::default(),
             host_paths,
             voice_sink: Arc::new(Mutex::new(None)),
@@ -2115,8 +2172,11 @@ impl Engine {
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recent_diffs: Arc::new(crate::changes::recent_diffs()),
+            recently_found: Arc::new(crate::changes::recently_found()),
+            recent_texts: Arc::new(crate::changes::recent_texts()),
             recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
             threads: Arc::default(),
+            time_zone: Arc::default(),
         })
     }
 
@@ -2204,6 +2264,8 @@ impl Engine {
             model_lists: Arc::clone(&self.model_lists),
             quotas: Arc::clone(&self.quotas),
             run_drivers: Arc::clone(&self.run_drivers),
+            run_wakes: Arc::clone(&self.run_wakes),
+            gaps: Arc::clone(&self.gaps),
             budgets: Arc::clone(&self.budgets),
             host_paths: self.host_paths.clone(),
             voice_sink: Arc::clone(&self.voice_sink),
@@ -2224,8 +2286,11 @@ impl Engine {
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
             recent_diffs: Arc::clone(&self.recent_diffs),
+            recently_found: Arc::clone(&self.recently_found),
+            recent_texts: Arc::clone(&self.recent_texts),
             recent_blobs: Arc::clone(&self.recent_blobs),
             threads: Arc::clone(&self.threads),
+            time_zone: Arc::clone(&self.time_zone),
         })
     }
 
@@ -2271,6 +2336,16 @@ impl Engine {
         if let Ok(mut guard) = self.voice_sink.lock() {
             *guard = Some(sink);
         }
+    }
+
+    /// Has `who` stand in every [`Gap`] of this engine. Only a test does.
+    pub fn stand_in_the_gaps(&self, who: InTheGap) {
+        self.gaps.stands(who);
+    }
+
+    /// Goes through `gap`, where a test can stand.
+    pub(crate) fn pass(&self, gap: Gap) {
+        self.gaps.pass(gap);
     }
 
     /// Registers a live run-event sink invoked after each durable event commit.
@@ -2510,7 +2585,24 @@ impl Engine {
         yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
+    /// Who waits for the log of a run to grow.
+    pub(crate) fn run_wakes(&self) -> &RunWakes {
+        &self.run_wakes
+    }
+
+    /// Has whoever waits for `run_id` in this daemon read its log again, for what another daemon
+    /// wrote there.
+    pub fn wake_run(&self, run_id: &RunId) {
+        self.run_wakes.wake(run_id);
+    }
+
+    /// The same for every run, when nobody knows which ones another daemon wrote on.
+    pub fn wake_all_runs(&self) {
+        self.run_wakes.wake_all();
+    }
+
     pub(crate) fn emit_run_event(&self, run_id: &RunId) {
+        self.run_wakes.wake(run_id);
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
@@ -2549,6 +2641,8 @@ impl Engine {
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
             run_event_sink: Arc::clone(&self.run_event_sink),
+            run_wakes: Arc::clone(&self.run_wakes),
+            gaps: Arc::clone(&self.gaps),
             run_environments: Arc::clone(&self.run_environments),
             rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
@@ -2569,6 +2663,25 @@ impl Engine {
     /// Returns the current clock timestamp.
     pub(crate) fn now(&self) -> Timestamp {
         (self.clock)()
+    }
+
+    /// The zone of this machine, read at each call because a laptop travels, or the one somebody
+    /// set.
+    pub(crate) fn time_zone(&self) -> jiff::tz::TimeZone {
+        let set = self.time_zone.lock().ok().and_then(|zone| zone.clone());
+        set.unwrap_or_else(jiff::tz::TimeZone::system)
+    }
+
+    /// Makes the days of a plan begin where `zone` is and not where this machine is.
+    pub fn set_time_zone(&self, zone: jiff::tz::TimeZone) {
+        if let Ok(mut set) = self.time_zone.lock() {
+            *set = Some(zone);
+        }
+    }
+
+    /// The branch the configuration names for the pull requests of the project.
+    pub(crate) fn project_base(&self) -> Option<String> {
+        load_explicit_project_base_for(&self.project_root, &self.person_root, &self.host_paths.home)
     }
 
     /// Returns the bound worktree path for `run_id`, rehydrating lazily from the durable
@@ -2987,30 +3100,139 @@ impl Engine {
         }
     }
 
+    /// The same, and tells who follows the run.
+    pub(crate) fn append_at(
+        &self,
+        run: &RunId,
+        seq: u64,
+        body: EventBody,
+    ) -> Result<bool, ProtocolError> {
+        let written = self.try_append_at_revision(run, seq, body)?;
+        if written {
+            self.emit_run_event(run);
+        }
+        Ok(written)
+    }
+
     /// Two drivers may compute the same next step. Only the writer holding the
     /// scheduling revision can claim it, including the interval spent judging.
+    ///
+    /// A node that rested goes on with the visit it had. `builds` is the plan whose steps the
+    /// visit works on: the questions about the steps of another plan of the node end here, with
+    /// nobody left to read an answer. A run that rested has given its place back, so this is
+    /// refused with the rule `parallel_runs` while there is none for it.
     pub(crate) fn claim_visit(
         &self,
         run: &RunId,
         state: &RunState,
         node: &NodePath,
         visit: u32,
+        builds: Option<Seq>,
     ) -> Result<bool, ProtocolError> {
-        let owned = self.try_append_at_revision(
-            run,
-            state.last_seq,
+        if self.is_shutting_down() {
+            return Err(ProtocolError::refused(
+                "daemon_shutting_down",
+                "The daemon is stopping",
+            ));
+        }
+        let root = self.fold_run_state(run)?;
+        if root.last_seq != state.last_seq {
+            return Ok(false);
+        }
+        let of_another_plan = root.open_decisions.values().filter(|open| {
+            let about = open.about.as_ref();
+            about.is_some_and(|step| step.node == *node && Some(step.plan) != builds)
+        });
+        let mut batch = Vec::new();
+        for open in of_another_plan {
+            batch.push(EventBody::DecisionResolved {
+                decision: open.decision.clone(),
+                option: OptionId::parse(yunta_domain::event::PLAN_REPLACED).map_err(|err| {
+                    ProtocolError::new(ErrorCode::Internal, Some("option"), err.to_string())
+                })?,
+                text: None,
+                checked_revision: None,
+                how: DecisionResolutionHow::Rule,
+                outside_plan: None,
+            });
+        }
+        let rested = root.nodes.get(node);
+        let goes_on = rested.is_some_and(|rested| rested.work.rests() && rested.visits == visit);
+        batch.push(if goes_on {
+            EventBody::TasksTakenUp {
+                node: node.clone(),
+                visit,
+            }
+        } else {
             EventBody::NodeStarted {
                 node: node.clone(),
                 visit,
                 base_commit: state.head_commit.clone(),
                 reads: Vec::new(),
                 run_changed_digest: None,
-            },
-        )?;
-        if owned {
-            self.emit_run_event(run);
+            }
+        });
+        let batch: Vec<_> = batch
+            .into_iter()
+            .map(|body| (Actor::engine(), body))
+            .collect();
+        let (seq, now) = (state.last_seq, (self.clock)());
+        let places = self.load_config().run.limits.parallel_runs;
+        let claimed = self
+            .store
+            .append_admitted_batch(run, seq, now, batch, places, None);
+        match claimed {
+            Ok(Some(_)) => {
+                self.emit_run_event(run);
+                Ok(true)
+            }
+            Ok(None) => Err(ProtocolError::not_found("run", run.as_str())),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(false),
+            Err(error) => Err(store_err(error)),
         }
-        Ok(owned)
+    }
+
+    /// Appends the start of a node, which a run that rested needs a place for. Refused with the
+    /// rule `parallel_runs` while there is none.
+    pub(crate) fn append_node_start(
+        &self,
+        run: &RunId,
+        start: EventBody,
+    ) -> Result<(), ProtocolError> {
+        refuse_while_shutting_down(self.is_shutting_down())?;
+        let places = Some(self.load_config().run.limits.parallel_runs);
+        let batch = vec![(Actor::engine(), start)];
+        self.record_checked(run, None, places, |_, _| Ok((batch.clone(), ())))
+    }
+
+    /// Appends `batch` after what else is written meanwhile, for as long as `goes_on` holds of the
+    /// run. `false` once it does not, or the run is over, or the daemon stops.
+    pub(crate) fn append_while(
+        &self,
+        run: &RunId,
+        goes_on: impl Fn(&RunState) -> bool,
+        batch: &[(Actor, EventBody)],
+    ) -> Result<bool, ProtocolError> {
+        loop {
+            let state = self.fold_run_state(run)?;
+            if self.is_shutting_down() || !goes_on(&state) {
+                return Ok(false);
+            }
+            match self.store.append_checked_batch(
+                run,
+                state.last_seq,
+                (self.clock)(),
+                batch.to_vec(),
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(run);
+                    return Ok(true);
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
+                Err(StoreError::SequenceMismatch { .. }) => {}
+                Err(error) => return Err(store_err(error)),
+            }
+        }
     }
 
     /// Close a review only if its owner, visit and checkout still match after provider teardown.
@@ -3021,37 +3243,15 @@ impl Engine {
         visit: u32,
         candidate: &str,
         owner: Option<&SessionId>,
-        batch: Vec<(Actor, EventBody)>,
+        batch: &[(Actor, EventBody)],
     ) -> Result<bool, ProtocolError> {
-        loop {
-            let state = self.fold_run_state(run)?;
-            if self.is_shutting_down()
-                || !(state.status == RunStatus::Running
-                    || owner.is_some() && state.status == RunStatus::Waiting)
-                || state.head_commit != candidate
-                || !state
-                    .nodes
-                    .get(node)
-                    .is_some_and(|n| n.in_flight && n.visits == visit)
-                || owner.is_some_and(|session| state.active_sessions.get(session) != Some(node))
-            {
-                return Ok(false);
-            }
-            match self.store.append_checked_batch(
-                run,
-                state.last_seq,
-                (self.clock)(),
-                batch.clone(),
-            ) {
-                Ok(Some(_)) => {
-                    self.emit_run_event(run);
-                    return Ok(true);
-                }
-                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
-                Err(StoreError::SequenceMismatch { .. }) => continue,
-                Err(error) => return Err(store_err(error)),
-            }
-        }
+        let is_the_same = |state: &RunState| {
+            let owned = |session| state.active_sessions.get(session) == Some(node);
+            state.works_at(node, visit)
+                && state.head_commit == candidate
+                && owner.map_or_else(|| !state.asks_about_the_run(), owned)
+        };
+        self.append_while(run, is_the_same, batch)
     }
 
     /// Transfer any live state to the durable event before subscribers read the run.
@@ -3062,13 +3262,7 @@ impl Engine {
         body: EventBody,
         handoff: impl FnOnce(),
     ) -> Result<(), ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.persist_next_batch(run_id, vec![(actor, body)])?
             .pop()
             .ok_or_else(empty_append)?;
@@ -3099,13 +3293,7 @@ impl Engine {
         run_id: &RunId,
         batch: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.append_next_batch_raw(run_id, batch)
     }
 
@@ -3153,13 +3341,7 @@ impl Engine {
         run_id: &RunId,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_shutting_down"),
-                "daemon is shutting down",
-            ));
-        }
+        refuse_while_shutting_down(self.is_shutting_down())?;
         self.append_next_batch_raw(run_id, items)
     }
 
@@ -3297,6 +3479,7 @@ impl Engine {
         // interrupt/teardown exits quietly without writing NodeFailed or RunStopped events.
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        self.run_wakes.wake_all();
 
         self.end_own_side_chats().over().await;
         let handles: Vec<LiveSessionHandle> = {
@@ -5661,6 +5844,7 @@ impl Engine {
                         parked_session: None,
                         discarded_auto: None,
                         allowed_approvers: Some(Vec::new()),
+                        about: None,
                     },
                 )],
                 false,
@@ -5733,8 +5917,8 @@ impl Engine {
         })
     }
 
-    /// Previews one layer over the layers it inherits from. A broken parent leaves
-    /// the editable draft available without claiming an effective value.
+    /// Previews one layer over the layers it inherits from. While one of those does not read, the
+    /// draft stays there to edit and says no effective value.
     pub fn preview_config(
         &self,
         scope: ConfigScope,
@@ -5744,19 +5928,31 @@ impl Engine {
     ) -> Result<yunta_domain::settings::ConfigForm, String> {
         let include_person =
             allow_person && !self.is_remote_mode() && scope == ConfigScope::Project;
-        let parents = read_trusted_host_layers(
-            &self.data_dir,
-            include_person.then_some(self.person_root.as_path()),
-        );
+        let person_root = include_person.then_some(self.person_root.as_path());
+        let project =
+            (scope == ConfigScope::Person).then(|| self.load_config_report_scoped(false).effective);
+        let project = project.as_ref();
+        let project =
+            project.and_then(|config| config.run.permissions.outside_plan.project.as_ref());
         let policy = self.active_policy();
-        yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
+        let policy = |resolved: &mut Config| {
             if let Some(policy) = &policy {
                 show_policy_in_config(resolved, policy);
                 let ceiling = policy.adoption_max_level;
                 resolved.run.adoption_level =
                     Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
             }
-        })
+        };
+        let Ok(parents) = read_trusted_host_layers(&self.data_dir, person_root) else {
+            let machine = Path::new("/etc/yunta/config.yaml");
+            let mut read = load_trusted_layers(machine, &self.data_dir, person_root);
+            policy(&mut read);
+            let standing = &read.run.permissions.outside_plan;
+            return yunta_domain::settings::form_over_a_broken_layer(
+                source, scope, edits, standing,
+            );
+        };
+        yunta_domain::settings::layered_form(source, scope, edits, parents, project, policy)
     }
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
@@ -6522,6 +6718,7 @@ impl Engine {
 
         let mut target = None;
         if let Err(reserved) = refuse_reserved_names(req) {
+            let reserved = reserved.into_inner();
             issues.push(PreflightIssue {
                 kind: PreflightIssueKind::OverrideInvalid {
                     rule: reserved.rule.map(String::from).unwrap_or_default(),
@@ -6725,11 +6922,7 @@ impl Engine {
                         spend_project: Some(spend_project.to_string()),
                         ..RunState::default()
                     };
-                    let project_base = load_explicit_project_base_for(
-                        &self.project_root,
-                        &self.person_root,
-                        &self.host_paths.home,
-                    );
+                    let project_base = self.project_base();
                     outline =
                         yunta_domain::outline::outline(&request, plan, project_base.as_deref());
                     if let Some((req, mut wf)) = asked_when_needed {
@@ -6919,6 +7112,7 @@ impl Engine {
                             matches!(&issue.kind, PreflightIssueKind::PolicyDenied { rule: said } if said == &rule)
                         });
                         if !already_reported {
+                            let err = err.into_inner();
                             issues.push(PreflightIssue {
                                 kind: PreflightIssueKind::PolicyDenied { rule },
                                 message: err.problem,
@@ -7188,7 +7382,7 @@ impl Engine {
         let (base_sha, follows) =
             start.map_or((None, None), |start| (Some(start.base_sha), start.follows));
 
-        let active_running = self.count_active_running_runs()?;
+        let active_running = self.count_places_taken()?;
         if active_running >= usize::try_from(cfg.run.limits.parallel_runs).unwrap_or(usize::MAX) {
             let msg = format!(
                 "parallel_runs cap reached ({active_running} active running runs; waiting runs do not count)"
@@ -7980,6 +8174,7 @@ impl Engine {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Expiry,
+                    outside_plan: None,
                 },
             ));
             batch.extend(Self::gate_completion(
@@ -7998,24 +8193,45 @@ impl Engine {
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
-        // A reply can arrive before the previous task batch releases its worktrees.
-        // Queue its drive, then fold the latest log under exclusive ownership of this run.
-        let driver = turn_for(&self.run_drivers, run_id);
-        let _guard = driver.lock().await;
-        match Box::pin(self.drive_run_inner(run_id, actor)).await {
-            Ok(()) => Ok(()),
-            Err(err)
-                if self.is_shutting_down()
-                    || err.rule.as_deref() == Some("daemon_shutting_down") =>
+        loop {
+            let driven = {
+                // A reply can arrive before the previous task batch releases its worktrees.
+                // Queue its drive, then fold the latest log under exclusive ownership of this run.
+                let driver = turn_for(&self.run_drivers, run_id);
+                let _guard = driver.lock().await;
+                let driven = Box::pin(self.drive_run_inner(run_id, actor.clone())).await;
+                match driven {
+                    Err(err) if !finds_no_place(&err) && !self.is_shutdown_err(&err) => {
+                        // Clients may already have a durable acknowledgment. Preserve a
+                        // recoverable stop under the driver lock even after they disconnect.
+                        self.stop_failed_drive(run_id, &err)?;
+                        return Err(err);
+                    }
+                    driven => driven,
+                }
+            };
+            if self.is_shutting_down() || !driven.is_err_and(|err| finds_no_place(&err)) {
+                return Ok(());
+            }
+            self.wait_for_a_place(run_id).await?;
+        }
+    }
+
+    /// Waits until there is a place for `run_id`, which rested and has a node to start, or until
+    /// it has nothing to start any more.
+    async fn wait_for_a_place(&self, run_id: &RunId) -> Result<(), ProtocolError> {
+        let mut any_run = self.run_wakes.follow_any();
+        loop {
+            any_run.mark_seen();
+            let places = self.load_config().run.limits.parallel_runs;
+            let taken = self.count_places_taken()?;
+            if taken < usize::try_from(places).unwrap_or(usize::MAX)
+                || self.is_shutting_down()
+                || !self.fold_run_state(run_id)?.goes_on()
             {
-                Ok(())
+                return Ok(());
             }
-            Err(err) => {
-                // Clients may already have a durable acknowledgment. Preserve a
-                // recoverable stop under the driver lock even after they disconnect.
-                self.stop_failed_drive(run_id, &err)?;
-                Err(err)
-            }
+            any_run.woken().await;
         }
     }
 
@@ -8026,9 +8242,7 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let events = self.events_for_run(run_id)?;
-            if events.is_empty()
-                || events.iter().fold(RunState::default(), fold).status != RunStatus::Running
-            {
+            if events.is_empty() || !events.iter().fold(RunState::default(), fold).goes_on() {
                 return Ok(());
             }
             let fault_id = error.rule.as_deref().unwrap_or("run_execution").to_string();
@@ -8050,6 +8264,22 @@ impl Engine {
         ))
     }
 
+    /// Stops the run that `err` broke while the engine did something of it. A lack of place breaks
+    /// nothing.
+    fn stop_for(
+        &self,
+        run_id: &RunId,
+        err: &ProtocolError,
+        unnamed: &str,
+    ) -> Result<(), ProtocolError> {
+        if finds_no_place(err) || !self.fold_run_state(run_id)?.goes_on() {
+            return Ok(());
+        }
+        let fault_id = err.rule.as_deref().unwrap_or(unnamed).to_owned();
+        let reason = StopReason::EngineFault { fault_id };
+        crate::exec_loop::judge::emit_run_stopped(self, run_id, reason)
+    }
+
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
         if self.is_shutting_down() {
             return Ok(());
@@ -8057,7 +8287,7 @@ impl Engine {
         let (initial_pol, mut checked_gen) = self.active_policy_snapshot();
         if let Some(ref org) = initial_pol {
             let initial_state = self.fold_run_state(run_id)?;
-            if initial_state.status == RunStatus::Running {
+            if initial_state.goes_on() {
                 self.validate_run_continuation_or_fault(run_id, &initial_state, org)?;
             }
         }
@@ -8066,7 +8296,7 @@ impl Engine {
                 return Ok(());
             }
             let cur_state = self.fold_run_state(run_id)?;
-            if cur_state.status == RunStatus::Running {
+            if cur_state.goes_on() {
                 crate::exec_loop::judge::emit_run_stopped(
                     self,
                     run_id,
@@ -8103,7 +8333,7 @@ impl Engine {
             if current_gen != checked_gen {
                 if let Some(ref org) = live_pol {
                     let live_state = self.fold_run_state(run_id)?;
-                    if live_state.status == RunStatus::Running {
+                    if live_state.goes_on() {
                         self.validate_run_continuation_or_fault(run_id, &live_state, org)?;
                     }
                 }
@@ -8112,7 +8342,7 @@ impl Engine {
                         return Ok(());
                     }
                     let cur_state = self.fold_run_state(run_id)?;
-                    if cur_state.status == RunStatus::Running {
+                    if cur_state.goes_on() {
                         crate::exec_loop::judge::emit_run_stopped(
                             self,
                             run_id,
@@ -8131,8 +8361,8 @@ impl Engine {
                 checked = refreshed;
                 checked_gen = current_gen;
             }
-            let mut state = self.fold_run_state(run_id)?;
-            if state.status != RunStatus::Running {
+            let mut state = self.with_its_change_kept(run_id)?;
+            if !state.goes_on() {
                 settled = true;
                 break;
             }
@@ -8197,8 +8427,8 @@ impl Engine {
                 } else if index > 0 {
                     // A completed visit can fail, change routing or park the run even
                     // when its executor returns success. Only execute still-ready work.
-                    state = self.fold_run_state(run_id)?;
-                    if state.status != RunStatus::Running {
+                    state = self.with_its_change_kept(run_id)?;
+                    if !state.goes_on() {
                         break;
                     }
                     let still_ready = match &active_call_frame {
@@ -8291,15 +8521,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id =
-                                        err.rule.as_deref().unwrap_or("call_execution").to_string();
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "call_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8322,18 +8544,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .as_deref()
-                                        .unwrap_or("agent_execution")
-                                        .to_string();
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "agent_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8356,15 +8567,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id =
-                                        err.rule.as_deref().unwrap_or("task_execution").to_string();
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "task_execution")?;
                                 return Err(err);
                             }
                         }
@@ -8439,6 +8642,7 @@ impl Engine {
                                 parked_session: None,
                                 discarded_auto: None,
                                 allowed_approvers: Some(gate_approvers),
+                                about: None,
                             },
                         )];
                         if auto_by_fit {
@@ -8450,6 +8654,7 @@ impl Engine {
                                     text: None,
                                     checked_revision: None,
                                     how: DecisionResolutionHow::Fit,
+                                    outside_plan: None,
                                 },
                             ));
                         }
@@ -8521,6 +8726,7 @@ impl Engine {
                                 parked_session: None,
                                 discarded_auto: None,
                                 allowed_approvers: None,
+                                about: None,
                             },
                         )?;
                         waited = true;
@@ -8640,18 +8846,7 @@ impl Engine {
                                 if self.is_shutdown_err(&err) {
                                     return Ok(());
                                 }
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    let fault_id = err
-                                        .rule
-                                        .as_deref()
-                                        .unwrap_or("call_completion")
-                                        .to_string();
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault { fault_id },
-                                    )?;
-                                }
+                                self.stop_for(run_id, &err, "call_completion")?;
                                 return Err(err);
                             }
                             if let Ok(mut map) = self.run_workflows.lock() {
@@ -8746,7 +8941,7 @@ impl Engine {
         if !settled
             && !finished
             && !self.is_shutting_down()
-            && self.fold_run_state(run_id)?.status == RunStatus::Running
+            && self.fold_run_state(run_id)?.goes_on()
         {
             crate::exec_loop::judge::emit_run_stopped(
                 self,
@@ -9329,20 +9524,38 @@ impl Engine {
         events: &[Event],
     ) -> Result<bool, ProtocolError> {
         let mut opened_kind: Option<DecisionKind> = None;
+        let mut is_about_a_step = false;
         for ev in events {
             match &ev.body {
                 EventBody::DecisionOpened {
                     decision,
                     decision_kind,
+                    about,
                     ..
                 } if decision == &params.decision_id => {
                     opened_kind = Some(*decision_kind);
+                    is_about_a_step = about.is_some();
+                }
+                EventBody::DecisionResolved {
+                    decision,
+                    option,
+                    how: DecisionResolutionHow::Rule,
+                    ..
+                } if decision == &params.decision_id
+                    && option.as_str() == yunta_domain::event::PLAN_REPLACED =>
+                {
+                    return Err(ProtocolError::conflict(
+                        "question_ended",
+                        serde_json::json!({ "option": option }),
+                        "another plan replaced the one this question was about, so nobody reads an answer to it any more",
+                    ));
                 }
                 EventBody::DecisionResolved {
                     decision,
                     option,
                     text: existing_text,
                     checked_revision,
+                    outside_plan,
                     ..
                 } if decision == &params.decision_id => {
                     let same_answer = if option != &params.option {
@@ -9377,7 +9590,9 @@ impl Engine {
                                 .map(|p| Digest::of_bytes(p.as_bytes()))
                                 == *existing_text
                     };
+                    let picked = outside_plan.as_ref().map(|chosen| &chosen.picked);
                     let same_answer = same_answer
+                        && picked == params.outside_plan.as_ref()
                         && crate::notes::DecisionNotes::read(events).holds(
                             decision,
                             &params.notes,
@@ -9389,7 +9604,8 @@ impl Engine {
                             || (actor.kind == ev.actor.kind
                                 && actor.id == ev.actor.id
                                 && actor.relayed_by == ev.actor.relayed_by));
-                    if let Some(expected_rev) = expected_revision {
+                    // The run went on while the person read a question about one step.
+                    if let Some(expected_rev) = expected_revision.filter(|_| !is_about_a_step) {
                         let current_rev = events.last().map_or(0, |e| e.seq.get());
                         if *checked_revision != Some(expected_rev) {
                             return Err(ProtocolError::conflict(
@@ -9443,9 +9659,62 @@ impl Engine {
         self.get_run(&params.run_id)
     }
 
+    /// The plan the answer of `params` says yes to, with what it chose for the files the plan
+    /// does not name. Refused when the answer says yes to no plan a step waits for, and with the
+    /// words the decision has for a choice nobody can pick here.
+    fn picked_with_the_yes(
+        &self,
+        params: &DecisionResolveParams,
+        events: &[Event],
+        gate: &OpenDecision,
+        picked: &OutsidePlan,
+        remote: bool,
+    ) -> Result<PickedForPlan, ProtocolError> {
+        let to_approve = self.to_approve(&params.run_id, &params.decision_id, remote)?;
+        let says_yes = to_approve.filter(|plan| plan.approval.yes.contains(&params.option));
+        let plan = match &says_yes {
+            Some(_) => self.plan_asked_about(&params.run_id, events, gate)?,
+            None => None,
+        };
+        let (plan, to_approve) = plan.zip(says_yes).ok_or_else(|| {
+            ProtocolError::invalid(
+                "outside_plan_without_a_plan",
+                "`outside_plan` goes with the yes to a plan, and this answer says yes to none",
+            )
+        })?;
+        if let Some(line) = to_approve.leeway.refusal(picked) {
+            return Err(ProtocolError::refused("outside_plan_too_loose", line));
+        }
+        Ok(PickedForPlan {
+            plan,
+            picked: picked.clone(),
+        })
+    }
+
+    /// The plan a person says yes or no to at a gate, by the sequence of its `DocumentAccepted`.
+    fn plan_asked_about(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        gate: &OpenDecision,
+    ) -> Result<Option<Seq>, ProtocolError> {
+        let opened = events.partition_point(|event| event.seq < gate.opened_at_seq);
+        let history = events.get(..opened).unwrap_or_default();
+        let Some(workflow) = self.workflow_for_node_path(run_id, history, &gate.node) else {
+            return Ok(None);
+        };
+        plan_shown_at(self.blobs.as_ref(), &workflow, &gate.node, history)
+            .map_err(|detail| ProtocolError::refused("gate_inputs", detail))
+    }
+
     /// Records the answer and its effects together. Only the winning writer may
     /// continue execution. Stops and equivalent replays need no continuation. A refusal names
     /// no path of the daemon's machine to a `remote` caller.
+    ///
+    /// What a person read of a question about the whole run is what they answer, so an answer
+    /// to one that anything was written after is refused. A question about a step stands beside
+    /// steps that work and write, so its answer goes in while the question is open, and an
+    /// `expected_revision` is held against the last that was said of it.
     pub fn commit_decision(
         &self,
         request: &DecisionSubmission,
@@ -9454,6 +9723,20 @@ impl Engine {
         remote: bool,
     ) -> Result<bool, ProtocolError> {
         let asked = asked.into();
+        self.until_written(&request.answer.run_id, || {
+            self.try_commit_decision(request, &asked, actor_groups, remote)
+        })
+    }
+
+    /// One look of [`Self::commit_decision`]: nothing when the run moved while it answered a
+    /// question about a step.
+    fn try_commit_decision(
+        &self,
+        request: &DecisionSubmission,
+        asked: &AskedBy,
+        actor_groups: &[String],
+        remote: bool,
+    ) -> Result<Option<bool>, ProtocolError> {
         let actor = &asked.actor;
         let params = &request.answer;
         let expected_revision = params.expected_revision;
@@ -9467,14 +9750,21 @@ impl Engine {
         };
         let events = self.events_for_run(&params.run_id)?;
         if is_there(&events)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let mut state = RunState::default();
         for ev in &events {
             state = fold(state, ev);
         }
+        let open_dec = state.open_decisions.get(&params.decision_id).cloned();
+        let step = open_dec.as_ref().and_then(|open| open.about.clone());
         if let Some(expected_rev) = expected_revision {
-            if state.last_seq != expected_rev {
+            let said_since = if step.is_some() {
+                last_word_on(&events, &params.decision_id) > expected_rev
+            } else {
+                state.last_seq != expected_rev
+            };
+            if said_since {
                 return Err(ProtocolError::conflict(
                     "stale_review_revision",
                     serde_json::json!({
@@ -9488,11 +9778,21 @@ impl Engine {
                 ));
             }
         }
-        let open_dec = state
-            .open_decisions
-            .get(&params.decision_id)
-            .ok_or_else(|| ProtocolError::not_found("decision", params.decision_id.as_str()))?
-            .clone();
+        let open_dec = open_dec.ok_or_else(|| {
+            if last_word_on(&events, &params.decision_id) == 0 {
+                return ProtocolError::not_found("decision", params.decision_id.as_str());
+            }
+            // Nothing but the end of the run closes a question without an answer to it.
+            ProtocolError::conflict(
+                "question_ended",
+                serde_json::json!({ "status": state.status }),
+                format!(
+                    "run `{}` is {} and nobody reads an answer to this question any more",
+                    params.run_id,
+                    state.status.as_str()
+                ),
+            )
+        })?;
 
         self.verify_open_decision_gate_approvers(
             &params.run_id,
@@ -9622,6 +9922,13 @@ impl Engine {
             Vec::new()
         };
 
+        let outside_plan = match &params.outside_plan {
+            Some(picked) => {
+                Some(self.picked_with_the_yes(params, &events, &open_dec, picked, remote)?)
+            }
+            None => None,
+        };
+
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
@@ -9640,6 +9947,7 @@ impl Engine {
             text: text_digest,
             checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
+            outside_plan,
         };
         // The last answer unblocks scheduling. Make its notes and its grant or waiver visible
         // in the same transaction so another driver cannot observe half a reply.
@@ -9659,20 +9967,19 @@ impl Engine {
                     ));
                 }
             }
-            DecisionKind::Scope => {
-                let sess = open_dec
-                    .parked_session
-                    .clone()
-                    .unwrap_or_else(SessionId::example);
-                batch.push((
-                    actor.clone(),
-                    EventBody::ScopeDecided {
-                        decision: Some(params.decision_id.clone()),
-                        session: sess,
-                        granted: params.option.as_str() == "approve",
-                        by: actor.id.clone(),
-                    },
-                ));
+            DecisionKind::OutsidePlan => {
+                let answer = OutsideAnswer::of(&params.option);
+                let answer = answer.zip(open_dec.parked_session.clone());
+                batch.extend(answer.map(|(answer, session)| {
+                    let decision = params.decision_id.clone();
+                    let by = AnsweredBy::Person { decision };
+                    let body = EventBody::OutsideDecided {
+                        session,
+                        answer,
+                        by,
+                    };
+                    (actor.clone(), body)
+                }));
             }
             DecisionKind::Contest => {
                 let open_idx = events
@@ -9712,18 +10019,20 @@ impl Engine {
                             _ => None,
                         }
                     });
+                // One about a step ends with the plan of that step.
                 if params.option.as_str() != "deny"
                     && (contested_crit.is_none()
-                        || events.iter().skip(open_idx).any(|ev| {
-                            matches!(
-                                ev.body,
-                                EventBody::DocumentAccepted {
-                                    doc_kind: yunta_domain::document::DocumentKind::Tasks
-                                        | yunta_domain::document::DocumentKind::Spec,
-                                    ..
-                                }
-                            )
-                        }))
+                        || step.is_none()
+                            && events.iter().skip(open_idx).any(|ev| {
+                                matches!(
+                                    ev.body,
+                                    EventBody::DocumentAccepted {
+                                        doc_kind: yunta_domain::document::DocumentKind::Tasks
+                                            | yunta_domain::document::DocumentKind::Spec,
+                                        ..
+                                    }
+                                )
+                            }))
                 {
                     return Err(ProtocolError::refused("stale_criterion", "The proof or plan changed. Review the current criterion before granting an exception."));
                 }
@@ -9741,6 +10050,19 @@ impl Engine {
                 ));
             }
             _ => {}
+        }
+        if let Some(task) = step.clone() {
+            let decision = params.decision_id.clone();
+            let says = match (open_dec.kind, params.option.as_str()) {
+                (DecisionKind::StartStep | DecisionKind::StepDone, LEAVE_OUT) => {
+                    Some(EventBody::TaskLeftOut { task, decision })
+                }
+                (DecisionKind::StepDone, IT_IS_DONE) => {
+                    Some(closed_by_a_person(&events, task, decision))
+                }
+                _ => None,
+            };
+            batch.extend(says.map(|says| (actor.clone(), says)));
         }
         if let Some(binding) = interruption.filter(|_| will_stop_run) {
             // Stop postpones the choice. Keep a fresh question bound to the
@@ -9787,7 +10109,7 @@ impl Engine {
                     ));
                 }
             }
-            if self.try_stop_and_fence(&params.run_id, &asked, reason, &events, batch)? {
+            if self.try_stop_and_fence(&params.run_id, asked, reason, &events, batch)? {
                 self.release_all_leases_for_run(&params.run_id);
             } else if !is_there(&self.events_for_run(&params.run_id)?)? {
                 return Err(ProtocolError::new(
@@ -9796,7 +10118,7 @@ impl Engine {
                     "review changed concurrently before stop",
                 ));
             }
-            return Ok(false);
+            return Ok(Some(false));
         }
         if let Some((cap, amount, node)) = cap_grant_spec {
             batch.push((
@@ -9860,6 +10182,7 @@ impl Engine {
             } else {
                 None
             };
+            self.pass(Gap::BeforeAnswer);
             let appended = self.store.append_decision_batch(
                 &params.run_id,
                 expected_rev,
@@ -9875,7 +10198,12 @@ impl Engine {
                 Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
                     if is_there(&self.events_for_run(&params.run_id)?)? =>
                 {
-                    return Ok(false);
+                    return Ok(Some(false));
+                }
+                Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
+                    if step.is_some() =>
+                {
+                    return Ok(None);
                 }
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
@@ -9923,7 +10251,7 @@ impl Engine {
                 }
             }
         }
-        Ok(!will_close_untrusted_entry)
+        Ok(Some(!will_close_untrusted_entry))
     }
 
     /// Returns `true` only when `decision_id` is the synthetic pre-agent entry gate
@@ -10099,7 +10427,7 @@ impl Engine {
             return Ok(Written::Nothing);
         };
         if deadline_passed(&state, dec, self.now().as_millis()) {
-            let plan = self.checked_workflow_of_gate(run_id, &state, dec);
+            let plan = self.checked_workflow_of(run_id, &state, &dec.node);
             let expires_to = plan
                 .as_ref()
                 .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
@@ -10131,6 +10459,7 @@ impl Engine {
                     text: None,
                     checked_revision: None,
                     how: DecisionResolutionHow::Forge,
+                    outside_plan: None,
                 },
             ),
         ];
@@ -10539,7 +10868,7 @@ impl Engine {
         org: &OrgPolicy,
     ) -> Result<(), ProtocolError> {
         if let Err(err) = self.validate_run_continuation_policy_with_org(run_id, state, org) {
-            if state.status == RunStatus::Running
+            if state.goes_on()
                 && !self.is_shutdown_err(&err)
                 && matches!(
                     err.rule.as_deref(),
@@ -11243,7 +11572,7 @@ impl Engine {
         if let Some((cap, amount)) = granted {
             self.check_grant(run_id, state, events, cap, amount, None)?;
         }
-        if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+        if !state.status.is_live() {
             return Ok(true);
         }
         let leased = self.store.get_worker_lease(run_id.as_str());
@@ -11255,7 +11584,7 @@ impl Engine {
         let changes_who_works = params.runner_override.is_some() || params.model.is_some();
         let sets_going = !at_work
             && match state.status {
-                RunStatus::Waiting => changes_who_works && !raises_a_limit,
+                RunStatus::Waiting | RunStatus::Held => changes_who_works && !raises_a_limit,
                 _ => state.has_work_under_way(),
             };
         if sets_going || !(raises_a_limit || changes_who_works) {
@@ -11528,11 +11857,11 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            let goes_on = matches!(state.status, RunStatus::Waiting | RunStatus::Running);
+            let goes_on = state.status.is_live();
             if !goes_on || !deadline_passed(&state, open, now_ms) {
                 continue;
             }
-            let Some(plan) = self.checked_workflow_of_gate(&row.run, &state, open) else {
+            let Some(plan) = self.checked_workflow_of(&row.run, &state, &open.node) else {
                 continue;
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
@@ -11547,6 +11876,46 @@ impl Engine {
             }
         }
         Ok(expired)
+    }
+
+    /// The steps of every live run whose time came by `now_ms`, oldest first.
+    pub fn due_tasks(&self, now_ms: i64) -> Result<Vec<DueTask>, ProtocolError> {
+        self.store
+            .due_tasks(Timestamp::from_millis(now_ms))
+            .map_err(store_err)
+    }
+
+    /// Records that the time of `due` came, which sets the node of its step going. The caller
+    /// drives the run. `false` when the step waits for it no longer, and when there is no place
+    /// for the run, which the next round tries again.
+    pub fn commit_due_task(&self, due: &DueTask) -> Result<bool, ProtocolError> {
+        let places = self.load_config().run.limits.parallel_runs;
+        self.until_written(&due.run, || {
+            let state = self.fold_run_state(&due.run)?;
+            if !state.status.is_live() || !state.held_tasks.contains_key(&due.held) {
+                return Ok(Some(false));
+            }
+            let came = EventBody::DeadlineReached {
+                source_seq: due.held,
+                deadline_kind: yunta_domain::event::DeadlineKind::TaskHold,
+            };
+            let batch = vec![(Actor::engine(), came)];
+            let (seq, now) = (state.last_seq, (self.clock)());
+            let written = self
+                .store
+                .append_admitted_batch(&due.run, seq, now, batch, places, None);
+            match written {
+                Ok(Some(_)) => {
+                    self.emit_run_event(&due.run);
+                    Ok(Some(true))
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. } | StoreError::ParallelRuns) => {
+                    Ok(Some(false))
+                }
+                Err(StoreError::SequenceMismatch { .. }) => Ok(None),
+                Err(err) => Err(store_err(err)),
+            }
+        })
     }
 
     /// Resumes a stopped run and drives it until it settles.
@@ -11882,7 +12251,7 @@ impl Engine {
         force: bool,
     ) -> Result<(), ProtocolError> {
         match status {
-            RunStatus::Running | RunStatus::Waiting => Err(ProtocolError::refused(
+            RunStatus::Running | RunStatus::Waiting | RunStatus::Held => Err(ProtocolError::refused(
                 "run_active",
                 format!(
                     "run `{run_id}` is `{}` and cannot be deleted while active; stop or close it first",
@@ -12467,7 +12836,7 @@ impl Engine {
             return Ok(Some(LiveGatewayUsage::default()));
         }
         let state = self.fold_run_state(&parsed)?;
-        if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+        if state.last_seq == 0 || !state.status.is_live() {
             return Ok(None);
         }
         // The end of a turn takes its partial observation away in the same fold that counts it.
@@ -12518,6 +12887,17 @@ impl Engine {
         self.store.events_for_run(run_id).map_err(store_err)
     }
 
+    /// Returns the raw events of `run_id` written after `seq`.
+    pub(crate) fn events_for_run_after(
+        &self,
+        run_id: &RunId,
+        seq: u64,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        self.store
+            .events_for_run_after(run_id, seq)
+            .map_err(store_err)
+    }
+
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`, as a local reader sees
     /// it.
     pub fn get_decision(
@@ -12525,25 +12905,26 @@ impl Engine {
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        let draft = AnswerDraft::default();
-        self.get_decision_for_reader(run_id, decision_id, &draft, false, Prices::Shown)
+        let (drafted, reader) = (AnswerDraft::default(), RunReader::default());
+        self.get_decision_for_reader(run_id, decision_id, &drafted, &reader)
     }
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
     /// open, its menu says where what `draft` holds would go, and what its text would do as the
-    /// amount of a grant. A `remote` reader's view is projected from events redacted for a remote
-    /// reader, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
-    /// as a remote reader may read it. What an open decision offers that the configuration or the
-    /// organization decides is read now: the runner `rebind` applies, and the grant a cap decision
-    /// proposes. Its sentences are worded for who sees `prices`.
+    /// amount of a grant. The view of a reader on another machine is projected from events redacted
+    /// for them, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
+    /// as they may read it. What an open decision offers that the configuration or the organization
+    /// decides is read now: the runner `rebind` applies, and the grant a cap decision proposes.
+    /// A plan comes with its card, as it stands in the thread of the run. Its sentences are worded
+    /// for who sees prices as `reader` does.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
         draft: &AnswerDraft,
-        remote: bool,
-        prices: Prices,
+        reader: &RunReader,
     ) -> Result<DecisionView, ProtocolError> {
+        let (remote, prices) = (reader.remote, reader.prices);
         let (events, live) = self.budgets.snapshot(self, run_id)?;
         let state = events.iter().fold(RunState::default(), fold);
         let answered = AnswerDraft::default();
@@ -12562,7 +12943,7 @@ impl Engine {
             }
         }
         let wf = self.workflow_for_run(run_id);
-        let (mut view, _) = crate::projection::project_decision_view_with_slots_for_reader(
+        let (mut view, read_from) = crate::projection::project_decision_view_with_slots_for_reader(
             run_id,
             decision_id,
             &read,
@@ -12594,15 +12975,32 @@ impl Engine {
                 show_offered_grant(&mut view, offered, written, prices);
             }
         }
-        view.may_not_fit = self.may_not_fit(&view, &state, &live);
+        if let Some((plan, document)) = view.plan.as_ref().zip(read_from.plan.as_ref()) {
+            let as_read = self.card_at(run_id, decision_id, document, reader);
+            view.card = Some(as_read.unwrap_or_else(|| untold(plan, prices).card()));
+        }
+        if let Some(differs) = self.caution_at(run_id, decision_id).filter(|_| view.open) {
+            let said = view.detail.take();
+            let said = said.into_iter().chain([differs.says]);
+            view.detail = Some(said.collect::<Vec<_>>().join(" "));
+        }
+        if view.open && view.plan.is_some() {
+            // A run whose workflow is gone still shows its decision, and refuses a pick for it.
+            let to_approve = self.to_approve(run_id, decision_id, remote);
+            view.approval = to_approve.ok().flatten().map(|plan| plan.approval);
+        }
+        view.may_not_fit = (read_from.plan.as_ref())
+            .and_then(|document| self.may_not_fit(&view, document, &events, &state, &live));
         Ok(view)
     }
 
-    /// Why the tasks an answer to `view` lets start may not fit in what the run has left. `None`
-    /// for a decision that starts none.
+    /// Why the steps an answer to `view` lets start may not fit in what the run has left, with
+    /// the plan it shows read from `document`. `None` for a decision that starts none.
     fn may_not_fit(
         &self,
         view: &DecisionView,
+        document: &Digest,
+        events: &[Event],
         state: &RunState,
         live: &LiveSpends,
     ) -> Option<PlanFitView> {
@@ -12613,18 +13011,21 @@ impl Engine {
                 let starts_it = entries.filter(|entry| entry.next_task_count.is_some());
                 starts_it.flat_map(|entry| &entry.next_nodes).collect()
             }
-            // It holds a task of the step, and the rest of its plan waits.
-            DecisionKind::Scope | DecisionKind::Contest => vec![&view.node],
+            // The step that asks goes on with it, and the rest of the plan is still to come.
+            DecisionKind::OutsidePlan
+            | DecisionKind::Contest
+            | DecisionKind::StartStep
+            | DecisionKind::StepDone => vec![&view.node],
             DecisionKind::Questions
             | DecisionKind::Failure
             | DecisionKind::Cap
             | DecisionKind::JudgeChange => Vec::new(),
         };
         let organization = self.limit_for_any_run();
-        let mut fits = builds
-            .into_iter()
-            .map(|node| PlanFitView::of(state, live, organization, node, plan));
-        fits.find_map(|fit| fit)
+        builds.into_iter().find_map(|node| {
+            let left_out = steps_nobody_does(events, node, plan, document);
+            PlanFitView::of(state, live, organization, node, plan, &left_out)
+        })
     }
 
     /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
@@ -12647,13 +13048,34 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("receipt", run_id.as_str()))
     }
 
-    pub fn run_plan(&self, run_id: &RunId, document: &Digest) -> Result<RunPlan, ProtocolError> {
+    /// The plan `document` holds, with its card and its panes as `reader` sees them in the thread of
+    /// the run.
+    pub fn run_plan(
+        &self,
+        run_id: &RunId,
+        document: &Digest,
+        reader: &RunReader,
+    ) -> Result<RunPlan, ProtocolError> {
         let events = self.events_for_run(run_id)?;
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
-        project_run_plan(document, &events, &|digest| self.recent_blob(digest))
-            .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
+        let state = events.iter().fold(RunState::default(), fold);
+        let found = self.found_by(run_id, &state);
+        // With no repository to ask, no file reads as new.
+        let in_base = |path: &str| found.as_ref().is_none_or(|it| it.files.contains(path));
+        let around = Around {
+            in_base: &in_base,
+            planned_by: None,
+        };
+        let read = |digest: &Digest| self.recent_blob(digest);
+        project_run_plan(document, &events, &read, |plan| {
+            let as_read = self.plan_as_read(run_id, document, reader, &in_base);
+            as_read.unwrap_or_else(|| {
+                let alone = untold(plan, reader.prices);
+                (alone.card(), alone.panes(around))
+            })
+        })
     }
 
     /// Verifies receipt integrity for `run_id`.
@@ -12766,23 +13188,51 @@ impl Engine {
         })
     }
 
-    /// Recover a driver's state after restart. A waiting run can lose its process
-    /// between opening a question and closing the session. Release only process
-    /// ownership, preserving parked handles, pending decisions and token claims.
+    /// Whether a driver has something to look at in `run_id` after a restart. A run that somebody
+    /// is asked about waits for the answer, once no session is left open in it.
+    pub fn was_interrupted(&self, run_id: &RunId) -> Result<bool, ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        Ok(state.goes_on() || state.status.is_live() && !state.active_sessions.is_empty())
+    }
+
+    /// Goes on with a run that another daemon left.
+    ///
+    /// It waits its turn before it reads the run. An answer or a day that came can set a drive
+    /// going as this daemon starts, and that drive finds nothing to do while the log gives the work
+    /// to the daemon that went away.
     pub async fn resume_interrupted_run(
         &self,
         run_id: &RunId,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
+        let goes_on = {
+            let driver = turn_for(&self.run_drivers, run_id);
+            let _guard = driver.lock().await;
+            self.recover_run(run_id, &actor)?
+        };
+        if goes_on {
+            self.drive_run(run_id, actor).await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Recover a driver's state after restart, and say whether the run goes on. A run with a
+    /// question about all of it can lose its process between opening the question and closing the
+    /// session. Release only process ownership, preserving parked handles, pending decisions and
+    /// token claims. Any other live run goes on: one that works while somebody is asked about a
+    /// step, and one at rest, which stays as it is unless a node is ready.
+    ///
+    /// The caller has the turn of the run, so all that its log says is under way was somebody
+    /// else's.
+    fn recover_run(&self, run_id: &RunId, actor: &Actor) -> Result<bool, ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
-            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
-                || self.is_driven(run_id)
-            {
-                return Ok(());
+            if !state.status.is_live() {
+                return Ok(false);
             }
-            let waiting = state.status == RunStatus::Waiting;
-            let recovery = if waiting {
+            let asks = state.asks_about_the_run();
+            let recovery = if asks {
                 state
                     .active_sessions
                     .keys()
@@ -12824,14 +13274,11 @@ impl Engine {
                 ) {
                     Ok(Some(_)) => self.emit_run_event(run_id),
                     Err(StoreError::SequenceMismatch { .. }) => continue,
-                    Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(()),
+                    Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
                     Err(err) => return Err(store_err(err)),
                 }
             }
-            if waiting {
-                return Ok(());
-            }
-            return self.drive_run(run_id, actor).await;
+            return Ok(!asks);
         }
         Err(ProtocolError::new(
             ErrorCode::Conflict,
@@ -14150,8 +14597,7 @@ impl Engine {
                                 == cur_item.project_id
                                 && state.merge_repair_item_id.as_deref()
                                     == Some(cur_item.item_id.as_str());
-                            let goes_on =
-                                matches!(state.status, RunStatus::Running | RunStatus::Waiting);
+                            let goes_on = state.status.is_live();
                             if !of_the_item || goes_on {
                                 continue;
                             }
@@ -16108,7 +16554,7 @@ impl Engine {
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold)
             .status;
-        if !matches!(folded_status, RunStatus::Running | RunStatus::Waiting) {
+        if !folded_status.is_live() {
             rollback();
             let rule = if folded_status == RunStatus::Stopped {
                 "run_stopped"
@@ -16911,6 +17357,7 @@ impl Engine {
                     parked_session: None,
                     discarded_auto: None,
                     allowed_approvers: None,
+                    about: None,
                 },
             ),
             (
@@ -18110,9 +18557,9 @@ impl Engine {
             .map_err(store_err)
     }
 
-    /// Returns the number of runs currently in [`RunStatus::Running`] from the store projection.
-    pub fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {
-        self.store.count_running_runs().map_err(store_err)
+    /// Returns the number of runs that hold one of the `parallel_runs` places.
+    pub fn count_places_taken(&self) -> Result<usize, ProtocolError> {
+        self.store.count_places_taken().map_err(store_err)
     }
 
     pub(crate) fn checked_workflow_for_run(&self, run_id: &RunId) -> Option<CheckedWorkflow> {
@@ -18398,15 +18845,45 @@ impl Engine {
         Ok(restored_wfs)
     }
 
-    /// The workflow that declares the node of `open`: the run's own, or the one of the call it is
-    /// in.
-    fn checked_workflow_of_gate(
+    /// Where the run takes a plan that `writer` hands in, a step of the workflow `its_own`. A step of
+    /// a called workflow writes for the ones of the workflow that calls it too.
+    pub(crate) fn where_a_plan_goes(
+        &self,
+        run_id: &RunId,
+        writer: &NodePath,
+        its_own: &CheckedWorkflow,
+    ) -> PlanGoes {
+        let run = self.checked_workflow_for_run(run_id);
+        if run.as_ref().unwrap_or(its_own).builds_a_plan() {
+            return PlanGoes::StepByStep;
+        }
+        let calls_it = |state: &RunState| {
+            let mut calls = std::iter::successors(writer.parent(), NodePath::parent);
+            calls.any(|call| {
+                let caller = self.checked_workflow_of(run_id, state, &call);
+                caller.is_some_and(|caller| caller.is_worked_from(&call.leaf()))
+            })
+        };
+        let is_worked_from = its_own.is_worked_from(&writer.leaf())
+            || (writer.parent().is_some()
+                && self
+                    .fold_run_state(run_id)
+                    .is_ok_and(|state| calls_it(&state)));
+        if is_worked_from {
+            PlanGoes::ToOneAgent
+        } else {
+            PlanGoes::Nowhere
+        }
+    }
+
+    /// The workflow that declares `node`: the run's own, or the one of the call it is in.
+    fn checked_workflow_of(
         &self,
         run_id: &RunId,
         state: &RunState,
-        open: &yunta_domain::fold::OpenDecision,
+        node: &NodePath,
     ) -> Option<CheckedWorkflow> {
-        match open.node.parent() {
+        match node.parent() {
             Some(call_path) => state
                 .active_calls
                 .get(&call_path)
@@ -19001,13 +19478,11 @@ impl Engine {
         digest: &Digest,
         bytes: &[u8],
     ) -> serde_json::Value {
-        use yunta_domain::document::{
-            DocumentKind, FindingsDocument, RecommendationDocument, TasksDocument,
-        };
+        use yunta_domain::document::{DocumentKind, FindingsDocument, RecommendationDocument};
         match doc_kind {
-            DocumentKind::Tasks => serde_json::from_slice::<TasksDocument>(bytes)
+            DocumentKind::Tasks => serde_json::from_slice::<PlanDocument>(bytes)
                 .map(|doc| {
-                    let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                    let task_ids: Vec<&str> = doc.steps.iter().map(|t| t.id.as_str()).collect();
                     serde_json::json!({ "digest": digest.as_str(), "tasks": task_ids })
                 })
                 .unwrap_or_else(|_| serde_json::json!(digest.as_str())),
@@ -19974,6 +20449,16 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
     });
 }
 
+/// A plan the thread of its run does not show: nobody asks about it, and nothing else is known of
+/// it.
+fn untold(plan: &PlanDocument, prices: Prices) -> Telling<'_> {
+    Telling {
+        stands: Stands::Settled,
+        prices,
+        ..Telling::alone(plan)
+    }
+}
+
 /// The text a person wrote, when they wrote some.
 pub(crate) fn written(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
@@ -20000,7 +20485,7 @@ fn show_offered_grant(
         }
         Err(refusal) => {
             entry.offered = false;
-            entry.not_offered_reason = Some(refusal.for_prices(prices).problem);
+            entry.not_offered_reason = Some(refusal.for_prices(prices).into_inner().problem);
         }
     }
 }
@@ -21055,6 +21540,18 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], ProtocolError> {
 /// answer, which can answer the next time.
 const UNREADABLE_RECORD: &str = "unreadable_record";
 
+/// Refuses a write once the daemon began to stop.
+pub(crate) fn refuse_while_shutting_down(is_shutting_down: bool) -> Result<(), ProtocolError> {
+    if is_shutting_down {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_shutting_down"),
+            "daemon is shutting down",
+        ));
+    }
+    Ok(())
+}
+
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],
 /// logging raw storage details via `tracing::error!` rather than exposing SQLite or
 /// PostgreSQL internals directly on the wire.
@@ -21287,6 +21784,7 @@ mod tests {
     use yunta_domain::event::Surface;
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+    use yunta_testkit::plans;
 
     fn fixed_clock() -> Clock {
         Arc::new(Timestamp::example)
@@ -21452,7 +21950,7 @@ nodes:
             .plan
             .unwrap();
         let mut other = shown.clone();
-        other.summary = "Unpublished sibling proposal".into();
+        other.claim = "Unpublished sibling proposal".into();
         let index = log
             .iter()
             .position(|e| {
@@ -21521,6 +22019,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 actor.clone(),
             )
@@ -22190,6 +22689,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: Some(run.revision),
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -22200,7 +22700,7 @@ nodes:
     /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
     #[tokio::test]
     async fn a_proof_author_can_also_publish_a_plan_revision() {
-        use yunta_domain::document::{DocumentKind, TasksDocument};
+        use yunta_domain::document::DocumentKind;
         use yunta_testkit::agent_double::ProtocolTestMode;
         let root = "version: 1\nnodes:\n  sub: {kind: call, workflow: inner}\n";
         for outputs in ["draft: tasks, tests: spec", "revised: tasks, checks: spec"] {
@@ -22248,11 +22748,11 @@ nodes:
                         _ => None,
                     })
                     .unwrap();
-                let plan: TasksDocument =
+                let plan: PlanDocument =
                     serde_json::from_slice(&engine.blobs().get(digest).unwrap()).unwrap();
-                assert_eq!(plan.summary, "Independent revision", "{path} {outputs}");
+                assert_eq!(plan.claim, "Independent revision", "{path} {outputs}");
                 assert_eq!(
-                    plan.description.as_deref(),
+                    plan.how.and_then(|how| how.text).as_deref(),
                     Some("Feedback addressed"),
                     "{path} {outputs}"
                 );
@@ -22550,7 +23050,7 @@ nodes:
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/closing.rs`
     #[tokio::test]
     async fn an_approved_command_must_demonstrate_its_proof_on_the_base() {
-        use yunta_domain::document::{TaskCriterion, TasksDocument};
+        use yunta_domain::document::TaskCriterion;
         use yunta_testkit::agent_double::ProtocolTestMode;
         let workflow = r#"version: 1
 defaults: {runner: builder, on_failure: {"*": ask}}
@@ -22569,8 +23069,8 @@ nodes:
   publish: {kind: pull_request, after: [edit], title: Publish}
 "#;
         for (script, allowed) in [("exit 0", false), ("grep -q correct src/parse.rs", true)] {
-            let mut plan = TasksDocument::example();
-            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+            let mut plan = plans::parser();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.steps[0].criteria[0] else {
                 panic!("expected shell command")
             };
             *cmd = "test -f tests/parse.rs && sh tests/parse.rs".into();
@@ -22908,6 +23408,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: Some(run.revision),
+                        outside_plan: None,
                     },
                     actor.clone(),
                 )
@@ -23011,6 +23512,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: None,
+                        outside_plan: None,
                     },
                     actor,
                 )
@@ -23110,6 +23612,7 @@ nodes:
             notes: Vec::new(),
             model: None,
             expected_revision: Some(run.revision),
+            outside_plan: None,
         };
         assert!(engine
             .commit_decision(

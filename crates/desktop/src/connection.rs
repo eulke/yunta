@@ -3886,7 +3886,9 @@ impl DaemonConnection {
         let seq = s.config_scope_seq(scope);
         let params = ConfigEditParams {
             scope: scope.api_scope().into(),
-            project: s.config_target(scope),
+            // A person's layer counts as much as the one of the project they look at, and only
+            // beside it can the daemon say which of the two is stricter.
+            project: s.config_project.clone(),
             source: editor.draft_source.clone(),
             edits: Vec::new(),
         };
@@ -4271,7 +4273,9 @@ impl DaemonConnection {
                     });
                     (sc, keep)
                 };
-                if !preserve_local_draft {
+                if preserve_local_draft {
+                    self.preview_settings(active, cx);
+                } else {
                     self.load_config_scope(active, cx);
                 }
                 self.load_migration_plan(cx);

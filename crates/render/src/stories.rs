@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 
 use surco_core::Document;
 use yunta_domain::config::ConfigScope;
-use yunta_domain::document::{
-    FindingSeverity, Part, Passage, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
-};
+use yunta_domain::document::{FindingSeverity, Part, Passage, TaskCriterion};
 use yunta_domain::event::{CapKind, DecisionKind, Failure, FailureKind, LimitStop, RunStatus};
 use yunta_domain::grant::{at_cap, cap_question, GrantProposal};
 use yunta_domain::id::{
     CommandName, DecisionId, NodePath, OptionId, RunId, RunnerName, Seq, TaskId, Timestamp,
 };
 use yunta_domain::meter::{Meter, Metered};
+use yunta_domain::outside_plan::Leeway;
+use yunta_domain::plan::telling::{Asks, Telling};
+use yunta_domain::plan::{
+    How, LeftOut, Limits, PlanChoice, PlanDocument, PlanOption, PlanSources, PlanStep,
+    PlannedChange, Risk, Why,
+};
 use yunta_domain::spend::{CostSource, Measure, Prices, SpendLimit, TokenTotals, Usd, Used};
 use yunta_domain::visits::{LogPoint, StepOutcome, StepVisit, VisitEnd, VisitTarget, VisitsSign};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -25,11 +29,29 @@ use yunta_protocol::views::{
     RunnerChangeView, StepStanding, WorkflowCheckView, WorkflowDiagnosticView, WorkflowGraphView,
 };
 
+use crate::plan::card::Reading;
 use crate::plan::render_decision;
 use crate::views::{
     render_daemon_status, render_error, render_run_list, render_run_status, render_stats,
     render_workflow_check, render_workflow_graph,
 };
+
+fn risk(what: &str) -> Risk {
+    Risk {
+        what: what.into(),
+        shows: "`yunta pack add` says so and exits with an error.".into(),
+        then: "Run it again once that is mended.".into(),
+        steps: Vec::new(),
+    }
+}
+
+fn left_out(what: &str) -> LeftOut {
+    LeftOut {
+        what: what.into(),
+        why: "Nobody asked for it.".into(),
+        unprotected: false,
+    }
+}
 
 /// A failure decision whose runner's account refused the session after the person changed the
 /// runner in the project file: the drift and the three options a screen paints.
@@ -49,6 +71,7 @@ pub fn sample_rebind_decision() -> DecisionView {
         recommended: false,
         label: label.to_string(),
         grant: None,
+        leaves_undone: None,
     };
     let mut view = sample_plan_review_decision();
     view.kind = DecisionKind::Failure;
@@ -64,6 +87,7 @@ pub fn sample_rebind_decision() -> DecisionView {
     ];
     view.recommendation = None;
     view.plan = None;
+    view.approval = None;
     view.document_deliverers = BTreeMap::new();
     view.base_criteria = Vec::new();
     view.proof_files = BTreeMap::new();
@@ -177,15 +201,32 @@ fn verifies_total() {
 }
 ";
 
-    let plan = TasksDocument {
-        summary: "Support global pack flag".into(),
-        description: Some("Add deterministic plan review rendering across CLI and MCP.".into()),
-        design: Some(
-            "Build numbered code and folded proof files directly on Surco documents.".into(),
-        ),
-        tasks: vec![TaskItem {
+    let plan = PlanDocument {
+        claim: "Support global pack flag".into(),
+        why: Why {
+            reason: "A person keeps the same packs in every project.".into(),
+            from: vec!["The request".into()],
+        },
+        picture: None,
+        look_first: Vec::new(),
+        outcomes: Vec::new(),
+        how: Some(How {
+            text: Some(
+                "Build numbered code and folded proof files directly on Surco documents.".into(),
+            ),
+            ..How::default()
+        }),
+        starts: None,
+        date: None,
+        money: None,
+        work_cost: None,
+        way_back: Some("one revert".into()),
+        meanwhile: None,
+        outside: Vec::new(),
+        steps: vec![PlanStep {
             id: TaskId::parse("global-flag").unwrap_or_else(|_| TaskId::example()),
             title: "Support global pack flag".into(),
+            does: "Reads `--global` and writes to the store of the person.".into(),
             depends_on: Vec::new(),
             criteria: vec![TaskCriterion::Run {
                 run: CommandName::parse("test").unwrap_or_else(|_| CommandName::example()),
@@ -196,7 +237,7 @@ fn verifies_total() {
             }],
             unproven: None,
             uses: vec!["crates/cli".into()],
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "crates/cli/src/pack.rs".into(),
                 what: "Add --global option".into(),
                 code: Some(long_code),
@@ -204,24 +245,42 @@ fn verifies_total() {
             notes: Some("Keep local and person stores strictly separated.".into()),
             invariants: vec!["Person store never touches project lockfile.".into()],
             scope: vec!["crates/cli/src/pack.rs".into()],
+            ..PlanStep::example()
         }],
         shapes: Vec::new(),
         choices: vec![PlanChoice {
             id: TaskId::parse("person-store").unwrap_or_else(|_| TaskId::example()),
             question: "Where should person packs live?".into(),
-            choice: "~/.yunta/packs".into(),
-            alternatives: vec!["XDG cache dir".into()],
-            why: "Matches ~/.yunta/workflows person layer.".into(),
+            picked: PlanOption {
+                name: "~/.yunta/packs".into(),
+                says: "Matches ~/.yunta/workflows person layer.".into(),
+                values: Vec::new(),
+            },
+            others: vec![PlanOption {
+                name: "XDG cache dir".into(),
+                says: "A cache may be emptied, and nobody expects that of a pack.".into(),
+                values: Vec::new(),
+            }],
+            compared_on: Vec::new(),
+            steps: Vec::new(),
             answers: vec!["Deterministic cross-platform person store.".into()],
         }],
-        out_of_scope: vec![
-            "Remote registry mirrors".into(),
-            "Signed third-party bundles".into(),
-        ],
+        limits: Limits {
+            same: vec!["Packs of a project stay in the project.".into()],
+            left_out: vec![
+                left_out("Remote registry mirrors"),
+                left_out("Signed third-party bundles"),
+            ],
+            unchecked: Vec::new(),
+        },
         risks: vec![
-            "Stale lockfile entries when switching branches".into(),
-            "Permission denied on read-only home directory".into(),
+            risk("Stale lockfile entries when switching branches"),
+            risk("Permission denied on read-only home directory"),
         ],
+        sources: PlanSources {
+            read: vec!["crates/cli/src/pack.rs".into()],
+            missed: Vec::new(),
+        },
     };
 
     let mut proof_files = BTreeMap::new();
@@ -241,6 +300,13 @@ fn verifies_total() {
 
     let task_id = TaskId::parse("global-flag").unwrap_or_else(|_| TaskId::example());
     let approve_opt = OptionId::parse("approve").unwrap_or_else(|_| OptionId::example());
+    let ship = Asks {
+        who: "You".into(),
+        why: "before opening a PR to main".into(),
+        ships: true,
+    };
+    let yes = vec![approve_opt.clone()];
+    let approval = Telling::alone(&plan).approval(&Leeway::default(), Some(&ship), yes);
     let adjust_opt = OptionId::parse("adjust").unwrap_or_else(|_| OptionId::example());
 
     DecisionView {
@@ -251,6 +317,7 @@ fn verifies_total() {
         node: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
         open: true,
         question: "Approve the plan before implementation starts?".into(),
+        detail: None,
         menu: vec![
             DecisionMenuEntry {
                 option: approve_opt.clone(),
@@ -266,7 +333,7 @@ fn verifies_total() {
                 settles_findings: BTreeMap::new(),
                 note_routing: vec![NoteDestination {
                     part: Part::Change {
-                        task: task_id.clone(),
+                        step: task_id.clone(),
                         path: "crates/cli/src/pack.rs".into(),
                     },
                     passage: Passage::new(25, 25).ok(),
@@ -277,6 +344,7 @@ fn verifies_total() {
                 recommended: true,
                 label: "Approve plan".into(),
                 grant: None,
+                leaves_undone: None,
             },
             DecisionMenuEntry {
                 option: adjust_opt,
@@ -292,6 +360,7 @@ fn verifies_total() {
                 recommended: false,
                 label: "Adjust plan".into(),
                 grant: None,
+                leaves_undone: None,
             },
         ],
         recommendation: Some(yunta_protocol::views::RecommendationView {
@@ -300,6 +369,8 @@ fn verifies_total() {
             reason: "All criteria fail red on base and scope is bounded.".into(),
         }),
         plan: Some(plan),
+        card: None,
+        approval: Some(approval),
         questions: None,
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
@@ -318,7 +389,7 @@ fn verifies_total() {
             severity: FindingSeverity::Major,
             summary: "Document fallback when HOME is unset".into(),
             detail: None,
-            location: Some("task:global-flag".into()),
+            location: Some("step:global-flag".into()),
             settled: false,
             proposed_criterion: None,
             answer: None,
@@ -329,7 +400,7 @@ fn verifies_total() {
                 author: "person".into(),
                 mine: true,
                 part: Part::Change {
-                    task: task_id.clone(),
+                    step: task_id.clone(),
                     path: "crates/cli/src/pack.rs".into(),
                 },
                 passage: Passage::new(25, 25).ok(),
@@ -344,7 +415,7 @@ fn verifies_total() {
                 author: "person".into(),
                 mine: true,
                 part: Part::ProofFile {
-                    task: task_id,
+                    step: task_id,
                     path: "tests/pack_proof.rs".into(),
                 },
                 passage: Passage::new(10, 10).ok(),
@@ -446,6 +517,7 @@ pub fn all_stories() -> Vec<Story> {
         workflow: "fragua".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         limit_reached: None,
@@ -546,15 +618,18 @@ pub fn all_stories() -> Vec<Story> {
         },
         Story {
             name: "page/plan-review-decision",
-            doc: render_decision(&sample_plan_review_decision()),
+            doc: render_decision(
+                &sample_plan_review_decision(),
+                Reading::at(Timestamp::example()),
+            ),
         },
         Story {
             name: "page/rebind-decision",
-            doc: render_decision(&sample_rebind_decision()),
+            doc: render_decision(&sample_rebind_decision(), Reading::at(Timestamp::example())),
         },
         Story {
             name: "page/limit-decision",
-            doc: render_decision(&sample_limit_decision()),
+            doc: render_decision(&sample_limit_decision(), Reading::at(Timestamp::example())),
         },
         Story {
             name: "page/workflow-check",

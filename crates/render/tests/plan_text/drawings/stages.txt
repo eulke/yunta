@@ -1,0 +1,106 @@
+36 columns
+
+Today
+  writes  Your site → Main
+  reads   Main → Your site
+  One database does everything.
+
+Write to both  steps 1, 2, 3 and 4
+  writes  Your site → Main, New
+  reads   Main → Your site
+  copies  Main → New
+  The old invoices are copied at
+  night.
+  One switch goes back, in a minute
+
+Read from the new one  steps 5 and 6
+  writes  Your site → Main, New
+  reads   New → Your site
+  5% of customers first, then all.
+  One switch goes back, in a minute
+
+After  steps 7 and 8
+  writes  Your site → New
+  reads   New → Your site
+  The old table is gone.
+  No way back from step 7
+
+60 columns
+
+Today
+  writes  Your site → Main
+  reads   Main → Your site
+  One database does everything.
+
+Write to both  steps 1, 2, 3 and 4
+  writes  Your site → Main, New
+  reads   Main → Your site
+  copies  Main → New
+  The old invoices are copied at night.
+  One switch goes back, in a minute
+
+Read from the new one  steps 5 and 6
+  writes  Your site → Main, New
+  reads   New → Your site
+  5% of customers first, then all.
+  One switch goes back, in a minute
+
+After  steps 7 and 8
+  writes  Your site → New
+  reads   New → Your site
+  The old table is gone.
+  No way back from step 7
+
+72 columns
+
+Today
+  writes  Your site → Main
+  reads   Main → Your site
+  One database does everything.
+
+Write to both  steps 1, 2, 3 and 4
+  writes  Your site → Main, New
+  reads   Main → Your site
+  copies  Main → New
+  The old invoices are copied at night.
+  One switch goes back, in a minute
+
+Read from the new one  steps 5 and 6
+  writes  Your site → Main, New
+  reads   New → Your site
+  5% of customers first, then all.
+  One switch goes back, in a minute
+
+After  steps 7 and 8
+  writes  Your site → New
+  reads   New → Your site
+  The old table is gone.
+  No way back from step 7
+
+80 columns
+
+Your  Today              Write to both      Read from the new  After
+site                                        one
+                         1 2 3 4            5 6                7 8
+Main  writes · reads     writes · reads     writes             ─
+New                      writes · copies    writes · reads     writes · reads
+                         ← Main
+      One database does  The old invoices   5% of customers    The old table is
+      everything.        are copied at      first, then all.   gone.
+                         night.
+                         └──────────────────────────────────┘  └───────────────┘
+                         One switch goes back, in a minute     No way back from
+                                                               step 7
+
+120 columns
+
+Your  Today                        Write to both                Read from the new one        After
+site
+                                   1 2 3 4                      5 6                          7 8
+Main  writes · reads               writes · reads               writes                       ─
+New                                writes · copies ← Main       writes · reads               writes · reads
+      One database does            The old invoices are copied  5% of customers first, then  The old table is gone.
+      everything.                  at night.                    all.
+                                   └──────────────────────────────────────────────────────┘  └─────────────────────────┘
+                                   One switch goes back, in a minute                         No way back from step 7
+

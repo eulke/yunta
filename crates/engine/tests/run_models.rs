@@ -52,6 +52,7 @@ use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
     says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
+use yunta_testkit::plans;
 use yunta_testkit::usage::{request_of, turn_of};
 
 const RUNNERS: &str = "version: 1
@@ -267,6 +268,7 @@ async fn answer(
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await
 }
@@ -288,6 +290,7 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
         ]),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&params, alice()).await.unwrap()
 }
@@ -306,6 +309,7 @@ async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     engine.resolve_decision(&go, alice()).await.unwrap()
 }
@@ -689,7 +693,7 @@ async fn a_model_in_a_list_is_checked_as_a_runner_is() {
         let model = model.as_ref().map(ToString::to_string);
         assert_eq!(model.as_deref(), stands_for, "{next}");
         let refused = engine.start_run(&request("build", &[]), alice()).await;
-        let refused = refused.err().and_then(|refusal| refusal.rule);
+        let refused = refused.err().and_then(|refusal| refusal.into_inner().rule);
         assert_eq!(refused.as_deref(), stops, "{next}: {report:#?}");
         assert_eq!(report.ok(), stops.is_none(), "{next}: {report:#?}");
         assert_eq!(report.warnings, Vec::from_iter(warns), "{next}");
@@ -1446,13 +1450,13 @@ nodes:
   plan: { kind: agent, permissions: read, runner: spare, prompt: Plan it, outputs: { tasks: tasks } }
   impl: { kind: tasks, after: [plan], plan: nodes.plan.tasks, prompt: Do it }
 "#;
-    let plan = serde_json::json!({
-        "summary": "Write the result",
-        "tasks": [{
+    let plan = plans::filled(serde_json::json!({
+        "claim": "Write the result",
+        "steps": [{
             "id": "t1", "title": "Write it", "scope": ["src/**"],
             "criteria": [{ "cmd": "test -s src/result.txt", "proves": "it is there", "proof": [] }]
-        }]
-    });
+        }],
+    }));
     let project = Project::new(&[("impl", workflow)]);
     for stops_first in [false, true] {
         let engine = project.engine(ProtocolTestMode::AutoFulfill);
@@ -2204,7 +2208,7 @@ async fn a_model_sent_after_another_resume_hears_that_the_run_goes_on() {
         let checked = engine.launches_of_a_resume(&one_for_both).unwrap_err();
         let recorded = engine.commit_resume(&one_for_both, alice());
         assert_eq!(recorded.unwrap_err(), checked);
-        checked.rule.unwrap().into_string()
+        checked.into_inner().rule.unwrap().into_string()
     };
     assert_eq!(why(), "reviewers_share_model");
     let plain = to_resume(&stopped, None, None);
@@ -2422,6 +2426,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         expected_revision: None,
+        outside_plan: None,
     };
     let run = engine.resolve_decision(&send(Some("opus")), alice()).await;
     let run = run.unwrap();
@@ -2447,7 +2452,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
             (None, false),
         ] {
             let again = engine.resolve_decision(&send(model), alice()).await;
-            let rule = again.err().and_then(|refused| refused.rule);
+            let rule = again.err().and_then(|refused| refused.into_inner().rule);
             let expected = (!same).then_some("decision_already_resolved");
             assert_eq!(rule.as_deref(), expected, "{model:?}");
         }
@@ -3030,6 +3035,7 @@ async fn a_version_nobody_says_stops_what_a_person_gives_a_live_run() {
     let refused = |answered: Result<RunView, ProtocolError>| {
         let refusal = answered.map(|run| ran(&run)).unwrap_err();
         assert_eq!(refusal.rule.as_deref(), Some("models_not_listed"));
+        let refusal = refusal.into_inner();
         (refusal.problem, refusal.fix.unwrap_or_default())
     };
 

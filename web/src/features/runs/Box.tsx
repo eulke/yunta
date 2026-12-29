@@ -12,6 +12,7 @@ import type { ModelPill } from "../models/nextModel";
 import { ProviderMark } from "../models/ProviderMark";
 import { AmountToAdd } from "./AmountToAdd";
 import { Confirming } from "./Confirming";
+import { LeewayLine, LeewayWays } from "./Leeway";
 import { Lines } from "./Lines";
 import { PlainText } from "./PlainText";
 import { keepFocus, oncePerPress } from "./presses";
@@ -133,6 +134,7 @@ function Above({ box }: { box: Writing }) {
         <ErrorBanner error={openedPlacesErr} onRetry={() => live.retryOpenedPlaces(decisionId)} />
       ) : null}
       {box.heading === null ? null : <Asked box={box} />}
+      {box.leeway?.options ? <LeewayWays options={box.leeway.options} /> : null}
       {box.mayNotFit ? <MayNotFit fit={box.mayNotFit} /> : null}
       {box.amount ? (
         <AmountToAdd field={box.amount} example={box.amount.proposed || AN_AMOUNT} />
@@ -171,13 +173,14 @@ function Above({ box }: { box: Writing }) {
 
 function Asked({ box }: { box: Writing }) {
   const { live } = useRunScreen();
-  const { heading, details, which } = box;
+  const { heading, leeway, details, which } = box;
   const mark = markOf("Asks", box.asks);
   return (
     <div className="run-asked" data-mark={mark}>
       <Sign of={mark} />
       <div>
         <h2>{heading === null ? null : <PlainText text={heading} />}</h2>
+        {leeway ? <LeewayLine line={leeway.line} open={leeway.options !== null} /> : null}
         <Lines lines={details.filter(({ text }) => text !== READING_OPTIONS)} />
         <OperationInputs compact title={UNCHECKED_INPUTS} inputs={box.uncheckedInputs} />
       </div>

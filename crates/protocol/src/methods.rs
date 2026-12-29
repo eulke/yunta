@@ -33,6 +33,7 @@ use yunta_domain::organizations::{
     Organization, OrganizationListResult, OrganizationRemoveParams, OrganizationSaveParams, Team,
     TeamListParams, TeamListResult, TeamRemoveParams, TeamSaveParams,
 };
+use yunta_domain::outside_plan::OutsidePlan;
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 use yunta_domain::routing::{
     WorkDiagnoseParams, WorkDiagnoseResult, WorkspaceWorkflowsParams, WorkspaceWorkflowsResult,
@@ -60,12 +61,12 @@ use crate::views::{
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `9` because earlier
-/// peers expect a single required `fix` field on `ProtocolError` instead of a plain-English
+/// Current wire protocol version negotiated during `initialize`. It is `10` because a version `9`
+/// peer expects a single required `fix` field on `ProtocolError` instead of a plain-English
 /// `problem` statement with optional `fix`, `fault_id`, and `retry_after_ms` fields; a breaking
-/// wire change increments it, so an incompatible peer fails at `initialize`, not on the first
-/// error it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// wire change increments it, so such a peer fails at `initialize`, not on the first error it
+/// cannot decode.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1217,8 +1218,8 @@ pub struct PartNote {
     pub text: String,
 }
 
-/// Reads where a note goes as people write it, such as `task:global-flag`, or
-/// `4-6@task:global-flag:crates/cli/src/pack.rs` for some lines of a file.
+/// Reads where a note goes as people write it, such as `step:global-flag`, or
+/// `4-6@step:global-flag:crates/cli/src/pack.rs` for some lines of a file.
 pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
     let (passage, part) = Passage::parse_address(raw).map_err(|e| {
         ProtocolError::invalid(
@@ -1353,6 +1354,11 @@ pub struct DecisionResolveParams {
     /// open. Refused with any other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
+    /// What the steps of the plan do with a file the plan does not name, chosen with the yes to
+    /// it. Refused with any other answer, and when it is looser than the machine or the
+    /// organization allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_plan: Option<OutsidePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
 }
@@ -1546,6 +1552,8 @@ pub struct ConfigEditParams {
     pub source: String,
     #[serde(default)]
     pub edits: Vec<yunta_domain::settings::ConfigEdit>,
+    /// The project whose settings `source` holds, or the one a person looks at while they edit their
+    /// own: a field can then say what that project picked over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }

@@ -11,6 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { meterOf } from "../../components/usageCases";
+import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 
@@ -29,14 +30,22 @@ import type {
   InitializeResult,
   MigrationPlanView,
   OrgPolicy,
+  OutsidePlan,
   ProjectInitView,
 } from "../../protocol/generated";
 import { editedRunners, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
+import {
+  asWritten,
+  fieldSaying,
+  layerSaying,
+  OUTSIDE_PLAN_PATH,
+} from "../outside-plan/layerScript";
 import { SettingsPage, type SettingsScope } from "./SettingsPage";
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 function renderSettings(scope: SettingsScope, queryClient: QueryClient, search = "") {
@@ -56,7 +65,9 @@ function renderSettings(scope: SettingsScope, queryClient: QueryClient, search =
   return render(
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <ActiveProjectProvider>
+          <RouterProvider router={router} />
+        </ActiveProjectProvider>
       </QueryClientProvider>
     </ThemeProvider>,
   );
@@ -1545,7 +1556,7 @@ describe("Resolved settings controls", () => {
         ["$5", "8M"],
       ),
       ...limitOf(
-        "Kept for the steps after the tasks",
+        "Kept for after the plan",
         ["limits", "downstream_cost", "downstream_tokens"],
         ["$4"],
       ),
@@ -1567,7 +1578,7 @@ describe("Resolved settings controls", () => {
 
   it("says what a layer above does to each amount of a line", async () => {
     const [cost, tokens] = limitOf(
-      "Kept for the steps after the tasks",
+      "Kept for after the plan",
       ["limits", "downstream_cost", "downstream_tokens"],
       ["$4", "6M"],
     );
@@ -1581,9 +1592,7 @@ describe("Resolved settings controls", () => {
       ],
       values: { limits: { downstream_cost: "$1" } },
     }));
-    const field = await screen.findByLabelText<HTMLInputElement>(
-      "Kept for the steps after the tasks: Tokens",
-    );
+    const field = await screen.findByLabelText<HTMLInputElement>("Kept for after the plan: Tokens");
     expect(field.placeholder).toBe("6M");
     const says = document.getElementById(field.getAttribute("aria-describedby") ?? "");
     expect([...(says?.children ?? [])].map((line) => line.textContent?.trim())).toEqual([
@@ -1813,4 +1822,246 @@ it("lets users inspect a compound duration as seconds without rewriting it", asy
   fireEvent.click(screen.getByRole("button", { name: "Advanced value for Session timeout" }));
   expect(screen.getByLabelText<HTMLInputElement>("Session timeout").value).toBe("1h 30m");
   expect(screen.queryByText("unsaved")).toBeNull();
+});
+
+describe("What a step does outside its plan", () => {
+  const TITLE = "When a step needs something outside the plan";
+  const NEEDS = "Name a place or a number of files.";
+  type User = ReturnType<typeof userEvent.setup>;
+  const describedBy = (field: HTMLElement) =>
+    document.getElementById(field.getAttribute("aria-describedby") ?? "") as HTMLElement;
+
+  /** The settings of a person who says `own` under an organization that says `above`. */
+  async function mountLayer(own?: OutsidePlan, above?: OutsidePlan) {
+    const saidIn = (source: string): OutsidePlan | undefined => {
+      const said = /^permissions: (.*)$/m.exec(source)?.[1];
+      return source === SOURCE ? own : said && JSON.parse(said).outside_plan;
+    };
+    const { call } = mountFields(
+      ({ source, edits }) => {
+        let said = saidIn(source);
+        for (const edit of edits ?? []) {
+          expect(edit.path).toEqual(OUTSIDE_PLAN_PATH);
+          said = edit.op === "set" ? asWritten(edit.value as OutsidePlan) : undefined;
+        }
+        const permissions = said && { outside_plan: said };
+        return {
+          source: edits?.length
+            ? `version: 1\n${permissions ? `permissions: ${JSON.stringify(permissions)}\n` : ""}`
+            : source,
+          fields: [fieldSaying(said, above)],
+          values: permissions ? { permissions } : {},
+        };
+      },
+      "admin",
+      "person",
+    );
+    await screen.findByRole("radiogroup", { name: TITLE }, { timeout: 10_000 });
+    /** What the page asked the daemon to write, oldest first. `undefined` takes the value out. */
+    const written = () =>
+      call.mock.calls
+        .filter(([method]) => method === "config.edit")
+        .flatMap(([, params]) => (params as ConfigEditParams).edits ?? [])
+        .map((edit) => (edit.op === "set" ? edit.value : undefined));
+    return {
+      call,
+      written,
+      user: userEvent.setup({ delay: null }),
+      save: screen.getByRole<HTMLButtonElement>("button", { name: "Save" }),
+    };
+  }
+  const way = (name: string) => screen.getByRole<HTMLInputElement>("radio", { name });
+  const place = (at: number) =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: `In these places ${at}` });
+  const except = (at: number) =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: `Except in these places ${at}` });
+  const files = () =>
+    screen.getByRole<HTMLInputElement>("textbox", { name: "Or past files in one step" });
+  const press = (user: User, name: string) => user.click(screen.getByRole("button", { name }));
+  const picks = (name: string) => (user: User) => user.click(way(name));
+  /** Every line and the count, as they are on screen. */
+  const cases = () => screen.queryAllByRole<HTMLInputElement>("textbox", { name: /place|past/ });
+
+  it.each<[string, OutsidePlan, (user: User) => Promise<void>, OutsidePlan, string, string[]]>([
+    ["goes on", "never", picks("Go on and say so"), "go_on", "Go on and say so", []],
+    ["always asks", "never", picks("Always ask first"), "ask", "Always ask first", []],
+    ["stays inside", "ask", picks("Stay inside the plan"), "never", "Stay inside the plan", []],
+    [
+      "asks in some places and past some files",
+      "ask",
+      async (user) => {
+        await picks("Ask first in some cases")(user);
+        await user.type(place(1), "migrations/**");
+        await press(user, "Add a place");
+        await user.type(place(2), " src/billing/** ");
+        await user.type(files(), "4x");
+      },
+      { ask_in: ["migrations/**", "src/billing/**"], ask_after_files: 4 },
+      "Ask first in some cases",
+      ["migrations/**", "src/billing/**", "4"],
+    ],
+    [
+      "asks past some files alone",
+      { ask_in: ["migrations/**"], ask_after_files: 4 },
+      (user) => press(user, "Remove migrations/**"),
+      { ask_after_files: 4 },
+      "Ask first in some cases",
+      ["", "4"],
+    ],
+    [
+      "always asks but in some places",
+      "ask",
+      async (user) => {
+        await press(user, "Except in some places");
+        await user.type(except(1), "docs/**");
+      },
+      { go_on_in: ["docs/**"] },
+      "Always ask first",
+      ["docs/**"],
+    ],
+    [
+      "always asks once no place is left out",
+      { go_on_in: ["docs/**"] },
+      (user) => press(user, "Remove docs/**"),
+      "ask",
+      "Always ask first",
+      [],
+    ],
+  ])("writes that it %s, and reads it back", async (_, own, does, value, name, lines) => {
+    const { user, save, call } = await mountLayer(own);
+    await does(user);
+    await waitFor(() => expect(save.disabled).toBe(false));
+    await user.click(save);
+    await waitFor(() => expect(call.mock.calls.some(([m]) => m === "config.save")).toBe(true));
+    const saved = call.mock.calls.find(([method]) => method === "config.save")?.[1];
+    expect((saved as { source: string }).source).toContain(
+      `permissions: ${JSON.stringify({ outside_plan: value })}\n`,
+    );
+    cleanup();
+    await mountLayer(value);
+    expect(way(name).checked).toBe(true);
+    expect(cases().map((line) => line.value)).toEqual(lines);
+  });
+
+  it("names the group, each option and what it says", async () => {
+    await mountLayer();
+    const group = within(screen.getByRole("radiogroup", { name: TITLE }));
+    const OPTIONS = [
+      ["Go on and say so", "You see it on the step, and again before it ships."],
+      ["Ask first in some cases", "It goes on in the rest."],
+      ["Always ask first", "The step waits. Steps that don’t depend on it go on."],
+      ["Stay inside the plan", "The step does without it and says so."],
+    ] as const;
+    expect(group.getAllByRole("radio")).toEqual(OPTIONS.map(([name]) => way(name)));
+    for (const [name, says] of OPTIONS) expect(describedBy(way(name)).textContent).toContain(says);
+    expect(describedBy(way("Go on and say so")).textContent).toMatch(/^Default/);
+    expect(way("Go on and say so").checked).toBe(true);
+    expect(screen.getByText("For the runs you start.")).toBeTruthy();
+    expect(screen.getByText(/a person decides anything that can’t be undone/)).toBeTruthy();
+    expect(screen.getByText("Not set here")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: `Reset ${TITLE}` })).toBeNull();
+  });
+
+  it("keeps what a stricter layer rules out in reach, with its reason, and picks none of it", async () => {
+    const { user, written } = await mountLayer(undefined, "ask");
+    const why = "Your organization picked “Always ask first”. Here you can only be stricter.";
+    expect(screen.getByText("From your organization")).toBeTruthy();
+    expect(way("Always ask first").checked).toBe(true);
+    for (const name of ["Go on and say so", "Ask first in some cases"]) {
+      expect(way(name).getAttribute("aria-disabled")).toBe("true");
+      expect(way(name).disabled, "whoever cannot see it grey gets to it").toBe(false);
+      await user.click(way(name));
+      expect(document.activeElement).toBe(way(name));
+      expect(within(describedBy(way(name))).getByText(why)).toBeTruthy();
+      expect(way(name).checked).toBe(false);
+    }
+    expect(way("Always ask first").checked).toBe(true);
+    expect(cases(), "the places of a layer above are not of this one").toEqual([]);
+    await user.click(way("Stay inside the plan"));
+    await waitFor(() => expect(written()).toEqual(["never"]));
+  });
+
+  it("says when the project a person looks at is stricter than what they picked", async () => {
+    const stricter = "This project is stricter, and the strictest wins.";
+    window.localStorage.setItem("yunta.web.activeProject", "payments-api");
+    mountFields(
+      ({ source, project }) => {
+        const own = fieldSaying("go_on");
+        const note = project === "payments-api" ? stricter : undefined;
+        return {
+          source,
+          fields: [{ ...own, leeway: { ...layerSaying("go_on"), note } }],
+          values: { permissions: { outside_plan: "go_on" } },
+        };
+      },
+      "admin",
+      "person",
+    );
+    expect(await screen.findByText(stricter, {}, { timeout: 10_000 })).toBeTruthy();
+  });
+
+  it("does not save a list with nothing in it, and says at the field what it lacks", async () => {
+    const { user, written, save } = await mountLayer("ask");
+    await user.click(way("Ask first in some cases"));
+    expect(way("Ask first in some cases").checked).toBe(true);
+    for (const field of [place(1), files()]) {
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      expect(describedBy(field).textContent).toBe(NEEDS);
+    }
+    await user.type(place(1), "  ");
+    expect(save.disabled).toBe(true);
+    await user.type(files(), "4");
+    expect(screen.queryByText(NEEDS)).toBeNull();
+    await waitFor(() => expect(written()).toEqual([{ ask_after_files: 4 }]));
+    await waitFor(() => expect(save.disabled).toBe(false));
+    await user.clear(files());
+    expect(describedBy(files()).textContent).toBe(NEEDS);
+    expect(save.disabled).toBe(true);
+  });
+
+  it("goes back to what the others say", async () => {
+    const { user, written } = await mountLayer({ ask_in: ["migrations/**"] });
+    expect(screen.getByText("Set here")).toBeTruthy();
+    await press(user, `Reset ${TITLE}`);
+    await waitFor(() => expect(written()).toEqual([undefined]));
+    expect(await screen.findByText("Not set here")).toBeTruthy();
+    expect(way("Go on and say so").checked).toBe(true);
+    expect(cases()).toEqual([]);
+  });
+
+  it("goes through every option and every place with the keyboard, and keeps the places", async () => {
+    const { user, save, written } = await mountLayer({
+      ask_in: ["migrations/**"],
+      ask_after_files: 4,
+    });
+    way("Ask first in some cases").focus();
+    await user.tab();
+    expect(document.activeElement).toBe(place(1));
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Remove migrations/**" }),
+    );
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement, "the line it adds").toBe(place(2));
+    await user.keyboard("docs/**");
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement, "the line that is left").toBe(place(1));
+    await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(document.activeElement).toBe(files());
+
+    way("Ask first in some cases").focus();
+    for (const name of ["Always ask first", "Stay inside the plan", "Go on and say so"]) {
+      await user.keyboard("{ArrowDown}");
+      expect(document.activeElement).toBe(way(name));
+      expect(way(name).checked).toBe(true);
+    }
+    await waitFor(() => expect(written().at(-1), "the last one it stood on").toBe("go_on"));
+    await waitFor(() => expect(save.disabled, "the daemon answered").toBe(false));
+    await user.keyboard("{ArrowDown}");
+    expect(cases().map((line) => line.value)).toEqual(["migrations/**", "4"]);
+  });
 });

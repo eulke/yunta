@@ -144,7 +144,7 @@ pub(crate) fn plan(
             let refusal = refusal.err()?;
             Some(LaunchIssueView {
                 code: refusal.rule.as_deref().unwrap_or("policy").to_owned(),
-                message: refusal.problem,
+                message: refusal.into_inner().problem,
                 fix: POLICY_REFUSAL_FIX.to_owned(),
             })
         };

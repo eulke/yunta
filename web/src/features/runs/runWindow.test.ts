@@ -33,17 +33,16 @@ import {
   failureSays,
   followsSay,
   type Granted,
+  howFarSays,
   messageSays,
   type Opens,
   type OutgoingMessage,
   outcomeRows,
   type PlanFit,
-  planSays,
   type Quoted,
   type Reaction,
   RunWindow,
   restsFolded,
-  standingSays,
   type TalkLine,
   type Ticket,
   TOOLS,
@@ -263,6 +262,17 @@ class Screen {
       }
       case "set_amount":
         return this.act({ kind: "set_amount", amount: step.amount });
+      case "show_leeway":
+        expect(this.writing().leeway).not.toBeNull();
+        return this.act({ kind: "leeway", act: { kind: "show", open: step.open } });
+      case "pick_leeway": {
+        const rows = this.writing().leeway?.options?.rows;
+        const { choice } = found(
+          rows?.find(({ name }) => name === step.option),
+          step.option,
+        );
+        return this.act({ kind: "leeway", act: { kind: "pick", choice } });
+      }
       case "tap_amount": {
         const { choices } = found(this.amountField(), "an amount");
         const tapped = choices.find(({ amount }) => amount === step.amount);
@@ -318,7 +328,7 @@ class Screen {
       case "take_back":
         return this.act({ kind: "take_back", ticket: this.message(step.text, () => true) });
       case "open_place":
-        return this.act({ kind: "opened", part: step.part });
+        return this.act({ kind: "opened", part: step.part, document: null });
       case "open_row":
         return this.act({ kind: "listen_to", session: step.session });
       case "close_row":
@@ -553,8 +563,16 @@ class Screen {
           notes: params.notes ?? [],
           answers: params.answers ?? {},
           model: params.model,
+          outside_plan: params.outside_plan,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
+        }).toEqual({
+          text: undefined,
+          notes: [],
+          answers: {},
+          model: undefined,
+          outside_plan: undefined,
+          ...answer,
+        });
         expect(params).toMatchObject({
           return_after_commit: true,
           supports_criterion_scopes: true,
@@ -641,7 +659,7 @@ class Screen {
         const seen = model.header(this.now);
         return states(step, {
           title: seen?.title,
-          standing: seen && standingSays(seen.standing),
+          standing: seen?.says,
           calm: seen?.calm,
           menu: seen?.menu.map(({ label }) => label),
           lines: texts(seen?.lines ?? []),
@@ -707,7 +725,13 @@ class Screen {
       }
       case "waiting_shows":
         expect(model.waiting().map(({ decision: _, ...row }) => row)).toEqual(
-          step.decisions.map((row) => ({ detail: "", caution: null, answerable: true, ...row })),
+          step.decisions.map((row) => ({
+            detail: "",
+            caution: null,
+            notInThePlan: null,
+            answerable: true,
+            ...row,
+          })),
         );
         return;
       case "questions_show": {
@@ -902,8 +926,6 @@ function entryLines(entry: ThreadEntryBody): string[] {
   switch (entry.kind) {
     case "request":
       return entry.follows ? [...followsSay(entry.follows)] : [];
-    case "plan":
-      return [planSays(entry.standing, entry.round)];
     case "changes":
       return [changesSay(entry.files)];
     case "checks":
@@ -913,6 +935,10 @@ function entryLines(entry: ThreadEntryBody): string[] {
       ];
     case "message":
       return [messageSays(entry.to, entry.interrupts)];
+    case "plan": {
+      const { title, says } = entry.card;
+      return [says ? `${title} · ${says}` : title];
+    }
     case "decision": {
       const says = decisionSays(entry.state);
       return says === null ? [] : [says];
@@ -957,6 +983,7 @@ function shownOpens(opens: Opens | null): ShownOpens | null {
 /** What a button and a note say when a step leaves it out. */
 const BUTTON = { to: null, main: false, recommended: false, off: null, model: null };
 const NOTE = { says: "", editable: true };
+const LEEWAY = { picked: false, blocked: null };
 
 /** What there is of each when a step leaves it out, and when the screen has none of it. */
 const NEW_LIMIT = { line: "", amount: "", was: null };
@@ -964,11 +991,12 @@ const PLAN_FIT: Required<ShownPlanFit> = { title: "", line: "", amount: "", expe
 const CHAT_COST: Required<ShownChatCost> = { answered_by: "", amount: "", level: "clear" };
 
 function withDefaults(step: StepOf<"box_shows">) {
-  const { buttons, notes, new_limit, may_not_fit } = step;
+  const { buttons, notes, leeway_options: ways, new_limit, may_not_fit } = step;
   return {
     ...step,
     ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
     ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
+    ...(ways ? { leeway_options: ways.map((way) => ({ ...LEEWAY, ...way })) } : {}),
     ...(new_limit ? { new_limit: { ...NEW_LIMIT, ...new_limit } } : {}),
     ...(may_not_fit ? { may_not_fit: { ...PLAN_FIT, ...may_not_fit } } : {}),
   };
@@ -1046,6 +1074,8 @@ function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
     recipients: seen.shownRecipients.map(({ label }) => label),
     done: texts(seen.done),
     heading: seen.heading ?? "",
+    leeway: seen.leeway ? howFarSays(seen.leeway.line) : "",
+    leeway_options: seen.leeway?.options?.rows.map(({ choice: _, ...way }) => way) ?? [],
     details: texts(seen.details),
     unchecked_inputs: seen.uncheckedInputs,
     which: seen.which?.words ?? "",
@@ -1158,15 +1188,15 @@ describe("the window of a run, by its script", () => {
 const PLAN = "01J0000000000000000000P1AN";
 const ASKS = "01J0000000000000000000ASKS";
 const CAP = {
-  part: { kind: "task", task: "cap" },
+  part: { kind: "step", step: "cap" },
   words: "Cap the delay at one minute",
 } as const;
 const DROPPED = "Not sent. The connection dropped before Yunta answered.";
 
 /** A person sends the plan back with words, and the page goes before the daemon answers. */
 const SENT_BACK: readonly Step[] = [
-  { step: "open_place", part: { kind: "task", task: "cap" } },
-  { step: "open_place", part: { kind: "task", task: "overflow" } },
+  { step: "open_place", part: { kind: "step", step: "cap" } },
+  { step: "open_place", part: { kind: "step", step: "overflow" } },
   { step: "open_place", part: { kind: "choice", id: "where" } },
   { step: "write", text: "Prove attempt 64." },
   { step: "press", button: "Adjust plan with this note" },
@@ -1241,6 +1271,21 @@ const RELOADS: readonly Reload[] = [
     after: [{ step: "box_shows", amount: "45m" }],
   },
   {
+    keeps: "how far the run goes by itself, picked for a plan nobody approved yet",
+    at: "plan_gate",
+    before: [
+      { step: "show_leeway", open: true },
+      { step: "pick_leeway", option: "Stay inside the plan" },
+    ],
+    after: [
+      {
+        step: "box_shows",
+        leeway:
+          "It works on its own, inside the plan. It asks you again before it ships, or if it gets stuck. Only for this plan.",
+      },
+    ],
+  },
+  {
     keeps: "a message that did not arrive, until the person takes it back",
     at: "planning",
     before: [
@@ -1311,7 +1356,7 @@ const RELOADS: readonly Reload[] = [
         step: "box_shows",
         notes: [
           {
-            place: "task cap",
+            place: "step cap",
             words: "Name the constant.",
             says: "Not kept. The connection dropped before Yunta answered.",
           },

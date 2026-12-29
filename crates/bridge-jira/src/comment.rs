@@ -52,9 +52,15 @@ pub(crate) fn jira_review(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
+    if !brief.plan.is_empty() {
+        md.push_str("**The plan**\n\n");
+        md.push_str(&code_items(&brief.plan));
+        md.push_str("\n**Before you answer**\n\n");
+    }
     md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
+        md.push_str(&code_items(&brief.approval));
         md.push_str(&code_items(&brief.choices));
     }
     if !brief.amounts.is_empty() {
@@ -248,7 +254,8 @@ mod tests {
         markdown_to_adf(&jira_review(decision, &run_of_an_issue(), None)).to_string()
     }
 
-    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// The review shows the plan, the outstanding risk, the proof boundary, what a yes starts and how
+    /// far the run goes then, and the route each choice takes.
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn review_card_shows_the_consequences_without_sharing_private_content() {
@@ -257,6 +264,8 @@ mod tests {
         review.notes[0].text = "PRIVATE_NOTE".into();
         let body = asked(&review);
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -265,6 +274,8 @@ mod tests {
         ] {
             assert!(body.contains(line), "{body}");
         }
+        let approval = review.approval.as_ref().unwrap().lines(None);
+        assert!(approval.iter().all(|line| body.contains(line)), "{body}");
         assert!(!body.contains("PRIVATE_NOTE"));
         assert!(!body.contains("/yunta decide"));
         let private = "PRIVATE_INPUT";
@@ -272,6 +283,8 @@ mod tests {
         let restricted = asked(&review);
         assert!(!restricted.contains(private));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
+        assert!(!restricted.contains("Support global pack flag"));
+        assert!(!approval.iter().any(|line| restricted.contains(line)));
         review.kind = DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         assert!(!asked(&review).contains("PRIVATE_ERROR"));

@@ -16,6 +16,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { isLive } from "../lib/format";
 import { useActiveProject } from "../lib/project";
 import { resolveProjectAccess, resolveWorkspacePermissions } from "../lib/workspaceAccess";
 import {
@@ -88,8 +89,8 @@ export const queryKeys = {
   runEvents: (runId: string) => ["runEvents", runId] as const,
   runReceipt: (runId: string) => ["runReceipt", runId] as const,
   runVerify: (runId: string) => ["runVerify", runId] as const,
-  runPlan: (runId: string, document: string, proofs: string) =>
-    ["runPlan", runId, document, proofs] as const,
+  runPlan: (runId: string, document: string | null, told: number) =>
+    ["runPlan", runId, document, told] as const,
   runChanges: (runId: string, path: string, head: string) =>
     ["runChanges", runId, path, head] as const,
   decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
@@ -135,6 +136,7 @@ export const queryKeys = {
     project && scope !== "person"
       ? (["config", scope ?? "effective", { project }] as const)
       : (["config", scope ?? "effective"] as const),
+  outsidePlanWays: (project: string | null) => ["outsidePlanWays", project] as const,
   preflight: (run: RunRequest) => ["preflight", run] as const,
   projectInitPreview: ["projectInitPreview"] as const,
   projectInitPreviewFor: (project?: string | null) =>
@@ -201,7 +203,7 @@ function upsertRunInList(
   const held = old.items[idx];
   if (held && isOlder(run, held)) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
-  const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
+  const isActive = isLive(run.status) || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
     return dropRunFromList(old, run.id);
   }
@@ -649,15 +651,18 @@ export function useRunEvents(runId: string, enabled = true) {
 }
 
 /**
- * A plan the run holds, by its digest. The document never changes under it, and what is known of
- * its proofs does: `proofs` is how they stand, so another state of them reads it again.
+ * A plan the run holds, by its digest, with what stands beside its card. The document never changes
+ * under it, and what is told of it does as the run goes on: `told` is another number each time its
+ * card says something else, which reads it again. No `document` reads nothing.
  */
-export function useRunPlan(runId: string, document: string, proofs: string) {
+export function useRunPlan(runId: string, document: string | null, told: number) {
   return useQuery({
-    queryKey: queryKeys.runPlan(runId, document, proofs),
-    queryFn: () => yuntaClient.call("run.plan", { run_id: runId, document }),
+    queryKey: queryKeys.runPlan(runId, document, told),
+    queryFn: () => yuntaClient.call("run.plan", { run_id: runId, document: document ?? "" }),
+    enabled: document !== null,
     staleTime: 5_000,
-    placeholderData: keepPreviousData,
+    // What was read of another plan says nothing of this one.
+    placeholderData: (before, query) => (query?.queryKey[2] === document ? before : undefined),
   });
 }
 
@@ -912,6 +917,26 @@ export function useConfig(scope?: "project" | "person", enabled = true, project?
       }),
     enabled,
     staleTime: 30_000,
+  });
+}
+
+/**
+ * The ways a step can go outside its plan, in the words of the settings of `project`. The form is of
+ * a file that says nothing, so none of them is what the project picked.
+ */
+export function useOutsidePlanWays(project: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.outsidePlanWays(project),
+    queryFn: async () => {
+      const { fields } = await yuntaClient.call("config.edit", {
+        scope: "project",
+        source: "",
+        ...(project ? { project } : {}),
+      });
+      return fields?.find(({ leeway }) => leeway)?.leeway ?? null;
+    },
+    enabled,
+    staleTime: Number.POSITIVE_INFINITY,
   });
 }
 

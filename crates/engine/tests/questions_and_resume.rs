@@ -31,6 +31,7 @@ use yunta_providers::port::{
     ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, TurnUsage,
 };
+use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -245,9 +246,9 @@ impl ProviderRuntime for QuestionsTestDriver {
                                         "name": "submit",
                                         "arguments": {
                                             "output": "plan",
-                                            "value": {
-                                                "summary": "Prepared initial task plan",
-                                                "tasks": [{
+                                            "value": plans::filled(json!({
+                                                "claim": "Prepared initial task plan",
+                                                "steps": [{
                                                     "id": "t1",
                                                     "title": "Finish edit after answer",
                                                     "scope": ["src/**"],
@@ -257,7 +258,7 @@ impl ProviderRuntime for QuestionsTestDriver {
                                                         "proof": []
                                                     }]
                                                 }]
-                                            }
+                                            }))
                                         }
                                     }),
                                 )
@@ -449,9 +450,9 @@ nodes:
         let opens = Arc::new(AtomicUsize::new(0));
         let driver = QuestionsTestDriver {
             mode: ResumeMode::ContestBase { regress },
-            tool_payload: json!({
-                "summary": "Validate generated reference",
-                "tasks": [
+            tool_payload: plans::filled(json!({
+                "claim": "Validate generated reference",
+                "steps": [
                     {
                         "id": "cli-reference", "title": "Generate reference", "scope": ["src/**"],
                         "criteria": [
@@ -467,8 +468,8 @@ nodes:
                              "proof": ["src/pre_park.txt"]}
                         ]
                     }
-                ]
-            }),
+                ],
+            })),
             open_calls: Arc::clone(&opens),
             recorded: Arc::new(Mutex::new(Vec::new())),
         };
@@ -518,6 +519,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: None,
+                        outside_plan: None,
                     },
                     actor.clone(),
                 )
@@ -663,6 +665,7 @@ async fn questions_answers_validated_defaults_applied_and_resumed_natively() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -834,6 +837,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -866,6 +870,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -926,6 +931,7 @@ async fn a_session_that_moved_to_another_model_resumes_natively_on_its_own() {
         answers: BTreeMap::from([("ok".to_string(), json!(true))]),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let finished = engine.resolve_decision(&answer, alice()).await.unwrap();
     assert_eq!(finished.status, RunStatus::Finished);
@@ -988,6 +994,7 @@ async fn parked_resume_degrades_cleanly_when_driver_open_fails_with_handle() {
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1072,6 +1079,7 @@ async fn a_codex_resume_reuses_its_conversation_home_and_a_new_conversation_gets
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1156,6 +1164,7 @@ async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_f
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1241,6 +1250,7 @@ async fn parked_resume_degrades_cleanly_when_parked_session_recorded_no_handle()
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1329,6 +1339,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1351,6 +1362,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1370,6 +1382,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1390,6 +1403,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1497,6 +1511,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1571,6 +1586,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1697,6 +1713,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )

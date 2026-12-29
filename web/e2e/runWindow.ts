@@ -24,8 +24,13 @@ export function runWindow(page: Page) {
     const label = button.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     await box.getByRole("button", { name: new RegExp(`^${label}(?= →|,|$)`) }).click();
     await expect(confirmation).toBeVisible();
+    // What nobody opened, which has to be accepted, comes with what follows from the answer.
+    await expect(confirmation).not.toContainText("Reading what follows");
     const accepts = confirmation.getByRole("checkbox");
     if (await accepts.count()) await accepts.check();
+    // What does not fit on a small screen is read to its end before anybody can sign.
+    const words = confirmation.locator(".run-to-sign");
+    await words.evaluate((text) => text.scrollTo(0, text.scrollHeight));
     const sign = confirmation.locator(".run-bar [data-main]");
     await expect(sign).toBeEnabled();
     return sign;

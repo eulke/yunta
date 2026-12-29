@@ -1,4 +1,11 @@
-import type { Part, RunnerChangeView, SpendLimit, StopReason, Usd } from "../protocol/generated";
+import type {
+  Part,
+  RunnerChangeView,
+  RunStatus,
+  SpendLimit,
+  StopReason,
+  Usd,
+} from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** As many letters as git itself shows, which tell the commits of a repository apart. */
@@ -249,21 +256,30 @@ export function partKey(part: Part): string {
   switch (part.kind) {
     case "decision":
     case "plan":
+    case "claim":
+    case "why":
+    case "picture":
+    case "look_first":
+    case "outcomes":
+    case "how":
+    case "money":
     case "choices":
-    case "out_of_scope":
     case "risks":
+    case "same":
+    case "left_out":
+    case "unchecked":
     case "findings":
       return part.kind;
-    case "task":
-      return `task:${part.task}`;
+    case "step":
+      return `step:${part.step}`;
     case "change":
-      return `change:${part.task}:${part.path}`;
+      return `change:${part.step}:${part.path}`;
     case "shape":
       return `shape:${part.name}`;
     case "proof":
-      return `proof:${part.task}`;
+      return `proof:${part.step}`;
     case "proof_file":
-      return `proof_file:${part.task}:${part.path}`;
+      return `proof_file:${part.step}:${part.path}`;
     case "choice":
       return `choice:${part.id}`;
     case "finding":
@@ -275,6 +291,16 @@ export function partKey(part: Part): string {
     case "qualified_shown":
       return `qualified:${part.index}:${partKey(part.inner)}`;
   }
+}
+
+/** Whether the run is neither stopped nor over: it works, asks a person or waits for a day. */
+export function isLive(status: RunStatus): boolean {
+  return status === "waiting" || goesOnByItself(status);
+}
+
+/** Whether the run goes on with nobody to answer: it works, or a day has to come. */
+export function goesOnByItself(status: RunStatus): boolean {
+  return status === "running" || status === "held";
 }
 
 export function inferLanguageFromPath(path: string): string {
@@ -302,4 +328,53 @@ export function inferLanguageFromPath(path: string): string {
   if (lower.endsWith(".toml")) return "toml";
   if (lower.endsWith(".diff") || lower.endsWith(".patch")) return "diff";
   return "text";
+}
+
+const DAY_MS = 86_400_000;
+const DAYS_OF_A_WEEK = 7;
+
+/** What the calendar and the clock of `zone`, or of this browser, show at `moment`. */
+function onTheCalendar(moment: number, zone?: string) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    calendar: "gregory",
+    numberingSystem: "latn",
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  }).formatToParts(moment);
+  const read = (of: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find(({ type }) => type === of)?.value);
+  const [year, hour, minute] = [read("year"), read("hour"), read("minute")];
+  const midnight = Date.UTC(year, read("month") - 1, read("day"));
+  const named = (part: "weekday" | "month") =>
+    new Intl.DateTimeFormat("en-US", { [part]: "long", timeZone: "UTC" }).format(midnight);
+  return {
+    year,
+    midnight,
+    weekday: named("weekday"),
+    day: `${read("day")} ${named("month")}`,
+    clock: `${hour}:${String(minute).padStart(2, "0")}`,
+    begins: hour + minute + read("second") === 0,
+  };
+}
+
+/**
+ * What a run held until `at` says to whoever reads it at `now`: `Resumes Friday at 9:30`. A day that
+ * begins says no hour, and one a week away or more says its date.
+ */
+export function resumes(at: number, now: number, zone?: string): string {
+  if (at <= now) return "Resumes any moment";
+  const then = onTheCalendar(at, zone);
+  const today = onTheCalendar(now, zone);
+  const days = (then.midnight - today.midnight) / DAY_MS;
+  const year = then.year === today.year ? "" : ` ${then.year}`;
+  const date = `${then.weekday} ${then.day}${year}`;
+  const near = ["today", "tomorrow"][days] ?? then.weekday;
+  const day = days < DAYS_OF_A_WEEK ? near : date;
+  return then.begins ? `Resumes ${day}` : `Resumes ${day} at ${then.clock}`;
 }

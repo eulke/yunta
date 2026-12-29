@@ -174,5 +174,32 @@
         "inside": [{ "id": "check 1" }, { "id": "fix 1" }, { "id": "check 2" }]
       }
     ]
+  },
+  {
+    "case": "a round of a plan that another one replaced stays open for who reads it",
+    "before": [{ "id": "round 1", "plan": "proposed" }],
+    "now": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "keeps": ["round 1"],
+    "rows": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "open": ["round 1"]
+  },
+  {
+    "case": "a round of a plan that another one replaced is a line for who does not read it",
+    "before": [{ "id": "round 1", "plan": "proposed" }],
+    "now": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ],
+    "keeps": [],
+    "rows": [
+      { "id": "round 1", "plan": "replaced" },
+      { "id": "round 2", "plan": "proposed" }
+    ]
   }
 ]

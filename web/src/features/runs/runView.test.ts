@@ -108,10 +108,17 @@ it("says who must answer the visit of a row, while its step waits for more than 
   const asks = decision("b", { node: "build", kind: "questions" });
   const waits = run({ decisions: [reopens, asks] });
   const word = (on: "reopen" | "questions") =>
-    visitStands(waits, "build", { kind: "waiting", on }).word;
+    visitStands(waits, { node: "build", state: { kind: "waiting", on } }).word;
   expect([word("reopen"), word("questions")]).toEqual(["waiting for an approver", "needs you"]);
   expect(stepStands(waits, "build", { kind: "waiting", on: "questions" }).word).toBe("needs you");
-  expect(visitStands(waits, "build", { kind: "failed" }).word).toBe("failed");
+  expect(visitStands(waits, { node: "build", state: { kind: "failed" } }).word).toBe("failed");
+});
+
+it("gives the work on a step of a plan the word of the plan in its row", () => {
+  const state = { kind: "running" } as const;
+  const says = (task?: string) => visitStands(run({}), { node: "build", task, state }).word;
+  expect(says("code")).toBe(taskStands(run({}), state).word);
+  expect(says()).toBe("running");
 });
 
 it("names nobody when nothing says which of two decisions it waits for", () => {
@@ -120,8 +127,9 @@ it("names nobody when nothing says which of two decisions it waits for", () => {
   const waits = { kind: "waiting", on: "reopen" } as const;
   const mixed = run({ decisions: [reopens("a", "plan"), reopens("b", "scope", someoneElses)] });
   expect(taskStands(mixed, waits).word).toBe("waiting for an answer");
-  expect(visitStands(mixed, "build", waits).word).toBe("waiting for an answer");
-  expect(visitStands(mixed, "scope", waits).word).toBe("waiting for an approver");
+  const word = (node: string) => visitStands(mixed, { node, state: waits }).word;
+  expect(word("build")).toBe("waiting for an answer");
+  expect(word("scope")).toBe("waiting for an approver");
   const same = run({ decisions: [reopens("a", "plan"), reopens("b", "scope")] });
   expect(taskStands(same, waits).word).toBe("needs you");
 });

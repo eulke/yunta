@@ -295,7 +295,6 @@ impl Engine {
         // The second barrier: it lets no edit and no command through, keeps the CLI's login from
         // the model that asks to read it, and asks nobody.
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
-            .map_err(|_| broken("Its sandbox"))?
             .with_reads_only_in(std::iter::once(desk.clone()).chain(tree.clone()));
         let asked = asked_model(
             &runner.provider_id,

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use surco_cli::ColorWhen;
 use yunta_domain::event::{DecisionKind, RunStatus};
-use yunta_domain::id::{NodePath, RunId};
+use yunta_domain::id::{NodePath, RunId, Timestamp};
 use yunta_domain::mark::Mark;
 use yunta_domain::meter::{Meter, Metered};
 use yunta_domain::spend::{Measure, Rate, SpendLimit, TokenTotals, Usd, Used};
@@ -81,6 +81,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         workflow: "yunta/fix".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status,
         stop_reason: None,
         limit_reached: None,
@@ -184,12 +185,16 @@ fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
     }
 }
 
+fn typed_page(method: Method, val: &Value) -> Option<surco_core::Document> {
+    yunta_render::method_views::render_method_typed(method, val, Reading::at(Timestamp::example()))
+}
+
 #[test]
 fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
     let ack = json!({ "ok": true, "detail": "done" });
-    assert!(yunta_render::method_views::render_method_typed(Method::DaemonStop, &ack).is_some());
+    assert!(typed_page(Method::DaemonStop, &ack).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_none(),
+        typed_page(Method::ProjectInit, &ack).is_none(),
         "AckResult must not decode as ProjectInitView"
     );
     let init_view = serde_json::to_value(yunta_protocol::views::ProjectInitView {
@@ -207,16 +212,14 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         detail: Some("preview".into()),
     })
     .unwrap();
+    assert!(typed_page(Method::ProjectInit, &init_view).is_some());
     assert!(
-        yunta_render::method_views::render_method_typed(Method::ProjectInit, &init_view).is_some()
-    );
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::RunGet, &json!({})).is_none(),
+        typed_page(Method::RunGet, &json!({})).is_none(),
         "empty object must not pretend to match RunView in typed dispatch"
     );
 
     let run = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
-    assert!(yunta_render::method_views::render_method_typed(Method::RunGet, &run).is_some());
+    assert!(typed_page(Method::RunGet, &run).is_some());
 
     let daemon = serde_json::to_value(DaemonStatusView {
         version: "0.1.0".into(),
@@ -237,22 +240,20 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         notices: Vec::new(),
     })
     .unwrap();
-    assert!(
-        yunta_render::method_views::render_method_typed(Method::DaemonStatus, &daemon).is_some()
-    );
+    assert!(typed_page(Method::DaemonStatus, &daemon).is_some());
 }
 
 #[test]
 fn parses_note_address_with_and_without_passage() {
     let (part, passage) =
-        parse_note_address("4-6@task:global-flag:crates/cli/src/pack.rs").unwrap();
-    assert_eq!(part.to_string(), "task:global-flag:crates/cli/src/pack.rs");
+        parse_note_address("4-6@step:global-flag:crates/cli/src/pack.rs").unwrap();
+    assert_eq!(part.to_string(), "step:global-flag:crates/cli/src/pack.rs");
     let p = passage.unwrap();
     assert_eq!(p.start, 4);
     assert_eq!(p.end, 6);
 
-    let (plain_part, no_passage) = parse_note_address("task:global-flag").unwrap();
-    assert_eq!(plain_part.to_string(), "task:global-flag");
+    let (plain_part, no_passage) = parse_note_address("step:global-flag").unwrap();
+    assert_eq!(plain_part.to_string(), "step:global-flag");
     assert!(no_passage.is_none());
 }
 
@@ -1366,6 +1367,54 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     }
 }
 
+/// A person who reads a plan in a terminal has all of it, whatever the width: no sentence and no
+/// drawing is cut, and each part shows the address a note on it takes. A line of the code it
+/// changes is one line, and cut when it does not fit.
+///
+/// Reached by: `crates/render/src/plan.rs`, `crates/render/src/plan/card.rs`, `crates/render/src/columns.rs`, `crates/testkit/data/plan_cards.json`
+#[tokio::test]
+async fn a_plan_prints_whole_in_a_terminal() {
+    let cards = include_str!("../../../testkit/data/plan_cards.json");
+    let cards: Value = serde_json::from_str(cards).unwrap();
+    let plan = include_str!("../../../testkit/data/plans/move.json");
+    let shown = json!({
+        "plan": serde_json::from_str::<Value>(plan).unwrap(),
+        "card": cards["cards"]["move/proposed"]["card"],
+        "panes": cards["cards"]["move/proposed"]["panes"],
+        "base_criteria": [], "proof_files": {},
+    });
+    let accepted = json!({ "items": [{
+        "run": RunId::example(), "seq": 1, "at": 1, "actor": yunta_domain::event::Actor::engine(),
+        "body": {
+            "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+            "doc_kind": "tasks", "digest": yunta_domain::id::Digest::of_bytes(b"plan"),
+        },
+    }]});
+    for columns in [36, 60, 80, 120] {
+        let responses = vec![Ok(accepted.clone()), Ok(shown.clone())];
+        let tx = RecordingTransport::with_responses(responses);
+        let stream = StreamContext {
+            measured_columns: Some(columns),
+            ..StreamContext::non_tty()
+        };
+        let args = argv(&["read", RunId::example().as_str(), "--plan"]);
+        let out = run_cli_with_context(&args, &tx, stream).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        for cut in out.stdout.lines().filter(|line| line.contains('…')) {
+            let code = cut.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+            let code = json!(code.trim_end_matches('…')).to_string();
+            assert!(
+                plan.contains(code.trim_matches('"')),
+                "{cut}\n{}",
+                out.stdout
+            );
+        }
+        for address in ["claim", "1@look_first", "2@risks", "step:"] {
+            assert!(out.stdout.contains(address), "{address}:\n{}", out.stdout);
+        }
+    }
+}
+
 /// A visit is read with who worked in it. It says neither the model that answered in the one
 /// before nor the one that comes in after it, and a change of model is said once.
 ///
@@ -1727,6 +1776,29 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     );
 }
 
+/// A terminal says the day as its reader counts days, and a pipe the instant.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/views.rs`
+#[tokio::test]
+async fn status_says_when_a_run_that_waits_for_a_day_goes_on() {
+    let mut run = sample_run_view(RunStatus::Held);
+    run.resumes_at = Some(Timestamp::from_millis(1_766_570_300_000));
+    let args = argv(&["status", run.id.as_str(), "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(json!(run));
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let says = out.stdout.lines().nth(1).unwrap_or_default();
+    assert_eq!(says, "Resumes any moment", "{}", out.stdout);
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(
+        pipe.stdout.contains("Resumes 2025-12-24"),
+        "{}",
+        pipe.stdout
+    );
+}
+
 /// The line of a step says each of its conversations by the model a person picked and the one that
 /// answers now, wherever the conversation began, and nothing goes below it.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/relay.rs`
@@ -2021,6 +2093,27 @@ async fn a_followed_run_the_engine_failed_to_drive_exits_1() {
             assert!(!status.stdout.is_empty(), "{args:?}: the run prints");
         }
     }
+}
+
+/// A run that waits for a day goes on by itself, so whoever follows it follows it through the
+/// wait.
+///
+/// Reached by: `crates/domain/src/event.rs`
+#[tokio::test]
+async fn a_followed_run_is_followed_through_a_wait_for_a_day() {
+    let id = RunId::example();
+    let views = [RunStatus::Held, RunStatus::Running, RunStatus::Held].map(sample_run_view);
+    let finished = sample_run_view(RunStatus::Finished);
+    let told = views.iter().chain([&finished]);
+    let told = told.map(|view| Ok(serde_json::to_value(view).unwrap()));
+    let transport = RecordingTransport::with_responses(told.collect());
+    let args = argv(&["--json", "status", id.as_str(), "--follow"]);
+    let out = run_cli_with_context(&args, &transport, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<RunView>(&out.stdout).unwrap(),
+        finished
+    );
 }
 
 /// `yunta run` asks the preflight only where its warnings print, so `--json` asks none. A
@@ -2963,7 +3056,7 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     );
     assert_eq!(
         determine_auto_open_tui(
-            &parse(&["decide", "VWXY01", "--note", "task:a", "fix"]),
+            &parse(&["decide", "VWXY01", "--note", "step:a", "fix"]),
             true,
             true,
             clean_env
@@ -3011,21 +3104,33 @@ fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ul
     r_wait.id = RunId::from_parts(1_700_000_000_001, 1);
     let mut r_run = sample_run_view(RunStatus::Running);
     r_run.id = RunId::from_parts(1_700_000_000_002, 2);
+    let mut r_held = sample_run_view(RunStatus::Held);
+    r_held.id = RunId::from_parts(1_700_000_000_005, 5);
     let mut r_stop = sample_run_view(RunStatus::Stopped);
     r_stop.id = RunId::from_parts(1_700_000_000_003, 3);
     let mut r_fin = sample_run_view(RunStatus::Finished);
     r_fin.id = RunId::from_parts(1_700_000_000_004, 4);
 
-    let runs = vec![r_fin.clone(), r_stop.clone(), r_run.clone(), r_wait.clone()];
+    let runs = vec![
+        r_fin.clone(),
+        r_stop.clone(),
+        r_held.clone(),
+        r_run.clone(),
+        r_wait.clone(),
+    ];
     let groups = yunta_render::views::grouped_runs(&runs);
-    let listed = groups.iter().map(|(group, held)| (*group, held[0].status));
+    let listed = groups.iter().map(|(group, held)| {
+        let held = held.iter().map(|run| run.status);
+        (*group, held.collect::<Vec<_>>())
+    });
     assert_eq!(
         listed.collect::<Vec<_>>(),
         [
-            (RunGroup::NeedsYou, RunStatus::Waiting),
-            (RunGroup::Running, RunStatus::Running),
-            (RunGroup::Stopped, RunStatus::Stopped),
-            (RunGroup::Over, RunStatus::Finished),
+            (RunGroup::NeedsYou, vec![RunStatus::Waiting]),
+            // A day to come needs nobody.
+            (RunGroup::Running, vec![RunStatus::Held, RunStatus::Running]),
+            (RunGroup::Stopped, vec![RunStatus::Stopped]),
+            (RunGroup::Over, vec![RunStatus::Finished]),
         ]
     );
 
@@ -3033,6 +3138,7 @@ fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ul
     let list_text = surco_markdown::page(&list_doc);
     assert!(list_text.contains("needs you"));
     assert!(list_text.contains("running"));
+    assert!(list_text.contains("resumes later"));
     assert!(list_text.contains("stopped"));
     assert!(list_text.contains("Finished and closed"));
     assert!(list_text.contains(r_stop.id.short_id()));
@@ -3959,6 +4065,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
             question: "Approve untrusted external input before opening any agent session?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").unwrap(),
                 offered: true,
@@ -3973,9 +4080,12 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
                 recommended: false,
                 label: "Approve".to_string(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: vec![],

@@ -600,7 +600,7 @@ impl OutboxHub {
     ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
         let client = match ca_bundle.bundle() {
             Ok(bundle) => Ok(build_webhook_http_client(&cfg, bundle)?),
-            Err(refusal) => Err(refusal.problem),
+            Err(refusal) => Err(refusal.into_inner().problem),
         };
         let hub = Arc::clone(self);
         let notify = Arc::clone(&self.notify);
@@ -918,7 +918,11 @@ mod tests {
             false,
         )
         .await;
-        let refusal = no_trust_store.bundle().expect_err("no trust store").problem;
+        let refusal = no_trust_store
+            .bundle()
+            .expect_err("no trust store")
+            .into_inner()
+            .problem;
 
         let hub_with_delivery = |db: &str| {
             let store = Arc::new(ControlStore::open_sqlite(td.path().join(db)).expect("sqlite"));

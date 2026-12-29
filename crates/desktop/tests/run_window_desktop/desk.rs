@@ -416,6 +416,27 @@ impl Desk {
         self.settle()
     }
 
+    /// Brings the pointer over `selector` and leaves it there.
+    pub fn points_at(&mut self, selector: &str) -> Outcome {
+        let over = self.bounds(selector);
+        let over = over.ok_or_else(|| format!("`{selector}` is not painted"))?;
+        self.cx
+            .simulate_mouse_move(over.center(), None, Modifiers::none());
+        self.settle()
+    }
+
+    /// Turns the wheel down until what `is` it is painted under `holds`, a list that paints no row
+    /// out of sight.
+    pub fn goes_down_to(&mut self, holds: &str, is: impl Fn(&Painted) -> bool) -> Outcome<Painted> {
+        for _ in 0..MOST_TURNS {
+            if let Some(found) = self.find(|at| is(at) && at.is_under(holds)) {
+                return Ok(found);
+            }
+            self.turns_the_wheel(holds, -WHEEL)?;
+        }
+        Err(format!("`{holds}` never shows it"))
+    }
+
     /// Clicks `selector`, which the list `holds`, once it is in sight there.
     pub fn click_in(&mut self, holds: &str, selector: &str) -> Outcome {
         for _ in 0..MOST_TURNS {

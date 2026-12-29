@@ -11,13 +11,13 @@ use std::sync::Arc;
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Event;
 use yunta_domain::id::{DecisionId, Digest, TaskId};
+use yunta_domain::plan::card::PlanCard;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::side_chat::ReferenceTarget;
-use yunta_protocol::thread::{
-    PlanStanding, RunChanges, RunPlan, ThreadEntry, ThreadEntryBody, ThreadTask,
-};
+use yunta_protocol::thread::{RunChanges, RunPlan, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{DecisionView, FindingView, Page, RunView};
 
+use super::plan::plans;
 use super::RunScreen;
 
 /// The events of the record come this many at a time: more than a screen shows, and little to
@@ -63,19 +63,24 @@ impl RecordSection {
     }
 }
 
+/// What a plan says that is of no step alone, and more than its card has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanPage {
+    Proofs,
+    Touches,
+    Cost,
+    Sources,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Evidence {
-    Task {
+    Step {
         document: Digest,
-        task: TaskId,
+        step: TaskId,
     },
-    Choice {
-        document: Digest,
-        choice: TaskId,
-    },
-    /// What the card of the plan leaves out: how it works, its risks, what it does not do.
     Plan {
         document: Digest,
+        page: PlanPage,
     },
     File {
         path: String,
@@ -106,14 +111,10 @@ impl Evidence {
     pub fn of_reference(to: &ReferenceTarget) -> Option<(Self, Option<Pointed>)> {
         let whole = |evidence| Some((evidence, None));
         match to {
-            ReferenceTarget::Entry { .. } => None,
-            ReferenceTarget::Task { document, task } => whole(Self::Task {
+            ReferenceTarget::Entry { .. } | ReferenceTarget::Choice { .. } => None,
+            ReferenceTarget::Task { document, task } => whole(Self::Step {
                 document: document.clone(),
-                task: task.clone(),
-            }),
-            ReferenceTarget::Choice { document, choice } => whole(Self::Choice {
-                document: document.clone(),
-                choice: choice.clone(),
+                step: task.clone(),
             }),
             ReferenceTarget::File { path } => whole(Self::File { path: path.clone() }),
             ReferenceTarget::Line {
@@ -139,72 +140,52 @@ impl Evidence {
         }
     }
 
-    /// What `place` of `decision` is, by the names `decision.mark_opened` takes. `None` for what
-    /// the thread itself shows.
+    /// What `place` of `decision`, which is about the plan `of`, is by the names
+    /// `decision.mark_opened` takes. `None` for what the thread itself shows, as a part of a
+    /// plan's card.
     pub(crate) fn of_place(
         decision: &DecisionId,
+        of: Option<&Digest>,
         place: &str,
-        entries: &[ThreadEntry],
     ) -> Option<Self> {
-        let document = || {
-            entries.iter().rev().find_map(|entry| match &entry.body {
-                ThreadEntryBody::Plan {
-                    decision: Some(at),
-                    document,
-                    ..
-                } if at == decision => Some(document.clone()),
-                _ => None,
-            })
-        };
         if let Some(path) = place.strip_prefix("file:") {
             return Some(Self::File {
                 path: path.to_string(),
             });
         }
-        if let Some(task) = place.strip_prefix("task:") {
-            return Some(Self::Task {
-                document: document()?,
-                task: TaskId::parse(task).ok()?,
+        if let Some(step) = place.strip_prefix("step:") {
+            return Some(Self::Step {
+                document: of?.clone(),
+                step: TaskId::parse(step).ok()?,
             });
         }
         if let Some(id) = place.strip_prefix("finding:") {
             return Some(Self::Finding { id: id.to_string() });
         }
-        match place {
-            "out_of_scope" | "risks" => Some(Self::Plan {
-                document: document()?,
-            }),
-            "round" => Some(Self::RoundBefore {
-                decision: decision.clone(),
-            }),
-            _ => None,
-        }
-    }
-
-    /// The parts it opens, which a decision that shows them notes as opened.
-    pub(super) fn parts(&self) -> Vec<Part> {
-        match self {
-            Self::Task { task, .. } => vec![Part::Task { task: task.clone() }],
-            Self::Choice { choice, .. } => vec![Part::Choice { id: choice.clone() }],
-            Self::Plan { .. } => vec![Part::OutOfScope, Part::Risks],
-            Self::File { path } => vec![Part::ChangedFile { path: path.clone() }],
-            Self::Finding { .. } => vec![Part::Findings],
-            Self::RoundBefore { .. } | Self::Record(_) => Vec::new(),
-        }
-    }
-
-    pub(crate) fn task_in<'a>(&self, entries: &'a [ThreadEntry]) -> Option<&'a ThreadTask> {
-        let Self::Task { document, task } = self else {
-            return None;
-        };
-        entries.iter().rev().find_map(|entry| match &entry.body {
-            ThreadEntryBody::Plan {
-                document: at,
-                tasks,
-                ..
-            } if at == document => tasks.iter().find(|held| held.id == *task),
-            _ => None,
+        (place == "round").then(|| Self::RoundBefore {
+            decision: decision.clone(),
         })
+    }
+
+    /// The plan it shows.
+    pub(crate) const fn document(&self) -> Option<&Digest> {
+        match self {
+            Self::Step { document, .. } | Self::Plan { document, .. } => Some(document),
+            Self::File { .. }
+            | Self::Finding { .. }
+            | Self::RoundBefore { .. }
+            | Self::Record(_) => None,
+        }
+    }
+
+    /// The part it opens, which a decision that shows it notes as opened.
+    pub(super) fn part(&self) -> Option<Part> {
+        match self {
+            Self::Step { step, .. } => Some(Part::Step { step: step.clone() }),
+            Self::File { path } => Some(Part::ChangedFile { path: path.clone() }),
+            Self::Finding { .. } => Some(Part::Findings),
+            Self::Plan { .. } | Self::RoundBefore { .. } | Self::Record(_) => None,
+        }
     }
 
     pub(crate) fn finding_in<'a>(
@@ -227,15 +208,15 @@ impl Evidence {
 
 /// A document the daemon holds, as this screen has it.
 #[derive(Debug, Clone)]
-pub struct Paper<T> {
+pub struct Paper<T, V = String> {
     pub here: Option<Arc<T>>,
     pub unread: Option<ProtocolError>,
-    /// The version last asked for: the commit of a file, the revision of a decision.
-    asked: Option<String>,
+    /// The version last asked for: the commit of a file, the card of a plan.
+    asked: Option<V>,
     on_its_way: bool,
 }
 
-impl<T> Default for Paper<T> {
+impl<T, V> Default for Paper<T, V> {
     fn default() -> Self {
         Self {
             here: None,
@@ -246,13 +227,13 @@ impl<T> Default for Paper<T> {
     }
 }
 
-impl<T> Paper<T> {
+impl<T, V: PartialEq> Paper<T, V> {
     /// Whether to read `version` now: once each, and one at a time.
-    fn asks(&mut self, version: &str) -> bool {
-        if self.on_its_way || self.asked.as_deref() == Some(version) {
+    fn asks(&mut self, version: V) -> bool {
+        if self.on_its_way || self.asked.as_ref() == Some(&version) {
             return false;
         }
-        self.asked = Some(version.to_string());
+        self.asked = Some(version);
         self.on_its_way = true;
         true
     }
@@ -346,9 +327,17 @@ impl Events {
     }
 }
 
+/// What moves together with what the daemon says beside the card of a plan: as steps end, their
+/// proofs are judged over another commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithItsCard {
+    head: String,
+    card: Option<PlanCard>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Shelf {
-    pub plans: BTreeMap<Digest, Paper<RunPlan>>,
+    pub plans: BTreeMap<Digest, Paper<RunPlan, WithItsCard>>,
     pub files: BTreeMap<String, Paper<RunChanges>>,
     pub decisions: BTreeMap<DecisionId, Paper<DecisionView>>,
     pub events: Events,
@@ -382,64 +371,42 @@ pub(crate) enum EvidenceRead {
 }
 
 impl RunScreen {
-    /// What the window lacks, or has of an earlier commit: the plans of its cards, and the
-    /// evidence on show.
-    pub(super) fn evidence_to_read(&mut self) -> Vec<EvidenceRead> {
-        let Some(run) = self.window.run() else {
-            return Vec::new();
-        };
+    /// What the evidence on show lacks, or has of an earlier commit.
+    pub(super) fn evidence_to_read(&mut self) -> Option<EvidenceRead> {
+        let run = self.window.run()?;
         if self.link != yunta_render::run_window::Link::Online {
-            return Vec::new();
+            return None;
         }
         let shelf = &mut self.shelf;
-        let entries = self.window.thread().map(|thread| &thread.entries);
-        let plans = (entries.into_iter().flatten()).filter_map(|entry| match &entry.body {
-            ThreadEntryBody::Plan {
-                document, standing, ..
-            } if *standing != PlanStanding::Replaced => Some(document),
-            _ => None,
-        });
-        let mut reads = Vec::new();
-        // A card says one line of the plan's own words, and they stand under its digest: once
-        // read, they are.
-        for document in plans {
-            let paper = shelf.plans.entry(document.clone()).or_default();
-            if paper.here.is_none() && paper.asks(&run.head_commit) {
-                reads.push(EvidenceRead::Plan(document.clone()));
-            }
-        }
-        reads.extend(match &self.evidence {
-            Some(Evidence::Task { document, .. } | Evidence::Plan { document }) => {
+        let entries = (self.window.thread()).map_or(&[][..], |thread| thread.entries.as_slice());
+        match self.evidence.as_ref()? {
+            Evidence::Step { document, .. } | Evidence::Plan { document, .. } => {
                 let paper = shelf.plans.entry(document.clone()).or_default();
-                // What the base says of its proofs comes as the tasks end, with the run's head.
-                paper
-                    .asks(&run.head_commit)
-                    .then(|| EvidenceRead::Plan(document.clone()))
+                let of_document = plans(entries).rfind(|plan| plan.document == document);
+                let now = WithItsCard {
+                    head: run.head_commit.clone(),
+                    card: of_document.map(|plan| plan.card.clone()),
+                };
+                (paper.asks(now)).then(|| EvidenceRead::Plan(document.clone()))
             }
-            Some(Evidence::File { path }) => {
+            Evidence::File { path } => {
                 let paper = shelf.files.entry(path.clone()).or_default();
-                paper
-                    .asks(&run.head_commit)
-                    .then(|| EvidenceRead::File(path.clone()))
+                (paper.asks(run.head_commit.clone())).then(|| EvidenceRead::File(path.clone()))
             }
-            Some(Evidence::RoundBefore { decision }) => {
+            Evidence::RoundBefore { decision } => {
                 let paper = shelf.decisions.entry(decision.clone()).or_default();
-                paper
-                    .asks("")
-                    .then(|| EvidenceRead::Decision(decision.clone()))
+                (paper.asks(String::new())).then(|| EvidenceRead::Decision(decision.clone()))
             }
-            Some(Evidence::Record(RecordSection::Events | RecordSection::Steps)) => {
+            Evidence::Record(RecordSection::Events | RecordSection::Steps) => {
                 shelf.events.latest(run.revision)
             }
-            Some(Evidence::Record(RecordSection::Receipt)) => {
+            Evidence::Record(RecordSection::Receipt) => {
                 let digest = run.receipt.as_ref().map(ToString::to_string);
-                (digest.is_some_and(|digest| shelf.receipt.asks(&digest)))
+                (digest.is_some_and(|digest| shelf.receipt.asks(digest)))
                     .then_some(EvidenceRead::Receipt)
             }
-            Some(Evidence::Choice { .. } | Evidence::Finding { .. } | Evidence::Record(_))
-            | None => None,
-        });
-        reads
+            Evidence::Finding { .. } | Evidence::Record(_) => None,
+        }
     }
 
     pub(crate) fn earlier_events(&mut self) -> Option<EvidenceRead> {

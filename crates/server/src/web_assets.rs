@@ -445,8 +445,8 @@ mod tests {
     fn sanitize_next_path_blocks_open_redirects() {
         assert_eq!(sanitize_next_path(None), "/inbox");
         assert_eq!(
-            sanitize_next_path(Some("/runs/r1/decisions/d1?place=task:auth&lines=12-24")),
-            "/runs/r1/decisions/d1?place=task:auth&lines=12-24"
+            sanitize_next_path(Some("/runs/r1/decisions/d1?place=step:auth&lines=12-24")),
+            "/runs/r1/decisions/d1?place=step:auth&lines=12-24"
         );
         assert_eq!(sanitize_next_path(Some("https://evil.example")), "/inbox");
         assert_eq!(sanitize_next_path(Some("//evil.example")), "/inbox");

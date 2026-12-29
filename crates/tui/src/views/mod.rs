@@ -2,6 +2,7 @@
 
 mod amount_lines;
 mod figure;
+mod leeway;
 mod migrations;
 mod model_picker;
 mod new_run;
@@ -20,6 +21,7 @@ mod tests;
 mod text_box;
 mod totals;
 pub(crate) mod usage;
+mod ways;
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;

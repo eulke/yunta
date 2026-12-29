@@ -12,6 +12,7 @@ import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
 import { type Group as ExecutionGroup, ExecutionSettings, groups } from "./ExecutionSettings";
+import { OutsidePlanSetting } from "./OutsidePlanSetting";
 import { isFoundBy, Runners } from "./Runners";
 import { linesOf, SettingRow } from "./SettingRow";
 import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
@@ -217,6 +218,7 @@ export function SettingsFields({
     // One control writes the provider, the model and the effort of a runner.
     const row = rowOf(path.length) ?? (path[0] === "runners" ? rowOf(2) : undefined);
     const control =
+      row?.querySelector<HTMLElement>("input[aria-invalid=true]:not(:disabled)") ??
       row?.querySelector<HTMLElement>("input:not(:disabled),select,textarea") ??
       row?.querySelector<HTMLElement>("button");
     if (control) {
@@ -237,6 +239,7 @@ export function SettingsFields({
       field.path.join("."),
       ...(field.section === "Limits" ? [limitSection(field)] : []),
       ...field.options.flatMap((value) => [value, displayValue(field, value)]),
+      ...(field.leeway?.options.map(({ name }) => name) ?? []),
     );
   const visible = linesOf(fields)
     .filter((line) => line.some(isFound))
@@ -257,6 +260,17 @@ export function SettingsFields({
   });
   function renderField(field: ConfigField) {
     const key = field.path.join(".");
+    if (field.leeway) {
+      return (
+        <OutsidePlanSetting
+          key={key}
+          field={field}
+          leeway={field.leeway}
+          values={values}
+          change={change}
+        />
+      );
+    }
     const hints =
       key === "guards"
         ? form.catalog?.commands

@@ -89,7 +89,7 @@ impl DaemonConnection {
             for reaction in window.reactions {
                 self.follow_run_window(&window.place, reaction, Goal::Answered, cx);
             }
-            for read in window.reads {
+            if let Some(read) = window.read {
                 self.read_evidence(&window.place, read, cx);
             }
             if window.catches_up {

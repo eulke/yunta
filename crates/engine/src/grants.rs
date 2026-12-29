@@ -94,7 +94,7 @@ impl OfferedGrant {
             written: written.map(|grant| match grant {
                 Ok(grant) => WrittenAmount::grants(&grant, now),
                 Err(refusal) => WrittenAmount::Refused {
-                    reason: refusal.for_prices(prices).problem,
+                    reason: refusal.for_prices(prices).into_inner().problem,
                 },
             }),
             ..GrantProposalView::of(&self.proposal, now, self.most)

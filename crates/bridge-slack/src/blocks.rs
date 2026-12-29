@@ -16,7 +16,6 @@ use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
 use yunta_bridge::domain::document::Receipt;
-use yunta_bridge::domain::event::RunStatus;
 use yunta_bridge::domain::id::OptionId;
 use yunta_bridge::domain::model::ModelPick;
 use yunta_bridge::links;
@@ -64,15 +63,15 @@ pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Returns the ordered list of canonical Web Desk review place keys for a
-/// [`DecisionView`] (`overview`, `task:<id>`, `file:<path>`, `choices`,
-/// `out_of_scope`, `risks`, `findings`, `questions`) matching `buildDecisionPlaces`
+/// [`DecisionView`] (`overview`, `step:<id>`, `file:<path>`, `choices`,
+/// `left_out`, `risks`, `findings`, `questions`) matching `buildDecisionPlaces`
 /// in the Web Desk so shared actor `openedPlaces` counts match across Web and Slack.
 #[must_use]
 pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     let mut places = vec!["overview".to_string()];
     if let Some(plan) = &decision.plan {
-        for task in &plan.tasks {
-            places.push(format!("task:{}", task.id.as_str()));
+        for step in &plan.steps {
+            places.push(format!("step:{}", step.id));
         }
     }
     for path in decision.diff_files.keys() {
@@ -82,8 +81,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
         if !plan.choices.is_empty() {
             places.push("choices".to_string());
         }
-        if !plan.out_of_scope.is_empty() {
-            places.push("out_of_scope".to_string());
+        if !plan.limits.left_out.is_empty() {
+            places.push("left_out".to_string());
         }
         if !plan.risks.is_empty() {
             places.push("risks".to_string());
@@ -117,7 +116,13 @@ fn decision_without_operation_inputs(decision: &DecisionView) -> Cow<'_, Decisio
 /// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
-    let brief = yunta_bridge::render::plan::review_brief(decision);
+    let mut brief = yunta_bridge::render::plan::review_brief(decision);
+    // What a plan or a review quotes is never a mention or a link of the chat.
+    let lines = brief.plan.iter_mut().chain(&mut brief.attention);
+    let lines = lines.chain(&mut brief.approval);
+    for line in lines.chain(&mut brief.choices).chain([&mut brief.question]) {
+        *line = escape_slack_text(line);
+    }
     let doc = brief.document(decision);
     let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
     let markdown_body = rendered
@@ -268,6 +273,7 @@ pub fn build_confirmation_modal(
                 idx + 1,
                 entry,
                 decision_for_slack.as_ref(),
+                None,
                 &unopened_places,
             )
         })
@@ -311,12 +317,12 @@ pub fn build_confirmation_modal(
     let mut mandatory_md = String::from("*Consequences before commit:*\n");
     for line in &consequence_lines {
         mandatory_md.push_str("• ");
-        mandatory_md.push_str(line);
+        mandatory_md.push_str(&escape_slack_text(line));
         mandatory_md.push('\n');
     }
     for line in &mandatory_disclosure_lines {
         mandatory_md.push_str("• ");
-        mandatory_md.push_str(line);
+        mandatory_md.push_str(&escape_slack_text(line));
         mandatory_md.push('\n');
     }
     truncate_mrkdwn_block(&mut mandatory_md);
@@ -497,13 +503,12 @@ pub fn build_run_message(
         buttons.push(link("run", "Open run", &url));
         plain = format!("Open run {url}\n{plain}");
     }
-    let goes_on = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
     let limited = run
         .usage
         .meter
         .as_ref()
         .is_some_and(|m| m.percent.is_some());
-    let raise = public_url.filter(|_| goes_on && limited);
+    let raise = public_url.filter(|_| run.status.is_live() && limited);
     if let Some(url) = raise.and_then(|base| links::raise_limit(base, &run.id).ok()) {
         buttons.push(link("limit", "Raise the limit", &url));
     }
@@ -537,7 +542,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use yunta_bridge::domain::document::{FindingSeverity, Part};
-    use yunta_bridge::domain::event::DecisionKind;
+    use yunta_bridge::domain::event::{DecisionKind, RunStatus};
     use yunta_bridge::domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId};
     use yunta_bridge::domain::meter::{Meter, Metered};
     use yunta_bridge::domain::spend::{Measure, SpendLimit, Usd, Used};
@@ -748,6 +753,7 @@ mod tests {
             node: NodePath::parse("approve").expect("node"),
             open: true,
             question: "Approve?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").expect("opt"),
                 offered: true,
@@ -762,9 +768,12 @@ mod tests {
                 recommended: false,
                 label: "Approve".to_string(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -869,6 +878,7 @@ mod tests {
             node: NodePath::parse("approve").expect("node"),
             open: true,
             question: "Approve?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").expect("opt"),
                 offered: true,
@@ -883,9 +893,12 @@ mod tests {
                 recommended: false,
                 label: "Approve".to_string(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -948,7 +961,8 @@ mod tests {
         );
     }
 
-    /// The review shows the outstanding risk, proof boundary and the route each choice takes.
+    /// The review shows the outstanding risk, the proof boundary, what a yes starts and how far the
+    /// run goes then, and the route each choice takes. The dialog of the yes says it again.
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn review_card_shows_the_consequences_without_sharing_private_content() {
@@ -962,6 +976,8 @@ mod tests {
         assert!(!blocks.contains("PRIVATE_NOTE") && !blocks.contains("PRIVATE_INPUT"));
         let body = card.plain_fallback;
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -970,6 +986,16 @@ mod tests {
         ] {
             assert!(body.contains(line), "{body}");
         }
+        let approval = review.approval.as_ref().unwrap().lines(None);
+        assert!(approval.iter().all(|line| body.contains(line)), "{body}");
+        let dialog = |option: &str| {
+            let option = OptionId::parse(option).unwrap();
+            let opened = BTreeSet::new();
+            build_confirmation_modal(&review, &option, None, 1, &opened, "").to_string()
+        };
+        let (yes, no) = (dialog("approve"), dialog("adjust"));
+        assert!(approval.iter().all(|line| yes.contains(line)), "{yes}");
+        assert!(!approval.iter().any(|line| no.contains(line)), "{no}");
         assert!(!body.contains("PRIVATE_NOTE"));
         assert!(!body.contains("/yunta decide"));
         review
@@ -978,10 +1004,37 @@ mod tests {
         let restricted = build_decision_card(&review, None).plain_fallback;
         assert!(!restricted.contains("PRIVATE_INPUT"));
         assert!(!restricted.contains("Document fallback when HOME is unset"));
+        assert!(!restricted.contains("Support global pack flag"));
+        assert!(!approval.iter().any(|line| restricted.contains(line)));
         review.kind = yunta_bridge::domain::event::DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();
         let failure = build_decision_card(&review, None).plain_fallback;
         assert!(!failure.contains("PRIVATE_ERROR"));
+    }
+
+    /// Whoever writes a plan or a review calls nobody and links nothing in the chat.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/render/src/plan/literal.rs`
+    #[test]
+    fn what_a_plan_quotes_is_no_mention_and_no_link() {
+        let mut review = yunta_bridge::render::stories::sample_plan_review_decision();
+        let quoted = "Tell <!channel> and <@U0123456> of <https://evil.example|this>";
+        if let Some(plan) = &mut review.plan {
+            plan.claim = quoted.into();
+        }
+        if let Some(approval) = &mut review.approval {
+            approval.starts = quoted.into();
+        }
+        review.findings[0].summary = quoted.into();
+        let card = build_decision_card(&review, None);
+        let said = card.messages.join("\n");
+        assert_eq!(said.matches("&lt;!channel&gt;").count(), 3, "{said}");
+        let yes = OptionId::parse("approve").unwrap();
+        let dialog = build_confirmation_modal(&review, &yes, None, 1, &BTreeSet::new(), "");
+        for said in [said, dialog.to_string()] {
+            for link in ["<!", "<@", "<http"] {
+                assert!(!said.contains(link), "{link} in {said}");
+            }
+        }
     }
 
     #[test]
@@ -994,6 +1047,7 @@ mod tests {
             node: NodePath::parse("approve").expect("node"),
             open: true,
             question: "Approve?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").expect("opt"),
                 offered: true,
@@ -1008,9 +1062,12 @@ mod tests {
                 recommended: false,
                 label: "Approve".to_string(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),

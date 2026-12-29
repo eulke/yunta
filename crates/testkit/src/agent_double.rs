@@ -10,16 +10,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::plans;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 use yunta_domain::document::{
     GateRecommendation, QuestionItem, QuestionType, QuestionsDocument, RecommendationDocument,
-    SpecDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
+    SpecDocument, TaskCriterion,
 };
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::plan::{How, PlanDocument, PlanStep, PlannedChange};
 use yunta_domain::prices::Speed;
+use yunta_domain::protected::is_closed_to_all;
 use yunta_domain::session_model::RelayCause;
 use yunta_domain::spend::TokenTotals;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
@@ -56,7 +59,7 @@ pub enum ProtocolTestMode {
     /// Supply a guard whose verdict can change with the candidate checkout.
     AutoFulfillWithPlanGuard { command: String },
     /// Submit the supplied assignment through the same validation as a planner.
-    AutoFulfillWithPlan { plan: Box<TasksDocument> },
+    AutoFulfillWithPlan { plan: Box<PlanDocument> },
     /// Publish a distinct proposal, then patch only its description on a return visit.
     RevisePlan,
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
@@ -990,6 +993,29 @@ async fn fulfill_via_socket(
         }
     }
 
+    // Agree with every change to a test from before the run.
+    if offered.contains("answer_test") {
+        for path in parse_owed_tests(prompt) {
+            let answer = rpc_roundtrip(
+                &mut reader,
+                &mut wr,
+                rpc_id,
+                "tools/call",
+                json!({
+                    "name": "answer_test",
+                    "arguments": {
+                        "path": path,
+                        "agrees": true,
+                        "says": "The plan asks for it."
+                    }
+                }),
+            )
+            .await?;
+            keep(answer);
+            rpc_id += 1;
+        }
+    }
+
     // 2. Submit every declared output requested by the visit contract.
     if offered.contains("submit") {
         let outputs = parse_declared_outputs(prompt);
@@ -1003,11 +1029,11 @@ async fn fulfill_via_socket(
                 .find_map(|line| line.strip_prefix("Draft base digest: "));
             let request = if let (true, Some(digest)) = (revision, digest) {
                 json!({"name": "patch_submission", "arguments": {
-                    "output": name, "base_digest": digest, "path": "/description", "value": "Feedback addressed"
+                    "output": name, "base_digest": digest, "path": "/how/text", "value": "Feedback addressed"
                 }})
             } else {
                 if revision {
-                    let summary = value.get_mut("summary").ok_or("Missing task summary")?;
+                    let summary = value.get_mut("claim").ok_or("Missing plan claim")?;
                     *summary = json!("Independent revision");
                 }
                 json!({"name": "submit", "arguments": {"output": name, "value": value}})
@@ -1078,6 +1104,15 @@ fn parse_carried_note_indices(prompt: &str) -> Vec<usize> {
     indices
 }
 
+/// The paths a review is asked about, each at the start of its line: `` - `tests/a.rs`: ``.
+fn parse_owed_tests(prompt: &str) -> Vec<String> {
+    let lines = prompt.lines();
+    let lines = lines.skip_while(|line| !line.starts_with("### Tests from before the run"));
+    let lines = lines.skip(1).take_while(|line| !line.starts_with('#'));
+    let tests = lines.filter_map(|line| line.strip_prefix("- `")?.split('`').next());
+    tests.map(str::to_owned).collect()
+}
+
 fn parse_declared_outputs(prompt: &str) -> Vec<(String, String)> {
     let mut in_section = false;
     let mut out = Vec::new();
@@ -1143,39 +1178,34 @@ fn build_output_value(
                 ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
                 _ => "true",
             };
-            let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
-            let doc = TasksDocument {
-                summary: "Implement requested change cleanly.".to_string(),
-                description: Some(
-                    "Prepared plan with explicit scope and verification.".to_string(),
-                ),
-                design: Some("Keep edits minimal and verify all guards.".to_string()),
-                choices: Vec::new(),
-                shapes: Vec::new(),
-                risks: vec!["Verify edge cases cleanly.".to_string()],
-                out_of_scope: vec!["Unrelated refactors.".to_string()],
-                tasks: vec![TaskItem {
-                    id: task_id,
-                    title: "Apply requested change".to_string(),
-                    scope: vec!["**".to_string()],
-                    criteria: vec![TaskCriterion::Cmd {
-                        cmd: guard.to_string(),
-                        proves: "Baseline guard remains green".to_string(),
-                        proof: Vec::new(),
-                        guard: true,
-                        environment: None,
+            let doc = PlanDocument {
+                how: Some(How {
+                    text: Some("Keep edits minimal and verify all guards.".to_string()),
+                    ..Default::default()
+                }),
+                risks: vec![plans::risk("Verify edge cases cleanly.")],
+                limits: plans::leaving_out(&["Unrelated refactors."]),
+                ..plans::plan(
+                    "Implement requested change cleanly.",
+                    vec![PlanStep {
+                        scope: vec!["**".to_string()],
+                        criteria: vec![TaskCriterion::Cmd {
+                            cmd: guard.to_string(),
+                            proves: "Baseline guard remains green".to_string(),
+                            proof: Vec::new(),
+                            guard: true,
+                            environment: None,
+                        }],
+                        changes: vec![PlannedChange {
+                            at: first_file_to_change(tree)
+                                .unwrap_or_else(|| "README.md".to_string()),
+                            what: "Update target file".to_string(),
+                            code: Some("// updated".to_string()),
+                        }],
+                        unproven: Some("verified by protocol integration double".to_string()),
+                        ..plans::step("implement-change", "Apply requested change")
                     }],
-                    changes: vec![TaskChange {
-                        at: first_existing_file(tree),
-                        what: "Update target file".to_string(),
-                        code: Some("// updated".to_string()),
-                    }],
-                    uses: Vec::new(),
-                    depends_on: Vec::new(),
-                    invariants: Vec::new(),
-                    notes: None,
-                    unproven: Some("verified by protocol integration double".to_string()),
-                }],
+                )
             };
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }
@@ -1256,18 +1286,19 @@ fn build_output_value(
     }
 }
 
+/// The first file at the root of `tree` that a plan may change, in the order of their names.
+fn first_file_to_change(tree: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(tree).ok()?.flatten();
+    let files = entries.filter(|entry| entry.path().is_file());
+    let names = files.filter_map(|entry| entry.file_name().into_string().ok());
+    names
+        .filter(|name| !name.starts_with('.') && !is_closed_to_all(name))
+        .min()
+}
+
 fn first_existing_file(tree: &Path) -> String {
-    if let Ok(entries) = std::fs::read_dir(tree) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with('.') {
-                        return name.to_string();
-                    }
-                }
-            }
-        }
+    if let Some(file) = first_file_to_change(tree) {
+        return file;
     }
     if tree.join(".yunta/config.yaml").is_file() {
         return ".yunta/config.yaml".to_string();

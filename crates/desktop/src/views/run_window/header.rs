@@ -115,7 +115,7 @@ pub(super) fn status(header: &Header, t: &DesktopTheme) -> Div {
         .flex_shrink_0()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(sign_ink(header.standing.mark(), t))
-        .child(header.standing.words())
+        .child(SharedString::from(header.says.clone()))
 }
 
 fn crumbs(run: &RunView, t: &DesktopTheme) -> Div {
@@ -166,7 +166,7 @@ impl RunWindowView {
         let standing = div()
             .id("run-status")
             .role(Role::Status)
-            .aria_label(header.standing.words())
+            .aria_label(SharedString::from(header.says.clone()))
             .aria_description(sentences(&[&header.calm, &moment]))
             .debug_selector(|| "run-status".to_string())
             .flex()

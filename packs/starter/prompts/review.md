@@ -13,7 +13,7 @@ ${inputs.request}
    - Logic bugs, unhandled edge cases, race conditions, or error-handling gaps.
    - Caller-to-callee contract mismatches, ignored flags or fields, and state consistency bugs.
    - Security regressions, validation bypasses, or unsafe defaults.
-   - Dead code, duplicated logic, or weakened tests.
+   - Dead code, duplicated logic, or weakened tests. For a test that was there before and expects something else now, ask whether the request changes that behavior or the test was changed so that a check passes.
 3. Record each genuine issue via `post_finding`:
    - Provide an accurate `severity` (`blocking`, `major`, `minor`, or `note`), concise `title`, concrete `detail`, and exact file/line `location`.
    - Attach a `proposed_criterion` command that fails now (`finding-fails-now`) whenever the issue is objectively testable.

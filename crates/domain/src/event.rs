@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{KnownCli, RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
-    Receipt, RejudgmentReceipt, SpecDocument, TasksDocument,
+    Receipt, RejudgmentReceipt, SpecDocument,
 };
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
@@ -21,6 +21,7 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
+use crate::outside_plan::{AnsweredBy, OutsideAnswer, OutsideFile, PickedForPlan};
 use crate::project_limit::ProjectLimit;
 use crate::session_model::{ModelSaid, RelayCause, StandInView};
 use crate::spend::{Billing, Measure, Spend, SpendLimit};
@@ -30,7 +31,10 @@ use crate::spend::{Billing, Measure, Spend, SpendLimit};
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Running,
+    /// A person is asked, also while other steps work.
     Waiting,
+    /// Nobody is asked and nothing works: a day has to come, and the run goes on by itself.
+    Held,
     Stopped,
     Finished,
     Closed,
@@ -42,12 +46,29 @@ impl RunStatus {
         matches!(self, Self::Finished | Self::Closed)
     }
 
+    /// Whether the run is neither stopped nor over: it works, asks a person or waits for a day.
+    /// Not whether something of it works now, which [`Self::Running`] says.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        match self {
+            Self::Running | Self::Waiting | Self::Held => true,
+            Self::Stopped | Self::Finished | Self::Closed => false,
+        }
+    }
+
+    /// Whether the run goes on with nobody to answer: it works, or a day has to come.
+    #[must_use]
+    pub const fn goes_on_by_itself(self) -> bool {
+        matches!(self, Self::Running | Self::Held)
+    }
+
     /// Canonical lowercase snake_case wire label of this status.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Held => "held",
             Self::Stopped => "stopped",
             Self::Finished => "finished",
             Self::Closed => "closed",
@@ -225,6 +246,7 @@ pub enum FailureKind {
     Document,
     Findings,
     Notes,
+    TestsOwed,
     Command,
     Merge,
     Forge,
@@ -250,6 +272,7 @@ impl FailureKind {
             Self::Document => "document",
             Self::Findings => "findings",
             Self::Notes => "notes",
+            Self::TestsOwed => "tests_owed",
             Self::Command => "command",
             Self::Merge => "merge",
             Self::Forge => "forge",
@@ -275,6 +298,7 @@ impl FailureKind {
             "document" => Some(Self::Document),
             "findings" => Some(Self::Findings),
             "notes" => Some(Self::Notes),
+            "tests_owed" => Some(Self::TestsOwed),
             "command" => Some(Self::Command),
             "merge" => Some(Self::Merge),
             "forge" => Some(Self::Forge),
@@ -308,6 +332,7 @@ impl FailureKind {
             | Self::Forge => FailureRouteOwner::Workflow,
             Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
             Self::Notes
+            | Self::TestsOwed
             | Self::Independence
             | Self::Contested
             | Self::Cap
@@ -877,6 +902,11 @@ pub enum Failure {
     Notes {
         unanswered: Vec<NoteKey>,
     },
+    /// A review said nothing of tests from before the run that changed or are gone. Not
+    /// `Criteria`: no test failed.
+    TestsOwed {
+        paths: Vec<String>,
+    },
     Command {
         exit_code: Option<i32>,
         output: Option<Digest>,
@@ -1103,6 +1133,7 @@ impl Failure {
             Self::Document { .. } => FailureKind::Document,
             Self::Findings { .. } => FailureKind::Findings,
             Self::Notes { .. } => FailureKind::Notes,
+            Self::TestsOwed { .. } => FailureKind::TestsOwed,
             Self::Command { .. } => FailureKind::Command,
             Self::Merge { .. } => FailureKind::Merge,
             Self::Forge { .. } => FailureKind::Forge,
@@ -1190,12 +1221,56 @@ pub struct CriterionJudgment {
 pub enum DecisionKind {
     Gate,
     Questions,
-    Scope,
+    /// Whether a step takes a file its plan does not name.
+    OutsidePlan,
     Contest,
     JudgeChange,
     Failure,
     Cap,
     Reopen,
+    /// Whether a step of a plan starts, asked where the plan says a person says so.
+    StartStep,
+    /// Whether a step somebody else does is done.
+    StepDone,
+}
+
+/// One step of the plan a node builds. Not a `StepId`, which names a move of the scheduler.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct TaskRef {
+    pub node: NodePath,
+    pub task: TaskId,
+    /// Sequence of the `DocumentAccepted` the plan comes from, which is what tells this step from
+    /// one of the same name in the plan that replaces it.
+    pub plan: Seq,
+}
+
+/// What a step that waits for a time waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldCause {
+    /// The time the plan leaves after the steps before it.
+    AfterSteps,
+    /// A day the plan names.
+    Day,
+}
+
+/// Who closed a step of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum TaskCloser {
+    /// The engine, which judged its criteria.
+    #[default]
+    Engine,
+    /// A person who said that a step somebody else does is done. It has no commit.
+    Person { decision: DecisionId },
+}
+
+impl TaskCloser {
+    fn is_engine(&self) -> bool {
+        *self == Self::Engine
+    }
 }
 
 /// One option offered (or withheld with reason) on an opened decision menu.
@@ -1210,6 +1285,14 @@ pub struct DecisionOption {
     pub to: Option<NodePath>,
 }
 
+impl DecisionOption {
+    /// Whether to pick it is to say yes: the run goes on from here and sends nothing back.
+    #[must_use]
+    pub const fn says_yes(&self) -> bool {
+        self.offered && self.to.is_none()
+    }
+}
+
 /// How a decision was resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1222,6 +1305,10 @@ pub enum DecisionResolutionHow {
     Rule,
     Expiry,
 }
+
+/// What the engine answers to a question about a step of a plan, once the node works on another
+/// plan. No menu offers it.
+pub const PLAN_REPLACED: &str = "replaced";
 
 impl DecisionResolutionHow {
     /// Canonical lowercase label for how a decision was resolved.
@@ -1314,8 +1401,8 @@ impl TryFrom<String> for RouteRule {
 pub enum DeadlineKind {
     DecisionExpiry,
     ComeBack,
-    ParkAffinity,
-    PreemptGrace,
+    /// The time a held step waits for, which its `task_held` event says.
+    TaskHold,
 }
 
 /// Hook lifecycle moment.
@@ -1830,7 +1917,7 @@ pub enum EventBody {
         passed: bool,
         #[serde(default)]
         commit: Option<String>,
-        /// Content digest of the accepted `TasksDocument` bound to this task closure.
+        /// Content digest of the accepted plan bound to this task closure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
         /// Originating `DocumentAccepted` sequence of `plan_digest`.
@@ -1842,6 +1929,32 @@ pub enum EventBody {
         /// Originating `DocumentAccepted` sequence of `spec_digest`, when any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_origin: Option<u64>,
+        #[serde(default, skip_serializing_if = "TaskCloser::is_engine")]
+        closed_by: TaskCloser,
+    },
+    /// A step waits for `until`, a time computed once. `deadline_reached` with this sequence says
+    /// it came.
+    TaskHeld {
+        task: TaskRef,
+        until: Timestamp,
+        because: HoldCause,
+    },
+    /// A person chose that the step is not done. What depends on it is not done either, and that
+    /// follows from the plan, so no event says it.
+    TaskLeftOut {
+        task: TaskRef,
+        decision: DecisionId,
+    },
+    /// Every step left of the plan waits for a person or for a day. The visit goes on, and nobody
+    /// works at it until `tasks_taken_up`.
+    TasksRested {
+        node: NodePath,
+        visit: u32,
+    },
+    /// Work goes on in a visit that rested.
+    TasksTakenUp {
+        node: NodePath,
+        visit: u32,
     },
     CriterionContested {
         /// Binds the request to its reply even when concurrent tasks interleave events.
@@ -1851,7 +1964,7 @@ pub enum EventBody {
         task: Option<TaskId>,
         criterion: String,
         reason: String,
-        /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
+        /// Content digest of the bound plan when contesting a task/spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
         /// Originating `DocumentAccepted` sequence of `plan_digest`.
@@ -1874,24 +1987,36 @@ pub enum EventBody {
         decision: DecisionId,
         accepted_criterion: Option<String>,
     },
-    ScopeRequested {
-        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
+    /// A step needs files its plan does not name, or changed them already.
+    OutsideAsked {
+        /// The question a person reads, absent where a rule answers in the same append.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<DecisionId>,
         session: SessionId,
-        paths: Vec<String>,
-        reason: String,
+        node: NodePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+        /// The plan it works on, as in [`TaskRef::plan`]. Absent in a run without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<Seq>,
+        files: Vec<OutsideFile>,
+        why: String,
+        /// A person is asked only because one of the files is a setting of their tools: the
+        /// choices in force go on with the others.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_a_setting: bool,
     },
-    ScopeDecided {
-        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision: Option<DecisionId>,
+    /// What a step may do with the files of its last request, or of the question `by` names.
+    OutsideDecided {
         session: SessionId,
-        granted: bool,
-        by: String,
+        answer: OutsideAnswer,
+        by: AnsweredBy,
     },
     TreeAudited {
         node: NodePath,
+        /// The step of a plan whose work it looked at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
         changed_paths: Vec<String>,
         out_of_scope: Vec<String>,
         silencers: Vec<String>,
@@ -1937,6 +2062,10 @@ pub enum EventBody {
         /// `None` means an earlier event that must recover approver rules from the workflow).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_approvers: Option<Vec<String>>,
+        /// The step of a plan the question is about. The rest of the run goes on while it is
+        /// open. `None` asks about the run, which waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<TaskRef>,
     },
     DecisionNoted {
         decision: DecisionId,
@@ -1955,6 +2084,23 @@ pub enum EventBody {
         followed: bool,
         text: Digest,
     },
+    /// What a review thinks of a test that was there before the run and changed.
+    TestAnswered {
+        node: NodePath,
+        visit: u32,
+        session: SessionId,
+        path: String,
+        /// The content it looked at, by the name git gives it. Absent for a test that is gone.
+        /// The answer counts while the test holds this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        /// Whether the approved plan asks for the change.
+        agrees: bool,
+        says: String,
+        /// What it posted, or had posted, when it does not agree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finding: Option<FindingId>,
+    },
     DecisionResolved {
         decision: DecisionId,
         option: OptionId,
@@ -1964,6 +2110,10 @@ pub enum EventBody {
         /// Revision verified before the complete transaction, including any worker release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checked_revision: Option<u64>,
+        /// How far the steps of the plan go by themselves, when the answer said yes to a plan
+        /// and chose it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outside_plan: Option<PickedForPlan>,
     },
     TreeLeased {
         lease_id: LeaseId,
@@ -1990,6 +2140,12 @@ pub enum EventBody {
         #[serde(default)]
         task: Option<TaskId>,
         step: StepId,
+    },
+    /// What the run changed up to `commit`, kept while git can still say it. `change` is a
+    /// [`RunChange`](crate::run_change::RunChange).
+    ChangeRecorded {
+        commit: String,
+        change: Digest,
     },
     WorkerLeased {
         worker_id: WorkerId,
@@ -2133,10 +2289,14 @@ impl EventBody {
             Self::CriteriaJudged { .. } => "criteria_judged",
             Self::DeliveryJudged { .. } => "delivery_judged",
             Self::TaskClosed { .. } => "task_closed",
+            Self::TaskHeld { .. } => "task_held",
+            Self::TaskLeftOut { .. } => "task_left_out",
+            Self::TasksRested { .. } => "tasks_rested",
+            Self::TasksTakenUp { .. } => "tasks_taken_up",
             Self::CriterionContested { .. } => "criterion_contested",
             Self::ContestResolved { .. } => "contest_resolved",
-            Self::ScopeRequested { .. } => "scope_requested",
-            Self::ScopeDecided { .. } => "scope_decided",
+            Self::OutsideAsked { .. } => "outside_asked",
+            Self::OutsideDecided { .. } => "outside_decided",
             Self::TreeAudited { .. } => "tree_audited",
             Self::FindingPosted { .. } => "finding_posted",
             Self::FindingUpdated { .. } => "finding_updated",
@@ -2146,12 +2306,14 @@ impl EventBody {
             Self::DecisionOpened { .. } => "decision_opened",
             Self::DecisionNoted { .. } => "decision_noted",
             Self::NoteAnswered { .. } => "note_answered",
+            Self::TestAnswered { .. } => "test_answered",
             Self::DecisionResolved { .. } => "decision_resolved",
             Self::TreeLeased { .. } => "tree_leased",
             Self::TreeReleased { .. } => "tree_released",
             Self::BranchBound { .. } => "branch_bound",
             Self::BranchRebound { .. } => "branch_rebound",
             Self::CommitRecorded { .. } => "commit_recorded",
+            Self::ChangeRecorded { .. } => "change_recorded",
             Self::WorkerLeased { .. } => "worker_leased",
             Self::WorkerReleased { .. } => "worker_released",
             Self::WorkerLost { .. } => "worker_lost",
@@ -2503,7 +2665,8 @@ pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "tasks-document.schema.json",
-            serde_json::to_value(schemars::schema_for!(TasksDocument)).unwrap_or_default(),
+            serde_json::to_value(schemars::schema_for!(crate::plan::PlanDocument))
+                .unwrap_or_default(),
         ),
         (
             "spec-document.schema.json",
@@ -2775,6 +2938,7 @@ mod tests {
             parked_session: None,
             discarded_auto: None,
             allowed_approvers: None,
+            about: None,
         };
         let (mut stopped, mut granted) = (stop(CapKind::Cost), grant(CapKind::SessionCost));
         let mut asked = asks(CapKind::Cost);

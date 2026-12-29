@@ -7,7 +7,9 @@
 //! one of [`repaired`] is in the lists from the start.
 //!
 //! No recorded run had another model come in, so [`relays`] writes that into one of them. None used
-//! more than cents, so [`usage`] writes what a long day uses into others.
+//! more than cents, so [`usage`] writes what a long day uses into others. None was under an
+//! organization that says how far a run goes, so [`leeway`] puts one under it. The cards of other
+//! plans than the one they build are recorded apart, and [`plans`] puts each in a run.
 //!
 //! [`usage`]: super::usage
 
@@ -29,7 +31,7 @@ use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
 use yunta_render::views::run_word;
 
 use super::usage::{grant_ahead, of_a_day_of_side_chat, quotas, EXAMPLES};
-use super::{models, relays};
+use super::{leeway, models, plans, relays};
 use crate::clock::Clock;
 use crate::workspace::DesktopStore;
 
@@ -55,7 +57,7 @@ pub(crate) struct RecordedRun {
     #[serde(default)]
     pub(crate) decision: Option<DecisionView>,
     #[serde(default)]
-    plan: Option<RunPlan>,
+    pub(super) plan: Option<RunPlan>,
     #[serde(default)]
     changes: Option<RunChanges>,
     #[serde(default)]
@@ -86,34 +88,49 @@ pub(crate) fn repaired() -> Option<&'static RecordedRun> {
 
 fn read(recorded: &str, now: i64) -> serde_json::Result<Vec<RecordedRun>> {
     let states: Vec<Value> = serde_json::from_str(recorded)?;
-    let count = states.len();
-    let recorded = |name: &str| {
-        let is_it = |state: &&Value| state.get("state").is_some_and(|state| state == name);
-        states.iter().find(is_it).cloned()
+    let called = |name: &str| {
+        let mut states = states.iter();
+        states.find(|state| state.get("state").is_some_and(|state| state == name))
     };
-    let other = recorded(AT_WORK);
-    let other = other.map(|state| one_run(state, count, now).map(relays::answered_by_others));
-    let used = EXAMPLES.iter().enumerate().filter_map(|(at, example)| {
-        let held = one_run(recorded(example.of)?, count + 1 + at, now);
-        Some(held.map(|held| {
-            let held = if example.of == AT_WORK {
-                relays::answered_by_others(held)
-            } else {
-                held
-            };
-            example.tell(held, now)
-        }))
-    });
-    let used: Vec<_> = used.collect();
-    let states = states.into_iter().enumerate();
-    let runs = states.map(|(at, state)| one_run(state, at, now));
-    runs.chain(other).chain(used).collect()
+    let mut runs = Vec::new();
+    for state in &states {
+        runs.push(one_run(state.clone(), runs.len(), now)?);
+    }
+    if let Some(state) = called(AT_WORK) {
+        let run = one_run(state.clone(), runs.len(), now)?;
+        runs.push(relays::answered_by_others(run));
+    }
+    for example in EXAMPLES {
+        if let Some(state) = called(example.of) {
+            let mut run = one_run(state.clone(), runs.len(), now)?;
+            if example.of == AT_WORK {
+                run = relays::answered_by_others(run);
+            }
+            runs.push(example.tell(run, now));
+        }
+    }
+    if let Some(state) = called(leeway::OF) {
+        let run = one_run(state.clone(), runs.len(), now)?;
+        runs.push(leeway::asks_under_the_organization(run));
+    }
+    for shown in plans::cards(now)? {
+        if let Some(state) = called(shown.base) {
+            let run = one_run(state.clone(), runs.len(), now)?;
+            runs.push(plans::shows(run, shown));
+        }
+    }
+    Ok(runs)
 }
 
-/// `state` as a run of its own that goes on at `now`.
+/// `state` as a run of its own that goes on at `now`. The day it waits for is still to come.
 fn one_run(mut state: Value, at: usize, now: i64) -> serde_json::Result<RecordedRun> {
     let mut last = 0;
-    each_moment(&mut state, &mut |moment| last = last.max(*moment));
+    let waits_for = state.pointer("/run/resumes_at").and_then(Value::as_i64);
+    each_moment(&mut state, &mut |moment| {
+        if waits_for.is_none_or(|day| *moment < day) {
+            last = last.max(*moment);
+        }
+    });
     let later = now - SINCE_THE_LAST_ACT_MS - last;
     each_moment(&mut state, &mut |moment| *moment += later);
     let decisions = state.pointer("/run/decisions").and_then(Value::as_array);
@@ -312,6 +329,7 @@ fn an_example(
                     question: question.to_string(),
                     detail: detail.to_string(),
                     caution: None,
+                    not_in_the_plan: None,
                     state: DecisionState::Open {
                         on: held.kind,
                         deadline: None,
@@ -386,7 +404,11 @@ mod tests {
             let entries = held.thread.entries.iter();
             let last = entries.map(|entry| entry.at.as_millis()).max();
             assert!(last.is_some_and(|last| last <= now), "{}", held.state);
+            let waits_for = held.run.resumes_at.map(|day| day.as_millis());
+            assert!(waits_for.is_none_or(|day| day > now), "{}", held.state);
         }
+        let waits = held.iter().filter(|held| held.run.resumes_at.is_some());
+        assert_eq!(waits.count(), 1, "one that waits for a day");
     }
 
     /// Its models are written over the recording by the names of its steps.
@@ -412,18 +434,49 @@ mod tests {
         let took_over = sessions.iter().filter(|it| it.took_over.is_some());
         assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
 
-        let plans = of_others.thread.entries.iter().filter_map(|entry| {
-            let ThreadEntryBody::Plan { tasks, .. } = &entry.body else {
+        let works = of_others.thread.entries.iter().filter_map(|entry| {
+            let ThreadEntryBody::Step {
+                by, model_changed, ..
+            } = &entry.body
+            else {
                 return None;
             };
-            Some(tasks)
+            by.as_deref().filter(|_| *model_changed)
         });
-        let works: Vec<_> = plans.flatten().filter_map(|it| it.by.as_deref()).collect();
         let relays = [
-            "builder · Opus 5.6 · High",
+            "builder · Opus 5.6 + Opus 4.8",
             "builder · Opus 5.6 → Opus 4.8",
             "builder · Opus 5.6 → GPT 6.3 Astra",
         ];
-        assert_eq!(works, relays, "a task says who its step says");
+        assert_eq!(works.collect::<Vec<_>>(), relays);
+    }
+
+    /// Reached by: `crates/testkit/data/plan_cards.json`
+    #[test]
+    fn every_recorded_card_has_a_run_that_shows_it() {
+        let now = 1_900_000_000_000;
+        let held = read(RECORDED, now).expect("the recording reads");
+        let shown = plans::cards(now).expect("the cards read");
+        assert!(shown.len() > 12, "{} cards", shown.len());
+        for shown in shown {
+            let run = held.iter().find(|held| held.state == shown.state);
+            let run = run.unwrap_or_else(|| panic!("no run shows {}", shown.state));
+            let mut cards = run
+                .thread
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.body {
+                    ThreadEntryBody::Plan { card, .. } => Some(card),
+                    _ => None,
+                });
+            assert_eq!(cards.next_back(), Some(&shown.card), "{}", shown.state);
+            let plan = run.plan.as_ref().expect("a plan to open");
+            let mut steps = plan.panes.steps.iter().map(|pane| &pane.step.id);
+            assert!(
+                steps.all(|id| plan.plan.steps.iter().any(|step| step.id == *id)),
+                "{} opens the steps of its own plan",
+                shown.state
+            );
+        }
     }
 }

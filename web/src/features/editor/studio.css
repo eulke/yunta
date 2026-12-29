@@ -381,6 +381,9 @@
   display: block;
   color: var(--s-ink-muted);
 }
+.studio-inspector .cases {
+  font-size: inherit;
+}
 .studio-aside .studio-inspector {
   padding: 14px 16px;
   font-size: 12px;
@@ -760,6 +763,9 @@
   .studio-inspector button,
   .studio-link-rows button {
     min-height: 36px;
+  }
+  .studio-page .studio-inspector .studio-outside :is(input, select, button) {
+    min-height: 44px;
   }
   .studio-tabs {
     min-height: 43px;

@@ -20,7 +20,7 @@ const WHOLE_RECORD: u16 = 50;
 
 /// The window after the first `steps` of the case `name`. The driver reads a terminal with no
 /// color, so [`painted`] gives it the one of the picture.
-fn after<'a>(
+pub(super) fn after<'a>(
     script: &'a RunWindowScript,
     (name, steps): (&str, usize),
     size: (u16, u16),
@@ -46,7 +46,7 @@ fn painted(window: &Terminal, theme: &TuiTheme) -> Buffer {
 
 /// The whole window after the first steps of each case.
 #[track_caller]
-fn hold_cases(name: &str, cases: &[(&str, &str, usize)], rows: Option<u16>) {
+pub(super) fn hold_cases(name: &str, cases: &[(&str, &str, usize)], rows: Option<u16>) {
     let script = RunWindowScript::load().expect("the script of a run's window parses");
     hold(name, |theme, (columns, own)| {
         let size = (columns, rows.unwrap_or(own));
@@ -77,7 +77,7 @@ fn the_header_says_what_the_run_used_in_every_state() {
     hold("run-header", |theme, size| {
         let windows = in_every_state(&script, size).into_iter();
         let taken = windows.map(|(state, driver)| {
-            let line = driver.at.clone().look().line();
+            let line = driver.at.clone().look().line;
             let rows = u16::try_from(line).expect("a row") - 1;
             let header = Rect::new(0, 1, driver.at.size.0, rows);
             Picture::of(state, painted(&driver.at, theme), header)

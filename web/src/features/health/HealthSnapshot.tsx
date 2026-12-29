@@ -1,6 +1,12 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
-import { formatCount, formatDollars, formatTokens, microsOf } from "../../lib/format";
+import {
+  formatCount,
+  formatDollars,
+  formatTokens,
+  goesOnByItself,
+  microsOf,
+} from "../../lib/format";
 import type { RunView } from "../../protocol/generated";
 import { Breakdown } from "./HealthOverview";
 import type { Inspection } from "./HealthRuns";
@@ -45,7 +51,7 @@ export function HealthSnapshot({
   const groups = {
     Flow: {
       "Total runs": count("Total runs", flow?.total_runs, () => true),
-      Running: count("Running", flow?.running_runs, (r) => r.status === "running"),
+      Running: count("Running", flow?.running_runs, (r) => goesOnByItself(r.status)),
       "Waiting for an answer": count(
         "Waiting for an answer",
         flow?.waiting_runs,

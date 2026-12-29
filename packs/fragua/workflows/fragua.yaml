@@ -48,7 +48,6 @@ nodes:
   approve-plan:
     kind: gate
     when: 'gates.depth == "thorough"'
-    message: Approve the plan and pre-written proofs before implementation.
     shows: [nodes.plan.tasks, nodes.spec.spec]
     options:
       - { id: approve, label: Approve plan }

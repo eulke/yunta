@@ -1627,6 +1627,7 @@ async fn confirm(
         notes: Vec::new(),
         model: pending.answer.model,
         expected_revision: Some(pending.review_rev),
+        outside_plan: None,
     };
     match person.decide(answer).await {
         Ok(applied) => Ok(lines_after_command("/yunta decide", Ok(&applied))),

@@ -47,11 +47,11 @@ function Row({ onPress }: { onPress: () => void }) {
   );
 }
 
-const task = (kind: "done" | "failed" | "running" | "pending") => marked("TaskState", { kind });
-const TASKS = breakdownOf([
-  task("done"),
-  marked("TaskState", { kind: "waiting", on: "failure" }),
-  task("done"),
+const step = (kind: "done" | "failed" | "running" | "pending") => marked("PlanStepState", { kind });
+const STEPS = breakdownOf([
+  step("done"),
+  marked("PlanStepState", { kind: "waiting", on: "failure" }),
+  step("done"),
 ]);
 
 describe("the sign of a mark", () => {
@@ -188,12 +188,12 @@ describe("the visits of a step", () => {
 describe("a total that fills up", () => {
   it("begins its name with what a person reads on it, and says every part of its card", async () => {
     const user = userEvent.setup();
-    const { container } = render(<Filled counts={TASKS} noun={["task", "tasks"]} />);
-    const fraction = screen.getByRole("button", { name: "2/3 tasks done, 1 failed" });
+    const { container } = render(<Filled counts={STEPS} noun={["step", "steps"]} />);
+    const fraction = screen.getByRole("button", { name: "2/3 steps done, 1 failed" });
     expect(container.querySelector("[aria-hidden=true][data-mark=failed_needs_you]")).toBeTruthy();
     expect(fraction.dataset.full).toBe("false");
     await user.tab();
-    expect(card()?.querySelector("b")?.textContent).toBe("3 tasks");
+    expect(card()?.querySelector("b")?.textContent).toBe("3 steps");
     expect(card()?.textContent).toMatch(/1 failed.*2 done/);
     expect(drawn()).toHaveLength(2);
     await user.keyboard("{Escape}");
@@ -201,15 +201,15 @@ describe("a total that fills up", () => {
   });
 
   it("writes its noun where nothing beside it has it, and the one thing by its own", () => {
-    render(<Filled named counts={breakdownOf([task("done")])} noun={["task", "tasks"]} />);
-    const fraction = screen.getByRole("button", { name: "1/1 task done" });
+    render(<Filled named counts={breakdownOf([step("done")])} noun={["step", "steps"]} />);
+    const fraction = screen.getByRole("button", { name: "1/1 step done" });
     expect(fraction.dataset.full).toBe("true");
   });
 
   it("counts what it is told to where its things do not end in done", () => {
-    const answers = breakdownOf([task("done"), task("pending"), task("running")]);
+    const answers = breakdownOf([step("done"), step("pending"), step("running")]);
     render(<Filled alone counts={answers} noun={["question", "questions"]} done="answered" />);
-    screen.getByRole("button", { name: "1/3 questions answered, 1 running, 1 not started" });
+    screen.getByRole("button", { name: "1/3 questions answered, 1 working now, 1 not started" });
   });
 });
 

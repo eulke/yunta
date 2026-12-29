@@ -84,7 +84,7 @@ pub(super) fn format_choice(field: &ConfigField, value: &str) -> String {
     if field.path == ["adoption", "level"] {
         return match value {
             "0" => "0 · Edit tests only",
-            "1" => "1 · Review tasks and changes",
+            "1" => "1 · Review steps and changes",
             "2" => "2 · Require proof for code",
             "3" => "3 · Allow selective auto-merge",
             _ => value,

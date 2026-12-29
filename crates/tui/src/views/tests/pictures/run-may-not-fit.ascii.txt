@@ -6,20 +6,20 @@
  > Cap the retry delay at one minute
    Attempt 64 overflows today.
 
- + ^[[0;1mplan^[[0m ^[[0;2m2 tasks, 1 without a proof^[[0m                                            ^[[0;2mv^[[0m
+ + ^[[0;1mplan^[[0m ^[[0;2m2 steps, 1 without a proof^[[0m                                            ^[[0;2mv^[[0m
  + ^[[0;1mApprove plan^[[0;2m - you signed^[[0m
 
  * ^[[0;1mcap^[[0m ^[[0;2mbuilder - Opus 5.6 - High^[[0m                                         ^[[0;2m10 m^[[0m ^[[0;2m^^[[0m
 
 
-
-+ ^[[0;1;7m?^[[0m ^[[0;1mLet overflow write src/clock.rs?^[[0m ------------------------------------------+
++ ^[[0;1;7m?^[[0m ^[[0;1mLet step 2 change src/clock.rs?^[[0m -------------------------------------------+
 |   It needs the clock of the tests.                                           |
 | ^[[0;1m! The rest of the plan may not fit in the limit^[[0m                              |
-|   $9.40 left. At the average so far, the task that did not start may use     |
+|   $9.40 left. At the average so far, the step that did not start may use     |
 |   about $11.20.                                                              |
 |   [######================~~~~~~~~~~~~~|~~]                                   |
 | ^[[0;2mAdd a note to your answer...^[[0m                                                 |
-| ^[[0;2mAnswer overflow v^[[0m                              2 [Keep it out]  1 ^[[0;1m[Allow it]^[[0m |
+| ^[[0;2mAnswer overflow v^[[0m                                                            |
+|                   3 [Do without it]  2 [Allow all in this run]  1 ^[[0;1m[Allow it]^[[0m |
 +------------------------------------------------------------------------------+
-^[[0;1m  1 2^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys
+^[[0;1m  1 2 3^[[0m Answer^[[0;1m  m^[[0m Write^[[0;1m  Tab^[[0m Next^[[0;1m  a^[[0m Side chat^[[0;1m  r^[[0m Record^[[0;1m  Esc^[[0m Back^[[0;1m  ?^[[0m Keys

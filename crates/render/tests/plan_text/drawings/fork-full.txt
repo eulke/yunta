@@ -1,0 +1,45 @@
+36 columns
+
+What did 40% or more of the 1,054
+people who left in the last quarter
+do before they left?  step 5
+├─ They never got to their first
+│  report
+│  → Make the setup shorter. First
+│    idea.
+├─ They used little and left at the
+│  prices
+│  → Try a smaller plan. Second
+│    idea.
+├─ They only looked around
+│  → Change nothing in the product.
+├─ They asked for help and nobody
+│  answered in the same day
+│  → Answer first and build later.
+├─ They moved to something their
+│  company already pays for
+│  → Nothing to do.
+├─ No reason reaches 40%
+│  → Say so. More conversations
+│    would be another plan.
+└─ Two reasons do
+   → The bigger one goes first, and
+     the page shows both.
+
+80 columns
+
+What did 40% or more of the 1,054 people who left in the last quarter do before
+they left?  step 5
+├─ They never got to their first report      → Make the setup shorter. First
+│                                              idea.
+├─ They used little and left at the prices   → Try a smaller plan. Second idea.
+├─ They only looked around                   → Change nothing in the product.
+├─ They asked for help and nobody answered   → Answer first and build later.
+│  in the same day
+├─ They moved to something their company     → Nothing to do.
+│  already pays for
+├─ No reason reaches 40%                     → Say so. More conversations would
+│                                              be another plan.
+└─ Two reasons do                            → The bigger one goes first, and
+                                               the page shows both.
+

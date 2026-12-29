@@ -1,6 +1,6 @@
 import { ArrowRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
-import { formatCount } from "../../lib/format";
+import { formatCount, goesOnByItself } from "../../lib/format";
 import { wordOf } from "../../lib/marks";
 import { counted } from "../../lib/words";
 import type { RunOutcome, RunStatus, RunView } from "../../protocol/generated";
@@ -49,7 +49,10 @@ function groupRuns(runs: RunView[], key: (run: RunView) => string) {
 }
 
 function OutcomeBar({ runs, inspect }: { runs: RunView[]; inspect: Inspect }) {
-  const grouping = groupRuns(runs, (r) => r.outcome ?? r.status);
+  const grouping = groupRuns(
+    runs,
+    (r) => r.outcome ?? (goesOnByItself(r.status) ? "running" : r.status),
+  );
   const ended = (it: RunOutcome) => [it, wordOf("RunOutcome", it)] as const;
   // Nobody knows who reads these, so a run waits for an answer and not for the reader.
   const stands = (it: RunStatus) => [it, wordOf("RunStatus", it, "unknown")] as const;

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use yunta_domain::event::{
-    Actor, CapKind, Event, EventBody, Failure, InfraCause, LimitStop, RunStatus, TurnAllocation,
+    Actor, CapKind, Event, EventBody, Failure, InfraCause, LimitStop, TurnAllocation,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, DurationSpec, NodePath, RunId, SessionId, StepId};
@@ -68,8 +68,8 @@ fn passed(limit: SpendLimit, used: &Used) -> Option<ReachedLimit> {
     (reached.used > reached.allowed).then_some(reached)
 }
 
-/// The limit of a run as one of its sessions has it: one that works on a task leaves a part of it
-/// to the steps after the tasks.
+/// The limit of a run as one of its sessions has it: one that works on a step of a plan leaves a
+/// part of it for after the plan.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Ceiling {
     /// What the run may use. Nothing in a measure with no limit.
@@ -154,9 +154,9 @@ impl Room {
         })
     }
 
-    /// How many independent reviewers of `count` start together. Each needs a whole slot, also
-    /// after an earlier one ended.
-    pub(super) fn reviewers(&self, count: usize) -> usize {
+    /// How many sessions of `count` start together when each needs a whole slot: independent
+    /// reviewers, also after an earlier one ended, and steps of a plan that start beside others.
+    pub(super) fn whole_slots(&self, count: usize) -> usize {
         if self.used_up().is_some() {
             return 0;
         }
@@ -168,12 +168,13 @@ impl Room {
         slots.fold(count, usize::min)
     }
 
-    /// How many tasks of `count` start together. One may take a partial slot when it is the last.
-    pub(super) fn tasks(&self, count: usize) -> usize {
+    /// How many steps of a plan, of `count`, start together while none is at work. One may take a
+    /// partial slot when it is the last.
+    pub(super) fn steps(&self, count: usize) -> usize {
         if self.used_up().is_some() {
             return 0;
         }
-        self.reviewers(count).max(count.min(1))
+        self.whole_slots(count).max(count.min(1))
     }
 }
 
@@ -404,12 +405,12 @@ impl Budgets {
         let wanted = request.reserved;
         let start = loop {
             let state = engine.fold_run_state(run)?;
-            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
+            if !state.status.is_live()
                 || state.active_sessions.get(id) != Some(&request.node)
                 || !state
                     .nodes
                     .get(&request.node)
-                    .is_some_and(|n| n.in_flight && n.visits == request.visit)
+                    .is_some_and(|n| n.in_flight() && n.visits == request.visit)
                 || state.allocations.iter().any(|(holder, (_, a))| {
                     a.node == request.node
                         && a.visit == request.visit
@@ -780,14 +781,14 @@ mod tests {
             ("many", limit(1_000, 0), limit(5, 0), 3, 3),
         ] {
             let has = has(left, wanted);
-            assert_eq!(has.reviewers(3), reviewers, "{says}");
-            assert_eq!(has.tasks(3), tasks, "{says}");
+            assert_eq!(has.whole_slots(3), reviewers, "{says}");
+            assert_eq!(has.steps(3), tasks, "{says}");
             assert_eq!(has.refusal(true).is_none(), reviewers > 0, "{says}");
             assert_eq!(has.refusal(false), None, "{says}");
-            assert_eq!((has.reviewers(0), has.tasks(0)), (0, 0), "{says}");
+            assert_eq!((has.whole_slots(0), has.steps(0)), (0, 0), "{says}");
         }
         let full = room(limit(25, 0), used(25, 0), limit(0, 0));
-        assert_eq!((full.reviewers(3), full.tasks(3)), (0, 0));
+        assert_eq!((full.whole_slots(3), full.steps(3)), (0, 0));
     }
 
     /// Whoever cannot start is told the cap that keeps it out, what the run used of it and what
@@ -1000,9 +1001,9 @@ mod tests {
         });
         assert_eq!(has(true, used(7, 0)).refusal(false), None);
         assert_eq!(has(true, used(8, 0)).refusal(false), Some(stopped));
-        assert_eq!(has(true, used(8, 0)).tasks(3), 0);
+        assert_eq!(has(true, used(8, 0)).steps(3), 0);
         assert_eq!(has(false, used(8, 0)).refusal(true), None);
-        assert_eq!(has(false, used(8, 0)).reviewers(5), 4);
+        assert_eq!(has(false, used(8, 0)).whole_slots(5), 4);
     }
 
     #[test]

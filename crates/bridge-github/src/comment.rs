@@ -171,9 +171,15 @@ pub(crate) fn asked(decision: &DecisionView, run: &RunView) -> String {
     let brief = review_brief(decision);
     let question = brief.question.replace('`', "'");
     text.push_str(&format!("\n**Review** `{question}`\n\n"));
+    if !brief.plan.is_empty() {
+        text.push_str("**The plan**\n\n");
+        text.push_str(&code_items(&brief.plan));
+        text.push_str("\n**Before you answer**\n\n");
+    }
     text.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         text.push_str("\n**What happens next**\n\n");
+        text.push_str(&code_items(&brief.approval));
         text.push_str(&code_items(&brief.choices));
     }
     if !brief.amounts.is_empty() {
@@ -255,8 +261,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The review shows what is at risk, how far the proof goes and where each choice leads, and
-    /// nothing that only the people of the run may read.
+    /// The review shows the plan, what is at risk, how far the proof goes, what a yes starts and how
+    /// far the run goes then, and where each choice leads, and nothing that only the people of the
+    /// run may read.
     /// Reached by: `crates/render/src/plan.rs`, `crates/protocol/src/views.rs`
     #[test]
     fn a_review_shows_what_follows_and_nothing_private() {
@@ -266,6 +273,8 @@ pub(crate) mod tests {
         review.notes[0].text = "PRIVATE_NOTE".into();
         let text = asked(&review, &run);
         for line in [
+            "Support global pack flag",
+            "Undo: ",
             "Document fallback when HOME is unset",
             "implement",
             "1 more time after this",
@@ -274,12 +283,16 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(line), "{text}");
         }
+        let approval = review.approval.as_ref().unwrap().lines(None);
+        assert!(approval.iter().all(|line| text.contains(line)), "{text}");
         assert!(!text.contains("PRIVATE_NOTE") && !text.contains("/yunta decide"));
 
         let private = "PRIVATE_INPUT";
         review.operation_inputs.insert("id".into(), private.into());
         let text = asked(&review, &run);
         assert!(!text.contains(private) && !text.contains("Document fallback"));
+        assert!(!text.contains("Support global pack flag"));
+        assert!(!approval.iter().any(|line| text.contains(line)), "{text}");
 
         review.kind = DecisionKind::Failure;
         review.question = "PRIVATE_ERROR".into();

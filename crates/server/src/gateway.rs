@@ -1670,7 +1670,7 @@ mod tests {
             let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
             GatewayState::verify_run_token(&token, &kp.public_key_bytes(), 1_700_000_000_000)
                 .map(|claims| claims.max_tokens)
-                .map_err(|refused| refused.rule)
+                .map_err(|refused| refused.into_inner().rule)
         };
         assert_eq!(signed(Some(json!(1_000))), Ok(Some(1_000)));
         assert_eq!(signed(Some(Value::Null)), Ok(None));

@@ -161,6 +161,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         recommended: false,
         label: label.to_string(),
         grant: None,
+        leaves_undone: None,
     };
     let decision = DecisionView {
         id,
@@ -170,9 +171,12 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         node: on.step.clone(),
         open: true,
         question: "The session stopped.".to_string(),
+        detail: None,
         menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
+        card: None,
+        approval: None,
         questions: None,
         document_deliverers: BTreeMap::new(),
         base_criteria: Vec::new(),

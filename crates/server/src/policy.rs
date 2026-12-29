@@ -1451,7 +1451,7 @@ mod tests {
             );
             let layer = parse_config(&yaml, ConfigScope::Machine).unwrap();
             let checked = mgr.check_run_start(&resolve_layers(&[layer]), false, 3_000);
-            let rule = checked.err().and_then(|refusal| refusal.rule);
+            let rule = checked.err().and_then(|refusal| refusal.into_inner().rule);
             assert_eq!(rule.as_deref(), refused, "{provider}");
         }
     }
@@ -1495,7 +1495,7 @@ mod tests {
             let checked = mgr.check_run_start_for_project(project, &config, false, at(moment));
             let refused = checked.err()?;
             assert_eq!(refused.rule.as_deref(), Some(PROJECT_LIMIT));
-            Some(refused.problem)
+            Some(refused.into_inner().problem)
         };
         let evening = "2026-12-30T21:30:00Z";
         mgr.record_spend("shop", &used("49.99", 30_000_000), at(evening))
@@ -1536,7 +1536,7 @@ mod tests {
         mgr.record_spend("shop", &used("60", 9), now).unwrap();
         let config = resolve_layers(&[]);
         let refused = mgr.check_run_start_for_project("shop", &config, false, now);
-        let says = refused.unwrap_err().problem;
+        let says = refused.unwrap_err().into_inner().problem;
         assert_eq!(
             says,
             "The project reached its daily limit: 120% of the project's limit for a day. It starts again 2026-12-31 00:00 UTC."

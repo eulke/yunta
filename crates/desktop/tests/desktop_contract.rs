@@ -7436,6 +7436,7 @@ mod new_run_script {
     mod model_picker_script;
     mod picker;
     mod providers;
+    mod settings_layers;
     mod studio;
 
     /// The daemon a fresh desk connects to.

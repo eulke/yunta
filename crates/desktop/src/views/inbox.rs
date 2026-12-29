@@ -595,7 +595,7 @@ impl Desk<'_> {
             facts.push(counted(d.diff_files.len(), "file", "files"));
         }
         if let Some(plan) = &d.plan {
-            facts.push(counted(plan.tasks.len(), "task", "tasks"));
+            facts.push(counted(plan.steps.len(), "step", "steps"));
         }
         if facts.is_empty() {
             facts.push(format!("{} · d/{}", d.node, short_decision_id(&d.id)));
@@ -628,7 +628,7 @@ impl Desk<'_> {
             .filter(|f| !f.settled)
             .max_by_key(|f| f.severity);
         let required = required_questions(d);
-        let proven = d.plan.iter().flat_map(|plan| &plan.tasks).next();
+        let proven = d.plan.iter().flat_map(|plan| &plan.steps).next();
         let next = if let Some(f) = finding {
             let mut description = format!(
                 "Open · {}",
@@ -662,7 +662,7 @@ impl Desk<'_> {
                     counted(d.proof_files.len(), "proof file", "proof files"),
                     counted(d.base_criteria.len(), "check", "checks")
                 ),
-                place: proven.map(|task| format!("task:{}", task.id)),
+                place: proven.map(|task| format!("step:{}", task.id)),
             })
         } else {
             None

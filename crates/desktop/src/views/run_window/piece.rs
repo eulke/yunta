@@ -11,13 +11,14 @@ use std::rc::Rc;
 use gpui::SharedString;
 use surco_tokens::Tone;
 use yunta_domain::breakdown::Breakdown;
-use yunta_domain::document::{Part, Passage, PlanChoice};
-use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
+use yunta_domain::document::{Part, Passage};
+use yunta_domain::id::{DecisionId, RunId, SessionId, Timestamp};
 use yunta_domain::mark::{Mark, Marked};
 use yunta_domain::meter::Meter;
+use yunta_domain::plan::PlanPlace;
 use yunta_domain::relay::Figure;
 use yunta_domain::visits::VisitsSign;
-use yunta_protocol::thread::{ChangedFile, ThreadTask};
+use yunta_protocol::thread::ChangedFile;
 use yunta_protocol::views::FindingView;
 use yunta_render::mark::tone_of;
 use yunta_render::relay::Relay;
@@ -26,11 +27,12 @@ use yunta_render::run_window::{
 };
 use yunta_render::usage::{ModelRow, StepRow};
 
-use super::evidence::code::CodeLine;
+use super::evidence::code::{reaching, CodeLine};
+use super::plan::{AtPlace, OnPlan, PlanRow};
 use super::record::Narrowed;
 use super::roll::{Frame, Goes, Line, Row};
 use super::text::{Spot, Words};
-use crate::run_window::{Evidence, Pointed, RecordSection, RunScreen};
+use crate::run_window::{CardPart, Evidence, Pointed, RecordSection, RunScreen};
 use crate::views::signs::Things;
 
 /// Between two parts of a page of evidence: enough to tell where one ends.
@@ -38,6 +40,9 @@ pub(super) const SECTION: f32 = 18.;
 
 /// Under the words of a card, before the line that parts them from what follows.
 const BEFORE_A_RULE: f32 = 12.;
+
+/// What a person can do with any place, also where nobody writes to the run.
+pub(super) const ASKS: &str = "Ask about this";
 
 /// What a press on a control does.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,13 +58,6 @@ pub(super) enum Does {
         row: SharedString,
         first: SharedString,
     },
-    /// The same as [`Does::Turn`], for a row that is all there is to read of a place of the plan:
-    /// opening it marks the place as opened.
-    Unfold {
-        row: SharedString,
-        open: bool,
-        part: Part,
-    },
     Show(Evidence, Option<Pointed>),
     /// Shows another section of the record from its tab, which keeps the focus.
     Section(RecordSection),
@@ -67,6 +65,21 @@ pub(super) enum Does {
     Point(Option<Pointed>),
     /// Brings an entry of the thread, and marks it for a moment.
     GoTo(SharedString),
+    /// The same for a part of a plan's card.
+    GoToPart(CardPart),
+    /// Takes a part of a plan's card to the box, or to the side chat when it `asks`, with the
+    /// words a person selected in the row `of`.
+    Place {
+        of: SharedString,
+        place: Quoted,
+        asks: bool,
+    },
+    /// Shows a screen of a plan in another case.
+    ShowCase {
+        entry: SharedString,
+        block: SharedString,
+        case: SharedString,
+    },
     OpenRun(RunId),
     Browse(String),
     Copy(String),
@@ -385,20 +398,8 @@ pub(super) enum Piece {
 
     // The rows of a card.
     Title(Box<Title>),
-    Task {
-        document: Digest,
-        task: Box<ThreadTask>,
-        number: usize,
-    },
-    Choice {
-        choice: Box<PlanChoice>,
-        open: bool,
-    },
-    /// The quiet last row of a plan.
-    Rest {
-        document: Digest,
-        says: SharedString,
-    },
+    /// A line of the card of a plan, or of what stands beside it.
+    Plan(Box<PlanRow>),
     File(ChangedFile),
     Finding(FindingView),
     Waits {
@@ -412,6 +413,8 @@ pub(super) enum Piece {
 
     // The evidence.
     Code(CodeLine),
+    /// The words of a change with no code, which a person points at as at one line of it.
+    Told(Vec<CodeLine>),
     /// Lines of code that rest folded.
     Folded(SharedString),
     /// A line of a change side by side: as the base has it, and as the run left it.
@@ -420,12 +423,6 @@ pub(super) enum Piece {
         added: usize,
         removed: usize,
         beside: SharedString,
-    },
-    /// One of several things a person can point at, which is a button for each.
-    Pointable {
-        words: SharedString,
-        chosen: bool,
-        does: Does,
     },
     Event {
         line: Rc<EventLine>,
@@ -481,18 +478,36 @@ pub(super) enum Piece {
 }
 
 impl Piece {
-    /// Whether it is a line of code, which a person points at with the arrows.
+    /// Whether it has lines, which a person points at with the arrows.
     pub(super) fn has_lines(&self) -> bool {
         !self.lines().is_empty()
     }
 
-    /// The lines of code it paints: both sides of a split one.
+    /// The lines a person can point at in it: both sides of a split one.
     pub(super) fn lines(&self) -> Vec<&CodeLine> {
         match self {
             Self::Code(line) => vec![line],
             Self::Split(sides) => [&sides.0, &sides.1].into_iter().flatten().collect(),
+            Self::Told(lines) => lines.iter().collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// What pointing at it names: its line, each side of a split one that is another line, and
+    /// all of what it tells at once.
+    pub(super) fn places(&self) -> Vec<Pointed> {
+        let lines = self.lines().into_iter().filter_map(CodeLine::place);
+        if matches!(self, Self::Told(_)) {
+            let whole = lines.reduce(|first, last| reaching(&first, &last));
+            return whole.into_iter().collect();
+        }
+        let mut places: Vec<Pointed> = Vec::new();
+        for place in lines {
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        places
     }
 
     /// Whether it is the end of what `pointed` points at.
@@ -507,9 +522,7 @@ impl Piece {
             Self::Title(_)
                 | Self::Rule { .. }
                 | Self::Printed { .. }
-                | Self::Task { .. }
-                | Self::Choice { .. }
-                | Self::Rest { .. }
+                | Self::Plan(_)
                 | Self::File(_)
                 | Self::Finding(_)
                 | Self::Waits { .. }
@@ -535,6 +548,7 @@ pub(super) struct Telling<'a> {
     pub(super) screen: &'a RunScreen,
     /// `None` where nobody writes.
     quoting: Option<&'a Quoting>,
+    /// What stands on the places of the column.
     notes: Vec<KeptNote>,
     of: SharedString,
     inset: f32,
@@ -546,11 +560,17 @@ impl<'a> Telling<'a> {
         Self {
             screen,
             quoting,
-            notes: screen.window.notes(),
+            notes: Vec::new(),
             of: SharedString::default(),
             inset: 0.,
             rows: Vec::new(),
         }
+    }
+
+    /// Puts each of `notes` on its place.
+    pub(super) fn with(mut self, notes: Vec<KeptNote>) -> Self {
+        self.notes = notes;
+        self
     }
 
     /// What follows is a part of `of`.
@@ -623,12 +643,33 @@ impl<'a> Telling<'a> {
             buttons.push((label, Does::Act(Action::Quote(place.clone()))));
         }
         let ask = Does::Act(Action::Chat(ChatAct::About(place)));
-        buttons.push(("Ask about this".into(), ask));
+        buttons.push((ASKS.into(), ask));
         self.buttons(name, above, buttons);
     }
 
+    /// Where a person writes about `place` of a plan, which says `words`. They quote what they
+    /// read, which has no marks around its code.
+    pub(super) fn at_place(&self, on: &OnPlan, place: &PlanPlace, words: &str) -> AtPlace {
+        let place = on.quoted(place, &Words::coded(words).plain);
+        AtPlace {
+            quotes: self.quoting.map(|quoting| quoting.words(&place).into()),
+            place,
+        }
+    }
+
+    /// A row of a plan, with its controls in the order they are read.
+    pub(super) fn plan_row(&self, name: &str, plan: PlanRow) -> Row<Piece> {
+        let controls = plan.controls(&self.key(name));
+        let row = self.row(name, 0., Piece::Plan(Box::new(plan)));
+        controls.into_iter().fold(row, Row::control)
+    }
+
     pub(super) fn has_notes_on(&self, part: &Part) -> bool {
-        self.notes.iter().any(|note| note.part == *part)
+        self.has_notes_where(|held| held == part)
+    }
+
+    pub(super) fn has_notes_where(&self, is_it: impl Fn(&Part) -> bool) -> bool {
+        self.notes.iter().any(|note| is_it(&note.part))
     }
 
     /// Whether a note is on a line of `part` up to this one.
@@ -666,14 +707,26 @@ impl<'a> Telling<'a> {
         voice: Voice,
         words: impl Into<SharedString>,
     ) {
-        let spot = Spot::whole(self.key(name));
-        let words = Words::coded(&words.into());
-        let by = None;
+        self.says(name, above, voice, Words::coded(&words.into()));
+    }
+
+    /// The same for what is code from end to end: a path, a command.
+    pub(super) fn code(
+        &mut self,
+        name: &str,
+        above: f32,
+        voice: Voice,
+        code: impl Into<SharedString>,
+    ) {
+        self.says(name, above, voice, Words::code(code));
+    }
+
+    fn says(&mut self, name: &str, above: f32, voice: Voice, words: Words) {
         let piece = Piece::Say {
-            spot,
+            spot: Spot::whole(self.key(name)),
             words,
             voice,
-            by,
+            by: None,
         };
         self.put(name, above, piece);
     }
@@ -704,15 +757,16 @@ impl<'a> Telling<'a> {
         &mut self,
         name: &str,
         title: &str,
-        items: impl IntoIterator<Item = SharedString>,
+        items: impl IntoIterator<Item = impl Into<String>>,
         mono: bool,
     ) {
         for (at, item) in items.into_iter().enumerate() {
             if at == 0 {
                 self.heading(name, SECTION, title.to_string());
             }
-            let piece = Piece::Item { words: item, mono };
-            self.put(&format!("{name}/{at}"), 4., piece);
+            let words: String = item.into();
+            let words = words.into();
+            self.put(&format!("{name}/{at}"), 4., Piece::Item { words, mono });
         }
     }
 

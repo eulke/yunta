@@ -1173,6 +1173,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         external_refs: Vec::new(),
         project: Some("shop".into()),
         stopped_on: None,
+        resumes_at: None,
     };
 
     struct EnterpriseFlowTransport {
@@ -2891,6 +2892,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     external_refs: Vec::new(),
                     project: Some("vault".into()),
                     stopped_on: None,
+                    resumes_at: None,
                 };
 
                 match method {
@@ -2995,12 +2997,14 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 node: NodePath::parse("external-data-gate").unwrap(),
                                 open: true,
                                 question: "Approve external operation data before running?".into(),
+                                detail: None,
                                 menu: vec![DecisionMenuEntry {
                                     option: OptionId::parse("approve").unwrap(),
                                     offered: true,
                                     not_offered_reason: None,
                                     label: "Approve".to_string(),
                                     grant: None,
+                                    leaves_undone: None,
                                     to_node: Some(NodePath::parse("execute").unwrap()),
                                     next_round: None,
                                     max_rounds: None,
@@ -3012,6 +3016,8 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 }],
                                 recommendation: None,
                                 plan: None,
+                                card: None,
+                                approval: None,
                                 questions: None,
                                 document_deliverers: BTreeMap::new(),
                                 base_criteria: Vec::new(),

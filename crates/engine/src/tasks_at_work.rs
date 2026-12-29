@@ -8,6 +8,11 @@
 //! One [`TasksAtWork`] is one plan at the hands of one step. Whoever reads the log keeps it, tells it
 //! each event of that step ([`step_of`]), and asks it how a task goes as the run stands then.
 //!
+//! Which task waits for another, for a day or for a person, and which one a person left out, is in
+//! the plan and not in its step. The [`PlanWork`](yunta_domain::plan::work::PlanWork) that the loop
+//! builds by says it to whoever has the document. Nothing says it of a plan that nobody can read any
+//! more, nor of one its author builds in one go: the sessions of the run say then who is at work.
+//!
 //! Not [`Visits`](yunta_domain::visits::Visits), which counts each time somebody started a task. An
 //! agent that plans for itself works on all its tasks at once and starts none, and which tasks a plan
 //! has is in its document, which the domain does not read.
@@ -15,13 +20,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::event::{
-    CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, EventBody, Failure,
-    RunStatus,
+    CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure, RunStatus,
 };
-use yunta_domain::fold::RunState;
+use yunta_domain::fold::{OpenDecision, RunState};
 use yunta_domain::id::{NodePath, SessionId, TaskId};
+use yunta_domain::plan::card::PlanStepState;
+use yunta_domain::plan::work::Standing;
+use yunta_domain::plan::PlanDocument;
 use yunta_domain::visits::{fails_with_its_step, task_of_check};
-use yunta_protocol::thread::TaskState;
 
 #[derive(Default)]
 pub(crate) struct TasksAtWork {
@@ -51,13 +57,15 @@ pub(crate) struct TaskWork {
 }
 
 /// How far the work of a task is, whoever is asked about it.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Stage {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
     #[default]
     Pending,
     Running,
     Done,
     Failed,
+    /// It failed, and waits for its turn again.
+    Again,
 }
 
 /// The step whose tasks an event says something of.
@@ -70,6 +78,12 @@ pub(crate) fn step_of(body: &EventBody) -> Option<&NodePath> {
         | EventBody::NodeFailed { node, .. } => Some(node),
         _ => None,
     }
+}
+
+/// Whether one agent builds the whole of `plan`: the one of `author` that wrote it for its own step,
+/// when nothing in the middle stops it.
+pub(crate) fn is_built_in_one_go(plan: &PlanDocument, author: &NodePath, step: &NodePath) -> bool {
+    author == step && !plan.has_a_stop()
 }
 
 impl TasksAtWork {
@@ -94,9 +108,11 @@ impl TasksAtWork {
     pub(crate) fn step_starts(&mut self) {
         self.builds = Builds::Now;
         for work in self.tasks.values_mut() {
-            if work.stage != Stage::Done {
-                work.stage = Stage::Pending;
-            }
+            work.stage = match work.stage {
+                Stage::Pending | Stage::Running => Stage::Pending,
+                Stage::Failed | Stage::Again => Stage::Again,
+                Stage::Done => Stage::Done,
+            };
         }
     }
 
@@ -203,31 +219,69 @@ impl TasksAtWork {
         }
     }
 
-    /// How a task of `step` goes as `run` stands.
-    pub(crate) fn state(&self, task: &TaskId, step: &NodePath, run: &RunState) -> TaskState {
+    /// How a task of `step` goes as `run` stands. `stands` is where the plan has it, as
+    /// [`PlanWork::logged`](yunta_domain::plan::work::PlanWork::logged) says it.
+    pub(crate) fn state(
+        &self,
+        task: &TaskId,
+        step: &NodePath,
+        run: &RunState,
+        stands: Option<&Standing>,
+    ) -> PlanStepState {
         if self.builds == Builds::NotYet {
-            return TaskState::Proposed;
+            return PlanStepState::Proposed;
         }
-        let Some(work) = self.tasks.get(task) else {
-            return TaskState::Pending;
-        };
-        let now = self.builds == Builds::Now;
+        match stands {
+            Some(Standing::Closed(_)) => return PlanStepState::Done,
+            Some(Standing::LeftOut { .. }) => return PlanStepState::LeftOut,
+            _ => {}
+        }
+        if let Some(open) = self.asked_about(task, step, run, stands) {
+            return PlanStepState::Waiting { on: open.kind };
+        }
+        let work = self.tasks.get(task);
+        match work.map_or(Stage::Pending, |work| work.stage) {
+            // Nobody tried it again before the run ended.
+            Stage::Again if run.status.is_final() => PlanStepState::Failed,
+            Stage::Pending | Stage::Again => PlanStepState::Pending,
+            // It passed against proofs that somebody wrote again since, and is judged once more.
+            Stage::Done if stands.is_some() => PlanStepState::Pending,
+            Stage::Done => PlanStepState::Done,
+            Stage::Failed => PlanStepState::Failed,
+            Stage::Running if self.builds == Builds::NoLonger || !run.status.is_live() => {
+                PlanStepState::Stopped
+            }
+            // An answer or a stop ended its visit, and it starts again with its step.
+            Stage::Running if run.visits.left_the_task(step, task) => PlanStepState::Pending,
+            Stage::Running => match stands {
+                Some(Standing::AtWork) => PlanStepState::Running,
+                Some(_) => PlanStepState::Pending,
+                None if work.is_some_and(|work| work.goes_on(run)) => PlanStepState::Running,
+                None => PlanStepState::Stopped,
+            },
+        }
+    }
+
+    /// The decision that `task` waits for, for as long as `step` builds this plan. It is about the
+    /// task itself, about what its agent asks for, or about how to go on after it failed.
+    pub(crate) fn asked_about<'r>(
+        &self,
+        task: &TaskId,
+        step: &NodePath,
+        run: &'r RunState,
+        stands: Option<&Standing>,
+    ) -> Option<&'r OpenDecision> {
+        if self.builds != Builds::Now {
+            return None;
+        }
+        if let Some(Standing::Asked(decision)) = stands {
+            return run.open_decisions.get(decision);
+        }
+        let work = self.tasks.get(task)?;
         match work.stage {
-            Stage::Pending => TaskState::Pending,
-            Stage::Done => TaskState::Done,
-            Stage::Failed => match asked_about_the_failure(step, run).filter(|_| now) {
-                Some(on) => TaskState::Waiting { on },
-                None => TaskState::Failed,
-            },
-            Stage::Running => match work.asks(run).filter(|_| now) {
-                Some(on) => TaskState::Waiting { on },
-                // An answer or a stop ended its visit, and it starts again with its step.
-                None if now && goes_on(run) && run.visits.left_the_task(step, task) => {
-                    TaskState::Pending
-                }
-                None if now && work.goes_on(run) => TaskState::Running,
-                None => TaskState::Stopped,
-            },
+            Stage::Running => work.asks(run),
+            Stage::Failed => asked_about_the_failure(step, run),
+            Stage::Pending | Stage::Done | Stage::Again => None,
         }
     }
 }
@@ -238,8 +292,8 @@ impl TaskWork {
         self.judged.clear();
     }
 
-    pub(crate) fn has_failed(&self) -> bool {
-        self.stage == Stage::Failed
+    pub(crate) fn stage(&self) -> Stage {
+        self.stage
     }
 
     pub(crate) fn is_over(&self) -> bool {
@@ -279,10 +333,10 @@ impl TaskWork {
     }
 
     /// What its agent waits for.
-    fn asks(&self, run: &RunState) -> Option<DecisionKind> {
+    fn asks<'r>(&self, run: &'r RunState) -> Option<&'r OpenDecision> {
         let sessions = self.sessions.iter();
         let mut asked = sessions.filter_map(|session| run.parked_sessions.get(session));
-        asked.find_map(|decision| Some(run.open_decisions.get(decision)?.kind))
+        asked.find_map(|decision| run.open_decisions.get(decision))
     }
 
     /// Its agent has no session while it opens and while its work is judged, so a run that goes on
@@ -291,19 +345,14 @@ impl TaskWork {
         let is_live = |session: &SessionId| run.active_sessions.contains_key(session);
         match run.status {
             RunStatus::Running => true,
-            RunStatus::Waiting => self.sessions.iter().any(is_live),
+            RunStatus::Waiting | RunStatus::Held => self.sessions.iter().any(is_live),
             RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed => false,
         }
     }
 }
 
-fn goes_on(run: &RunState) -> bool {
-    matches!(run.status, RunStatus::Running | RunStatus::Waiting)
-}
-
 /// The decision that asks how to go on after `step` failed.
-fn asked_about_the_failure(step: &NodePath, run: &RunState) -> Option<DecisionKind> {
+fn asked_about_the_failure<'r>(step: &NodePath, run: &'r RunState) -> Option<&'r OpenDecision> {
     let mut open = run.open_decisions.values();
-    let asked = open.find(|open| open.node == *step && run.asks_about_the_last_visit(open))?;
-    Some(asked.kind)
+    open.find(|open| open.node == *step && run.asks_about_the_last_visit(open))
 }

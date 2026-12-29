@@ -10,6 +10,7 @@ use yunta_domain::visits::{ordinal, visited};
 use yunta_protocol::thread::{CheckFailure, ThreadEntryBody};
 
 use super::saying::failure_says;
+use crate::mark::word_of_a_visit;
 
 /// `Visited 4 times: failed 3 times, then done`, which opens the rows inside `row`. Of a step that
 /// the run did not have to come back to it says only how many visits there were. `None` for a row
@@ -66,6 +67,7 @@ impl EarlierRow {
             ThreadEntryBody::Step {
                 visit,
                 label,
+                task,
                 state,
                 summary,
                 output,
@@ -73,13 +75,8 @@ impl EarlierRow {
             } => {
                 let printed = output.as_deref().and_then(last_line);
                 let came = printed.unwrap_or(summary).to_owned();
-                (
-                    visit,
-                    label,
-                    state.mark(),
-                    Answerer::Unknown.word_of(state),
-                    came,
-                )
+                let word = word_of_a_visit(Answerer::Unknown, task.as_ref(), *state);
+                (visit, label, state.mark(), word, came)
             }
             ThreadEntryBody::Checks {
                 visit,

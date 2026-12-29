@@ -879,7 +879,7 @@ impl WorkflowStore {
                     ctx.called_workflows.insert(target, sub_wf);
                 }
                 Err(err) => {
-                    ctx.called_workflow_errors.insert(target, err.problem);
+                    ctx.called_workflow_errors.insert(target, err.into_inner().problem);
                 }
             }
         }

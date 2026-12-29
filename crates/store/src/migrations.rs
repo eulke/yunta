@@ -28,13 +28,13 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Seven, because a
-/// stored run snapshot holds every visit the run made, and the row of the run how many repeated. A
-/// store without them must be rebuilt from the log, or its runs would read as if they had never come
-/// back to a step.
-pub const PROJECTION_VERSION: u32 = 7;
+/// Current derived-projection format version stored in `meta.projection_version`. Eight, because a
+/// stored run snapshot says what each node does, also while its plan waits for a person or a day,
+/// and which question holds a whole step. A store without them must be rebuilt from the log, or a
+/// run would forget what it waits for.
+pub const PROJECTION_VERSION: u32 = 8;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
@@ -757,6 +757,30 @@ const VISITS_SENT_BACK_SQL: &str =
     "ALTER TABLE runs ADD COLUMN repeat_visits_sent_back INTEGER NOT NULL DEFAULT 0;";
 const DROP_REROUTES_SQL: &str = "ALTER TABLE runs DROP COLUMN reroutes;";
 
+pub(crate) const HELD_TASKS_SQL: &str = "CREATE TABLE IF NOT EXISTS held_tasks (
+    run_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    node_path TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    plan_seq BIGINT NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_held_tasks_until
+    ON held_tasks(until_ms);";
+
+/// How each run goes on, and whether one of its steps waits.
+const HOW_A_RUN_GOES_ON_SQL: &str =
+    "ALTER TABLE runs ADD COLUMN holds_place BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE runs ADD COLUMN step_waits BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE runs SET holds_place = TRUE WHERE status = 'running';";
+
+/// Finds the runs that hold a place among all that ended, which each run that starts has to count.
+pub(crate) const PLACES_INDEX_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_runs_holds_place
+    ON runs(run_id) WHERE holds_place;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -806,6 +830,12 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         DROP_REROUTES_SQL,
     ],
+    &[
+        HELD_TASKS_SQL,
+        "\n",
+        HOW_A_RUN_GOES_ON_SQL,
+        PLACES_INDEX_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -831,7 +861,16 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up_with_hook("", keep_incidents_by_work),
         M::up_with_hook("", keep_real_spend),
         M::up_with_hook("", count_repeat_visits),
+        M::up_with_hook(HELD_TASKS_SQL, say_how_each_run_goes_on),
     ])
+}
+
+fn say_how_each_run_goes_on(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "runs", "holds_place")? {
+        tx.execute_batch(HOW_A_RUN_GOES_ON_SQL)?;
+    }
+    tx.execute_batch(PLACES_INDEX_SQL)?;
+    Ok(())
 }
 
 // Restoring an older schema marker can leave the physical column in place.
@@ -2286,6 +2325,7 @@ mod tests {
             "56f555479791ddc07e52f9025224559ccae047f94888384a0fdb85d6fa8fad65",
             "6ab45b141a07572d0735d3c2f9cdff3c02449f4e938358bdd2bf708e92759a2a",
             "b282877f700b3ae3ad4d0431c2b31ba769fff5e7532872bb8da128895afdc443",
+            "7cae859af61165734a76cda9aabc424230f14827362b03039c6c5863cce5dba7",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

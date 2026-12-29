@@ -1,7 +1,7 @@
 == 100 columns, limits of a project
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · project · 9/60 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
@@ -10,10 +10,10 @@
 ^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
-^[[0;96m│^[[0;1m▸ Each run                          ^[[0m   ^[[0;1;44mCost $25^[[0m        Tokens 40M                                 ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Each session of an agent             ^[[0;90mCost No limit^[[0m   Tokens 2M                                  ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Kept for the steps after the tasks   ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                             ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Side chat, each day                  ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost $25^[[0m        Tokens 40M                                           ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   Tokens 2M                                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Kept for after the plan    ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                                       ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Side chat, each day        ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Parallel sessions            ^[[0;90m3 · inherited^[[0m                                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Parallel runs                ^[[0;90m4 · inherited^[[0m                                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
@@ -27,7 +27,7 @@
 == 100 columns, nobody set a limit
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · project · 9/60 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · project · 9/58 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;90m person ^[[0m ^[[0;1;44m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Guard commands               ^[[0;90mNone · inherited^[[0m                                                   ^[[0;96m│^[[0m
@@ -36,10 +36,10 @@
 ^[[0;96m│^[[0;1mSide chat^[[0m                                                                                         ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Answer questions             ^[[0;90mOn · inherited^[[0m                                                     ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mLimits^[[0m                                                                                            ^[[0;96m│^[[0m
-^[[0;96m│^[[0;1m▸ Each run                          ^[[0m   ^[[0;1;44mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                            ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Each session of an agent             ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                            ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Kept for the steps after the tasks   ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                             ^[[0;96m│^[[0m
-^[[0;96m│^[[0m  Side chat, each day                  ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                            ^[[0;96m│^[[0m
+^[[0;96m│^[[0;1m▸ Each run                ^[[0m   ^[[0;1;44mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Each session of an agent   ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Kept for after the plan    ^[[0;90mCost Nothing^[[0m    ^[[0;90mTokens Nothing^[[0m                                       ^[[0;96m│^[[0m
+^[[0;96m│^[[0m  Side chat, each day        ^[[0;90mCost No limit^[[0m   ^[[0;90mTokens No limit^[[0m                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Parallel sessions            ^[[0;90m3 · inherited^[[0m                                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m  Parallel runs                ^[[0;90m4 · inherited^[[0m                                                      ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
@@ -53,7 +53,7 @@
 == 100 columns, prices of a person
 [t] Inbox  [1] Runs  [2] Queue  [3] Packs  [4] Health  [5] Knowledge  ^[[0;1;44m[S] Settings  ^[[0m
 ^[[0;90mlocal · cockpit                                                                  ^[[0m  ^[[0;92mConnected · rev 0^[[0m
-^[[0;96m┌ Settings · person · 65/70 ───────────────────────────────────────────────────────────────────────┐^[[0m
+^[[0;96m┌ Settings · person · 63/68 ───────────────────────────────────────────────────────────────────────┐^[[0m
 ^[[0;96m│^[[0;1;44m person ^[[0m ^[[0;90m project ^[[0m ^[[0;90m organization ^[[0m                                                                 ^[[0;96m│^[[0m
 ^[[0;96m│^[[0m                                                                                                  ^[[0;96m│^[[0m
 ^[[0;96m│^[[0;1mDelivery^[[0m                                                                                          ^[[0;96m│^[[0m

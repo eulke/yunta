@@ -8,7 +8,7 @@ Its box takes memory, processes and wall time from the workspace's configuration
 ### Runs the daemon starts itself skip the launch report
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
-A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage are admitted with no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They take the report a person's start takes once one start path serves all of them.
+A schedule (`admit_scheduled_run`), a merge-queue repair and an initiative stage are admitted with no launch report, so a provider that cannot launch fails the first step instead of refusing the start, and a base that does not resolve starts at a zero commit. An ingested work item builds none either, though it refuses a base that does not resolve. They build it once one start path serves them all.
 
 ### A start reads its files again after its launch report passes
 Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
@@ -18,7 +18,7 @@ Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 ### Two control planes can drive one run
 Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 
-`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same `Running` runs (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
+`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same runs at work (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
 
 ### A retried start key lives only in memory
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
@@ -93,22 +93,22 @@ The runner of a node that names none is the first runner by name. A fallback tha
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI and the desktop app run the scripts of New run, of the model picker and of a run's window on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
+The terminal and Desktop run them on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
 
 ### No second layer of the organization's policy exists
 Paths: `crates/server/src/policy.rs`, `crates/domain/src/policy.rs`
 
-Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::clamp_lower` runs in tests alone. The method, its field and the clamp are deleted, unless a trusted layer of the configuration comes to hold a ceiling.
+Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::clamp_lower` runs in tests alone. The method, its field and the clamp are deleted, unless a trusted layer comes to hold a ceiling.
 
 ### A crashed daemon leaves its processes and a panicked drive tells no one
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`
 
-`sweep_marked_processes` runs only when a launch ends, so the processes of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
+`sweep_marked_processes` runs only when a launch ends, so those of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
 
 ### A secret a document quotes is hidden in some answers only
 Paths: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`
 
-`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. The secret is replaced once, when the document enters the log, and every answer reads it replaced.
+`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. It is replaced once, when the document enters the log.
 
 ### `read.allow` under `read.mode: open` is dropped without a word
 Paths: `crates/engine/src/exec_loop/confinement.rs`, `crates/providers/src/launch/resolve.rs`
@@ -128,4 +128,9 @@ The question names the call and not the checks that failed, and a retry after a 
 ### A receipt can fail verification when the stored event format changes
 Paths: `crates/domain/src/event.rs`, `crates/engine/src/projection.rs`
 
-`verify_run_receipt` computes the log digest by serializing typed events again, so an event the current types write in another way changes the digest of a log nobody touched: a `RunCreated` with the full configuration, a `node_started` with `owed_by_route`, or a `turn_finished` with weighted tokens. It needs to keep the recorded form and still reject modified events. SQLite keeps the recorded text; PostgreSQL keeps the body as JSONB, which orders the keys anew, so there the digest needs its own definition.
+`verify_run_receipt` computes the log digest by serializing typed events again, so an event the current types write in another way changes the digest of a log nobody touched. It needs to keep the recorded form and still reject modified events. SQLite keeps the recorded text; PostgreSQL keeps JSONB, which orders the keys anew, so there the digest needs its own definition.
+
+### A rule on a path holds only in the letters Git has
+Paths: `crates/domain/src/path_pattern.rs`
+
+A judge or a `permissions.paths.deny` written in other letters protects nothing, and where the disk opens the file all the same the judge runs. The check of the configuration says so once it looks for them in the tree.

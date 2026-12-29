@@ -228,17 +228,20 @@ impl Dispatcher {
     }
 
     /// A decision as whoever calls reads it: projected again from events redacted for somebody on
-    /// another machine, and in words with no dollars for somebody who may not see prices.
+    /// another machine, in words with no dollars for somebody who may not see prices and, when it
+    /// has a plan, with `your` where they wrote the note.
     pub(super) fn decision_for_reader(
         &self,
+        c: &Catalog,
         auth: &AuthContext,
         eng: &Engine,
         mut view: DecisionView,
     ) -> Result<DecisionView, ProtocolError> {
-        let (remote, prices) = (auth.remote, self.policy.prices());
-        if remote || prices == Prices::Hidden {
-            let draft = yunta_engine::notes::AnswerDraft::default();
-            view = eng.get_decision_for_reader(&view.run, &view.id, &draft, remote, prices)?;
+        let hides_prices = self.policy.prices() == Prices::Hidden;
+        if auth.remote || hides_prices || view.card.is_some() {
+            let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
+            let reader = self.run_reader(c, auth, &view.run);
+            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, &reader)?;
         }
         self.show_what_is_theirs(auth, &mut view)?;
         Ok(view)

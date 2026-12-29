@@ -15,6 +15,7 @@ pub(crate) mod settings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use jiff::tz::TimeZone;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
 use yunta_domain::breakdown::counted;
 use yunta_domain::event::RunStatus;
@@ -314,6 +315,8 @@ pub struct TuiApp {
     pub(crate) run_screens: run::opened::RunScreens,
     /// The time, as the program in the terminal last read it.
     pub now: Timestamp,
+    /// The time zone of this computer, which is where whoever reads is.
+    pub zone: TimeZone,
 
     /// What a person came to Settings to choose from the window of a run.
     choosing_takeover: Option<settings::runners::ChoosingTakeover>,
@@ -443,6 +446,7 @@ impl TuiApp {
             settles_new_run: false,
             run_screens: run::opened::RunScreens::default(),
             now: Timestamp::from_millis(0),
+            zone: TimeZone::system(),
             choosing_takeover: None,
             daemon_status: None,
             connected_role: None,
@@ -872,13 +876,10 @@ impl TuiApp {
                     let eligible = match &pending.effect {
                         Effect::StopRun { run_id } => {
                             self.can(Method::RunStop)
-                                && self.runs.iter().any(|r| {
-                                    &r.id == run_id
-                                        && matches!(
-                                            r.status,
-                                            RunStatus::Running | RunStatus::Waiting
-                                        )
-                                })
+                                && self
+                                    .runs
+                                    .iter()
+                                    .any(|r| &r.id == run_id && r.status.is_live())
                         }
                         Effect::ResumeRun { run_id, .. } => {
                             self.can(Method::RunResume)
@@ -1417,7 +1418,7 @@ impl TuiApp {
             }
             KeyCode::Char('D') if self.work_tab == WorkTab::Runs => {
                 if let Some(run) = self.selected_run().cloned() {
-                    if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
+                    if run.status.is_live() {
                         self.notice = Some("Stop run before deleting.".to_string());
                         return UpdateOutcome::handled(Vec::new());
                     }
@@ -1535,6 +1536,7 @@ impl TuiApp {
                     let line = self.settings_edit_line.as_str().to_string();
                     self.settings_edit_line.clear();
                     let scope = self.settings_scope;
+                    let opened = self.new_runs.opened_name().map(str::to_owned);
                     let cfg = self.config_state_mut(scope);
                     if !cfg.source.is_empty() && !cfg.source.ends_with('\n') {
                         cfg.source.push('\n');
@@ -1542,7 +1544,8 @@ impl TuiApp {
                     cfg.source.push_str(&line);
                     cfg.source.push('\n');
                     cfg.dirty = true;
-                    UpdateOutcome::handled(cfg.rebuild_fields(scope).into_iter().collect())
+                    let preview = cfg.rebuild_fields(scope, opened.as_deref());
+                    UpdateOutcome::handled(preview.into_iter().collect())
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.settings_edit_line.clear();
@@ -1716,6 +1719,10 @@ impl TuiApp {
                     self.notice = Some(
                         "Admin role is required to save configuration in Settings.".to_string(),
                     );
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if let Some(lacks) = self.leeway_lacks() {
+                    self.notice = Some(lacks);
                     return UpdateOutcome::handled(Vec::new());
                 }
                 let mut effects = match self.write_new_runner() {
@@ -2400,6 +2407,7 @@ impl TuiApp {
                     return effects;
                 }
                 {
+                    let opened = self.new_runs.opened_name().map(str::to_owned);
                     let cfg = self.config_state_mut(target_scope);
                     if req_id < cfg.latest_req_id {
                         // Obsolete response from an older request; drop regardless of arrival order.
@@ -2424,7 +2432,7 @@ impl TuiApp {
                         cfg.revision = revision.clone();
                         cfg.source = source.clone();
                     }
-                    effects.extend(cfg.rebuild_fields(target_scope));
+                    effects.extend(cfg.rebuild_fields(target_scope, opened.as_deref()));
                 }
                 effects.extend(self.open_awaited_list(target_scope, false));
                 if let Some(recovery) = &mut self.editor_recovery {
@@ -3238,7 +3246,7 @@ impl TuiApp {
     fn confirm_run_control(&mut self, run: RunView, stop: bool) -> UpdateOutcome {
         // by hand: what a person can do next
         let (action, detail, effect) = match (stop, run.status) {
-            (true, RunStatus::Running | RunStatus::Waiting) => (
+            (true, status) if status.is_live() => (
                 "Stop",
                 "Stop the run and keep its history.",
                 Effect::StopRun {
@@ -4672,6 +4680,7 @@ pub fn seeded_app() -> TuiApp {
         workflow: "fragua".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         limit_reached: None,
@@ -4768,6 +4777,7 @@ pub fn seeded_app() -> TuiApp {
         workflow: "bugfix-repro".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Running,
         stop_reason: None,
         limit_reached: None,
@@ -4814,6 +4824,7 @@ pub fn seeded_app() -> TuiApp {
         workflow: "test-coverage".into(),
         project: None,
         stopped_on: None,
+        resumes_at: None,
         status: RunStatus::Stopped,
         stop_reason: Some(yunta_domain::event::StopReason::Person),
         limit_reached: None,

@@ -29,7 +29,7 @@ impl LaunchFailure {
             Self::Refused(issue) => format!("{}; {}", issue.message(remote), issue.fix(remote)),
             Self::Engine(err) => match err.fix.as_deref() {
                 Some(fix) => format!("{}; {fix}", err.problem),
-                None => err.problem,
+                None => err.into_inner().problem,
             },
         }
     }

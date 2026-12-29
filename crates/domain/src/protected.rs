@@ -1,6 +1,8 @@
 //! The files that a step does not change just because its scope is as wide as the tree.
 //!
 //! [`RULES_OF_A_RUN`] say what the run may do and what its agents read first. Nothing opens them.
+//! Nobody gives a step the instructions of a folder beneath the root either
+//! ([`is_closed_to_all`]), because a CLI reads those too.
 //!
 //! [`SETTINGS_OF_TOOLS`] start programs on the person's computer: an editor runs the tasks of the
 //! folder that it opens, an agent its hooks and its servers, a shell its variables. What a step
@@ -48,6 +50,23 @@ fn folded(name: &str) -> String {
 pub fn is_rule_of_a_run(path: &str) -> bool {
     let first = folded(path.split('/').next().unwrap_or_default());
     RULES_OF_A_RUN.iter().any(|rules| first == folded(rules))
+}
+
+/// Whether no plan names `path`, no request asks for it and nobody can say yes to it: it is one of
+/// [`RULES_OF_A_RUN`], or the instructions for agents of a folder at any depth.
+#[must_use]
+pub fn is_closed_to_all(path: &str) -> bool {
+    let clean = path.trim().trim_start_matches("./").trim_end_matches('/');
+    let name = folded(clean.rsplit('/').next().unwrap_or_default());
+    let mut instructions = RULES_OF_A_RUN.iter().filter(|rules| rules.ends_with(".md"));
+    is_rule_of_a_run(clean) || instructions.any(|rules| name == folded(rules))
+}
+
+/// Whether `path` of the tree is one of [`SETTINGS_OF_TOOLS`] or is inside it, at any depth.
+#[must_use]
+pub fn is_a_setting_of_a_tool(path: &str) -> bool {
+    let is_one = |part: &str| SETTINGS_OF_TOOLS.iter().any(|tool| part == name_of(tool));
+    folded(path).split('/').any(is_one)
 }
 
 /// The [`SETTINGS_OF_TOOLS`] that the patterns of a scope open: those that a pattern names, in the
@@ -106,6 +125,12 @@ impl OpenedSettings {
         })
     }
 
+    /// Whether a scope that took `pattern` too would open a setting that these leave closed.
+    #[must_use]
+    pub fn are_widened_by(&self, pattern: &str) -> bool {
+        alternatives(pattern.trim().into()).any(|path| self.leave_closed(&path))
+    }
+
     /// The settings that stay closed at the root of the tree, where a box holds them whole.
     #[must_use]
     pub fn closed_at_the_root(&self) -> Vec<&'static str> {
@@ -117,7 +142,6 @@ impl OpenedSettings {
 }
 
 /// One of [`SETTINGS_OF_TOOLS`] without the `/` of a folder.
-#[cfg(feature = "full")]
 fn name_of(settings: &str) -> &str {
     settings.trim_end_matches('/')
 }
@@ -191,6 +215,28 @@ mod tests {
         }
     }
 
+    /// Reached by: `crates/domain/src/outside_plan/leeway.rs`
+    #[test]
+    fn a_pattern_that_names_a_closed_setting_would_widen_a_scope() {
+        for (scope, pattern, widens) in [
+            (&["**"][..], "src/**", false),
+            (&["**"], ".vscode/tasks.json", true),
+            (&["**"], "web/.vscode/", true),
+            (&["src/**"], "{src,.vscode}/**", true),
+            (&[".vscode/**"], "{src,.vscode}/**", false),
+            (&[".vscode/**"], ".vscode/*.json", false),
+            (&[".vscode/launch.json"], ".vscode/**", true),
+            // It names none, so a scope with it leaves them closed too.
+            (&["src/**"], ".v*/**", false),
+        ] {
+            assert_eq!(
+                opened_by(scope).are_widened_by(pattern),
+                widens,
+                "{scope:?}: {pattern}"
+            );
+        }
+    }
+
     /// One line can stand for more patterns than fit in memory, and what it names stays closed.
     #[test]
     fn a_pattern_with_endless_alternatives_opens_nothing_and_takes_no_time() {
@@ -241,6 +287,30 @@ mod tests {
             "yunta/config.yaml",
         ] {
             assert!(!is_rule_of_a_run(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_instructions_for_agents_are_closed_in_every_folder() {
+        for closed in [
+            ".git",
+            "./.git/hooks/x",
+            ".Yunta/config.yaml",
+            "AGENTS.md",
+            "docs/deep/AGENTS.md",
+            "docs/AGENTS.md/",
+            "web/Claude.md",
+        ] {
+            assert!(is_closed_to_all(closed), "{closed}");
+        }
+        for other in [
+            ".github/x.yml",
+            ".gitignore",
+            "docs/.git/x",
+            "MY_AGENTS.md",
+            "x/.yunta.md",
+        ] {
+            assert!(!is_closed_to_all(other), "{other}");
         }
     }
 }

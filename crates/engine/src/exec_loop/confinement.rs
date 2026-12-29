@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use yunta_domain::config::KnownCli;
 use yunta_domain::config::{
-    AskPolicy, Config, ReadMode, RunConfig, ScopeRequestMode, KNOWN_CREDENTIAL_DIRS,
-    KNOWN_CREDENTIAL_FILES,
+    Config, ReadMode, RunConfig, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES,
 };
 use yunta_domain::launch::NetworkCeilingIssue;
 use yunta_domain::launch::SecretIssue;
 use yunta_domain::network::{is_localhost, NetworkHosts, NetworkSpec};
+use yunta_domain::path_pattern::path_matches_pattern_list;
 use yunta_domain::protected::{OpenedSettings, RULES_OF_A_RUN};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_providers::declaration::ProviderDeclaration;
@@ -168,18 +168,6 @@ pub(crate) fn exemptible_protected_patterns(config: &RunConfig) -> Vec<String> {
     patterns
 }
 
-/// The rules that grant a request for more scope without a person, in a step that asks as `ask`
-/// says. None where a person answers every request.
-pub(crate) fn rules_that_grant_scope(config: &RunConfig, ask: Option<AskPolicy>) -> &[String] {
-    let permissions = &config.permissions;
-    let always = ask == Some(AskPolicy::Always) || config.default_ask == AskPolicy::Always;
-    if permissions.scope_requests_mode == ScopeRequestMode::Rules && !always {
-        &permissions.scope_requests_allow
-    } else {
-        &[]
-    }
-}
-
 /// Inserts a protected path into `out`, preferring trailing-slash directory markers over
 /// equal bare paths (because `Path::eq` ignores trailing slashes, `BTreeSet::insert` would
 /// otherwise discard `foo/` when `foo` is already present).
@@ -281,7 +269,7 @@ pub(crate) fn expand_protected_paths_with_judges(
             && !trimmed.contains('{')
             && !trimmed.contains('}')
         {
-            if !crate::tools::validate::path_matches_pattern_list(trimmed, &approved_list) {
+            if !path_matches_pattern_list(trimmed, &approved_list) {
                 if explicit_dir {
                     insert_protected_path(&mut out, tree.join(format!("{trimmed}/")));
                 } else {
@@ -337,12 +325,7 @@ pub(crate) fn expand_protected_paths_with_judges(
                             let norm = ap.trim().trim_start_matches("./").trim_end_matches('/');
                             norm == rel_s || norm.starts_with(&rel_slash)
                         });
-                    if !is_approved_ancestor
-                        && !crate::tools::validate::path_matches_pattern_list(
-                            &rel_s,
-                            &approved_list,
-                        )
-                    {
+                    if !is_approved_ancestor && !path_matches_pattern_list(&rel_s, &approved_list) {
                         insert_protected_path(&mut out, path);
                     }
                 }
@@ -1948,7 +1931,7 @@ mod tests {
             broker_protected,
             true,
         )
-        .and_then(|b| b.with_protected_patterns(&uncond))
+        .with_protected_patterns(&uncond)
         .and_then(|b| b.with_judge_patterns(&cfg.run.judges, &approved_vec))
         .expect("broker");
         use yunta_providers::port::{PermissionDecision, PolicyBroker};
@@ -2188,31 +2171,6 @@ mod tests {
             let path = tree.join(settings);
             let is_held = held.iter().any(|held| held.as_os_str() == path.as_os_str());
             assert_eq!(is_held, closed, "{settings} in {held:?}");
-        }
-    }
-
-    /// The box of a session is open to what a rule can grant, so a rule that never answers opens
-    /// nothing.
-    #[test]
-    fn a_rule_grants_scope_where_no_person_answers_every_request() {
-        use AskPolicy::{Always, WhenNeeded};
-        let mut run = Config::default().run;
-        run.permissions.scope_requests_allow = vec![".zed/**".into()];
-        for (mode, default_ask, ask, grants) in [
-            (ScopeRequestMode::Rules, WhenNeeded, None, true),
-            (ScopeRequestMode::Rules, WhenNeeded, Some(Always), false),
-            (ScopeRequestMode::Rules, Always, None, false),
-            (ScopeRequestMode::Ask, WhenNeeded, None, false),
-            (ScopeRequestMode::Deny, WhenNeeded, None, false),
-        ] {
-            run.permissions.scope_requests_mode = mode;
-            run.default_ask = default_ask;
-            let rules = rules_that_grant_scope(&run, ask);
-            assert_eq!(
-                !rules.is_empty(),
-                grants,
-                "{mode:?} {default_ask:?} {ask:?}"
-            );
         }
     }
 

@@ -220,7 +220,7 @@ The crate `yunta-bridge` does all of this and what most tools need besides: sign
 
 ```toml
 [dependencies]
-yunta-bridge = { git = "https://github.com/eulke/yunta", tag = "v0.3.0" }
+yunta-bridge = { git = "https://github.com/eulke/yunta", tag = "v0.4.0" }
 ```
 
 ## Install it

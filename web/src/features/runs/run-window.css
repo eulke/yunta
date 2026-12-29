@@ -180,6 +180,19 @@
 .run-line:empty {
   display: none;
 }
+.run-opens-change {
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentcolor 45%, transparent);
+  text-underline-offset: 3px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.run-opens-change:hover {
+  text-decoration-color: currentcolor;
+}
 .run-line[data-tone="good"] {
   color: var(--s-tone-success-fg);
 }
@@ -1045,50 +1058,16 @@ button.run-earlier-line:hover {
   color: var(--s-ink-muted);
   overflow-wrap: anywhere;
 }
-.run-row > small > code + span:not(:empty)::before {
-  content: " · ";
-}
 .run-row > em {
   font-size: 12px;
   font-style: normal;
   white-space: nowrap;
   color: var(--s-ink-muted);
 }
-.run-row > em[data-changed="true"] {
-  font-weight: 600;
-  color: var(--s-tone-accent-fg);
-}
 .run-row > svg:first-child {
   width: 16px;
   height: 16px;
   color: var(--s-ink-muted);
-}
-.run-number {
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  color: var(--s-ink-muted);
-}
-.run-row.run-choice {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-.run-choice > small {
-  grid-column: 1 / -1;
-}
-.run-row.run-rest {
-  display: block;
-  font-size: 13px;
-  color: var(--s-ink-muted);
-}
-.run-rest:hover {
-  color: var(--s-ink-primary);
-}
-.run-more {
-  display: grid;
-  gap: 4px;
-  font-size: 13px;
-}
-.run-card > .run-more {
-  padding: 0 14px 12px;
 }
 .run-row.run-finding {
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1303,6 +1282,70 @@ button.run-earlier-line:hover {
   font-weight: 600;
   color: var(--s-ink-primary);
   overflow-wrap: anywhere;
+}
+.run-leeway {
+  font-size: 13px;
+  color: var(--s-ink-body);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+/* As the other words that open something, but in a sentence that breaks over two lines. */
+.run-leeway > [role="button"] {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-strong);
+  text-underline-offset: 3px;
+}
+.run-leeway > [role="button"]:hover {
+  text-decoration-color: currentcolor;
+}
+.run-leeway > [role="button"]:focus-visible {
+  outline: none;
+}
+.run-leeway > [role="button"]:focus-visible > span {
+  border-radius: 4px;
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.run-leeway > [role="button"] > span > span {
+  white-space: nowrap;
+}
+.run-leeway .run-chevron {
+  display: inline-block;
+  margin: 0 -2px 0 1px;
+  vertical-align: -2.5px;
+}
+.run-leeway > [aria-expanded="true"] .run-chevron {
+  transform: rotate(180deg);
+}
+.run-ways {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.run-ways > p {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+/* Open, they can ask for more height than there is. Only what scrolls gives way, so that the answers
+   stay in sight. */
+.run-window:has(.run-ways) {
+  grid-template-rows: auto minmax(0, 1fr) minmax(0, auto);
+}
+:is(.run-foot, .run-foot > .run-col, .run-foot .writing-box, .run-box):has(.run-ways) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.run-box:has(.run-ways) > :not(.run-above) {
+  flex: none;
+}
+.run-above:has(> .run-ways) {
+  max-height: 60dvh;
 }
 .run-asked > .run-link {
   margin-block: -2px;
@@ -1614,8 +1657,8 @@ button.run-earlier-line:hover {
 .run-side-body > section:first-child > h3 {
   padding-top: 0;
 }
-.run-side-body > :is(.run-acts, .run-button, .run-link, .run-noted, .run-more, .run-facts),
-.run-side-body section > :is(.run-acts, .run-noted, .run-items, .run-choice-whole, .run-row),
+.run-side-body > :is(.run-acts, .run-button, .run-link, .run-noted, .run-facts),
+.run-side-body section > :is(.run-acts, .run-noted, .run-items, .run-row),
 .run-side-body > .run-items,
 .run-side-body .run-inside > :not(h3) {
   margin-inline: 16px;
@@ -1639,9 +1682,6 @@ button.run-earlier-line:hover {
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 12px;
-}
-.run-more > .run-acts {
-  margin: 6px 0 0;
 }
 .code-under .run-acts {
   margin: 0;
@@ -1675,35 +1715,6 @@ button.run-earlier-line:hover {
   display: block;
   font-size: 12.5px;
   color: var(--s-ink-muted);
-}
-.run-items > li > button {
-  width: calc(100% + 16px);
-  margin-inline: -8px;
-  padding: 4px 8px;
-  border-radius: var(--s-radius-sm);
-  text-align: left;
-}
-.run-items > li > button:hover {
-  background: var(--hover);
-}
-.run-items > li > button[aria-pressed="true"] {
-  background: var(--s-tone-accent-bg);
-  color: var(--s-ink-primary);
-}
-.run-items .run-acts {
-  margin: 6px 0;
-}
-.run-choice-whole {
-  padding-bottom: 12px;
-}
-.run-choice-whole > small {
-  display: block;
-  font-size: 12.5px;
-  color: var(--s-ink-muted);
-}
-.run-choice-whole > strong {
-  font-weight: 500;
-  color: var(--s-ink-primary);
 }
 
 /* The record. */
@@ -2230,8 +2241,13 @@ button.run-earlier-line:hover {
   .run-window :is(input, select, textarea) {
     font-size: 16px;
   }
-  .run-link {
+  .run-link,
+  .run-opens-change {
     padding-block: 11px;
+  }
+  /* It takes the height of a finger. Its line keeps its own, and so does what shows a person on it. */
+  .run-leeway > [role="button"] {
+    padding-block: 14px;
   }
   .run-note > .run-link,
   .run-asked > .run-link,

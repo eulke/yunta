@@ -48,7 +48,7 @@ pub(crate) struct Asked<'a> {
 fn failed_text(err: ProtocolError) -> NoLaunch {
     let text = match err.fix.as_deref() {
         Some(fix) => format!("{}; {fix}", err.problem),
-        None => err.problem,
+        None => err.into_inner().problem,
     };
     NoLaunch::Failed(text)
 }

@@ -10,9 +10,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 
+use jiff::tz::TimeZone;
+use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{SessionId, Timestamp};
 use yunta_domain::mark::Marked;
 use yunta_domain::meter::Meter;
+use yunta_domain::outside_plan::OutsideAnswer;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
@@ -25,16 +28,16 @@ use yunta_render::model_picker::PickerAction;
 use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView,
-    Focus, Granted, KeptNote, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
+    Action, AmountField, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Granted,
+    KeptNote, LeewayAct, Link, ModelAct, Opens, OutgoingMessage, PlanFit, Quoted, Reaction,
     RunWindow, Said, StepAmount, TalkLine, Ticket, TonedLine, UsageAct, Writing, WritingBox, TOOLS,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
     ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatCost,
-    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage,
-    ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan, ShownPlanFit,
-    ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
+    ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLeeway, ShownLimit,
+    ShownMessage, ShownMeter, ShownModelUse, ShownNewLimit, ShownNote, ShownOpens, ShownPlan,
+    ShownPlanFit, ShownQuestion, ShownSaid, ShownUsageCard, ShownWaiting, Step,
 };
 
 /// A screen ticks once a second.
@@ -56,6 +59,24 @@ fn the_model_runs_the_whole_script() {
         script.cases.len(),
         failed.join("\n")
     );
+}
+
+/// The cases show every window with the answers that a question about files outside the plan has
+/// here, so these are the ones the engine offers, in its order.
+///
+/// Reached by: `crates/domain/src/outside_plan/request.rs`, `crates/testkit/data/run_window_script.json`
+#[test]
+fn the_script_offers_what_the_engine_offers_about_a_file() {
+    let script = RunWindowScript::load().expect("the script of a run's window parses");
+    let moment = (script.moment("failed_and_scope_asked")).expect("the moment is in the script");
+    let mut decisions = moment.decisions.iter();
+    let about_a_file = decisions.find(|asked| asked.kind == DecisionKind::OutsidePlan);
+    let menu = &about_a_file.expect("a step asks for a file").menu;
+    let offered = menu
+        .iter()
+        .map(|entry| (entry.option.as_str(), entry.label.as_str()));
+    let of_the_engine = OutsideAnswer::ALL.map(|answer| (answer.as_str(), answer.label()));
+    assert_eq!(offered.collect::<Vec<_>>(), of_the_engine);
 }
 
 /// What keeps a step from holding.
@@ -269,6 +290,17 @@ impl<'a> Screen<'a> {
                 })
             }
             Step::SetAmount { amount } => self.act(Action::SetAmount(amount.clone())),
+            Step::ShowLeeway { open } => {
+                self.writing()?.leeway.ok_or("the box approves no plan")?;
+                self.act(Action::Leeway(LeewayAct::Show(*open)))
+            }
+            Step::PickLeeway { option } => {
+                let options = self.writing()?.leeway.and_then(|field| field.options);
+                let options = options.ok_or("the options are closed")?;
+                let row = options.rows.iter().find(|row| row.name == *option);
+                let row = row.ok_or_else(|| format!("no option reads `{option}`"))?;
+                self.act(Action::Leeway(LeewayAct::Pick(row.choice)))
+            }
             Step::Press { button } => {
                 let buttons = self.writing()?.buttons;
                 let pressed = buttons.iter().find(|shown| shown.label == *button);
@@ -297,12 +329,16 @@ impl<'a> Screen<'a> {
             }
             Step::CloseModels {} => self.act(Action::Model(ModelAct::Close)),
             Step::ResumeFromCheckpoint {} => {
-                let header = self.model.header(self.now).ok_or("no header shows")?;
+                let header = self
+                    .model
+                    .header(self.now, &TimeZone::UTC)
+                    .ok_or("no header shows")?;
                 same(&header.offers_checkpoint, &true)?;
                 self.act(Action::ResumeFromCheckpoint)
             }
             Step::OpenUsage {} => {
-                let header = self.model.header(self.now).ok_or("no header shows")?;
+                let header = self.model.header(self.now, &TimeZone::UTC);
+                let header = header.ok_or("no header shows")?;
                 same(&header.meter.is_some(), &true)?;
                 self.act(Action::Usage(UsageAct::Open))
             }
@@ -343,7 +379,10 @@ impl<'a> Screen<'a> {
                 let ticket = self.message(text, |_| true)?;
                 self.act(Action::TakeBack(ticket))
             }
-            Step::OpenPlace { part } => self.act(Action::Opened(part.clone())),
+            Step::OpenPlace { part } => self.act(Action::Opened {
+                part: part.clone(),
+                document: None,
+            }),
             Step::OpenRow { session } => self.act(Action::ListenTo(session.clone())),
             Step::CloseRow { session } => self.act(Action::StopListening(session.clone())),
             Step::ReadFurtherBack { session } => {
@@ -677,6 +716,7 @@ impl<'a> Screen<'a> {
                         notes: params.notes,
                         answers: params.answers,
                         model: params.model,
+                        outside_plan: params.outside_plan,
                         revision: params.expected_revision.unwrap_or_default(),
                     },
                     answer,
@@ -788,12 +828,14 @@ impl<'a> Screen<'a> {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
             Step::MeterShows(shown) => {
-                let header = self.model.header(self.now).ok_or("no header shows")?;
+                let header = self.model.header(self.now, &TimeZone::UTC);
+                let header = header.ok_or("no header shows")?;
                 let meter = header.meter.ok_or("the header has no meter")?;
                 meter_shows(&meter, shown)
             }
             Step::NoMeter {} => {
-                let header = self.model.header(self.now).ok_or("no header shows")?;
+                let header = self.model.header(self.now, &TimeZone::UTC);
+                let header = header.ok_or("no header shows")?;
                 same(&header.meter, &None)
             }
             Step::UsageCardShows(shown) => self.usage_card_shows(shown),
@@ -918,11 +960,13 @@ impl<'a> Screen<'a> {
             menu,
             lines,
         } = shown;
-        let seen = self.model.header(self.now).ok_or("no header shows")?;
+        let seen = self
+            .model
+            .header(self.now, &TimeZone::UTC)
+            .ok_or("no header shows")?;
         let items = seen.menu.iter().map(|item| item.label.to_string());
         stated("title", seen.title.clone(), title.as_ref())?;
-        let standing_words = seen.standing.words().to_string();
-        stated("standing", standing_words, standing.as_ref())?;
+        stated("standing", seen.says.clone(), standing.as_ref())?;
         stated("calm", seen.calm.clone(), calm.as_ref())?;
         stated("menu", items.collect(), menu.as_ref())?;
         stated("lines", texts(&seen.lines), lines.as_ref())
@@ -972,6 +1016,8 @@ impl<'a> Screen<'a> {
             recipients,
             done,
             heading,
+            leeway,
+            leeway_options,
             details,
             unchecked_inputs,
             which,
@@ -1014,6 +1060,17 @@ impl<'a> Screen<'a> {
             seen.heading.unwrap_or_default(),
             heading.as_ref(),
         )?;
+        let line = seen.leeway.as_ref().map(|field| field.line.to_string());
+        stated("leeway", line.unwrap_or_default(), leeway.as_ref())?;
+        let ways = seen.leeway.and_then(|field| field.options);
+        let ways = ways.into_iter().flat_map(|options| options.rows);
+        let ways = ways.map(|row| ShownLeeway {
+            name: row.name,
+            says: row.says,
+            picked: row.picked,
+            blocked: row.blocked,
+        });
+        stated("leeway_options", ways.collect(), leeway_options.as_ref())?;
         stated("details", texts(&seen.details), details.as_ref())?;
         let inputs = unchecked_inputs.as_ref();
         stated("unchecked_inputs", seen.unchecked_inputs, inputs)?;
@@ -1280,9 +1337,10 @@ fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
         ThreadEntryBody::Request { follows, .. } => {
             follows.as_ref().map(follows_say).unwrap_or_default()
         }
-        ThreadEntryBody::Plan {
-            standing, round, ..
-        } => vec![plan_says(*standing, *round)],
+        ThreadEntryBody::Plan { card, .. } => {
+            let says = card.says.as_ref().map(|says| format!(" · {says}"));
+            vec![format!("{}{}", card.title, says.unwrap_or_default())]
+        }
         ThreadEntryBody::Changes { files, .. } => vec![changes_say(files)],
         ThreadEntryBody::Checks {
             label,

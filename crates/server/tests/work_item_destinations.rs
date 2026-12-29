@@ -817,7 +817,7 @@ async fn a_bridge_is_told_no_folder_of_the_server() {
 
     let remote_admin = AuthContext::remote_principal("admin".into(), Role::Admin, None);
     let remote_told = server.sends_as(&remote_admin, &item(&["mobile"])).await;
-    let remote_told = remote_told.unwrap_err().problem;
+    let remote_told = remote_told.unwrap_err().into_inner().problem;
     assert!(
         !remote_told.contains(root.to_str().unwrap()),
         "{remote_told}"
@@ -825,7 +825,7 @@ async fn a_bridge_is_told_no_folder_of_the_server() {
 
     let local_admin = AuthContext::local_admin("admin".into());
     let local_told = server.sends_as(&local_admin, &item(&["mobile"])).await;
-    let local_told = local_told.unwrap_err().problem;
+    let local_told = local_told.unwrap_err().into_inner().problem;
     assert!(local_told.contains(root.to_str().unwrap()), "{local_told}");
 }
 
@@ -1077,7 +1077,7 @@ async fn whoever_asks_by_themselves_reads_the_places_in_the_question() {
         let which = server.call(&auth, "work.submit", asked).await.unwrap_err();
         assert_eq!(which.rule.as_deref(), Some("workspace_required"));
         assert_eq!(which.data["workspaces"], json!(["checkout", "growth"]));
-        told.push(which.problem);
+        told.push(which.into_inner().problem);
     }
     let names = |fix: &str| fix.contains("`checkout`, `growth`");
     assert!(names(&told[0]), "{told:?}");

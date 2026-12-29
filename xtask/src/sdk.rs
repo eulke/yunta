@@ -20,11 +20,12 @@ use yunta_domain::learning::LearningProposalStatus;
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::merge_queue::MergeQueueItemState;
 use yunta_domain::outline::{SessionStanding, StepStanding};
+use yunta_domain::plan::card::{OutcomeStands, PlanStanding, PlanStepState};
 use yunta_domain::workspaces::WorkStatus;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{MethodsDocument, ProbeStepState};
 use yunta_protocol::side_chat::ExchangeState;
-use yunta_protocol::thread::{ChecksState, DecisionState, PlanStanding, TaskState, VisitState};
+use yunta_protocol::thread::{ChecksState, DecisionState, VisitState};
 use yunta_protocol::views::{NoteState, PreflightReport};
 
 use crate::{workspace_root, Mode};
@@ -94,11 +95,11 @@ pub(crate) fn generate_typescript_sdk(doc: &MethodsDocument) -> Result<String, S
     // 1. Collect all shared `$defs` entries deterministically across methods and notifications.
     let mut named_defs: BTreeMap<String, Value> = BTreeMap::new();
     for spec in &doc.methods {
-        collect_defs(&spec.params_schema, &mut named_defs);
-        collect_defs(&spec.result_schema, &mut named_defs);
+        collect_defs(&spec.params_schema, &mut named_defs)?;
+        collect_defs(&spec.result_schema, &mut named_defs)?;
     }
     for notif in &doc.notifications {
-        collect_defs(&notif.params_schema, &mut named_defs);
+        collect_defs(&notif.params_schema, &mut named_defs)?;
     }
 
     // Also hoist unique non-generic top-level titles (excluding generic `Page` and map wrappers).
@@ -328,13 +329,14 @@ fn marked() -> Vec<StateSet> {
         set::<LearningProposalStatus>(),
         set::<MergeQueueItemState>(),
         set::<NoteState>(),
+        set::<OutcomeStands>(),
         set::<PlanStanding>(),
+        set::<PlanStepState>(),
         set::<ProbeStepState>(),
         set::<RunOutcome>(),
         set::<RunStatus>(),
         set::<SessionStanding>(),
         set::<StepStanding>(),
-        set::<TaskState>(),
         set::<VisitState>(),
         set::<WorkStatus>(),
     ]
@@ -351,6 +353,13 @@ fn marks(defs: &BTreeMap<String, Value>) -> Result<String, String> {
         out.push_str(&format!("  {}: \"{word}\",\n", spelled(mark)?));
     }
     out.push_str("} as const satisfies Record<Mark, string>;\n\n");
+    out.push_str(
+        "/** The marks of what came to its end. What has a number is called by it until then. */\nexport const ENDED_MARKS: ReadonlySet<Mark> = new Set([\n",
+    );
+    for mark in Mark::ALL.into_iter().filter(|mark| mark.has_ended()) {
+        out.push_str(&format!("  \"{}\",\n", spelled(mark)?));
+    }
+    out.push_str("]);\n\n");
     out.push_str(
         "/**\n * What it says of one that needs a person, by who must answer: the reader, somebody else because the\n * reader may not, or whoever it is where nobody knows who reads.\n */\nexport const WAITING_WORDS = {\n",
     );
@@ -442,18 +451,27 @@ fn values_of<'a>(schema: &'a Value, found: &mut BTreeSet<&'a str>) {
     }
 }
 
-fn collect_defs(schema: &Value, out: &mut BTreeMap<String, Value>) {
-    let Some(obj) = schema.as_object() else {
-        return;
-    };
-    for key in ["$defs", "definitions"] {
-        if let Some(defs) = obj.get(key).and_then(Value::as_object) {
-            for (name, def_schema) in defs {
-                out.entry(name.clone())
-                    .or_insert_with(|| strip_schema_meta(def_schema));
+/// Adds every named type of `schema` to `out`. The methods share their types by name, so a second
+/// type with the name of another is refused: a client would read it with the shape of the first.
+fn collect_defs(schema: &Value, out: &mut BTreeMap<String, Value>) -> Result<(), String> {
+    let defs = ["$defs", "definitions"]
+        .into_iter()
+        .filter_map(|key| schema.get(key)?.as_object());
+    for (name, def_schema) in defs.flatten() {
+        let body = strip_schema_meta(def_schema);
+        match out.get(name) {
+            None => {
+                out.insert(name.clone(), body);
+            }
+            Some(known) if *known == body => {}
+            Some(_) => {
+                return Err(format!(
+                    "two types of the protocol are called `{name}` and differ: rename one of them"
+                ));
             }
         }
     }
+    Ok(())
 }
 
 fn top_level_hoist_name(schema: &Value) -> Option<String> {
@@ -726,6 +744,7 @@ fn json_literal(val: &Value) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use yunta_protocol::methods::{methods_document, Method};
 
     /// TypeScript refuses a file that declares a name twice, which a type of the schemas can do to
@@ -742,6 +761,18 @@ mod tests {
             .collect();
         assert!(twice.is_empty(), "declared twice: {twice:?}");
         assert!(names.contains("ProtocolError"));
+    }
+
+    #[test]
+    fn two_types_with_one_name_are_refused() {
+        let route =
+            |field: &str| json!({ "$defs": { "Route": { "properties": { field: true } } } });
+        let mut defs = BTreeMap::new();
+        for _ in 0..2 {
+            collect_defs(&route("nodes"), &mut defs).unwrap();
+        }
+        let refused = collect_defs(&route("places"), &mut defs).unwrap_err();
+        assert!(refused.contains("`Route`"), "{refused}");
     }
 
     #[test]
@@ -835,8 +866,9 @@ mod tests {
             "    reached_no_session: \"failed\",",
             "    asking: \"failed_needs_you\",",
             "    left_out: \"not_needed\",",
+            "export const ENDED_MARKS: ReadonlySet<Mark> = new Set([",
             "  approver: \"waiting for an approver\",",
-            "  RunStatus: { finished: \"finished\", closed: \"closed\" },",
+            "  RunStatus: { held: \"resumes later\", finished: \"finished\", closed: \"closed\" },",
             "  VisitState: {},",
         ] {
             assert!(

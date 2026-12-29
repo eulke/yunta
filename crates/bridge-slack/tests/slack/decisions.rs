@@ -34,7 +34,7 @@ runners:
   builder: {provider: codex, model: gpt-5.3-codex}
 ";
 
-/// A plan that a person approves. The agent of the tests plans one task, with a risk and with
+/// A plan that a person approves. The agent of the tests plans one step, with a risk and with
 /// something out of scope: with the overview, four places to open.
 pub const REVIEW_WF: &str = r#"version: 1
 description: Plan gate for Slack bridge parity
@@ -68,8 +68,8 @@ nodes:
   second: { kind: agent, after: [first], prompt: Plan it again., outputs: { tasks: tasks } }
 ";
 
-/// The only task of the plan, as a place to open.
-const TASK: &str = "task:implement-change";
+/// The only step of the plan, as a place to open.
+const STEP: &str = "step:implement-change";
 
 const ALICE: At = At::channel("U_ALICE");
 const BOB: At = At::channel("U_BOB");
@@ -816,6 +816,7 @@ fn approval_of(run: &RunView) -> DecisionResolveParams {
         model: None,
         expected_revision: None,
         notes: Vec::new(),
+        outside_plan: None,
     }
 }
 
@@ -922,7 +923,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     let run_b: RunView = starts.call("run.start", &asked).await.unwrap();
     let decision = waits_for(&run_b);
 
-    // Bob opens the link to the decision, and the task in the page it leads to.
+    // Bob opens the link to the decision, and the step in the page it leads to.
     let http = browser();
     let server = format!("http://{}", by_slack.address());
     let link = token(
@@ -945,7 +946,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         .post(&places)
         .header("origin", &server)
         .header("cookie", &cookie)
-        .json(&json!({"decision_id": decision, "place": TASK}));
+        .json(&json!({"decision_id": decision, "place": STEP}));
     let marked = marked.send().await.unwrap();
     assert_eq!(marked.status(), 200);
     assert_eq!(marked.headers()["cache-control"], "no-store");
@@ -969,7 +970,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     assert_eq!(in_the_page.status(), 200);
     assert_eq!(in_the_page.headers()["cache-control"], "no-store");
     let in_the_page: Value = in_the_page.json().await.unwrap();
-    assert_eq!(in_the_page["places"], json!(["overview", "risks", TASK]));
+    assert_eq!(in_the_page["places"], json!(["overview", "risks", STEP]));
 
     let noted = format!(
         "--run {} note --decision {decision} plan Looks sharp from Slack.",
@@ -989,11 +990,11 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     let of_bob = opens(BOB).await;
     let of_carol = opens(CAROL).await;
     for (opened, reviewed, unopened) in [
-        (&of_bob, "3/4", "Unopened place: out_of_scope.".to_owned()),
+        (&of_bob, "3/4", "Unopened place: left_out.".to_owned()),
         (
             &of_carol,
             "0/4",
-            format!("Unopened places: overview, {TASK}, out_of_scope, risks."),
+            format!("Unopened places: overview, {STEP}, left_out, risks."),
         ),
     ] {
         let text = text_of(opened);

@@ -111,11 +111,15 @@ yunta changes <run-id>
 yunta changes <run-id> src/retry.rs
 ```
 
+`--plan` prints [the plan](web.md#read-a-plan) in the words every screen shows, and then opens every step. Each part ends with its name, such as `step:cap` or `2@risks`, and that name is what `--note` takes.
+
+To be asked before a step goes [outside the plan](web.md#when-a-step-needs-something-outside-the-plan), approve it with `--outside-plan ask`. For every run you start, use `yunta config set permissions.outside_plan ask --scope person`.
+
 1. Read the question with `yunta decide <run-id> --no-tui`. It shows what the question is about, then the options and the step that each one leads to.
 2. Answer with your notes in the same command. The notes are recorded with the answer or not at all.
 
 ```sh
-yunta decide <run-id> adjust --text "Keep the first five delays" --note task:cap "Name the constant after what it limits"
+yunta decide <run-id> adjust --text "Keep the first five delays" --note step:cap "Name the constant after what it limits"
 ```
 
 The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.

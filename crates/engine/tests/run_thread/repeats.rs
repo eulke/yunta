@@ -5,6 +5,7 @@ use serde_json::json;
 use yunta_domain::id::RunId;
 use yunta_domain::visits::VisitTarget;
 use yunta_protocol::thread::{RunThread, VisitLine};
+use yunta_testkit::plans;
 
 use crate::cast::{says, stays_in, submits, writes, Act, Scene};
 use crate::project::{ids, lines, Project};
@@ -241,16 +242,15 @@ async fn a_person_in_between_keeps_every_row_in_its_place() {
 /// The guide names the limit from the second visit of its step on.
 fn names_the_limit_in_the_end(scene: &Scene<'_>) -> Vec<Act> {
     if scene.is_told("Plan one task") {
-        let plan = json!({
-            "summary": "The guide names the limit.", "description": "", "design": "",
-            "choices": [], "shapes": [], "risks": [], "out_of_scope": [],
-            "tasks": [{
+        let plan = plans::filled(json!({
+            "claim": "The guide names the limit.",
+            "steps": [{
                 "id": "guide", "title": "Name the limit", "scope": ["docs/webhooks.md"],
                 "criteria": [{ "cmd": "grep -q 30 docs/webhooks.md", "proves": "The guide names it", "proof": [] }],
                 "changes": [{ "at": "docs/webhooks.md", "what": "Name the limit" }],
             }],
-        });
-        return vec![submits("tasks", plan), says("One task.")];
+        }));
+        return vec![submits("tasks", plan), says("One step.")];
     }
     if scene.is_told("Visit `work` (visit #2)") {
         return vec![
@@ -271,9 +271,9 @@ async fn a_task_that_passes_later_leaves_the_row_of_its_failure_over() {
     assert_eq!(
         lines(&at.thread(&run))[1..],
         [
-            "plan (builder · Opus 5.6 · High) done: 1 task, with a proof",
+            "plan (builder · Opus 5.6 · High) done: 1 step, with a proof",
             "guide (builder · Opus 5.6 · High) (over) failed: 1 check failed: The guide names it",
-            "plan 1 built: 1 of 1 task done; guide (builder · Opus 5.6 · High) done, proof passes",
+            "Plan done; guide done",
             "Checks done: 1 passed, 0 failed",
             "changed docs/webhooks.md",
             "Delivered, 0 answers of the reader",

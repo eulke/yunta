@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { capture } from "./capture";
 import { mintLocalOpenUrl } from "./daemon";
 import { newRunOf } from "./newRun";
 import { accessible, lostOnScreen, overflowOf, runWindow } from "./runWindow";
@@ -20,16 +21,6 @@ const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
 const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
 const YUNTA_E2E_REPO = process.env.YUNTA_E2E_REPO ?? "";
-const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
-
-async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
-  if (!SCREENSHOT_DIR) return;
-  await page.screenshot({
-    path: `${SCREENSHOT_DIR}/${projectName}-${slug}.png`,
-    fullPage: false,
-    animations: "disabled",
-  });
-}
 
 async function rpcCall<T>(method: string, params: Record<string, unknown>): Promise<T> {
   if (!BEARER_TOKEN) {
@@ -183,7 +174,7 @@ test.describe("Live Yunta Web Workspace", () => {
         expect(beside?.x).toBeGreaterThanOrEqual((reading?.x ?? 0) + (reading?.width ?? 0) - 1);
         expect(beside?.height).toBeGreaterThan(300);
       }
-      await maybeShot(page, testInfo.project.name, "run-window");
+      await capture(page, "run-window");
 
       // A reload opens the same place and the same lines.
       await page.reload({ waitUntil: "networkidle" });
@@ -209,7 +200,7 @@ test.describe("Live Yunta Web Workspace", () => {
       await approve.click();
       await expect(confirmation.getByRole("heading")).toHaveText("Confirm: Approve");
       await expect(confirmation).toBeFocused();
-      await maybeShot(page, testInfo.project.name, "run-window-confirm");
+      await capture(page, "run-window-confirm");
       await confirmation.getByRole("button", { name: "Back" }).click();
       await expect(confirmation).toHaveCount(0);
       expect(await overflowOf(page)).toBeLessThanOrEqual(1);
@@ -218,7 +209,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
     await expect(page).toHaveURL(/\/inbox/);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "inbox");
+    await capture(page, "inbox");
     const overflowInbox = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -236,7 +227,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Merge Queue" })).toHaveCount(0);
-    await maybeShot(page, testInfo.project.name, "work");
+    await capture(page, "work");
     const overflowWork = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -258,7 +249,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.goto(`${BASE_URL}/health?range=30d`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: "Health" })).toBeVisible();
     await expect(page.getByText(/n =/i).first()).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "health");
+    await capture(page, "health");
     await page.getByRole("button", { name: "View as table" }).click();
     await expect(page.getByRole("table").first()).toBeVisible();
     await page.getByRole("button", { name: "7d" }).click();
@@ -273,7 +264,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.getByRole("heading", { name: "Knowledge", exact: true })).toBeVisible();
     await page.getByRole("tab", { name: /learning proposals/i }).click();
     expect(new URL(page.url()).searchParams.get("tab")).toBe("proposals");
-    await maybeShot(page, testInfo.project.name, "knowledge");
+    await capture(page, "knowledge");
 
     // Verify browser Back/Forward history navigation preserves authorized query params cleanly.
     if (SEEDED_RUN_ID && SEEDED_DECISION_ID && SEEDED_PLACE) {
@@ -314,14 +305,14 @@ test.describe("Live Yunta Web Workspace", () => {
         () =>
           new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
       );
-      await maybeShot(page, testInfo.project.name, "settings-person-dark");
+      await capture(page, "settings-person-dark");
     }
     await page.getByLabel("Theme", { exact: true }).selectOption("light");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
     await page.goto(`${BASE_URL}/settings/project`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: /project settings/i })).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "settings-project");
+    await capture(page, "settings-project");
 
     await page.goto(`${BASE_URL}/settings/organization`, { waitUntil: "networkidle" });
     await expect(
@@ -334,9 +325,7 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(externalRequests).toEqual([]);
   });
 
-  test("navigation keeps Runs, Delivery and the workflow catalog distinct", async ({
-    page,
-  }, info) => {
+  test("navigation keeps Runs, Delivery and the workflow catalog distinct", async ({ page }) => {
     test.skip(!BEARER_TOKEN || !STUDIO_WORKFLOW, "Requires the seeded workflow catalog");
     await page.goto(`${BASE_URL}/work?t=${encodeURIComponent(await mintFreshWebToken())}`);
     await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
@@ -349,7 +338,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(page.getByRole("menuitem", { name: "Workspace overview" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: /Workflows|Studio/ })).toHaveCount(0);
     await expect(page.getByRole("menuitem", { name: "Health" })).toHaveCount(compact ? 1 : 0);
-    await maybeShot(page, info.project.name, "menu");
+    await capture(page, "menu");
     await page.keyboard.press("Escape");
     await expect(more).toBeFocused();
     await nav.getByRole("link", { name: "Delivery" }).click();
@@ -371,7 +360,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.getByRole("link", { name: "Open in Studio", exact: true }).click();
     await expect(page.getByRole("heading", { name: STUDIO_WORKFLOW, exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
-    await maybeShot(page, info.project.name, "studio-navigation");
+    await capture(page, "studio-navigation");
     if (compact) {
       await more.click();
       await expect(page.getByRole("menuitem", { name: "Workflows", exact: true })).toHaveAttribute(
@@ -397,7 +386,7 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect
       .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
       .toBeLessThanOrEqual(1);
-    await maybeShot(page, info.project.name, "workflows");
+    await capture(page, "workflows");
     await page.keyboard.press("Control+k");
     const command = page.getByRole("dialog", { name: "Command palette" });
     await command.getByRole("combobox").fill(STUDIO_WORKFLOW);
@@ -456,7 +445,7 @@ test.describe("Live Yunta Web Workspace", () => {
         { timeout: 10_000 },
       )
       .toBe(true);
-    await maybeShot(page, testInfo.project.name, "studio");
+    await capture(page, "studio");
 
     // Add a new gate node via the Studio toolbar popover -> lossless WorkflowEdit!
     await page.getByRole("button", { name: "Add node" }).click();
@@ -545,7 +534,7 @@ nodes:
     const run = await rpcCall<{ request: string }>("run.get", { run_id });
     expect(run.request).toBe("Check the introduction");
     await expect(page.getByRole("list", { name: "Steps" }).getByText("look")).toBeVisible();
-    await maybeShot(page, info.project.name, "first-press");
+    await capture(page, "first-press");
   });
 
   test("leave a start to settle what stops it, and come back to the same request", async ({
@@ -579,7 +568,7 @@ nodes:
     await page.getByRole("button", { name: "Add a note for the agents" }).click();
     const note = page.getByRole("textbox", { name: "Note for the agents" });
     await note.fill("Keep my pending request");
-    await maybeShot(page, testInfo.project.name, "start-withheld");
+    await capture(page, "start-withheld");
     await page.getByRole("button", { name: "Start run", exact: true }).click();
     // The first way out is another model for this run while the machine has one to give.
     await expect(stops.getByRole("button").first()).toBeFocused();
@@ -593,11 +582,11 @@ nodes:
     await page.getByRole("button", { name: "Add runner", exact: true }).click();
     await page.getByRole("textbox", { name: "Runner name" }).fill(runner);
     await page.keyboard.press("Enter");
-    await maybeShot(page, testInfo.project.name, "settings-add");
+    await capture(page, "settings-add");
     await page.getByRole("radiogroup", { name: "Model" }).getByRole("radio").first().click();
     await page.keyboard.press("Escape");
     await expect(back).toBeDisabled();
-    await maybeShot(page, testInfo.project.name, "settings-runners");
+    await capture(page, "settings-runners");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
     await expect(back).toBeInViewport();
@@ -645,7 +634,7 @@ nodes:
     const template = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
     await page.getByLabel("Branch template", { exact: true }).fill(template);
     await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
-    await maybeShot(page, testInfo.project.name, "workspace-naming");
+    await capture(page, "workspace-naming");
 
     await page.getByRole("button", { name: "Preview diff" }).click();
     const review = page.getByRole("dialog", { name: "Diff preview before save" });
@@ -822,7 +811,7 @@ nodes:
       });
       await expect(page.getByRole("img", { name: /chart/i })).toHaveCount(0);
       await expect(page.getByText("Flow", { exact: true })).toHaveCount(0);
-      await maybeShot(page, testInfo.project.name, "health-policy-off");
+      await capture(page, "health-policy-off");
     } finally {
       const afterPolicy = await rpcCall<{
         policy: Record<string, unknown>;
@@ -1249,7 +1238,7 @@ nodes:
   await page.waitForURL(new RegExp(`/runs/${failed.id}`));
   await expect(thread.getByText("exit 7").first()).toBeVisible();
   await expect(thread.getByText("Missing receipt").first()).toBeVisible();
-  await maybeShot(page, info.project.name, "failure-review");
+  await capture(page, "failure-review");
 
   // The step it came back to says how its visits went to who listens, to who moves the focus to it
   // and to who points at it, in either theme and on the narrowest screen.
@@ -1315,7 +1304,7 @@ nodes:
   expect((await get(corrected)).follows?.run).toBe(failed.id);
   expect((await get(failed.id)).status).toBe("stopped");
   await expect(page.getByRole("list", { name: "Steps" }).getByText("check")).toBeVisible();
-  await maybeShot(page, info.project.name, "verified-correction");
+  await capture(page, "verified-correction");
 
   // Back at the review, on a phone too, what was written is there.
   if (info.project.name === "chromium-desktop")

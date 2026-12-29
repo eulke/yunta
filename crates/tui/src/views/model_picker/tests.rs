@@ -223,6 +223,7 @@ impl<'a> Driver<'a> {
                     scope,
                     source,
                     generation,
+                    ..
                 } if self.answers => {
                     let draft = form(&source, ConfigScope::Project, &[], None);
                     let draft = draft.expect("the draft stays a configuration");

@@ -10,7 +10,7 @@ export const adoptionLevels = [
   {
     id: "guarded_unproven",
     label: "Level 1 · Guarded",
-    effect: "Require review of tasks and changes at internal gates.",
+    effect: "Require review of steps and changes at internal gates.",
   },
   {
     id: "full_evidence",
@@ -52,11 +52,6 @@ const choices: Record<string, Record<string, Choice>> = {
     },
     allowlist: { label: "Allowed paths only", effect: "Limit reads to approved paths." },
     open: { label: "Open", effect: "Let the process read the host home directory." },
-  },
-  "permissions.scope_requests.mode": {
-    rules: { label: "Apply rules", effect: "Use the configured rules to evaluate extra paths." },
-    ask: { label: "Ask for approval", effect: "Let a reviewer decide on additional files." },
-    deny: { label: "Deny requests", effect: "Keep the original file scope." },
   },
   "merge_queue.mode": {
     pr_api_strict: {

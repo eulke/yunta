@@ -38,6 +38,9 @@
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
 //! - `outline`: What a run does as a person reads it: one sentence, the stops of its route and the decisions a person can settle before it starts.
+//! - `outside_plan`: What a step does with a file its plan does not name (`OutsidePlan`), who said so (`InForce`) and what that gives for a file (`Leeway`).
+//! - `path_pattern`: Places of the tree written as patterns (`PathPattern`) and which files are in one.
+//! - `plan`: What an agent proposes to do (`PlanDocument`), what is wrong with it (`check`), when its steps happen (`schedule`), what building it takes by what earlier runs took (`forecast`), what moved between two rounds (`rounds`), which tests from before the run it changes (`existing_tests`), what the work did beside it (`difference`) and how a person reads it on every screen (`telling` words the `card`).
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
 //! - `prices`: What providers publish for each model (`PriceList`), what one request pays (`Price`) and who prices what a model used (`cost`).
 //! - `project_limit`: What the organization lets a project use in a day or a month, once the project used it all (`ProjectLimit`).
@@ -46,8 +49,11 @@
 //! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `relay`: Who answers in a run: its sessions joined into conversations (`conversations`), and the model a person picked beside the one that answers (`Figure`).
 //! - `routing`: Declarative workspace automation rules, pure routing matchers, workflow catalog views, and read-only diagnosis.
+//! - `shape`: What keeps a JSON document from being the one its type reads, told all at once (`read`).
 //! - `shell`: POSIX/bash shell AST analyzer (`brush-parser`) and precompiled command policy matcher (`globset::GlobSet`).
 //! - `spend`: Dollars and tokens: what each model used and who prices it (`Spend`), and how much may be used (`SpendLimit`).
+//! - `run_change`: Which files a run changed against the commit it started from, without their lines (`RunChange`).
+//! - `test_files`: Which files of a tree are tests, by the places the project says or by the usual names (`is_test`).
 //! - `workspaces`: Projects, members, rules and operations of a team, and the requests made to it.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
@@ -93,6 +99,9 @@ pub mod network;
 pub mod network_address;
 pub mod organizations;
 pub mod outline;
+pub mod outside_plan;
+pub mod path_pattern;
+pub mod plan;
 pub mod policy;
 pub mod prices;
 pub mod project_limit;
@@ -102,12 +111,16 @@ pub mod rag;
 pub mod relay;
 pub mod resolution;
 pub mod routing;
+pub mod run_change;
 pub mod scheduler;
 pub mod session_model;
 pub mod settings;
 #[cfg(feature = "full")]
+pub mod shape;
+#[cfg(feature = "full")]
 pub mod shell;
 pub mod spend;
+pub mod test_files;
 pub mod visits;
 pub mod workflow;
 pub mod workspaces;

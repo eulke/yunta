@@ -272,7 +272,12 @@ mod tests {
         ];
         let cli = Some(KnownCli::Claude);
         SessionPolicy::new(
-            Arc::new(DefaultPolicyBroker::new("/tree".into(), &[], Vec::new(), true).unwrap()),
+            Arc::new(DefaultPolicyBroker::new(
+                "/tree".into(),
+                &[],
+                Vec::new(),
+                true,
+            )),
             SessionGate::default(),
             asked(model),
             ProviderModels {

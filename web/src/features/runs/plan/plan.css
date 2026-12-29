@@ -1,0 +1,2626 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: the rule compares the last part of a selector alone, and these are parts of different drawings */
+
+/* The card of a plan. It answers to the width of the thread it is in, never to the page. */
+.plan-card,
+.run-side-body {
+  --data: var(--s-dataviz-0);
+  --data-soft: color-mix(in srgb, var(--data) 26%, var(--s-surface-base));
+  --data-line: color-mix(in srgb, var(--data) 58%, var(--s-surface-base));
+  --other: var(--s-dataviz-1);
+  --faint: color-mix(in srgb, var(--s-border-strong) 72%, var(--s-surface-base));
+  /* The ink over a mark of data: the ground of the card, which every mark stands out from. */
+  --on-data: var(--s-surface-base);
+}
+.plan-card {
+  overflow: clip;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 14px;
+  color: var(--s-ink-body);
+}
+.plan-card > header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+  min-height: 44px;
+  padding: 0 0 0 16px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 9px 9px 0 0;
+  background: var(--s-surface-base);
+}
+.plan-card h2 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-card > header > span,
+.plan-card h2 span {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.plan-card > header > .count-filled {
+  color: var(--s-ink-body);
+}
+.plan-card > header .count-signed {
+  font-size: 13px;
+  font-weight: 600;
+}
+.plan-card h2 > button {
+  display: flex;
+  align-items: center;
+  gap: 0 6px;
+  min-height: 43px;
+  text-align: left;
+}
+.plan-card h2 > button:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-strong);
+  text-underline-offset: 3px;
+}
+.plan-card h2 > button[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+.plan-card[data-line="true"] {
+  border: 0;
+  border-radius: 0;
+}
+.plan-card[data-line="true"] > header {
+  position: static;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+}
+.plan-card[data-line="true"] h2 > button {
+  min-height: 28px;
+  font-size: 13px;
+}
+
+.plan-index {
+  position: relative;
+  display: flex;
+  flex: 1 1 160px;
+  gap: 2px;
+  min-width: 0;
+  padding-right: 9px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+/* What goes on past an edge fades out there, which tells that there is more. */
+:is(.plan-index, .plan-more-options) {
+  --before: black;
+  --after: black;
+  mask-image: linear-gradient(
+    to right,
+    var(--before),
+    black 22px,
+    black calc(100% - 22px),
+    var(--after)
+  );
+}
+.plan-index[data-before] {
+  --before: transparent;
+}
+:is(.plan-index, .plan-more-options)[data-after] {
+  --after: transparent;
+}
+.plan-index > button {
+  position: relative;
+  flex: none;
+  min-height: 43px;
+  padding: 0 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--s-ink-muted);
+}
+.plan-index > button:first-child {
+  margin-left: auto;
+}
+.plan-index > button:hover,
+.plan-index > button[aria-current] {
+  color: var(--s-ink-primary);
+}
+.plan-index > button[aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto 7px 0;
+  height: 2px;
+  background: var(--s-tone-accent-fg);
+}
+.run-window .plan-index > button:focus-visible {
+  outline-offset: -3px;
+}
+
+/* ---- The parts, one under the other. */
+.plan-block {
+  position: relative;
+  padding: 20px 16px 18px;
+  border-top: 1px solid var(--line);
+  outline: 0;
+}
+.plan-card > header + .plan-block {
+  border-top: 0;
+}
+.plan-block > h3 {
+  margin-bottom: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: -0.008em;
+  color: var(--s-ink-primary);
+  text-wrap: pretty;
+}
+.plan-block h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--s-ink-primary);
+  text-wrap: pretty;
+}
+.plan-block[data-opens="true"] {
+  padding-block: 20px 0;
+  border-top: 0;
+}
+.plan-block[data-opens="true"] > h3 {
+  font-size: 13.5px;
+  letter-spacing: 0;
+}
+.plan-block[data-opens="true"] + .plan-block[data-opens="false"] {
+  margin-top: 18px;
+}
+.plan-block[data-kind="claim"] {
+  padding-top: 16px;
+}
+.plan-block[data-kind="why"] {
+  padding-top: 7px;
+}
+.plan-claim {
+  max-width: 30em;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 27px;
+  letter-spacing: -0.017em;
+  color: var(--s-ink-primary);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.plan-quiet {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+  text-wrap: pretty;
+}
+.plan-note {
+  margin-top: 9px;
+}
+.plan-prose {
+  max-width: 68ch;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-from {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+  overflow-wrap: anywhere;
+}
+.plan-under {
+  margin-top: 18px;
+}
+.plan-under > h4 {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+
+/* ---- What every part shares. */
+.plan-number {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--s-ctrl-active);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-primary);
+  transition:
+    background 150ms var(--s-ease-standard),
+    color 150ms var(--s-ease-standard);
+}
+/* The number is small and what a finger or a pointer hits is not. */
+.plan-chip {
+  position: relative;
+  display: inline-grid;
+  border-radius: 9px;
+}
+.plan-chip::before {
+  content: "";
+  position: absolute;
+  inset: -3px -1.5px;
+}
+.plan-chip:hover > .plan-number,
+[data-lit] > .plan-number,
+.plan-step[data-lit]:not([data-mark="needs_you"]) .plan-number {
+  background: var(--data);
+  color: var(--on-data);
+}
+.plan-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.plan-gap {
+  word-spacing: 5px;
+}
+.plan-chips > small {
+  margin-right: 1px;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.plan-changed {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--s-tone-accent-bg);
+  font-size: 11.5px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: var(--s-tone-accent-fg);
+}
+.plan-card s {
+  color: var(--s-ink-muted);
+  text-decoration-thickness: 1px;
+}
+.plan-worse {
+  margin-left: 6px;
+  font-size: 12.5px;
+  font-style: normal;
+  font-weight: 500;
+  color: var(--s-tone-warning-fg);
+}
+.plan-link {
+  font-weight: 500;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--s-tone-accent-fg) 40%, transparent);
+  text-underline-offset: 3px;
+  color: var(--s-tone-accent-fg);
+}
+.plan-link:hover {
+  text-decoration-color: currentcolor;
+}
+.plan-note-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 6px;
+  border-radius: var(--s-radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--s-tone-accent-fg);
+}
+.plan-note-link:hover {
+  background: var(--hover);
+}
+.plan-note-link > svg {
+  width: 14px;
+  height: 14px;
+}
+.plan-undo {
+  width: 13px;
+  height: 13px;
+  color: var(--s-tone-warning-fg);
+}
+.plan-undo[data-undo="free"] {
+  color: var(--s-tone-success-fg);
+}
+.plan-undo[data-undo="never"] {
+  color: var(--s-tone-danger-fg);
+}
+.plan-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 16px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-key > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Any place can go into the note: what does it shows under the pointer, or where the keyboard is. */
+.plan-place {
+  position: relative;
+}
+.plan-acts {
+  position: absolute;
+  top: -24px;
+  right: -6px;
+  z-index: 3;
+  display: flex;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-md);
+  background: var(--s-surface-raised);
+  box-shadow: var(--s-shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms var(--s-ease-standard);
+}
+.plan-acts > button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--s-ink-muted);
+}
+.plan-acts > button:hover {
+  background: var(--hover);
+  color: var(--s-ink-primary);
+}
+.plan-acts svg {
+  width: 14px;
+  height: 14px;
+}
+[data-place]:is(:hover, [data-chosen]) > .plan-acts,
+[data-place]:is(:hover, [data-chosen]) > td > .plan-acts,
+.plan-acts:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (pointer: coarse) {
+  [data-place]:not([data-chosen]) > .plan-acts:not(:focus-within),
+  [data-place]:not([data-chosen]) > td > .plan-acts:not(:focus-within) {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .plan-acts > button {
+    width: 44px;
+    height: 40px;
+  }
+}
+
+/* ---- What moved since the round before, and what came out other than approved. */
+.plan-block:is([data-kind="since"], [data-kind="differs"]) {
+  padding-block: 12px 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--s-tone-accent-bg) 60%, var(--s-surface-base));
+}
+.plan-block:is([data-kind="since"], [data-kind="differs"]) > h3 {
+  margin-bottom: 4px;
+}
+.plan-since > li > :is(button, p) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  width: 100%;
+  padding: 3px 0;
+  font-size: 13.5px;
+  text-align: left;
+}
+.plan-since b {
+  min-width: 112px;
+  font-weight: 600;
+  color: var(--s-tone-accent-fg);
+}
+.plan-since span {
+  flex: 1 1 12em;
+  overflow-wrap: anywhere;
+}
+.plan-since button:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.plan-differs > li {
+  padding: 3px 0;
+  font-size: 13.5px;
+}
+.plan-differs > li + li {
+  margin-top: 6px;
+}
+.plan-differs b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-differs p {
+  max-width: 74ch;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+/* ---- The four facts, and what to look at first. */
+.plan-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 18px;
+  padding-top: 13px;
+  border-top: 1px solid var(--line);
+}
+.plan-facts dt {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-facts dt > .plan-changed {
+  margin-left: 1px;
+}
+.plan-facts dd > :is(b, button) {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 21px;
+  text-align: left;
+  color: var(--s-ink-primary);
+}
+.plan-facts dd > button {
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-default);
+  text-underline-offset: 3px;
+}
+.plan-facts dd > button:hover {
+  text-decoration-color: currentcolor;
+}
+.plan-facts small {
+  display: block;
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--s-ink-muted);
+}
+.plan-block[data-kind="first"] {
+  margin-top: 18px;
+  padding-block: 12px 13px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--s-tone-warning-bg) 52%, var(--s-surface-base));
+}
+.plan-block[data-kind="first"] + .plan-block[data-opens="false"] {
+  margin-top: 0;
+}
+.plan-block[data-kind="first"] > h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 5px;
+  color: var(--s-tone-warning-fg);
+}
+.plan-block[data-kind="first"] > h3 > svg {
+  width: 15px;
+  height: 15px;
+}
+.plan-block[data-kind="first"] > .plan-place {
+  max-width: 74ch;
+  padding-left: 22px;
+  overflow-wrap: anywhere;
+}
+.plan-block[data-kind="first"] > .plan-place + .plan-place {
+  margin-top: 9px;
+}
+.plan-block[data-kind="first"] b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+
+/* ---- What is compared: a table with room, and one row under another without it. */
+.plan-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+}
+.plan-table :is(th, td) {
+  padding: 9px 16px 9px 0;
+  vertical-align: top;
+  font-weight: 400;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-table > thead > tr > :is(th, td) {
+  padding-block: 0 5px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-table > tbody > tr {
+  position: relative;
+  border-top: 1px solid var(--line);
+}
+.plan-table > tbody > tr > :last-child {
+  padding-right: 0;
+}
+.plan-outcomes > thead > tr > :nth-child(2) {
+  width: 28.5%;
+}
+.plan-outcomes td {
+  color: var(--s-ink-muted);
+}
+.plan-outcomes .plan-after {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-outcomes [data-stands="dropped"] .plan-after {
+  font-weight: 400;
+}
+.plan-what {
+  display: block;
+}
+.plan-checked {
+  display: flex;
+  gap: 5px;
+  align-items: flex-start;
+  min-height: 20px;
+  padding-top: 1px;
+  font-size: 12.5px;
+  line-height: 18px;
+  text-align: left;
+  color: var(--s-ink-muted);
+}
+button.plan-checked:hover {
+  color: var(--s-ink-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.plan-checked > .sign {
+  margin-top: 2px;
+}
+[data-stands="fails"] .plan-checked {
+  color: var(--s-tone-danger-fg);
+}
+.plan-table-note {
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-risks > tbody > tr > * {
+  font-size: 13.5px;
+}
+.plan-risks > tbody > tr > th {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-table:last-child > tbody:last-child > tr:last-child > * {
+  padding-bottom: 0;
+}
+
+/* ---- The steps, with when each one happens. */
+.plan-steps {
+  --lane: 34%;
+}
+.plan-steps > .plan-key {
+  margin: -4px 0 8px;
+}
+.plan-axis,
+.plan-steps li:is(.plan-step, .plan-between) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--lane);
+  gap: 0 18px;
+}
+.plan-steps[data-lanes="false"] li:is(.plan-step, .plan-between) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.plan-axis {
+  height: 20px;
+  font-size: 11.5px;
+  color: var(--s-ink-muted);
+}
+.plan-axis > .plan-lane {
+  grid-column: 2;
+}
+.plan-axis > .plan-lane > span {
+  position: absolute;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-50%);
+}
+.plan-axis > .plan-lane > [data-side="start"] {
+  transform: none;
+}
+.plan-axis > .plan-lane > [data-side="end"] {
+  transform: translateX(-100%);
+}
+.plan-axis > .plan-lane > .plan-now-name {
+  padding: 0 4px;
+  background: var(--s-surface-base);
+  font-weight: 600;
+  color: var(--s-tone-accent-fg);
+}
+.plan-lane {
+  position: relative;
+  display: block;
+  min-height: 100%;
+}
+.plan-tick,
+.plan-now {
+  position: absolute;
+  inset-block: 0;
+  width: 1px;
+  background: var(--line);
+}
+.plan-now {
+  width: 1.5px;
+  background: var(--s-tone-accent-fg);
+}
+.plan-bars {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  align-items: center;
+}
+.plan-bar {
+  position: relative;
+  height: 10px;
+  border-radius: 4px;
+  background: var(--data);
+}
+/* Two that touch are two: a try and the next one. */
+.plan-bar + .plan-bar:not([data-mark="spare"], [data-mark="wait"]) {
+  margin-left: 2px;
+}
+.plan-bar[data-mark="loose"] {
+  background: var(--data-soft);
+  box-shadow: inset 0 0 0 1px var(--data-line);
+}
+.plan-bar[data-mark="working"] {
+  background: linear-gradient(90deg, var(--data), var(--data-soft));
+}
+.plan-bar[data-mark="left"] {
+  background: var(--data-soft);
+}
+.plan-bar[data-mark="failed"] {
+  background: var(--s-tone-danger-fg);
+}
+.plan-bar:is([data-mark="stopped"], [data-mark="after"]) {
+  background: var(--faint);
+}
+.plan-bar[data-mark="held"] {
+  background: linear-gradient(90deg, var(--data) 60%, var(--s-tone-warning-fg) 60%);
+}
+.plan-bar:is([data-mark="spare"], [data-mark="wait"]) {
+  height: 0;
+  border-top: 1.5px dotted var(--faint);
+  border-radius: 0;
+  background: none;
+}
+.plan-bar[data-mark="wait"] {
+  border-top-style: solid;
+}
+.plan-key .plan-bar {
+  width: 16px;
+  height: 8px;
+  border-radius: 3px;
+}
+.plan-key .plan-bar:is([data-mark="spare"], [data-mark="wait"]) {
+  height: 0;
+}
+.plan-key .plan-bar + .plan-bar {
+  width: 12px;
+  margin-left: -5px;
+}
+.plan-you {
+  width: 13px;
+  height: 13px;
+  fill: var(--s-surface-base);
+  color: var(--s-tone-warning-fg);
+}
+.plan-key .plan-you {
+  width: 12px;
+  height: 12px;
+}
+/* Its middle is at its moment, and at the ends of the line it stays inside. */
+.plan-you-at {
+  position: absolute;
+  top: 50%;
+  display: grid;
+  margin: -6.5px 0 0 -6.5px;
+}
+[data-past="true"] .plan-you {
+  fill: var(--s-tone-success-fg);
+  color: var(--s-tone-success-fg);
+}
+
+.plan-steps li {
+  position: relative;
+}
+.plan-step > button {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 0 10px;
+  padding: 8px 0;
+  text-align: left;
+}
+/* The line that goes down from sign to sign. */
+.plan-steps li:is(.plan-step, .plan-between)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 9.5px;
+  width: 1px;
+  background: var(--s-border-default);
+}
+.plan-steps ol > li:first-child::before,
+.plan-steps ol > .plan-phase:first-child + li::before {
+  top: 18px;
+}
+.plan-steps ol > li:is(.plan-step, .plan-between):last-child::before {
+  bottom: auto;
+  height: 18px;
+}
+.plan-sign {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 22px;
+  background: var(--s-surface-base);
+}
+.plan-sign > svg {
+  width: 15px;
+  height: 15px;
+}
+.plan-sign > .plan-number {
+  position: relative;
+  min-width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 10px;
+}
+/* A sign is as wide as the number whose place it takes, or that it goes around: its drawing leaves
+   a twelfth of it empty at each end. */
+.plan-step .sign {
+  width: 22px;
+  height: 22px;
+}
+.plan-number > .sign {
+  position: absolute;
+  inset: -1px;
+}
+.plan-step[data-mark="running"]:not([data-lit]) .plan-number {
+  background: none;
+}
+.plan-step[data-lit] .plan-number > .sign {
+  display: none;
+}
+.plan-step[data-mark="needs_you"] .plan-number {
+  background: var(--s-tone-warning-fg);
+  color: var(--on-data);
+}
+.plan-step-says > strong {
+  display: block;
+  font-weight: 500;
+  color: var(--s-ink-primary);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-step[data-mark="not_needed"] strong {
+  color: var(--s-ink-muted);
+}
+.plan-step > button:hover strong {
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-strong);
+  text-underline-offset: 3px;
+}
+.plan-step:is([data-lit], :has(> button[aria-current])) strong {
+  text-decoration: underline;
+  text-decoration-color: var(--data);
+  text-underline-offset: 3px;
+}
+.plan-step-says > small,
+.plan-between small {
+  display: block;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--s-ink-muted);
+  overflow-wrap: anywhere;
+}
+.plan-step-says em {
+  font-style: normal;
+  font-weight: 600;
+}
+/* The lanes draw it: here it is to be heard. */
+.plan-steps[data-lanes="true"] .plan-in-lanes {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.plan-between > p {
+  padding: 9px 0 9px 30px;
+  font-size: 13.5px;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-between > .plan-sign {
+  position: absolute;
+  top: 8px;
+  left: 0;
+}
+.plan-between[data-kind="after"] {
+  color: var(--s-ink-muted);
+}
+.plan-between[data-kind="person"] > .plan-sign {
+  color: var(--s-tone-warning-fg);
+}
+.plan-between[data-kind="person"] b {
+  font-weight: 600;
+  color: var(--s-tone-warning-fg);
+}
+.plan-between[data-past="true"] b {
+  color: var(--s-ink-primary);
+}
+.plan-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0 5px 3px;
+  color: var(--s-tone-warning-fg);
+}
+.plan-line[data-undo="never"] {
+  color: var(--s-tone-danger-fg);
+}
+.plan-line > p {
+  font-size: 13px;
+  font-weight: 600;
+}
+.plan-line > svg {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  background: var(--s-surface-base);
+}
+.plan-line::after {
+  content: "";
+  flex: 1;
+  border-top: 1.5px solid currentcolor;
+  opacity: 0.55;
+}
+.plan-phase {
+  padding: 12px 0 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--s-ink-muted);
+}
+.plan-phase:first-child {
+  padding-top: 0;
+}
+
+/* ---- Money: what is left of a limit, and each amount with its bar. */
+.plan-block[data-kind="money"] h4 {
+  margin-bottom: 10px;
+  font-weight: 500;
+  color: var(--s-ink-body);
+}
+.plan-cap {
+  margin-bottom: 12px;
+}
+.plan-cap > i {
+  display: block;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--data-soft);
+}
+.plan-cap > i > i {
+  display: block;
+  min-width: 3px;
+  height: 10px;
+  border-right: 2px solid var(--s-surface-base);
+  background: var(--data);
+}
+.plan-cap > p {
+  margin-top: 4px;
+  font-size: 12.5px;
+  text-align: right;
+  color: var(--s-ink-muted);
+}
+.plan-amounts > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(64px, auto);
+  gap: 0 14px;
+  align-items: center;
+  min-height: 30px;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+}
+.plan-amounts > div:first-child {
+  border-top: 0;
+}
+.plan-amounts dt {
+  overflow-wrap: anywhere;
+}
+.plan-amounts dd {
+  order: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--s-ink-primary);
+}
+.plan-amounts > div > i > i {
+  display: block;
+  min-width: 3px;
+  height: 10px;
+  border-radius: 0 4px 4px 0;
+  background: var(--data);
+}
+
+/* ---- The choices made for the person. */
+.plan-choice + .plan-choice {
+  margin-top: 18px;
+}
+.plan-choice > h4 {
+  margin-bottom: 6px;
+  font-size: 14px;
+}
+.plan-options > li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 0 10px;
+  align-items: start;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.plan-options p {
+  color: var(--s-ink-muted);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-options b {
+  font-weight: 500;
+  color: var(--s-ink-body);
+}
+.plan-options > li:has(button) {
+  cursor: pointer;
+}
+.plan-options > li:has(button):hover b {
+  color: var(--s-ink-primary);
+}
+.plan-options > li:has(button):hover > .plan-radio {
+  border-color: var(--data);
+}
+.plan-options > [data-picked="true"] p {
+  color: var(--s-ink-body);
+}
+.plan-options > [data-picked="true"] b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-radio {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1.5px;
+  border: 1.5px solid var(--s-border-default);
+  border-radius: 9px;
+}
+.plan-radio:has(svg) {
+  border-color: transparent;
+  background: var(--data);
+  color: var(--on-data);
+}
+.plan-radio > svg {
+  width: 13px;
+  height: 13px;
+}
+.plan-compared {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+/* More options than fit side by side go on past the edge, and what they are compared on stays. */
+.plan-more-options {
+  overflow-x: auto;
+}
+.plan-more-options > .plan-compared {
+  min-width: calc((var(--options) + 1) * 112px);
+}
+.plan-more-options > .plan-compared tr > :first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--s-surface-base);
+}
+.plan-compared :is(th, td) {
+  padding: 6px 10px;
+  font-size: 13.5px;
+}
+.plan-compared > tbody :is(th, td) {
+  border-top: 1px solid var(--line);
+}
+.plan-compared tr > :first-child {
+  padding-left: 0;
+  color: var(--s-ink-muted);
+}
+.plan-compared > thead > tr > :is(th, td) {
+  padding-block: 6px;
+  font-size: 13.5px;
+  font-weight: 500;
+  vertical-align: bottom;
+  text-wrap: balance;
+}
+.plan-compared > thead small {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.plan-compared [data-picked="true"] {
+  background: color-mix(in srgb, var(--s-tone-accent-bg) 70%, var(--s-surface-base));
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.plan-compared > thead > tr > [data-picked="true"] {
+  border-radius: 8px 8px 0 0;
+  font-weight: 600;
+}
+.plan-compared > thead [data-picked="true"] > span:first-of-type {
+  position: relative;
+  display: inline-block;
+  padding-left: 19px;
+}
+.plan-compared > thead svg {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--s-tone-accent-fg);
+}
+.plan-compared > tfoot td {
+  padding-block: 2px 7px;
+}
+.plan-compared > tfoot [data-picked="true"] {
+  border-radius: 0 0 8px 8px;
+}
+.plan-compared > tbody:last-child > tr:last-child > [data-picked="true"] {
+  border-radius: 0 0 8px 8px;
+}
+.plan-compared > tfoot .plan-note-link {
+  margin-left: -6px;
+}
+
+/* ---- What stays the same, what is left out, what nobody checked. */
+.plan-limits > div {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  gap: 0 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.plan-limits > div:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.plan-limits > div:last-child {
+  padding-bottom: 0;
+}
+.plan-limits dt {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-limits dd {
+  display: grid;
+  gap: 7px;
+}
+.plan-limit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+}
+.plan-limit > p {
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-limit b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-unprotected {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-left: 6px;
+  font-size: 12.5px;
+  font-style: normal;
+  font-weight: 500;
+  color: var(--s-tone-warning-fg);
+}
+.plan-unprotected > svg {
+  position: relative;
+  top: 1.5px;
+  width: 12px;
+  height: 12px;
+}
+.plan-block[data-kind="nothing"] {
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.plan-block[data-kind="source"] {
+  padding: 0;
+}
+.plan-source {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+  align-items: center;
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 16px;
+  background: var(--calm);
+  font-size: 12.5px;
+  text-align: left;
+  color: var(--s-ink-muted);
+}
+.plan-source:hover {
+  color: var(--s-ink-primary);
+}
+.plan-source > :last-child {
+  margin-left: auto;
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-default);
+  text-underline-offset: 3px;
+}
+.plan-source b {
+  font-weight: 600;
+  color: var(--s-tone-warning-fg);
+}
+.run-window .plan-source:focus-visible {
+  outline-offset: -3px;
+}
+
+/* ---- The drawings. */
+.plan-words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  color: var(--s-ink-muted);
+}
+.plan-words > :is(s, b) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 16px;
+  border-radius: var(--s-radius-md);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.plan-words > s {
+  border: 1px solid var(--s-border-default);
+}
+.plan-words > b {
+  background: var(--s-ctrl-primary-bg);
+  color: var(--s-ctrl-primary-ink);
+}
+.plan-words > svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* The names share a column, as wide as the longest one and up to a third. */
+.plan-strips {
+  display: grid;
+  grid-template-columns: fit-content(34%) minmax(0, 1fr);
+  gap: 6px 14px;
+}
+.plan-strip,
+.plan-strips-axis {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.plan-strip {
+  align-items: center;
+  min-height: 38px;
+}
+.plan-strip > p {
+  min-width: 78px;
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--s-ink-muted);
+}
+.plan-strip b {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-strip .plan-chips {
+  display: flex;
+}
+.plan-strip > div,
+.plan-strips-axis > span {
+  margin-right: 6px;
+}
+.plan-band {
+  position: relative;
+  min-width: 4px;
+  height: 22px;
+  padding-inline: 1px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--s-border-strong) 20%, transparent);
+}
+.plan-band > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.plan-band line {
+  stroke: var(--faint);
+  stroke-width: 2;
+}
+.plan-strip[data-after="true"] .plan-band {
+  background: color-mix(in srgb, var(--data) 18%, transparent);
+}
+.plan-strip[data-after="true"] line {
+  stroke: var(--data);
+}
+.plan-band > span {
+  position: absolute;
+  top: 0;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--s-ink-body);
+}
+.plan-strips-axis > span {
+  position: relative;
+  grid-column: 2;
+  height: 20px;
+  margin-top: -4px;
+  border-top: 1px solid var(--line);
+}
+.plan-strips-axis > span > span {
+  position: absolute;
+  top: 2px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--s-ink-muted);
+  transform: translateX(-50%);
+}
+.plan-strips-axis [data-side="start"] {
+  transform: none;
+}
+.plan-strips-axis [data-side="end"] {
+  transform: translateX(-100%);
+}
+
+.plan-stages {
+  display: grid;
+  grid-template-columns: repeat(var(--stages), minmax(0, 1fr));
+  gap: 0 14px;
+}
+.plan-stages > li {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  align-content: start;
+}
+.plan-stages > li[data-under="true"] {
+  margin-top: 20px;
+}
+.plan-stages > li > p {
+  font-size: 12.5px;
+  line-height: 17px;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-stages > li > p:first-child {
+  margin-bottom: 9px;
+  font-size: 13px;
+}
+.plan-stages > li > p:first-child > b {
+  display: block;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-stages .plan-chips {
+  margin: 3px 0 0;
+}
+/* The boxes of the places are as high as the longest name needs. */
+.plan-moment {
+  position: relative;
+  display: grid;
+  width: 100%;
+  margin-bottom: 7px;
+}
+.plan-moment > svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+.plan-over {
+  display: grid;
+  grid-column: 1 / -1;
+  place-items: start center;
+}
+/* Over the arrows, which pass behind the places they skip. */
+.plan-box {
+  position: relative;
+  display: grid;
+  place-items: center;
+  padding: 2px 1px;
+  border: 1.2px solid var(--s-border-default);
+  border-radius: 7px;
+  background: var(--s-surface-raised);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 13px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+  color: var(--s-ink-body);
+}
+.plan-moment > .plan-box {
+  align-self: stretch;
+  width: 100%;
+}
+.plan-over > .plan-box {
+  min-width: 70px;
+  min-height: 25px;
+  max-width: 100%;
+  margin-top: 1px;
+  padding-inline: 6px;
+}
+.plan-box[data-is="idle"] {
+  border-style: dashed;
+  background: none;
+  color: var(--s-ink-muted);
+}
+.plan-arrow {
+  --ink: var(--data);
+}
+.plan-arrow[data-ink="1"] {
+  --ink: var(--other);
+}
+.plan-arrow[data-ink="2"] {
+  --ink: var(--s-dataviz-2);
+}
+.plan-arrow[data-ink="3"] {
+  --ink: var(--s-dataviz-4);
+}
+.plan-arrow[data-ink="between"] {
+  --ink: var(--s-border-strong);
+}
+.plan-arrow > path {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+.plan-arrow > [data-head="full"] {
+  fill: var(--ink);
+}
+.plan-arrow[data-line="dashed"] > path:first-child {
+  stroke-dasharray: 3 3;
+}
+.plan-way {
+  display: flex;
+  gap: 5px;
+  align-items: flex-start;
+  width: calc(var(--covers) * 100% + (var(--covers) - 1) * 14px);
+  margin-top: 7px;
+  padding-top: 5px;
+  border-top: 2px solid var(--s-tone-warning-fg);
+  font-weight: 500;
+  color: var(--s-ink-body);
+}
+.plan-way[data-undo="free"] {
+  border-color: var(--s-tone-success-fg);
+}
+.plan-way[data-undo="never"] {
+  border-color: var(--s-tone-danger-fg);
+}
+.plan-way > svg {
+  margin-top: 2px;
+}
+
+.plan-screens {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.plan-screens > :only-child {
+  grid-column: 1 / -1;
+}
+.plan-screens > div {
+  display: flex;
+  flex-direction: column;
+}
+.plan-screens > div > p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-screens > div > p > b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-screens > div > p > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.plan-screen {
+  flex: 1;
+  padding: 11px 12px;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-md);
+  background: var(--calm);
+  font-size: 12px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+.plan-screen > header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 26px;
+  font-size: 13px;
+}
+.plan-screen > header > b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-panel {
+  display: grid;
+  gap: 7px;
+  margin: 8px 0;
+}
+.plan-panel[data-new] {
+  padding: 10px;
+  border: 1px solid var(--data);
+  border-radius: 7px;
+  background: var(--s-surface-raised);
+}
+.plan-item {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.plan-item[data-is="field"] > span:first-child {
+  padding: 1px 7px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 5px;
+  background: var(--s-surface-raised);
+}
+.plan-item[data-is="button"] {
+  width: fit-content;
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 6px;
+  background: var(--s-surface-raised);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.plan-item[data-is="button"]:has(.plan-chip) {
+  border-color: var(--data);
+}
+.plan-item[data-is="link"] > span:first-child {
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  color: var(--s-tone-accent-fg);
+}
+/* The lines of a table share their columns: the longest cells are the ones that wrap. */
+.plan-screen > ul {
+  display: grid;
+  grid-template-columns: repeat(var(--cells), auto);
+  gap: 0 8px;
+  margin-top: 8px;
+}
+.plan-screen li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.plan-screen li > span:nth-child(n + 2) {
+  color: var(--s-ink-muted);
+}
+.plan-screen li > span:nth-child(n + 3) {
+  text-align: right;
+  color: inherit;
+}
+.plan-cases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.plan-cases > button {
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-weight: 500;
+  text-align: left;
+  color: var(--s-ink-body);
+}
+.plan-cases > button:hover {
+  background: var(--hover);
+}
+.plan-cases > button[aria-pressed="true"] {
+  border-color: var(--data);
+  color: var(--s-ink-primary);
+}
+
+/* One under another, unless they are few and there is room for a row. */
+.plan-parts {
+  display: grid;
+  gap: 22px 0;
+}
+.plan-parts > li {
+  position: relative;
+  display: grid;
+}
+.plan-parts > li > svg {
+  position: absolute;
+  top: -19px;
+  left: 50%;
+  width: 15px;
+  height: 15px;
+  margin-left: -8px;
+  color: var(--s-border-strong);
+  transform: rotate(90deg);
+}
+.plan-parts > li > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-md);
+  background: var(--s-surface-raised);
+  font-size: 12.5px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+.plan-parts > :is([data-is="new"], [data-is="changes"]) > div {
+  border-color: var(--data);
+}
+.plan-parts > [data-is="changes"] > div {
+  border-style: dashed;
+}
+.plan-parts b {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-parts p:first-child {
+  display: flex;
+  flex-wrap: wrap;
+  grid-area: 1 / 2 / 3 / 3;
+  gap: 4px;
+  align-items: center;
+  align-self: center;
+  justify-content: space-between;
+  min-height: 20px;
+  color: var(--s-ink-muted);
+}
+.plan-parts > :is([data-is="new"], [data-is="changes"]) p:first-child {
+  color: var(--s-tone-accent-fg);
+}
+.plan-follow > li {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr);
+  gap: 0 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.plan-follow b {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 21px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+}
+.plan-follow p {
+  text-wrap: pretty;
+}
+
+/* A column as wide as its widest amount: one cut in two reads as another. */
+.plan-moved {
+  table-layout: auto;
+}
+.plan-moved > :is(thead, tbody, tfoot) > tr > :is(td, th:not([scope="row"])) {
+  min-width: 64px;
+  padding-inline: 14px 0;
+  text-align: right;
+  white-space: nowrap;
+}
+.plan-moved > thead > tr > td:first-child {
+  width: 100%;
+}
+.plan-moved > thead i {
+  display: inline-block;
+  width: 14px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 3px;
+  background: var(--data);
+}
+.plan-moved [data-was] {
+  background: var(--faint);
+}
+.plan-moved > :is(tbody, tfoot) > tr {
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+}
+.plan-moved > :is(tbody, tfoot) td {
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+}
+.plan-moved > :is(tbody, tfoot) td:last-child {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-moved > :is(tbody, tfoot) th {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 0 14px;
+  align-items: center;
+}
+.plan-moved > tfoot th {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-pair {
+  display: grid;
+  gap: 2px;
+}
+.plan-pair > i {
+  min-width: 3px;
+  height: 8px;
+  border-radius: 0 4px 4px 0;
+  background: var(--data);
+}
+
+.plan-tree > p {
+  padding: 9px 12px;
+  border: 1px solid var(--data);
+  border-radius: var(--s-radius-md);
+  overflow-wrap: anywhere;
+}
+.plan-tree b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-tree p > span {
+  display: block;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+/* One under another on a trunk, unless they are few and there is room for a row. */
+.plan-tree > ol {
+  display: grid;
+  gap: 14px 0;
+  padding: 14px 0 0 18px;
+}
+.plan-tree > ol > li {
+  position: relative;
+}
+.plan-tree > ol > li::before {
+  content: "";
+  position: absolute;
+  top: -14px;
+  bottom: 0;
+  left: -18px;
+  width: 1.5px;
+  background: var(--s-border-default);
+}
+.plan-tree > ol > li:last-child::before {
+  bottom: auto;
+  height: 36px;
+}
+.plan-tree > ol > li::after {
+  content: "";
+  position: absolute;
+  top: 22px;
+  left: -18px;
+  width: 18px;
+  height: 1.5px;
+  background: var(--s-border-default);
+}
+.plan-tree > ol > li > p {
+  padding: 8px 10px;
+  border-radius: var(--s-radius-md);
+  background: var(--s-ctrl-active);
+  font-size: 13.5px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+.plan-tree ul {
+  margin-top: 4px;
+}
+.plan-tree ul > li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 0 8px;
+  align-items: start;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.plan-tree ul > li:first-child {
+  border-top: 0;
+}
+.plan-tree .plan-chip {
+  margin-top: 1.5px;
+}
+.plan-tree small {
+  display: block;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+
+.plan-fork > p {
+  margin-bottom: 4px;
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.plan-fork > ul {
+  margin-left: 6px;
+  padding-left: 22px;
+}
+.plan-fork > ul > li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 15px minmax(0, 1fr);
+  gap: 0 12px;
+  align-items: center;
+  min-height: 42px;
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-fork > ul > li:first-child {
+  border-top: 0;
+}
+.plan-fork > ul > li::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: -22px;
+  width: 16px;
+  height: 1.5px;
+  background: var(--s-border-default);
+}
+.plan-fork > ul > li::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  bottom: 0;
+  left: -22px;
+  width: 1.5px;
+  background: var(--s-border-default);
+}
+.plan-fork > ul > li:last-child::after {
+  bottom: 50%;
+}
+.plan-fork svg {
+  width: 15px;
+  height: 15px;
+  color: var(--s-ink-muted);
+}
+.plan-fork li > p:last-child {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.plan-fork li[data-odd="true"] > p {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+
+.plan-route {
+  display: grid;
+  grid-template-columns: minmax(0, 252px) minmax(0, 1fr);
+  gap: 10px 22px;
+  align-items: start;
+}
+/* The hours of every day share a column, as wide as the longest one. */
+.plan-route > ol {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 9px 8px;
+}
+.plan-route > ol :is(li, dl, dl > div) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  row-gap: 0;
+}
+.plan-route [data-shade] {
+  --shade: var(--data);
+  --on-shade: var(--on-data);
+}
+.plan-route [data-shade="light"] {
+  --shade: color-mix(in srgb, var(--data) 58%, var(--s-surface-base));
+  --on-shade: var(--s-ink-primary);
+}
+.plan-route [data-shade="dark"] {
+  --shade: color-mix(in srgb, var(--data) 38%, var(--s-ink-primary));
+}
+.plan-map {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--s-radius-md);
+  background: var(--calm);
+}
+.plan-map > path {
+  fill: none;
+  stroke: var(--shade);
+  stroke-width: 2;
+}
+.plan-map circle {
+  fill: var(--faint);
+}
+.plan-map .plan-pin > circle {
+  stroke: var(--s-surface-base);
+  stroke-width: 2;
+  fill: var(--shade);
+}
+.plan-map .plan-pin > text {
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+  fill: var(--on-shade);
+}
+.plan-map .plan-pin[data-pointed="true"] > circle {
+  stroke: var(--s-border-focus);
+}
+.plan-map g > text {
+  paint-order: stroke;
+  font-size: 11px;
+  font-weight: 500;
+  fill: var(--s-ink-body);
+}
+.plan-map g:not(.plan-pin, .plan-scale) > text {
+  stroke: var(--s-surface-base);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+.plan-scale > path {
+  fill: none;
+  stroke: var(--s-border-strong);
+}
+.plan-map .plan-scale > text {
+  font-weight: 400;
+  text-anchor: middle;
+  fill: var(--s-ink-muted);
+}
+.plan-route :is(h4, p) {
+  grid-column: 1 / -1;
+}
+.plan-route h4 {
+  font-size: 13px;
+}
+.plan-route :is(p, dl > div) {
+  font-size: 12.5px;
+  line-height: 19px;
+}
+.plan-route p {
+  color: var(--s-ink-muted);
+}
+.plan-route small {
+  font-size: inherit;
+  color: var(--s-ink-muted);
+}
+.plan-route dt {
+  min-width: 42px;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-ink-muted);
+}
+.plan-route dd {
+  overflow-wrap: anywhere;
+}
+.plan-route dd > .plan-pin {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  border-radius: 8px;
+  background: var(--shade);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+  color: var(--on-shade);
+}
+.plan-route dd > .plan-pin[data-pointed="true"] {
+  box-shadow: 0 0 0 2px var(--s-border-focus);
+}
+/* What an agent draws takes its ink for granted: on paper it reads in the dark too. */
+.plan-image {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--s-radius-md);
+  background: white;
+  object-fit: contain;
+}
+
+/* ---- Beside the card. */
+.run-window .run-side-body section:is(.plan-step-head, .plan-said) > p {
+  max-width: 68ch;
+  font-size: 13.5px;
+  line-height: 21px;
+  color: var(--s-ink-body);
+  text-wrap: pretty;
+}
+.plan-said > .code-block {
+  margin-bottom: 14px;
+}
+/* A change its plan tells in words. A person points at it as they do at a line of code. */
+.plan-told {
+  display: block;
+  max-width: 70ch;
+  margin: 0 8px 10px;
+  padding: 2px 8px;
+  border-radius: var(--s-radius-sm);
+  font-size: 13.5px;
+  line-height: 21px;
+  text-align: left;
+  color: var(--s-ink-body);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-told:hover {
+  background: var(--hover);
+}
+.plan-told[aria-pressed="true"] {
+  background: var(--s-tone-accent-bg);
+}
+.plan-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0 16px 12px;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.plan-tags > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.plan-tags > li > svg {
+  flex: none;
+}
+.plan-tags > li[data-undo="free"] {
+  color: var(--s-tone-success-fg);
+}
+.plan-tags > li[data-undo="costs"] {
+  color: var(--s-tone-warning-fg);
+}
+.plan-tags > li[data-undo="never"] {
+  color: var(--s-tone-danger-fg);
+}
+.plan-wording {
+  max-width: 62ch;
+  margin: 2px 16px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--s-surface-subtle);
+  font-size: 13.5px;
+  line-height: 21px;
+  color: var(--s-ink-body);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.plan-wording > p {
+  min-height: 10px;
+}
+.run-side-body section > .plan-path {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.plan-path > .run-link {
+  flex: none;
+}
+.plan-folded > summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) 14px;
+  gap: 0 8px;
+  padding: 12px 16px;
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--s-ink-body);
+  list-style: none;
+  cursor: pointer;
+}
+.plan-folded > summary::-webkit-details-marker {
+  display: none;
+}
+.plan-folded > summary:hover b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.plan-folded > summary > svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  color: var(--s-ink-muted);
+}
+.plan-folded[open] > summary > .run-chevron {
+  transform: rotate(180deg);
+}
+.plan-folded > .run-items {
+  margin-inline: 16px;
+}
+.plan-proven > h3 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.run-side-body .plan-items > li {
+  position: relative;
+  padding-left: 14px;
+}
+.plan-items > li::before {
+  position: absolute;
+  top: 0.75em;
+  left: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--s-border-strong);
+  content: "";
+}
+.plan-touches {
+  display: grid;
+  /* `added, not in the plan` takes two lines, and `new` alone no more than its word. */
+  grid-template-columns: fit-content(92px) minmax(0, 1fr) auto;
+  gap: 0 10px;
+  margin: 0 16px 10px;
+  font-size: 13px;
+}
+.plan-touches > li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  color: var(--s-ink-body);
+}
+.plan-touches > li:first-child {
+  border-top: 0;
+}
+.plan-touches em {
+  font-size: 12.5px;
+  font-style: normal;
+  font-weight: 500;
+  line-height: 21px;
+  color: var(--s-ink-muted);
+}
+.plan-touches em[data-touch="new"] {
+  color: var(--s-tone-success-fg);
+}
+.plan-touches p {
+  overflow-wrap: anywhere;
+}
+.plan-touches small {
+  display: block;
+  font-size: 12.5px;
+  color: var(--s-ink-muted);
+}
+.run-side-body > .plan-amounts {
+  margin: 0 16px 12px;
+}
+
+/* ---- By the room there is. */
+@container (width >= 520px) {
+  .plan-tree:has(> [data-in-a-row="true"]) > p {
+    text-align: center;
+  }
+  .plan-tree > [data-in-a-row="true"] {
+    grid-template-columns: repeat(var(--results), minmax(0, 1fr));
+    gap: 0 18px;
+    padding: 0;
+  }
+  .plan-tree > [data-in-a-row="true"] > li {
+    padding-top: 26px;
+  }
+  .plan-tree > [data-in-a-row="true"] > li::before {
+    top: 0;
+    bottom: auto;
+    left: 50%;
+    height: 26px;
+  }
+  .plan-tree > [data-in-a-row="true"] > li::after {
+    top: 12px;
+    right: -9px;
+    left: -9px;
+    width: auto;
+  }
+  .plan-tree > [data-in-a-row="true"] > li:first-child::after {
+    left: 50%;
+  }
+  .plan-tree > [data-in-a-row="true"] > li:last-child::after {
+    right: 50%;
+  }
+  .plan-tree > [data-in-a-row="true"] > li > p {
+    min-height: 62px;
+  }
+}
+@container (width >= 600px) {
+  .plan-parts[data-in-a-row="true"] {
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    gap: 0 24px;
+  }
+  .plan-parts[data-in-a-row="true"] > li > svg {
+    top: 50%;
+    left: -20px;
+    margin: -8px 0 0;
+    transform: none;
+  }
+  .plan-parts[data-in-a-row="true"] > li > div {
+    display: block;
+    padding: 7px 9px 9px;
+  }
+  .plan-parts[data-in-a-row="true"] p:first-child {
+    gap: 0;
+    margin-bottom: 2px;
+  }
+  .plan-stages[data-in-a-row="true"] .plan-way[data-covered="true"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+.plan-stages[data-in-a-row="false"] .plan-way {
+  width: auto;
+}
+@container (width < 600px) {
+  .plan-way {
+    width: auto;
+  }
+  .plan-steps {
+    --lane: 27%;
+  }
+  .plan-stages {
+    grid-template-columns: repeat(min(2, var(--stages)), minmax(0, 1fr));
+    gap: 0 24px;
+  }
+  .plan-stages > li:nth-child(n + 3) {
+    margin-top: 20px;
+  }
+}
+@container (width < 520px) {
+  .plan-card > header {
+    padding-left: 14px;
+  }
+  /* A title that says how the plan goes takes a row, and the names have the next one whole. */
+  .plan-card > header:has(> span):has(> nav) {
+    align-items: baseline;
+    padding-top: 10px;
+  }
+  .plan-card > header > span + nav {
+    flex-basis: 100%;
+  }
+  .plan-card > header > span + nav > button {
+    min-height: 36px;
+  }
+  .plan-index > button:first-child {
+    margin-left: -7px;
+  }
+  .plan-block {
+    padding-inline: 14px;
+  }
+  .plan-block[data-kind="source"] {
+    padding-inline: 0;
+  }
+  .plan-claim {
+    font-size: 19px;
+    line-height: 25px;
+  }
+  .plan-since > li > :is(button, p) {
+    display: block;
+    padding: 5px 0;
+  }
+  .plan-since b {
+    display: block;
+  }
+  .plan-facts {
+    grid-template-columns: minmax(0, 1fr);
+    padding-top: 4px;
+  }
+  .plan-facts > div {
+    display: grid;
+    grid-template-columns: minmax(78px, auto) minmax(0, 1fr);
+    gap: 0 10px;
+    padding: 6px 0;
+    border-top: 1px solid var(--line);
+  }
+  .plan-facts > div:first-child {
+    border-top: 0;
+  }
+  .plan-facts dt {
+    align-items: flex-start;
+    line-height: 21px;
+  }
+  .plan-facts dt > svg {
+    margin-top: 4px;
+  }
+  .plan-facts dd {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 8px;
+    align-items: baseline;
+  }
+  .plan-facts small {
+    line-height: 18px;
+  }
+
+  /* The name of a column goes over each of its cells. */
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) td::before {
+    content: attr(data-head);
+    display: block;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 17px;
+    color: var(--s-ink-muted);
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long),
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody {
+    display: block;
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr {
+    display: grid;
+    gap: 3px 14px;
+    padding: 9px 0;
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long):last-child > tbody > tr:last-child {
+    padding-bottom: 0;
+  }
+  .plan-table:is(.plan-outcomes, .plan-risks, .plan-moved-long) > tbody > tr > * {
+    padding: 0;
+  }
+  .plan-outcomes > tbody > tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .plan-outcomes > tbody > tr > th {
+    display: contents;
+  }
+  .plan-what {
+    grid-area: 1 / 1 / 2 / 3;
+    font-weight: 500;
+    color: var(--s-ink-primary);
+  }
+  .plan-outcomes .plan-checked {
+    grid-area: 3 / 1 / 4 / 3;
+    justify-self: start;
+  }
+  .plan-risks > tbody > tr {
+    gap: 5px 14px;
+  }
+
+  .plan-compared,
+  .plan-compared > :is(thead, tbody, tfoot) {
+    display: block;
+  }
+  .plan-compared tr {
+    display: grid;
+    grid-template-columns: repeat(var(--options), minmax(0, 1fr));
+  }
+  .plan-compared :is(th, td) {
+    padding-inline: 6px;
+    font-size: 13px;
+  }
+  .plan-compared tr > td:first-child {
+    display: none;
+  }
+  .plan-compared > tbody > tr > th {
+    grid-column: 1 / -1;
+    padding: 7px 0 0;
+    border-top: 0;
+    font-size: 12.5px;
+  }
+  .plan-more-options[data-before] {
+    --before: transparent;
+  }
+  /* A bit more than two at a time, so that the edge cuts one. */
+  .plan-more-options > .plan-compared {
+    min-width: calc(var(--options) * 100% / 2.6);
+  }
+  .plan-more-options > .plan-compared > tbody > tr > th {
+    justify-self: start;
+  }
+  .plan-compared > tbody > tr > td {
+    padding: 2px 6px 7px;
+    border-top: 0;
+  }
+  .plan-compared tr > :nth-child(2) {
+    padding-left: 0;
+  }
+  .plan-compared [data-picked="true"] {
+    border-radius: 0;
+    background: none;
+  }
+  .plan-compared > tfoot .plan-note-link {
+    margin-left: 0;
+    padding: 0;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .plan-steps[data-calendar="false"] > :is(.plan-key, .plan-axis),
+  .plan-steps[data-calendar="false"] .plan-lane {
+    display: none;
+  }
+  .plan-steps[data-lanes="true"] .plan-in-lanes {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    white-space: normal;
+  }
+  .plan-axis,
+  .plan-steps li:is(.plan-step, .plan-between) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .plan-axis > .plan-lane {
+    grid-column: 1;
+    margin-left: 30px;
+  }
+  .plan-steps li > .plan-lane {
+    min-height: 18px;
+    margin: 0 0 6px 30px;
+  }
+  .plan-steps[data-calendar="true"] .plan-step > button,
+  .plan-steps[data-calendar="true"] .plan-between > p {
+    padding-bottom: 3px;
+  }
+
+  .plan-amounts > div {
+    grid-template-columns: minmax(0, 1.9fr) minmax(0, 0.8fr) minmax(56px, auto);
+    gap: 0 10px;
+    padding: 4px 0;
+  }
+  .plan-options > li {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+  .plan-options .plan-note-link {
+    grid-column: 2;
+    justify-self: start;
+    margin-left: -6px;
+  }
+  .plan-limits > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .plan-source > :last-child {
+    margin-left: 0;
+  }
+
+  .plan-strips {
+    column-gap: 10px;
+  }
+  .plan-strip > p {
+    min-width: 62px;
+  }
+  /* Names of more than a few words go over their lanes, which take all the room. */
+  .plan-strips[data-told="long"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-strips[data-told="long"] > .plan-strips-axis > span {
+    grid-column: 1;
+  }
+  .plan-strips[data-told="long"] > .plan-strip {
+    gap: 3px;
+  }
+  /* Names of moments that would touch take turns on two lines. */
+  .plan-strips-axis[data-turns="true"] > span {
+    height: 34px;
+  }
+  .plan-strips-axis[data-turns="true"] > span > span:nth-child(even) {
+    top: 16px;
+  }
+  .plan-stages {
+    gap: 0 14px;
+  }
+  .plan-screens {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-fork > ul {
+    padding-left: 18px;
+  }
+  .plan-fork > ul > li {
+    grid-template-columns: 15px minmax(0, 1fr);
+    gap: 0 8px;
+    padding: 7px 0;
+  }
+  .plan-fork > ul > li::before {
+    left: -18px;
+    width: 12px;
+  }
+  .plan-fork > ul > li::after {
+    left: -18px;
+  }
+  .plan-fork li > p:first-child {
+    grid-column: 1 / -1;
+  }
+  .plan-route {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plan-map {
+    max-width: 340px;
+  }
+  .plan-moved > :is(thead, tbody, tfoot) > tr > :is(td, th:not([scope="row"])) {
+    padding-inline: 10px 0;
+  }
+  .plan-moved > :is(tbody, tfoot) th {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px 0;
+  }
+  /* Long amounts leave the names no room beside them, so they go under, each with its color. */
+  .plan-moved.plan-moved-long > tfoot {
+    display: block;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 14px;
+    padding: 9px 0;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr > th {
+    flex: 1 0 100%;
+    padding: 0;
+  }
+  .plan-moved.plan-moved-long > :is(tbody, tfoot) > tr > td {
+    flex: 1 0 45%;
+    min-width: auto;
+    padding: 0;
+    text-align: left;
+  }
+  .plan-moved-long td::before {
+    padding-left: 19px;
+    background: linear-gradient(var(--faint) 0 0) 0 / 14px 8px no-repeat;
+  }
+  .plan-moved-long td:last-child::before {
+    background-image: linear-gradient(var(--data) 0 0);
+  }
+}
+@media (pointer: coarse) {
+  .plan-note-link {
+    min-height: 32px;
+  }
+  .plan-cases > button {
+    min-height: 36px;
+  }
+}
+
+/* Where a person picks the colours, the browser takes every background away, and here some of
+   them are the drawing. Those stay, in the colours that person picked. */
+@media (forced-colors: active) {
+  .plan-card,
+  .run-side-body {
+    --data: Highlight;
+    --data-soft: Canvas;
+    --data-line: Highlight;
+    --faint: GrayText;
+    --on-data: HighlightText;
+  }
+  .plan-bar,
+  :is(.plan-cap, .plan-amounts, .plan-moved) i,
+  .plan-route dd > .plan-pin,
+  .plan-chip:hover > .plan-number,
+  [data-lit] > .plan-number,
+  .plan-step[data-lit] .plan-number {
+    forced-color-adjust: none;
+  }
+  .plan-bar[data-mark="left"] {
+    box-shadow: inset 0 0 0 1px var(--data-line);
+  }
+  .plan-bar[data-mark="held"] {
+    background: linear-gradient(90deg, var(--data) 60%, CanvasText 60%);
+  }
+  .plan-bar[data-mark="failed"],
+  .plan-now,
+  .plan-tick,
+  .plan-index > button[aria-current]::after,
+  .plan-items > li::before,
+  .plan-steps li:is(.plan-step, .plan-between)::before,
+  .plan-tree > ol > li::before,
+  .plan-tree > ol > li::after,
+  .plan-fork > ul > li::before,
+  .plan-fork > ul > li::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .plan-number,
+  .plan-band,
+  .plan-cap > i,
+  .plan-words > b {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .plan-step[data-mark="running"]:not([data-lit]) .plan-number {
+    outline: 0;
+  }
+  .plan-step[data-mark="needs_you"] .plan-number {
+    forced-color-adjust: none;
+    background: CanvasText;
+    color: Canvas;
+  }
+  .plan-you {
+    fill: Canvas;
+    color: CanvasText;
+  }
+  [data-past="true"] .plan-you {
+    fill: CanvasText;
+    color: CanvasText;
+  }
+  .plan-route [data-shade="light"] {
+    --shade: color-mix(in srgb, Highlight 45%, Canvas);
+    --on-shade: CanvasText;
+  }
+}

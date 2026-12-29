@@ -330,7 +330,7 @@ impl WorkerRunner {
                         proto.problem
                     ),
                 );
-                if let Some(fix) = proto.fix {
+                if let Some(fix) = proto.into_inner().fix {
                     err = err.with_fix(fix);
                 }
                 return Err(err);
@@ -375,7 +375,7 @@ impl WorkerRunner {
                         proto.problem
                     ),
                 );
-                if let Some(fix) = proto.fix {
+                if let Some(fix) = proto.into_inner().fix {
                     err = err.with_fix(fix);
                 }
                 return Err(err);

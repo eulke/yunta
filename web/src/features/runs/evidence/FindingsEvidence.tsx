@@ -41,7 +41,7 @@ function Finding({ finding }: { finding: FindingView }) {
           <PlainText text={says} />
         </p>
       ))}
-      <NotesOn part={part} />
+      <NotesOn part={part} document={null} />
       <PlaceActs place={{ part, passage: null, document: null, removed: false, words: summary }} />
     </section>
   );

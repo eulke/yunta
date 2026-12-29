@@ -23,6 +23,7 @@ use super::suggestions::suggestions;
 use super::{Reader, LOST_AFTER_MS};
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
+use crate::thread::RunReader;
 
 /// 20 s: shorter than any proxy keeps a silent request, and long enough that a quiet chat is
 /// three requests a minute.
@@ -214,6 +215,7 @@ impl Engine {
             events,
             thread,
             stage,
+            time: _,
         } = self.whereabouts(run, &reader.of_run)?;
         let (mut answered_by, mut day) = (None, None);
         let unavailable = if reader.can_ask {
@@ -384,12 +386,12 @@ impl Engine {
             }
             ReferenceTarget::Line { path, line, .. } => Some(line_label(path, *line)),
             ReferenceTarget::Task { document, task } => {
-                let plan = self.run_plan(run, document)?.plan;
-                let known = plan.tasks.iter().any(|known| known.id == *task);
+                let plan = self.run_plan(run, document, &RunReader::default())?.plan;
+                let known = plan.steps.iter().any(|known| known.id == *task);
                 known.then(|| task_label(task))
             }
             ReferenceTarget::Choice { document, choice } => {
-                let plan = self.run_plan(run, document)?.plan;
+                let plan = self.run_plan(run, document, &RunReader::default())?.plan;
                 let known = plan.choices.iter().any(|known| known.id == *choice);
                 known.then(|| choice_label(choice))
             }

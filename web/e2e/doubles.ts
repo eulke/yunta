@@ -51,11 +51,12 @@ const CODEX_MODELS: DoubleModel[] = [
 /** What a session does: hands in `summary`, or ends because the quota is spent. */
 type Session = "hands in" | "out of quota";
 
-const HANDS_IN = {
+const handsIn = (output: string, value: unknown) => ({
   action: "call_bridge_tool",
   tool: "submit",
-  arg: JSON.stringify({ output: "summary", value: "Done." }),
-};
+  arg: JSON.stringify({ output, value }),
+});
+const HANDS_IN = handsIn("summary", "Done.");
 
 const TURNS: Record<Session, unknown[]> = {
   "hands in": [HANDS_IN],
@@ -82,6 +83,13 @@ export interface Clis {
   flagged?: string;
   /** The ID of the model that goes on. Haiku 5.5 when none is said. */
   standIn?: string;
+  /** The plan every session of Claude Code hands in, for a workflow that plans and no more. */
+  plan?: unknown;
+  /**
+   * What the sessions of Claude Code's own model do, one after the other. Each one works in a tree
+   * where the `until` of the ones before it, a command, already passes.
+   */
+  builds?: { until: string; turn: unknown[] }[];
   /** The tokens each session of Claude Code uses, which says that a million of them cost $10. */
   uses?: number;
   /** How much of its week the plan of Claude Code has used, in percent. It says nothing when absent. */
@@ -121,22 +129,30 @@ export function plantClis(homeDir: string, clis: Clis = {}): string {
 
 function plantClaude(
   dir: string,
-  { spent, flagged, standIn = "claude-haiku-5-5", uses, weekUsed }: Clis,
+  { spent, flagged, standIn = "claude-haiku-5-5", plan, builds = [], uses, weekUsed }: Clis,
 ): void {
   const quota = weekUsed === undefined ? [] : [{ lasts: "week", used_percent: weekUsed }];
   const sessionOf = (id: string | undefined): Session | unknown[] => {
+    if (plan) return [handsIn("tasks", plan)];
     if (id && id === spent) return "out of quota";
     if (id && id === flagged) return goesOnWith(standIn);
     return uses ? [{ action: "usage", input: uses, output: 0, cached: 0 }, HANDS_IN] : "hands in";
   };
+  const of = (id: string | null, session: Session | unknown[]) => ({
+    models: CLAUDE_MODELS,
+    resolved_model: id,
+    quota,
+    session,
+  });
   for (const model of [null, ...CLAUDE_MODELS]) {
-    writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {
-      models: CLAUDE_MODELS,
-      resolved_model: model?.id ?? null,
-      quota,
-      session: sessionOf(model?.id),
-    });
+    const name = model ? `claude.${model.id}` : "claude";
+    writeScript(path.join(dir, `${name}.json`), of(model?.id ?? null, sessionOf(model?.id)));
   }
+  builds.forEach(({ until, turn }, i) => {
+    const own = path.join(dir, `claude.claude-opus-5-6.${i + 1}`);
+    fs.writeFileSync(`${own}.sh`, until);
+    writeScript(`${own}.json`, of("claude-opus-5-6", turn));
+  });
   plant(
     path.join(dir, "claude"),
     `[ "$1 $2" = "auth status" ] && echo '{"loggedIn":true,"authMethod":"claude.ai"}' && exit 0
@@ -145,6 +161,10 @@ script='${dir}/claude.json'
 for each in "$@"; do
   [ "$before" = --model ] && [ -f "${dir}/claude.$each.json" ] && script="${dir}/claude.$each.json"
   before=$each
+done
+for until in "\${script%.json}".[0-9].sh; do
+  [ -f "$until" ] || break
+  sh "$until" || { script="\${until%.sh}.json"; break; }
 done
 exec '${dir}/fake-claude' --script "$script" "$@"`,
   );

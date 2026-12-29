@@ -12,6 +12,7 @@ A workflow file declares `version: 1`, optional `inputs`, optional `defaults`, a
 | Branch conditionally | `when: '<expr>'` | Every referenced gate choice or node output must be reachable on that route. |
 | Loop back for revision | Gate option `to: fix`, `max: 2` | Target node must be reachable and return loops stay bounded. |
 | Restrict file writes | `permissions: edit` + `scope: ["src/**"]` | A file tool of the agent is refused outside `scope`, and a step that changed anything outside it does not pass. The OS sandbox opens the whole worktree except its [protected paths](../explanation/security-and-sessions.md#who-holds-what-a-step-may-write), so name in `judges` the tests that nobody should change. |
+| Choose what a step does [outside its plan](#files-outside-the-plan-outside_plan) | `outside_plan: ask` on `tasks`, `agent` or `defaults` | The organization, the project and the person can only make it stricter. |
 | Require proof at delivery | `invariant: true` on `kind: command` | Invariants stand alone (no `after:` edge) and run automatically before delivery gates. |
 | Compose another workflow | `kind: call`, `workflow: <name>` | Validates typed inputs and gates, rejects cycles, and enforces `limits.call_depth`. |
 | Publish a pull request | `kind: pull_request` | Checks target base, forge credentials, and prior approval gates. |
@@ -63,6 +64,7 @@ Predicates in `when`, `requires`, `fits`, and `criteria.expect` evaluate typed e
 | --- | --- |
 | `when` | A false predicate skips the branch. An unevaluable condition after prerequisites finish offers to stop before downstream work starts. |
 | `requires` | Exposes an option only when the expression is true on the current path (an earlier visit cannot satisfy a skipped approval). If no option stays available, Yunta offers to stop. |
+| `message` | What the gate asks, in your words. A gate that shows a plan does without one: Yunta says there what your yes starts and how far the run goes by itself. A message you write goes under that. |
 | `fits` | Evaluates to true, false, or unknown until upstream data arrives. When a chosen option stops fitting, the gate escalates to the next viable forward option (an unconditional last option serves as ceiling). |
 | `approvers` | Restricts who can resolve the gate (`gate_approver_denied` for unauthorized actors). |
 | `expires` + `on_expiry` | Applies `on_expiry` at the deadline only if the option is still offered and the gate has zero outstanding notes. Any note cancels automatic expiry for that deadline, even if retracted later. What the forge says of the pull request once the deadline passed does not change it. If all running slots are occupied, the gate stays open until capacity frees up. |
@@ -79,16 +81,66 @@ A `kind: call` node executes another workflow (`workflow: <name>`) inside the sa
 
 | Situation | Engine behavior | What to declare or pass |
 | --- | --- | --- |
-| Revising a prior plan | Patches the prior plan output while keeping active proofs until a replacement publishes. Rejected draft edits in the same session patch the latest draft. | Call `patch_submission` with `base_digest` and either a JSON pointer or task ID. |
+| Revising a prior plan | Patches the prior plan output while keeping active proofs until a replacement publishes. Rejected draft edits in the same session patch the latest draft. One that takes the shape of the document away is refused and changes nothing. | Call `patch_submission` with `base_digest` and either a JSON pointer or the id of a step. |
+| What an agent hands in is wrong | Refuses it once with everything that is wrong, each thing with its field and what goes there. A plan that leaves out what a person needs is wrong too. The agent mends it in the same session, before anybody is asked to read it. | Nothing. An agent receives the shape of each document it hands in, and with a `tasks` output also how to write a plan. |
 | Gate shows a plan or proof | Advancing locks the shown document's checks for delivery and merge-queue verification—even if a command performs the edits or entry conditions later change. | List documents in `shows:` (for example `shows: [nodes.plan.tasks, nodes.spec.spec]`). |
 | Routing back for changes | Withdraws prior approval at that gate; a replacement plan requires its own approval. What the reviewer writes with the answer is the first note the agent of `<node>` must answer. | Add a gate option with `to: <node>` and `max`. |
-| Supplying external proofs | Checks proofs against plan task scopes before writing files; shared proof files must have identical contents across tasks (paths normalize `./tests//check.sh` to `tests/check.sh`). | Use `spec: inputs.proofs?` with a separate planner so scopes are known before editing (`plan: self` never inherits a spec through `after`). |
+| Supplying external proofs | Checks proofs against the scopes of the plan's steps before writing files; a proof file that several steps share must have the same contents in each (paths normalize `./tests//check.sh` to `tests/check.sh`). | Use `spec: inputs.proofs?` with a separate planner so scopes are known before editing (`plan: self` never inherits a spec through `after`). |
 | Selecting among multiple plans | Separately approved proofs stay bound to the published plan selected when their author started. | Pin the plan explicitly via `context: [nodes.plan.tasks]`. |
 | Base-proof verification | A base proof must fail on the base commit and pass on the candidate; missing files trigger a retry rather than counting as a failing base test. | List only proof-implementing files, or `proof: []` when the check already exists on the base. Copying all planned edits onto the base is rejected. |
 | Contesting a criterion | `approve_base` waives only the base failure proof while keeping candidate verification mandatory; `approve` waives the entire criterion. | Resolve the contest decision with the matching scope option. |
 
 > [!NOTE]
-> Review notes address the original index in `shows` even when an optional conditional read is absent. A gate showing changes before another possible edit still checks invariants, project guards, and completed tasks; changes to shared instructions, integration order, or findings trigger full revalidation even on the same commit.
+> Review notes address the original index in `shows` even when an optional conditional read is absent. A gate showing changes before another possible edit still checks invariants, project guards, and finished steps; changes to shared instructions, integration order, or findings trigger full revalidation even on the same commit.
+
+### When each step of a plan starts
+
+A step starts as soon as every step it names in `depends_on` is on the branch of the run. It waits for no other. `concurrency` on the `tasks` node says how many can be at work at once, and with fewer places than ready steps the first ones in the plan go first. Finished steps go on the branch one at a time, and each has to pass the checks of those already there.
+
+| The plan or the run says | What waits | What goes on |
+| --- | --- | --- |
+| `ask_first` on a step | The step, until somebody chooses **Go ahead** or **Leave it out**. With `wait`, the question comes that long after what the step depends on is done, and with `on`, that day. | Every step that does not depend on it. |
+| `who` on a step, for one that no agent does | The step, from when what it depends on is done until somebody chooses **It is done** or **Leave it out**. | The same. What they write with **It is done** reaches the agent of every step that depends on it. |
+| `not_before` on a step | The step, until that day begins where Yunta runs. | The same. |
+| An agent asks about its step, such as for a file its plan does not name | That step, with its work kept. | The same. The answer can come at any moment, whatever the other steps are doing. |
+| A step fails | Every step that has not started. | The steps at work end and go on the branch. Then `on_failure` decides. |
+| A question about the whole run, such as a gate | Every step that has not started. | The steps at work end and go on the branch. |
+
+- No answer means not yet. A question about a step has no deadline and nothing answers it by itself.
+- **Leave it out** also leaves out every step that depends on it. The run goes on without them, and its delivery does not ask for their criteria. A gate that shows the change says which steps were left out, and so does the pull request.
+- With `plan: self`, one session plans and builds. When the plan has a step with `ask_first`, `who` or a day of its own, handing it in ends that session, and the run builds it step by step with the rules above. The agent has to hand such a plan in before it changes any file.
+- An `agent` node that builds a whole plan does it in one go, so nothing can stop it in the middle. A plan for one has no `ask_first`, `who`, `not_before` or `starts`. One that does goes back to its author, who leaves out what needs a person or a day and says so in the limits of the plan. To have those stops, build the plan with a `tasks` node.
+- When nothing can be done until somebody answers or a day comes, the run rests. One that waits only for a day has the status `held` and says when it goes on, as `Resumes Friday at 9:30`. Nobody has to do anything. A run at rest takes no place of `parallel_runs`, and needs a free one to go on. When its day comes it waits for one. An answer that finds none is refused, and you can give it again later.
+- An answer to a step of a plan that was replaced since is refused (`question_ended`), and says what became of the question.
+
+## Files outside the plan (`outside_plan`)
+
+A step of a plan says which files it changes. `outside_plan` says what it does when it needs another one:
+
+```yaml
+nodes:
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    outside_plan: { ask_in: ["migrations/**"], ask_after_files: 4 }
+```
+
+| Value | What the step does |
+| --- | --- |
+| `go_on` | Takes the file, goes on and says so. The default. |
+| `{ ask_in: [<paths>], ask_after_files: <n> }` | Asks for a file in one of the paths, or once this step is past `n` files of its own accord. Goes on with the rest. Either key can stand alone. |
+| `ask` | Asks for each file and waits. The steps that do not depend on it go on. |
+| `{ go_on_in: [<paths>] }` | Asks, except in the paths. |
+| `never` | Does without the file and says so. |
+
+- **Where it goes:** `permissions.outside_plan` in the configuration of the machine, the organization, the person and the project, and `outside_plan` on a `tasks` or `agent` node or in `defaults`. The strictest one wins, and two that ask in some cases ask in the cases of both.
+- **For one plan:** the option picked where the plan is approved, or `yunta decide <run-id> approve --outside-plan <value>`, takes the place of the others for that plan. It is never looser than the organization or the machine allows, nor than an `ask: always`, and the approval records it. Another round of the plan starts from the others again.
+- **`ask: always`** on an `agent` node, or in the `defaults` of the workflow or of the configuration, asks here too, except under `never`, where there is nothing to ask.
+- **A reason, always:** the step says why it needs the file, and for a test that was there before the run, what the test expected and what it expects now. A step that leaves a file nobody named without a reason does not close. The files of a step you left out are not in the plan any more.
+- **Existing tests:** `workspace.test_paths` says which files are tests. With nothing there, Yunta takes the usual names, such as `tests/`, `*_test.*` and `*.spec.*`. A plan that changes one says it before your yes. Only the proof that a step writes itself, in a file of tests that was there, waits for the review: until it is written nobody can say whether it changes one. An agent that reads the changes of the run and cannot edit is a review: it says of each test that changed whether it had to, and does not close without that.
+- **What it asks for:** files and folders by their names. A folder ends in `/` and stands for everything in it. A pattern such as `docs/*.md` is refused, and a `[` is a letter of the name.
+- **Settings of your tools:** a step asks for [one of them](../explanation/security-and-sessions.md#the-settings-of-your-tools) under `go_on` too, unless a path of `go_on_in` says its name: `{ go_on_in: [.vscode/**] }`.
+- **Closed under every value:** `.git`, `.yunta`, the `AGENTS.md` and `CLAUDE.md` of every folder, `permissions.paths.deny`, `judges` and the proofs of the plan. A plan cannot open them either, except for a file of `judges` that you said yes to. For the instructions of a folder beneath the root, give the step a `scope` in the workflow.
 
 ## Limits and recovery
 
@@ -115,8 +167,8 @@ nodes:
 - **On an `agent` or `tasks` node:** what each session of the step may use. The lowest of this and `limits.cost_per_session` or `limits.tokens_per_session` holds, in a called workflow too.
 - **When a limit is passed:** a turn under way is interrupted and its step asks. A grant raises the limit of the run (`cost`, `tokens`) or of the step (`session_cost`, `session_tokens`), and the step goes on. A turn that ends by itself keeps its work, also past the limit, and the next one does not start.
 - **How far past it can go:** a provider says what a request used when the request ends. A run can pass its limit by what its open requests use.
-- **Sessions that run together:** a session with a limit of its own sets that amount aside from the run's when it starts, and what it does not use goes back. An independent reviewer starts only when its whole amount is left. The last task of a batch can start with less. A session with no limit of its own sets nothing aside, so several run together while the run has room.
-- **Kept for later steps:** `limits.downstream_cost` and `limits.downstream_tokens` are what the tasks of a plan leave for the steps after them. With a run limit of `$25` and `downstream_cost: $4`, the tasks stop at `$21`, what the steps before them used included. The question then says that the run keeps `$4`, and each amount you can choose says what it leaves for the tasks.
+- **Sessions that run together:** a session with a limit of its own sets that amount aside from the run's when it starts, and what it does not use goes back. An independent reviewer starts only when its whole amount is left. A step of a plan can start with less when no other is at work. A session with no limit of its own sets nothing aside, so several run together while the run has room.
+- **Kept for later steps:** `limits.downstream_cost` and `limits.downstream_tokens` are what a plan leaves for the steps of the workflow after it. With a run limit of `$25` and `downstream_cost: $4`, the plan stops at `$21`, what the steps before it used included. The question then says that the run keeps `$4`, and each amount you can choose says what it leaves for the plan.
 - **Models with no price:** their tokens count for a limit of tokens and add nothing to one of cost. A start warns when a model of the run has no price.
 - **Exact limits:** `limits.strict_budget: true` refuses to start a run that has a limit of cost or tokens.
 
@@ -127,11 +179,11 @@ nodes:
 - **`limits.visits`:** counts each time the run enters a step, over all its steps. A retry under `on_failure` is a visit too. A run that reaches the limit asks, and a grant of `visits` raises it for the whole run.
 - **`attempts`:** on an `agent` or `tasks` node, how many times the session may hand in work that its criteria reject, inside one visit, before the step fails (default `3`).
 
-### Multi-role reviews and task recovery
+### Multi-role reviews and interrupted steps
 
 - **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
-- **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
-- **Integration repairs:** Share the limit of the session that did the task. One that passes it follows `on_failure.cap`.
+- **Interrupted work:** A step with a saved edit on the same base can finish through its normal checks before spending another model turn, unless an open question, a reviewer's note or a queued message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
+- **Integration repairs:** Share the limit of the session that did the step. One that passes it follows `on_failure.cap`.
 
 ## What a step reaches (`network`)
 
@@ -187,7 +239,7 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 
 - `effort` takes one of the levels of the model: `low`, `medium`, `high`, `xhigh`, `max`, and on Codex `ultra` and `persistent`. The levels differ from one model to another. Omit it for the model's own level.
 - When the model a rule stands for lacks the level, the session runs at the model's own level and the launch report warns about it. So `effort: xhigh` keeps working when the newest version has no such level.
-- `effort: adaptive` asks for low effort in narrow tasks, medium in broader ones, and high for invariants, tasks with several dependencies and integration repairs. It needs a model with those three levels.
+- `effort: adaptive` asks for low effort in narrow steps, medium in broader ones, and high for invariants, steps with several dependencies and integration repairs. It needs a model with those three levels.
 - `effort` never changes the routes of a workflow or its approvals.
 
 ### Fallbacks and picks

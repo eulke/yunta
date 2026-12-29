@@ -5,6 +5,7 @@
 //! format them consistently across surfaces.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -162,7 +163,7 @@ struct WithoutPricesText {
 
 /// Structured error returned by every daemon RPC method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProtocolError {
+pub struct ProtocolErrorData {
     pub code: ErrorCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Box<str>>,
@@ -180,11 +181,43 @@ pub struct ProtocolError {
     /// Typed diagnostic payload (e.g., `PreflightReport`, `offeredPlaces`, `{ found }`, `{ entity, id }`).
     #[serde(default)]
     pub data: Box<serde_json::Value>,
-    /// Price-hidden `problem` and `fix` kept in the daemon until [`Self::without_prices`] replaces
-    /// the wire fields before leaving.
+    /// Price-hidden `problem` and `fix` kept in the daemon until [`ProtocolError::without_prices`]
+    /// replaces the wire fields before leaving.
     #[serde(skip)]
     #[schemars(skip)]
     without_prices: Option<Box<WithoutPricesText>>,
+}
+
+/// Structured error returned by every daemon RPC method.
+///
+/// Stores its fields in a single `Box` so `Result<T, ProtocolError>` remains pointer-sized
+/// (`size_of::<usize>()`) on the stack while serializing transparently on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProtocolError(Box<ProtocolErrorData>);
+
+impl JsonSchema for ProtocolError {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ProtocolError")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ProtocolErrorData::json_schema(generator)
+    }
+}
+
+impl Deref for ProtocolError {
+    type Target = ProtocolErrorData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ProtocolError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl fmt::Display for ProtocolError {
@@ -206,9 +239,15 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 impl ProtocolError {
+    /// Unwraps the heap-allocated error payload by value without cloning its fields.
+    #[must_use]
+    pub fn into_inner(self) -> ProtocolErrorData {
+        *self.0
+    }
+
     /// Builds a structured error with optional rule id and plain-English problem statement.
     pub fn new(code: ErrorCode, rule: Option<&str>, problem: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(ProtocolErrorData {
             code,
             rule: rule.map(Box::from),
             problem: problem.into(),
@@ -217,7 +256,7 @@ impl ProtocolError {
             retry_after_ms: None,
             data: Box::new(serde_json::Value::Null),
             without_prices: None,
-        }
+        }))
     }
 
     /// Says `problem` to who may not see prices, in the place of one that holds an amount of
@@ -369,6 +408,14 @@ impl ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_error_stays_pointer_sized_on_the_stack() {
+        assert_eq!(
+            std::mem::size_of::<ProtocolError>(),
+            std::mem::size_of::<usize>()
+        );
+    }
 
     #[test]
     fn protocol_error_serializes_cleanly_and_omits_empty_optional_fields() {

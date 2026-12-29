@@ -18,7 +18,7 @@ use crate::theme::TuiTheme;
 use crate::views::amount_lines::{self, Amount};
 use crate::views::popup::flow;
 use crate::views::text_box::wrapped;
-use crate::views::{cell_at, render_cockpit_header, render_status_bar, runners, usage};
+use crate::views::{cell_at, leeway, render_cockpit_header, render_status_bar, runners, usage};
 use yunta_domain::settings::{policy_fields, ConfigField, ConfigForm, ConfigQuantity};
 use yunta_domain::spend::Prices;
 use yunta_protocol::methods::{PolicyStatusView, ProjectUsageView};
@@ -371,6 +371,7 @@ pub(crate) fn render_settings(
         // The border of the list and the sign of the cursor go before a line.
         let anchor = cell_at(body_area, 3, row + 1);
         runners::paint_open(frame, app, anchor, area, theme);
+        leeway::paint_open(frame, app, anchor, area, theme);
     }
 }
 
@@ -550,11 +551,16 @@ fn render_fields(
         };
         runner_rows.iter().find(|row| row.runner == runner)
     };
+    let outside_plan = fields.leeway();
+    let on_outside_plan = outside_plan.as_ref().filter(|_| field.leeway.is_some());
     let mut bottom = vec![Line::default()];
-    let detail = match (row_of(field), &field.effective) {
-        (Some(row), _) => runners::about(row, fields.runners.part_of(&row.runner)),
-        (None, None) => field.path.join("."),
-        (None, Some(v)) => format!(
+    let detail = match (row_of(field), on_outside_plan, &field.effective) {
+        (Some(row), ..) => runners::about(row, fields.runners.part_of(&row.runner)),
+        (None, Some(view), _) if !view.setting.status.is_empty() => {
+            format!("{} · {}", view.path(), view.setting.status)
+        }
+        (None, _, None) | (None, Some(_), _) => field.path.join("."),
+        (None, None, Some(v)) => format!(
             "{} · Effective: {}",
             field.path.join("."),
             readable(field, v)
@@ -566,7 +572,13 @@ fn render_fields(
     {
         bottom.push(Line::styled(line, theme.primary()));
     }
-    if field.rules.is_some() {
+    if let Some(note) = on_outside_plan.and_then(|view| view.setting.note.as_ref()) {
+        for row in wrapped(&theme.words(note), width) {
+            bottom.push(Line::styled(row, theme.tone(Tone::Warning)));
+        }
+    }
+    // The control of what a step does outside its plan says itself what it closes.
+    if field.rules.is_some() && on_outside_plan.is_none() {
         let hints = rule_hints(field);
         if !hints.is_empty() {
             for line in hard_wrap_tokens(&theme.words(&hints.join(" · ")), width)
@@ -577,7 +589,8 @@ fn render_fields(
             }
         }
     }
-    if let Some(edit) = &app.editing_field {
+    let edits = app.editing_field.as_ref();
+    if let Some(edit) = edits.filter(|edit| !matches!(edit, Edit::Leeway(_))) {
         let accent = theme.tone(Tone::Accent);
         if let Edit::Order {
             items,
@@ -821,6 +834,15 @@ fn render_fields(
             rows.extend(lines);
             continue;
         }
+        let left = (width / 2).min(31);
+        if let Some(view) = outside_plan.as_ref().filter(|_| item.leeway.is_some()) {
+            let painted = leeway::lines(view, active, left, width, theme);
+            if active {
+                selected = rows.len()..rows.len() + painted.len();
+            }
+            rows.extend(painted);
+            continue;
+        }
         if active {
             selected = rows.len()..rows.len() + 1;
         }
@@ -861,7 +883,6 @@ fn render_fields(
                 ),
             },
         };
-        let left = (width / 2).min(31);
         let prefix = if active { theme.cursor_glyph() } else { " " };
         let label = truncate_to_width(
             &format!("{prefix} {}", item.label),

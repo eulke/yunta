@@ -4,16 +4,18 @@
 //
 // Reached by: `crates/testkit/data/run_thread.json`, `crates/engine/src/thread/`.
 
-import { cleanup, screen } from "@testing-library/react";
+import { act, cleanup, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { shortRunId } from "../../lib/format";
-import type { ThreadEntryBody } from "../../protocol/generated";
+import type { RunView, ThreadEntry, ThreadEntryBody } from "../../protocol/generated";
+import { isReplaced, stepsOf } from "./plan/card";
+import { saidByTheTitle } from "./plan/wordsOnScreen";
 import { RECORDED_STATES, RecordedDaemon } from "./recordedRuns";
 import { entryId } from "./rowIds";
 import { Layout, offScreen, onScreen, passes, renderRunApp, settle } from "./runWindowApp";
 
-/** The words of an entry that its row shows without being opened. */
-function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
+/** The words of an entry of `run` that its row shows without being opened. */
+function wordsOf(body: ThreadEntryBody, run: RunView): (string | null | undefined)[] {
   switch (body.kind) {
     case "request":
     case "message":
@@ -22,15 +24,12 @@ function wordsOf(body: ThreadEntryBody): (string | null | undefined)[] {
     case "step":
       return [body.label, body.state.kind === "running" ? body.by : body.summary || body.by];
     case "plan":
-      return body.standing === "replaced"
-        ? [body.headline]
-        : [
-            // Once it is built, the title counts its tasks and the headline would say it twice.
-            ...(body.standing === "proposed" ? [body.headline] : []),
-            body.summary,
-            ...body.tasks.flatMap(({ title, paths, proof }) => [title, ...paths, proof]),
-            ...body.choices.flatMap(({ question, choice }) => [question, choice]),
-          ];
+      return [
+        body.card.title,
+        saidByTheTitle(body.card, run),
+        ...(isReplaced(body.card) ? [] : body.card.blocks.map(({ heading }) => heading)),
+        ...(isReplaced(body.card) ? [] : stepsOf(body.card.blocks).map(({ title }) => title.text)),
+      ];
     case "checks":
       return [body.label, ...(body.over ? [] : body.failures.map(({ output }) => output))];
     case "changes":
@@ -70,13 +69,14 @@ describe("a state the daemon records", () => {
     expect(words(document.querySelector("header"))).toContain(thread.outlook.text);
     for (const { id, body } of thread.entries) {
       const row = words(document.getElementById(entryId(id)));
-      for (const says of wordsOf(body)) {
+      for (const says of wordsOf(body, run)) {
         if (says) expect(row, id).toContain(says.trim().replace(/\s+/g, " "));
       }
     }
     const [first] = thread.addressees;
     if (first) expect(screen.getByPlaceholderText(first.prompt)).toBeTruthy();
-    else expect(document.getElementById("run-message")).toBeNull();
+    // A run that goes on with nobody to read keeps its box, and nobody writes in it.
+    else expect(document.querySelector("#run-message:not([readonly])")).toBeNull();
     // A whole commit is only noise in a conversation.
     expect(words(document.querySelector(".run-thread"))).not.toMatch(/[0-9a-f]{40}/);
     expect(words(document.body)).not.toMatch(/undefined|\bnull\b|NaN|\[object/);
@@ -102,5 +102,57 @@ describe("a state the daemon records", () => {
     expect(onAll).toMatch(/^the whole decision ?Add a proof/);
     expect(onAll).toContain("Followed: The first task now proves");
     expect(onAChoice).toContain("stands as it was");
+  });
+
+  it.each([
+    ["in the box", true],
+    ["in its row", false],
+  ])("opens the first file a question warns of, from its words %s", async (_, mayAnswer) => {
+    const recorded = structuredClone(
+      RECORDED_STATES.find(({ state }) => state === "beside_to_ship"),
+    );
+    if (!recorded) throw new Error("No run that ships beside its plan is recorded");
+    // The box is for whoever answers. The others read the question in its row.
+    recorded.thread.addressees = recorded.thread.addressees.filter(
+      ({ to }) => mayAnswer || to.kind !== "decision",
+    );
+    onScreen();
+    new Layout();
+    const daemon = new RecordedDaemon(recorded);
+    renderRunApp(daemon, `/runs/${recorded.run.id}`);
+    await settle();
+    daemon.chatIsRead();
+    await settle();
+
+    const warning = screen.getByRole("button", { name: /^Six files were not in the plan\./ });
+    expect(warning.closest(mayAnswer ? ".run-asked" : ".run-waiting")).toBeTruthy();
+    await act(async () => warning.click());
+    await settle();
+    expect(words(document.querySelector(".run-side"))).toContain("tests/doubling.sh");
+  });
+
+  it("opens a step that is over with what its agent said, though the thread has no row of it", async () => {
+    const recorded = RECORDED_STATES.find(({ state }) => state === "ship");
+    if (!recorded) throw new Error("No run that ships is recorded");
+    const { entries } = recorded.thread;
+    const isItsRow = ({ body }: ThreadEntry) => body.kind === "step" && body.label === "cap";
+    expect(entries.some(isItsRow)).toBe(false);
+    onScreen();
+    new Layout();
+    const daemon = new RecordedDaemon(recorded);
+    renderRunApp(daemon, `/runs/${recorded.run.id}`);
+    await settle();
+    daemon.chatIsRead();
+    await settle();
+
+    const plan = entries.findLast(({ body }) => body.kind === "plan");
+    const card = document.getElementById(entryId(plan?.id ?? "")) as HTMLElement;
+    const [step] = within(card).getAllByRole("button", { name: /Cap the delay at 30 seconds/ });
+    await act(async () => step?.click());
+    await settle();
+    const beside = words(document.querySelector(".run-side-body"));
+    expect(beside).toContain("What its agent said");
+    expect(beside).toContain("The delay grows without a limit.");
+    expect(beside).toContain("Attempt 9 now waits 30 seconds");
   });
 });

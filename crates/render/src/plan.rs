@@ -1,9 +1,17 @@
 //! A decision and a plan as a page: the [`surco_core::Document`] the CLI, MCP and the bridges draw,
 //! the line of each option, and what an answer brings with it before a person gives it.
 //!
+//! A plan is its card, as [`card`] writes it with the drawings of [`drawing`], and then each of
+//! its steps opened. What a review or a person said of a part goes beside that part.
+//!
 //! A line of code keeps the number a note names it by, whatever rests folded above it. A proof
 //! shows its tests with the other functions folded, less the ones a note is on. A long change is
 //! cut, and the cut moves past the last line that has a note.
+
+pub mod card;
+pub mod drawing;
+mod literal;
+mod opened;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,31 +21,36 @@ use yunta_domain::breakdown::counted;
 use yunta_domain::code_folds::{self, Fold};
 use yunta_domain::document::{
     split_lines, FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion,
-    TaskItem, TasksDocument,
 };
+use yunta_domain::event::DecisionKind;
 use yunta_domain::mark::{Answerer, Mark, Marked};
 use yunta_domain::model::ExactModel;
 use yunta_domain::outline::BaseStatus;
+use yunta_domain::outside_plan::OutsidePlan;
+use yunta_domain::plan::approval::LeewayOption;
+use yunta_domain::plan::card::{PlanBlockBody, PlanCard};
+use yunta_domain::plan::telling::{Around, Telling};
+use yunta_domain::plan::{PlanDocument, PlannedPiece};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
     FindingView, GrantProposalView, LaunchIssueView, NoteDestination, NoteState, NoteView,
-    PartDiffState, PreflightReport, RecommendationView, RoundComparisonView, RunnerChangeView,
-    WrittenAmount,
+    PartDiffState, PreflightReport, RoundComparisonView, RunnerChangeView, WrittenAmount,
 };
 
+use self::card::{Reader, Reading};
+use self::opened::Opened;
 use crate::blocks::{
-    fix_line, kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
+    fix_line, kv, kv_block, list_block, note, prose, section, section_toned, titled_doc,
 };
 use crate::method_views::truncate_preview;
 use crate::method_views::usage::{grant_choices, plan_fit_blocks};
 use crate::model_picker::ModelChoice;
-use crate::run_window::evidence::finding_is_about;
 use crate::views::{decision_kind_label, error_code_label, present_error};
 
-/// The lines of a change its task shows, less the ones a note needs past them.
+/// The lines of a piece of a change its step shows, and more only for a note past them.
 const LINES_OF_A_CHANGE: usize = 20;
 
 /// The tag a Markdown fence names the language of `path` with.
@@ -98,17 +111,15 @@ impl<'a> NotedLines<'a> {
     }
 }
 
-/// The first `shown` lines of `source` with their numbers, and one row for each of `folds`.
-fn code_block(
+/// `lines` with their numbers, and one row for each of `folds`.
+fn code_block<'a>(
     path: &str,
-    caption: String,
-    source: &str,
-    shown: usize,
+    caption: Option<String>,
+    lines: impl Iterator<Item = (u32, &'a str)>,
     folds: &[Fold],
     notes: &NotedLines<'_>,
 ) -> Block {
-    let shown = split_lines(source).into_iter().take(shown);
-    let lines = (1_u32..).zip(shown).filter_map(|(number, text)| {
+    let lines = lines.filter_map(|(number, text)| {
         let fold = folds
             .iter()
             .find(|fold| fold.lines().contains(&(number as usize)));
@@ -122,7 +133,7 @@ fn code_block(
     });
     Block::CodeBlock {
         title: Some(path.to_string()),
-        caption: Some(caption),
+        caption,
         language: fence_tag(path),
         lines: lines.collect(),
     }
@@ -131,23 +142,30 @@ fn code_block(
 fn proof_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
     let folds = code_folds::of_proof(path, source, &notes.lines());
-    let caption = "proof file".to_string();
-    code_block(path, caption, source, usize::MAX, &folds, &notes)
+    let lines = (1..).zip(split_lines(source));
+    code_block(path, None, lines, &folds, &notes)
 }
 
-fn change_block(path: &str, what: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
+/// The code of a piece of a change, a long one cut. A note names a line of it by its number.
+fn change_block(path: &str, piece: &PlannedPiece, part: &Part, notes: &[NoteView]) -> Block {
     let notes = NotedLines::of(part, notes);
-    let total = split_lines(source).len();
-    let noted = notes.lines().into_iter().max().unwrap_or(0);
-    let shown = LINES_OF_A_CHANGE.max(noted).min(total);
-    let caption = match total - shown {
-        0 => what.to_string(),
-        more => format!(
-            "{what} (showing lines 1..{shown} of {total} ({}))",
-            counted(more, "more line", "more lines")
-        ),
+    let lines: Vec<(u32, &str)> = piece.lines().collect();
+    let noted = notes.lines();
+    let is_noted = |(number, _): &(u32, &str)| noted.contains(&(*number as usize));
+    let noted = lines.iter().rposition(is_noted).map_or(0, |at| at + 1);
+    let shown = LINES_OF_A_CHANGE.max(noted).min(lines.len());
+    let number = |at: usize| lines.get(at).map_or(0, |(number, _)| *number);
+    let caption = match lines.len() - shown {
+        0 => None,
+        more => Some(format!(
+            "showing lines {}..{} of {} ({})",
+            number(0),
+            number(shown - 1),
+            number(lines.len() - 1),
+            counted(more, "more line", "more lines"),
+        )),
     };
-    code_block(path, caption, source, shown, &[], &notes)
+    code_block(path, caption, lines.into_iter().take(shown), &[], &notes)
 }
 
 /// Who wrote a note, as a page that has only their name can say it.
@@ -249,7 +267,13 @@ pub(crate) fn build_operation_inputs_block(inputs: &BTreeMap<String, String>) ->
 /// operation inputs, command output, diff contents and answers from the linked account.
 pub struct ReviewBrief {
     pub question: String,
+    /// What the plan it shows is about, a line each: its claim, each of its facts, and what to
+    /// look at first.
+    pub plan: Vec<String>,
     pub attention: Vec<String>,
+    /// What a yes to the plan starts, and how far the run goes by itself from there. Whoever
+    /// answers from a brief takes what is in force.
+    pub approval: Vec<String>,
     pub choices: Vec<String>,
     /// At a limit, the amounts a person can grant and where each one leaves it.
     pub amounts: Vec<String>,
@@ -261,7 +285,16 @@ impl ReviewBrief {
     pub fn document(&self, decision: &DecisionView) -> Document {
         let mut doc = titled_doc(format!("{} · {}", decision.node, decision.run.short_id()))
             .with(prose(&self.question));
-        for line in self.attention.iter().chain(&self.choices) {
+        for line in &self.plan {
+            doc = doc.with(Block::paragraph(literal::said(line)));
+        }
+        for line in &self.attention {
+            doc = doc.with(prose(line));
+        }
+        for line in &self.approval {
+            doc = doc.with(Block::paragraph(literal::said(line)));
+        }
+        for line in &self.choices {
             doc = doc.with(prose(line));
         }
         if !self.amounts.is_empty() {
@@ -284,6 +317,31 @@ pub(crate) fn brief_line(raw: &str) -> String {
     text
 }
 
+fn plan_lines(view: &DecisionView) -> Vec<String> {
+    let Some(plan) = &view.plan else {
+        return Vec::new();
+    };
+    let card = view.card.clone();
+    let card = card.unwrap_or_else(|| Telling::alone(plan).card());
+    let mut lines = Vec::new();
+    for block in &card.blocks {
+        match &block.body {
+            PlanBlockBody::Claim { text, .. } => lines.push(brief_line(text)),
+            PlanBlockBody::Facts { facts } => lines.extend(facts.iter().map(|fact| {
+                let small = fact.small.iter().map(|small| format!(" ({small})"));
+                let small: String = small.collect();
+                brief_line(&format!("{}: {}{small}", fact.name, fact.value))
+            })),
+            PlanBlockBody::First { rows } => lines.extend(
+                rows.iter()
+                    .map(|row| brief_line(&format!("Look first: {} {}", row.what, row.why))),
+            ),
+            _ => {}
+        }
+    }
+    lines
+}
+
 /// What the decision offers to grant, when a limit is what the run stopped at.
 #[must_use]
 pub fn limit_to_raise(view: &DecisionView) -> Option<&GrantProposalView> {
@@ -295,7 +353,7 @@ pub fn limit_to_raise(view: &DecisionView) -> Option<&GrantProposalView> {
 /// independent facts, even when the reviewer asks for the same outcome as a check.
 #[must_use]
 pub fn review_brief(view: &DecisionView) -> ReviewBrief {
-    let failure = view.kind == yunta_domain::event::DecisionKind::Failure;
+    let failure = view.kind == DecisionKind::Failure;
     let question = if !view.operation_inputs.is_empty() && !failure {
         "Review the submitted operation inputs privately in Yunta.".into()
     } else if failure {
@@ -305,7 +363,9 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
     } else {
         brief_line(&view.question)
     };
-    let mut attention = Vec::new();
+    // What the plan says of the step is all there is to look at. The rest of it was approved.
+    let of_a_step = matches!(view.kind, DecisionKind::StartStep | DecisionKind::StepDone);
+    let mut attention: Vec<String> = view.detail.iter().map(|it| brief_line(it)).collect();
     let open = view.findings.iter().filter(|f| !f.settled);
     let total = open.clone().count();
     if total > 0 || !view.notes.is_empty() {
@@ -335,6 +395,7 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
         ));
     }
     if !failure
+        && !of_a_step
         && (view.plan.is_some()
             || required > 0
             || !view.diff_files.is_empty()
@@ -369,6 +430,8 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             line
         })
         .collect();
+    let shared = !failure && view.operation_inputs.is_empty();
+    let approval = view.approval.as_ref().filter(|_| shared);
     let amounts = limit_to_raise(view)
         .filter(|_| view.open)
         .iter()
@@ -377,18 +440,22 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
         .collect();
     ReviewBrief {
         question,
+        plan: match shared && !of_a_step {
+            true => plan_lines(view),
+            false => Vec::new(),
+        },
         attention,
+        approval: approval.map_or_else(Vec::new, |plan| plan.lines(None).into()),
         choices,
         amounts,
         needs_answers: required > 0,
     }
 }
 
-/// Renders a [`DecisionView`] as a complete semantic [`Document`] following the
-/// Plan Review order (`the change`, numbered tasks, `decided for you`, `out of
-/// scope`, `risks`, `findings`, `your notes`, and `options`).
+/// A decision whole: what it asks, what comes before it, the plan it is about, and what a person
+/// can answer.
 #[must_use]
-pub fn render_decision(view: &DecisionView) -> Document {
+pub fn render_decision(view: &DecisionView, reading: Reading) -> Document {
     // Whoever has the page may not be who answers it, and the view does not say.
     let state_label = match view.open {
         true => Answerer::Unknown.word(Mark::NeedsYou),
@@ -403,6 +470,10 @@ pub fn render_decision(view: &DecisionView) -> Document {
     ))
     .with(prose(&view.question));
 
+    if let Some(detail) = &view.detail {
+        doc = doc.with(prose(detail));
+    }
+
     if !view.operation_inputs.is_empty() {
         doc = doc.with(build_operation_inputs_block(&view.operation_inputs));
     }
@@ -415,11 +486,15 @@ pub fn render_decision(view: &DecisionView) -> Document {
         doc = doc.with(build_config_drift_block(drift));
     }
 
-    for proposed in view
-        .base_criteria
-        .iter()
-        .filter(|c| c.base_status == BaseStatus::Pending)
-    {
+    if let Some(prior) = &view.previous_round {
+        doc = doc.with(build_prior_round_block(prior));
+    }
+
+    if let Some(plan) = &view.plan {
+        doc = with_shown_plan(doc, view, plan, reading);
+    }
+
+    for proposed in proposed_checks(view) {
         doc = doc.with(section(
             format!("Proposed check {}", proposed.criterion_id),
             vec![
@@ -427,14 +502,6 @@ pub fn render_decision(view: &DecisionView) -> Document {
                 kv_block(vec![kv("command", &proposed.command)]),
             ],
         ));
-    }
-
-    if let Some(prior) = &view.previous_round {
-        doc = doc.with(build_prior_round_block(prior));
-    }
-
-    if let Some(plan) = &view.plan {
-        doc = append_plan_places(doc, &BesidePlan::of_decision(view), plan);
     }
 
     if let Some(qdoc) = &view.questions {
@@ -457,7 +524,48 @@ pub fn render_decision(view: &DecisionView) -> Document {
         ));
     }
 
-    doc.with(build_decision_foot_block(view))
+    let foot = build_decision_foot_block(view);
+    let Some(approval) = &view.approval else {
+        return doc.with(foot);
+    };
+    let lines = approval.lines(None);
+    let lines = lines
+        .iter()
+        .map(|line| Block::paragraph(literal::said(line)));
+    let ways = approval.options.iter().map(leeway_line).map(note);
+    lines
+        .fold(doc, Document::with)
+        .with(foot)
+        .with(section(approval.title.clone(), ways.collect()))
+}
+
+/// The checks nobody ran yet that the plan of the decision does not say itself, in the proof of the
+/// step each one is about.
+fn proposed_checks(view: &DecisionView) -> impl Iterator<Item = &BaseCriterionView> {
+    let steps = view.plan.iter().flat_map(|plan| &plan.steps);
+    let said = steps.flat_map(|step| {
+        let criteria = step.criteria.iter();
+        criteria.filter_map(|criterion| match criterion {
+            TaskCriterion::Cmd { cmd, .. } => Some((step.id.as_str(), cmd.as_str())),
+            TaskCriterion::Run { .. } | TaskCriterion::Gone { .. } => None,
+        })
+    });
+    let said: BTreeSet<(&str, &str)> = said.collect();
+    let ahead = view.base_criteria.iter();
+    let ahead = ahead.filter(|check| check.base_status == BaseStatus::Pending);
+    ahead.filter(move |check| !said.contains(&(check.task_id.as_str(), check.command.as_str())))
+}
+
+/// One way to go on with what a plan does not name, for whoever types its value, as in
+/// `yunta decide <run> approve --outside-plan never`: its name, its value and what it does, or why
+/// nobody can pick it here.
+fn leeway_line(option: &LeewayOption) -> String {
+    let LeewayOption { name, value, .. } = option;
+    let now = if option.in_force { " (now)" } else { "" };
+    match &option.blocked {
+        Some(why) => format!("{name} ({value}) [unavailable: {why}]"),
+        None => format!("{name} ({value}){now} - {}", option.says),
+    }
 }
 
 /// What the configuration says now that differs from what the run froze, in the engine's words:
@@ -654,195 +762,97 @@ fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
     section("Since previous round", children)
 }
 
-/// What a page about a plan shows beside the plan itself. A gate has notes, findings and a
-/// recommendation; a plan read on its own has only what its proofs said.
-pub(crate) struct BesidePlan<'a> {
-    base_criteria: &'a [BaseCriterionView],
-    proof_files: &'a BTreeMap<String, String>,
-    findings: &'a [FindingView],
-    notes: &'a [NoteView],
-    recommendation: Option<&'a RecommendationView>,
-    document_deliverers: Option<&'a BTreeMap<String, DocumentDelivererView>>,
-}
-
-impl<'a> BesidePlan<'a> {
-    fn of_decision(view: &'a DecisionView) -> Self {
-        Self {
-            base_criteria: &view.base_criteria,
-            proof_files: &view.proof_files,
-            findings: &view.findings,
-            notes: &view.notes,
-            recommendation: view.recommendation.as_ref(),
-            document_deliverers: Some(&view.document_deliverers),
-        }
-    }
-
-    pub(crate) fn of_plan(plan: &'a RunPlan) -> Self {
-        Self {
-            base_criteria: &plan.base_criteria,
-            proof_files: &plan.proof_files,
-            findings: &[],
-            notes: &[],
-            recommendation: None,
-            document_deliverers: None,
-        }
-    }
-}
-
-pub(crate) fn append_plan_places(
-    mut doc: Document,
-    beside: &BesidePlan<'_>,
-    plan: &TasksDocument,
+/// The plan a gate shows: its card, each step opened with what was said of it, and where it comes
+/// from.
+///
+/// A gate brings no panes, so they are the ones of the plan alone. They cannot say who builds a
+/// step or how long it takes, which its card does.
+fn with_shown_plan(
+    doc: Document,
+    view: &DecisionView,
+    plan: &PlanDocument,
+    reading: Reading,
 ) -> Document {
-    doc = doc.with(build_the_change_block(beside, plan));
-
-    for (idx, task) in plan.tasks.iter().enumerate() {
-        doc = doc.with(build_task_full_block(beside, idx, task));
+    let alone = Telling::alone(plan);
+    let mut panes = alone.panes(Around {
+        in_base: &|_| true,
+        planned_by: None,
+    });
+    for pane in &mut panes.steps {
+        let who = plan.step(&pane.step.id).and_then(|step| step.who.clone());
+        let after = pane.says.pop();
+        pane.says = who.into_iter().chain(after).collect();
     }
-
-    if !plan.choices.is_empty() {
-        doc = doc.with(build_choices_block(beside, plan));
-    }
-    if !plan.out_of_scope.is_empty() {
-        doc = doc.with(build_out_of_scope_block(beside, plan));
-    }
-    if !plan.risks.is_empty() {
-        doc = doc.with(build_risks_block(beside, plan));
-    }
-
-    doc
-}
-
-fn build_the_change_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
-    let mut children = Vec::new();
-    let overview = plan.description.as_deref().unwrap_or(&plan.summary);
-    children.push(prose(overview));
-
-    let mut look_first = Vec::new();
-    for f in beside.findings {
-        if matches!(
-            f.severity,
-            FindingSeverity::Major | FindingSeverity::Blocking
-        ) {
-            let loc = f.location.as_deref().unwrap_or("plan");
-            let status = if f.settled { " (settled)" } else { "" };
-            look_first.push(note(format!(
-                "[{}] {loc}: {}{status}",
-                finding_severity_label(f.severity),
-                f.summary
-            )));
-        }
-    }
-    for t in &plan.tasks {
-        if let Some(reason) = &t.unproven {
-            look_first.push(note(format!(
-                "task {} without proof: {reason}",
-                t.id.as_str()
-            )));
-        }
-    }
-    if !plan.choices.is_empty() {
-        look_first.push(note(counted(
-            plan.choices.len(),
-            "choice decided for you",
-            "choices decided for you",
-        )));
-    }
-    if !look_first.is_empty() {
-        children.push(subsection(Tone::Warning, "look at these first", look_first));
-    }
-
-    if let Some(rec) = beside.recommendation {
-        children.push(note(format!(
-            "recommended by {}: {} ({})",
-            rec.by,
-            rec.option.as_str(),
-            rec.reason
-        )));
-    }
-
-    if let Some(design) = plan.design.as_deref().filter(|d| !d.trim().is_empty()) {
-        children.push(prose(design));
-    }
-
-    if !plan.tasks.is_empty() {
-        let order_rows = plan
-            .tasks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let deps = if t.depends_on.is_empty() {
-                    "independent".to_string()
-                } else {
-                    let ids: Vec<&str> = t.depends_on.iter().map(|d| d.as_str()).collect();
-                    format!("after {}", ids.join(", "))
-                };
-                kv(format!("{}. {}", i + 1, t.id.as_str()), deps)
-            })
-            .collect();
-        children.push(subsection(
-            Tone::Strong,
-            "order of work",
-            vec![kv_block(order_rows)],
-        ));
-    }
-
-    let mut meta = vec![
-        kv("base judgment", base_judgment_text(beside.base_criteria)),
-        kv("tasks", plan.tasks.len().to_string()),
-    ];
-    for (doc_name, deliverer) in beside.document_deliverers.into_iter().flatten() {
-        let who = match (&deliverer.runner, &deliverer.model) {
-            (Some(r), Some(m)) => format!("{r} ({m})"),
-            (Some(r), None) => r.clone(),
-            _ => deliverer.node.as_str().to_string(),
-        };
-        meta.push(kv(format!("delivered {doc_name}"), who));
-    }
-    children.push(kv_block(meta));
-
-    for n in beside.notes.iter().filter(|n| matches!(n.part, Part::Plan)) {
-        children.push(note(format!(
-            "[{}] {}",
-            author_note_label(&n.author),
-            n.text
-        )));
-    }
-
-    section("the change", children)
-}
-
-/// Summarizes a task's base proof state as plain prose.
-fn task_proof_summary_text(beside: &BesidePlan<'_>, task: &TaskItem) -> String {
-    if let Some(reason) = &task.unproven {
-        return format!("unproven: {reason}");
-    }
-    let checks: Vec<_> = beside
-        .base_criteria
-        .iter()
-        .filter(|c| c.task_id == task.id.as_str())
+    let opened = Opened {
+        plan,
+        panes: &panes,
+        base_criteria: &view.base_criteria,
+        proof_files: &view.proof_files,
+        findings: &view.findings,
+        notes: &view.notes,
+    };
+    let delivered = view.document_deliverers.iter();
+    let delivered: Vec<(&str, String)> = delivered
+        .map(|(document, by)| (document.as_str(), who_delivered(by)))
         .collect();
-    if checks.is_empty() {
-        counted(task.criteria.len(), "criterion", "criteria")
-    } else {
-        base_judgment_text(checks)
+    let card = view.card.clone().unwrap_or_else(|| alone.card());
+    let doc = with_card(doc, &card, &opened, reading);
+    doc.with(opened::sources(&panes.sources, &delivered))
+}
+
+fn who_delivered(by: &DocumentDelivererView) -> String {
+    match (&by.runner, &by.model) {
+        (Some(runner), Some(model)) => format!("{runner} · {model}"),
+        (Some(runner), None) => runner.clone(),
+        _ => by.node.to_string(),
     }
+}
+
+/// The card of a plan a person can write on, and each of its steps opened.
+fn with_card(doc: Document, card: &PlanCard, opened: &Opened<'_>, reading: Reading) -> Document {
+    let reader = Reader {
+        reading,
+        writes: true,
+        beside: &|part| opened.beside(part),
+    };
+    let doc = doc.with(card::section_of(card, &reader));
+    opened.steps().fold(doc, Document::with)
+}
+
+/// The plan of a run whole: its card, each step opened, what it touches, what its cost pays for
+/// and where it comes from.
+#[must_use]
+pub fn render_run_plan(shown: &RunPlan, reading: Reading) -> Document {
+    let opened = Opened {
+        plan: &shown.plan,
+        panes: &shown.panes,
+        base_criteria: &shown.base_criteria,
+        proof_files: &shown.proof_files,
+        findings: &[],
+        notes: &[],
+    };
+    with_card(Document::new(), &shown.card, &opened, reading)
+        .with(opened::touches(&shown.panes.touches))
+        .with(opened::cost(&shown.panes.cost))
+        .with(opened::sources(&shown.panes.sources, &[]))
 }
 
 /// What checks said of the base commit. One that has not run on it is counted as such: a plan
 /// whose checks are all ahead would otherwise read as one whose proofs pass without the change.
+/// A test that somebody wrote for a step and that runs a command of its plan is that same check.
 fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView>) -> String {
     let (mut red, mut guards, mut judged, mut ahead) = (0_usize, 0_usize, 0_usize, 0_usize);
-    for check in checks {
+    let mut met = BTreeSet::new();
+    let checks = checks.into_iter();
+    for check in checks.filter(|it| met.insert((&it.task_id, &it.command))) {
         match (check.is_guard, check.base_status) {
-            (_, BaseStatus::Pending) => {
+            (_, BaseStatus::Pending | BaseStatus::Skipped) => {
                 ahead += 1;
                 continue;
             }
             (false, BaseStatus::Red) => red += 1,
             (true, BaseStatus::Green) => guards += 1,
-            (_, BaseStatus::Red | BaseStatus::Green)
-            | (_, BaseStatus::Skipped | BaseStatus::NoResult) => {}
+            (_, BaseStatus::Red | BaseStatus::Green | BaseStatus::NoResult) => {}
         }
         judged += 1;
     }
@@ -853,182 +863,6 @@ fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView
         (0, _) => format!("{ahead} not run on the base"),
         _ => format!("{said}, {ahead} not run on the base"),
     }
-}
-
-fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -> Block {
-    let mut children = Vec::new();
-    for f in beside
-        .findings
-        .iter()
-        .filter(|finding| finding_is_about(finding, task))
-    {
-        children.push(note(format!(
-            "[{}] {}: {}",
-            finding_severity_label(f.severity),
-            f.id,
-            f.summary
-        )));
-    }
-
-    let mut meta = vec![kv("proof", task_proof_summary_text(beside, task))];
-    if !task.depends_on.is_empty() {
-        let deps: Vec<&str> = task.depends_on.iter().map(|d| d.as_str()).collect();
-        meta.push(kv("depends on", deps.join(", ")));
-    }
-    if !task.uses.is_empty() {
-        meta.push(kv("uses", task.uses.join(", ")));
-    }
-    children.push(kv_block(meta));
-
-    for n in beside
-        .notes
-        .iter()
-        .filter(|n| matches!(&n.part, Part::Task { task: t } if t == &task.id))
-    {
-        children.push(note(format!(
-            "[{}] {}",
-            author_note_label(&n.author),
-            n.text
-        )));
-    }
-
-    if !task.criteria.is_empty() {
-        let items: Vec<String> = task
-            .criteria
-            .iter()
-            .map(|c| match c {
-                TaskCriterion::Cmd { cmd, proves, .. } => format!("{proves} [{cmd}]"),
-                TaskCriterion::Run { run, proves, .. } => format!("{proves} [{}]", run.as_str()),
-                TaskCriterion::Gone { gone, proves, .. } => format!("{proves} [gone: {gone}]"),
-            })
-            .collect();
-        children.push(subsection(
-            Tone::Strong,
-            "criteria",
-            vec![list_block(true, items)],
-        ));
-    } else if let Some(reason) = &task.unproven {
-        children.push(note(format!("unproven: {reason}")));
-    }
-
-    let mut task_proof_paths = BTreeSet::new();
-    for c in &task.criteria {
-        let proofs: &[String] = match c {
-            TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => proof,
-            TaskCriterion::Gone { .. } => &[],
-        };
-        for p in proofs {
-            task_proof_paths.insert(p.clone());
-        }
-    }
-    if task_proof_paths.is_empty() {
-        for p in beside.proof_files.keys() {
-            task_proof_paths.insert(p.clone());
-        }
-    }
-    for proof_path in task_proof_paths {
-        if let Some(content) = beside.proof_files.get(&proof_path) {
-            let part = Part::ProofFile {
-                task: task.id.clone(),
-                path: proof_path.clone(),
-            };
-            children.push(proof_block(&proof_path, content, &part, beside.notes));
-        }
-    }
-
-    for change in &task.changes {
-        let part = Part::Change {
-            task: task.id.clone(),
-            path: change.at.clone(),
-        };
-        let code = change.code.as_deref().unwrap_or_default();
-        children.push(change_block(
-            &change.at,
-            &change.what,
-            code,
-            &part,
-            beside.notes,
-        ));
-    }
-
-    let mut detail_rows = Vec::new();
-    if let Some(planner_notes) = &task.notes {
-        detail_rows.push(kv("planner says", planner_notes));
-    }
-    if !task.invariants.is_empty() {
-        detail_rows.push(kv("invariants", task.invariants.join("; ")));
-    }
-    if !task.scope.is_empty() {
-        detail_rows.push(kv("scope", task.scope.join(", ")));
-    }
-    if !detail_rows.is_empty() {
-        children.push(subsection(
-            Tone::Muted,
-            format!("notes on task {}", idx + 1),
-            vec![kv_block(detail_rows)],
-        ));
-    }
-
-    section(
-        format!("{}. {} ({})", idx + 1, task.title, task.id.as_str()),
-        children,
-    )
-}
-
-fn build_choices_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
-    let mut children = Vec::new();
-    for c in &plan.choices {
-        let part = Part::Choice { id: c.id.clone() };
-        let mut rows = vec![kv("question", &c.question), kv("picked", &c.choice)];
-        if !c.alternatives.is_empty() {
-            rows.push(kv("alternatives", c.alternatives.join(", ")));
-        }
-        rows.push(kv("why", &c.why));
-        if !c.answers.is_empty() {
-            rows.push(kv("answers", c.answers.join("; ")));
-        }
-        children.push(kv_block(rows));
-        for n in beside.notes.iter().filter(|n| n.part == part) {
-            children.push(note(format!(
-                "[{}] {}",
-                author_note_label(&n.author),
-                n.text
-            )));
-        }
-    }
-    section("decided for you", children)
-}
-
-fn build_out_of_scope_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
-    let mut children = vec![list_block(true, plan.out_of_scope.clone())];
-    for n in beside
-        .notes
-        .iter()
-        .filter(|n| matches!(n.part, Part::OutOfScope))
-    {
-        children.push(note(format!(
-            "[{}] {}",
-            author_note_label(&n.author),
-            n.text
-        )));
-    }
-    section("out of scope", children)
-}
-
-fn build_risks_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
-    let mut children = vec![list_block(true, plan.risks.clone())];
-    for n in beside
-        .notes
-        .iter()
-        .filter(|n| matches!(n.part, Part::Risks))
-    {
-        children.push(note(format!(
-            "[{}] {}",
-            author_note_label(&n.author),
-            n.text
-        )));
-    }
-    section("risks", children)
 }
 
 fn build_questions_block(qdoc: &QuestionsDocument, answers: &BTreeMap<String, String>) -> Block {
@@ -1132,6 +966,14 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
         children.push(note(format_menu_entry(idx + 1, entry, view)));
         children.extend(entry.grant.as_ref().and_then(grant_choices));
     }
+    let recommended = view
+        .recommendation
+        .iter()
+        .filter(|it| !it.reason.is_empty());
+    children.extend(recommended.map(|it| {
+        let why = format!("{} recommends {}: {}", it.by, it.option, it.reason);
+        note(why)
+    }));
     if let Some(resolved) = &view.resolved_option {
         let mut rows = vec![kv("chosen", resolved.as_str())];
         if let Some(text) = &view.resolved_text {
@@ -1171,11 +1013,13 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
         let nexts: Vec<&str> = entry.next_nodes.iter().map(|n| n.as_str()).collect();
         let mut detail = format!("runs next: {}", nexts.join(", "));
         if let Some(count) = entry.next_task_count {
-            let unit = if count == 1 { "task" } else { "tasks" };
-            detail.push_str(&format!(" ({count} {unit})"));
+            let steps = counted(count, "step", "steps");
+            detail.push_str(&format!(" ({steps})"));
         }
         parts.push(detail);
     }
+
+    parts.extend(entry.leaves_undone.clone());
 
     if !entry.note_routing.is_empty() {
         let carried = entry
@@ -1238,6 +1082,7 @@ pub fn note_destination_lines(dest: &NoteDestination) -> Vec<String> {
     let anchor = note_anchor(&dest.part, dest.passage);
     let target = match (&dest.target_kind[..], dest.target_name.as_deref()) {
         ("no_session" | "none", _) => "reaches no session".to_string(),
+        ("task", Some(name)) => format!("step `{name}`"),
         (kind, Some(name)) => format!("{kind} `{name}`"),
         (kind, None) => kind.to_string(),
     };
@@ -1267,13 +1112,15 @@ pub(crate) fn what_a_retry_repeats(view: &DecisionView) -> String {
 }
 
 /// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, the
-/// amount it grants, what it repeats, where each note goes, the findings it accepts and what of the
-/// plan stayed unread.
+/// amount it grants, what it repeats, what a yes to a plan starts and how far the run goes then,
+/// with `picked` for that plan, where each note goes, the findings it accepts and what of the plan
+/// stayed unread.
 #[must_use]
 pub fn format_confirm_consequences(
     ordinal: usize,
     entry: &DecisionMenuEntry,
     view: &DecisionView,
+    picked: Option<&OutsidePlan>,
     unopened_places: &[String],
 ) -> Vec<String> {
     let written = entry
@@ -1295,6 +1142,8 @@ pub fn format_confirm_consequences(
             [option].into_iter().chain(leads).collect()
         }
     };
+    let approval = crate::run_window::approved_by(view, &entry.option);
+    lines.extend(approval.into_iter().flat_map(|plan| plan.lines(picked)));
     if view.kind == yunta_domain::event::DecisionKind::Failure {
         match entry.option.as_str() {
             "retry" => lines.push(what_a_retry_repeats(view)),
@@ -1357,6 +1206,7 @@ pub const fn finding_severity_label(sev: FindingSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::id::Timestamp;
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::PreflightMode;
     use yunta_protocol::views::{ExecutionPlan, PreflightIssue, PreflightIssueKind, RunOutline};
@@ -1497,7 +1347,7 @@ mod tests {
     fn brief_distinguishes_forwarded_notes_and_skips_withheld_choices() {
         let mut view = crate::stories::sample_plan_review_decision();
         let brief = review_brief(&view);
-        assert!(brief.choices[0].contains("1 task)"));
+        assert!(brief.choices[0].contains("1 step)"));
         assert!(brief.choices[0].contains("forwards 1 note"));
         assert!(!brief.choices[0].contains("no session"));
 
@@ -1558,6 +1408,7 @@ mod tests {
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
             question: "Approve untrusted external input before opening any agent session?".into(),
+            detail: None,
             menu: vec![DecisionMenuEntry {
                 option: OptionId::parse("approve").unwrap(),
                 offered: true,
@@ -1572,9 +1423,12 @@ mod tests {
                 recommended: false,
                 label: "Approve".into(),
                 grant: None,
+                leaves_undone: None,
             }],
             recommendation: None,
             plan: None,
+            card: None,
+            approval: None,
             questions: None,
             document_deliverers: BTreeMap::new(),
             base_criteria: Vec::new(),
@@ -1594,7 +1448,7 @@ mod tests {
             may_not_fit: None,
         };
 
-        let doc = render_decision(&view);
+        let doc = render_decision(&view, Reading::at(Timestamp::example()));
         let term =
             Terminal::new(80, Theme::dark(), ColorDepth::Plain, GlyphSet::Ascii, false).draw(&doc);
         let md = surco_markdown::page(&doc);
@@ -1637,7 +1491,7 @@ mod tests {
             );
         }
 
-        let consequences = format_confirm_consequences(1, &view.menu[0], &view, &[]);
+        let consequences = format_confirm_consequences(1, &view.menu[0], &view, None, &[]);
         assert!(consequences
             .iter()
             .any(|line| line.contains("order-id = \"42\"")));
@@ -1648,7 +1502,7 @@ mod tests {
 
         let mut empty_view = view;
         empty_view.operation_inputs.clear();
-        let empty_doc = render_decision(&empty_view);
+        let empty_doc = render_decision(&empty_view, Reading::at(Timestamp::example()));
         let empty_term =
             Terminal::new(80, Theme::dark(), ColorDepth::Plain, GlyphSet::Ascii, false)
                 .draw(&empty_doc);
@@ -1659,7 +1513,7 @@ mod tests {
         );
         assert!(!empty_md.contains("Operation inputs"), "{empty_md}");
         let empty_consequences =
-            format_confirm_consequences(1, &empty_view.menu[0], &empty_view, &[]);
+            format_confirm_consequences(1, &empty_view.menu[0], &empty_view, None, &[]);
         assert!(
             !empty_consequences
                 .iter()

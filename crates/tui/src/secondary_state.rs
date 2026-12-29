@@ -116,11 +116,7 @@ impl HealthState {
             |f| f.waiting_runs,
         );
         let running_now = flow.map_or_else(
-            || {
-                runs.iter()
-                    .filter(|r| r.status == RunStatus::Running)
-                    .count() as u64
-            },
+            || runs.iter().filter(|r| r.status.goes_on_by_itself()).count() as u64,
             |f| f.running_runs,
         );
         let med_sec = flow.map_or(0.0, |f| (f.median_duration_ms as f64) / MS_PER_SECOND);
@@ -456,11 +452,7 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
         .min(HEALTH_BUCKET_COUNT - 1);
 
         if let Some(slot) = active.get_mut(bucket) {
-            let add = if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
-                1.0
-            } else {
-                0.0
-            };
+            let add = if run.status.is_live() { 1.0 } else { 0.0 };
             *slot = Some(slot.unwrap_or(0.0) + add);
         }
         if let Some(slot) = waiting.get_mut(bucket) {

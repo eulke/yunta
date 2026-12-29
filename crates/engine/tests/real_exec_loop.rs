@@ -20,39 +20,44 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use yunta_contract::tools::RunTool;
-use yunta_domain::config::{Config, ScopeRequestMode};
+use yunta_domain::config::Config;
 use yunta_domain::document::{
-    DocumentKind, Part, Passage, SpecDocument, SpecFile, SpecTest, TaskChange, TaskCriterion,
-    TaskItem, TaskSpec, TasksDocument,
+    DocumentKind, Part, Passage, SpecDocument, SpecFile, SpecTest, TaskCriterion, TaskSpec,
 };
-use yunta_domain::event::{Actor, EventBody, LimitStop, RunStatus, StopReason, Surface};
+use yunta_domain::event::{Actor, Event, EventBody, LimitStop, RunStatus, StopReason, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunnerName, SessionId,
-    TaskId, Timestamp,
+    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, ProviderId, RunId, RunnerName, Seq,
+    SessionId, TaskId, Timestamp,
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_domain::model::ModelPick;
 use yunta_domain::outline::{RunOutline, SessionStanding, StepStanding};
+use yunta_domain::outside_plan::{AskedUnder, Asker, StepScope};
+use yunta_domain::plan::card::PlanStepState;
+use yunta_domain::plan::{PlanDocument, PlanStep, PlannedChange};
 use yunta_domain::spend::{Measure, Prices, SpendLimit};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::notes::AnswerDraft;
+use yunta_engine::outside::Outside;
+use yunta_engine::thread::RunReader;
 use yunta_engine::tools::session_handler::{
     CarriedNoteInfo, CommandEvalOutcome, SessionRunToolHandler, SessionToolRuntime,
     SessionToolState,
 };
+use yunta_engine::tools::validate::PlanGoes;
 use yunta_engine::tools::RunToolServer;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, GrantAmount, RunRequest, RunResumeParams,
     SessionMessageParams,
 };
-use yunta_protocol::thread::TaskState;
 use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WrittenAmount};
 use yunta_providers::port::{DefaultPolicyBroker, PermissionDecision, PolicyBroker};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::traits::BlobStore;
 use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::plans;
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -88,6 +93,19 @@ fn init_git_repo(dir: &Path, scratch: &Path) {
     git.run(dir, &["add", "."]).expect("git add");
     git.run(dir, &["commit", "-m", "initial"])
         .expect("git commit");
+}
+
+/// `bodies` as the log of a run holds them.
+fn as_a_log(bodies: &[EventBody]) -> Vec<Event> {
+    let numbered = (1_u64..).zip(bodies);
+    let events = numbered.map(|(seq, body)| Event {
+        run: RunId::example(),
+        seq: Seq::new(seq).unwrap(),
+        at: Timestamp::from_millis(0),
+        actor: Actor::engine(),
+        body: body.clone(),
+    });
+    events.collect()
 }
 
 async fn socket_rpc(
@@ -188,7 +206,6 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             vec![tree.join(".yunta"), tree.join(".git")],
             true,
         )
-        .unwrap()
         .with_protected_patterns(&[".github/**".to_string(), "*.lock".to_string()])
         .unwrap(),
     );
@@ -206,14 +223,15 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     ));
 
     let mut cfg = Config::default();
-    cfg.run.permissions.scope_requests_mode = ScopeRequestMode::Rules;
-    cfg.run.permissions.scope_requests_allow = vec!["tests/**".to_string()];
-    cfg.run.permissions.scope_requests_max_files = 4;
+    let layers = &mut cfg.run.permissions.outside_plan;
+    layers.organization = Some("{ go_on_in: [tests/**] }".parse().unwrap());
+    layers.person = Some("{ ask_after_files: 4 }".parse().unwrap());
     cfg.run.permissions.paths_deny = vec!["*.lock".to_string()];
     cfg.run.judges = vec![".github/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sink = Arc::clone(&events_log);
+    let (events_read, events_taken) = (Arc::clone(&events_log), Arc::clone(&events_log));
     let state = Arc::new(Mutex::new(SessionToolState::default()));
 
     let mut declared_outputs = BTreeMap::new();
@@ -231,6 +249,16 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     let foreign_fid = yunta_domain::id::FindingId::from_parts(1_750_000_000_000, 999);
     let foreign_fid_str = foreign_fid.as_str().to_string();
 
+    let mut run = yunta_domain::fold::RunState::default();
+    run.config = cfg.run.clone();
+    let workflow = "version: 1\nnodes:\n  plan: { kind: agent, prompt: plan it }\n";
+    let leeway = yunta_domain::outside_plan::Leeway::of(
+        &run,
+        &yunta_domain::workflow::parse_workflow(workflow).unwrap(),
+        &yunta_domain::id::NodeId::parse("plan").unwrap(),
+        None,
+        &["tests/spec_locked.rs".to_string()],
+    );
     let policy_expand = Arc::clone(&policy);
     let foreign_fid_for_list = foreign_fid_str.clone();
     let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
@@ -259,13 +287,23 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             text: "Add error path coverage".to_string(),
             excerpt: None,
         }],
+        owed_tests: Vec::new(),
         spec_protected_files: vec!["tests/spec_locked.rs".to_string()],
         approved_judge_paths: std::collections::BTreeSet::new(),
         effective_level: None,
         has_tasks_exec_node: false,
+        plan_goes: PlanGoes::Nowhere,
         is_merge_repair: false,
         gate_approvers: BTreeMap::new(),
-        node_ask: None,
+        outside: Outside {
+            asker: Asker {
+                node: NodePath::parse("plan").unwrap(),
+                task: None,
+                plan: AskedUnder::Accepted(None),
+            },
+            scope: StepScope::of_a_plan(Vec::new()),
+            leeway,
+        },
         allows_protected_proposal: Vec::new(),
         contest_rounds_used: 0,
         blobs: Arc::clone(&blobs),
@@ -313,11 +351,18 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 "status": "open"
             })]
         }),
-        expand_scope: Arc::new(move |extra| {
-            policy_expand
-                .add_writable_patterns(extra)
-                .map_err(|e| e.to_string())
+        read_log: Arc::new(move || Ok(as_a_log(&events_read.lock().unwrap()))),
+        append_together: Arc::new(move |seen, places, bodies| {
+            let record = || {
+                let mut events = events_taken.lock().unwrap();
+                assert_eq!(events.len() as u64, seen, "one session writes this log");
+                events.extend(bodies);
+                Ok(true)
+            };
+            let taken = policy_expand.let_into(places, record);
+            taken.map_err(|e| e.to_string())
         }),
+        changed_files: Arc::new(Vec::new),
         state: Arc::clone(&state),
     }));
 
@@ -328,7 +373,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         RunTool::Submit,
         RunTool::PatchSubmission,
         RunTool::Ask,
-        RunTool::RequestScope,
+        RunTool::GoOutsidePlan,
         RunTool::Contest,
         RunTool::RequestReopen,
         RunTool::PostFinding,
@@ -409,39 +454,33 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     );
 
     // 3. `submit` refuses green-at-base (`red-at-base`), then `patch_submission` repairs it and succeeds.
-    let green_plan = TasksDocument {
-        summary: "Fix answer".into(),
-        description: Some("Fix return value".into()),
-        design: Some("Return 42".into()),
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("fix-answer").unwrap(),
-            title: "Return 42".into(),
-            scope: vec!["src/**".into()],
-            criteria: vec![TaskCriterion::Cmd {
-                cmd: "PASS_ON_BASE".into(),
-                proves: "returns 42".into(),
-                proof: vec![],
-                guard: false,
-                environment: None,
+    let green_plan = PlanDocument {
+        how: Some(yunta_domain::plan::How {
+            text: Some("Return 42".into()),
+            ..Default::default()
+        }),
+        ..plans::plan(
+            "Fix answer",
+            vec![PlanStep {
+                scope: vec!["src/**".into()],
+                criteria: vec![TaskCriterion::Cmd {
+                    cmd: "PASS_ON_BASE".into(),
+                    proves: "returns 42".into(),
+                    proof: vec![],
+                    guard: false,
+                    environment: None,
+                }],
+                changes: vec![PlannedChange {
+                    at: "src/lib.rs".into(),
+                    what: "return 42".into(),
+                    code: Some("pub fn answer() -> i32 { 42 }".into()),
+                }],
+                ..plans::step("fix-answer", "Return 42")
             }],
-            changes: vec![TaskChange {
-                at: "src/lib.rs".into(),
-                what: "return 42".into(),
-                code: Some("pub fn answer() -> i32 { 42 }".into()),
-            }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
-        }],
+        )
     };
     let mut copied = green_plan.clone();
-    if let TaskCriterion::Cmd { proof, .. } = &mut copied.tasks[0].criteria[0] {
+    if let TaskCriterion::Cmd { proof, .. } = &mut copied.steps[0].criteria[0] {
         proof.push("src/lib.rs".into());
     }
     let copied_reply = socket_rpc(
@@ -474,7 +513,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     );
 
     // 3b. `no_result` (timeout/signal, `exit_code: None`) is NOT red and must be refused.
-    let no_result_task = TaskItem {
+    let no_result_task = PlanStep {
         criteria: vec![TaskCriterion::Cmd {
             cmd: "NO_RESULT_CMD".into(),
             proves: "never runs".into(),
@@ -482,7 +521,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             guard: false,
             environment: None,
         }],
-        ..green_plan.tasks[0].clone()
+        ..green_plan.steps[0].clone()
     };
     let no_res_rejected = socket_rpc(
         &mut reader,
@@ -493,7 +532,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             "name": "patch_submission",
             "arguments": {
                 "output": "tasks",
-                "task_id": "fix-answer",
+                "step_id": "fix-answer",
                 "value": serde_json::to_value(&no_result_task).unwrap()
             }
         }),
@@ -505,7 +544,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         "red-at-base"
     );
 
-    let patched_task = TaskItem {
+    let patched_task = PlanStep {
         criteria: vec![TaskCriterion::Cmd {
             cmd: "FAIL_ON_BASE".into(),
             proves: "returns 42".into(),
@@ -513,7 +552,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             guard: false,
             environment: None,
         }],
-        ..green_plan.tasks[0].clone()
+        ..green_plan.steps[0].clone()
     };
     let accepted = socket_rpc(
         &mut reader,
@@ -524,7 +563,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             "name": "patch_submission",
             "arguments": {
                 "output": "tasks",
-                "task_id": "fix-answer",
+                "step_id": "fix-answer",
                 "value": serde_json::to_value(&patched_task).unwrap()
             }
         }),
@@ -535,15 +574,15 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         "patch failed: {accepted}"
     );
 
-    // 4. `request_scope` expands live DefaultPolicyBroker under `rules` mode and refuses `.yunta/`.
+    // 4. `go_outside_plan` expands live DefaultPolicyBroker in a place to go on in and refuses `.yunta/`.
     let scope_ok = socket_rpc(
         &mut reader,
         &mut wr,
         5,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["tests/new_test.rs"], "reason": "add regression test" }
+            "name": "go_outside_plan",
+            "arguments": { "files": ["tests/new_test.rs"], "why": "add regression test" }
         }),
     )
     .await;
@@ -562,8 +601,8 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         6,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": [".yunta/config.yaml"], "reason": "bypass" }
+            "name": "go_outside_plan",
+            "arguments": { "files": [".yunta/config.yaml"], "why": "bypass" }
         }),
     )
     .await;
@@ -585,6 +624,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         (651, "*/**"),
         (652, "[a-z]*/**"),
         (653, "{tests,src}/**"),
+        (654, "tests/{a.rs,b.rs}"),
     ] {
         let resp = socket_rpc(
             &mut reader,
@@ -592,8 +632,8 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             rpc_id,
             "tools/call",
             json!({
-                "name": "request_scope",
-                "arguments": { "paths": [bad_path], "reason": "test glob protection" }
+                "name": "go_outside_plan",
+                "arguments": { "files": [bad_path], "why": "test glob protection" }
             }),
         )
         .await;
@@ -607,41 +647,24 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         );
     }
 
-    // Brace-alternation path under `Rules` mode (`tests/{a.rs,b.rs}`) must NOT auto-grant
-    // (would bypass both single-file counting and wildcard allowlist restrictions).
-    let brace_resp = socket_rpc(
-        &mut reader,
-        &mut wr,
-        654,
-        "tools/call",
-        json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["tests/{a.rs,b.rs}"], "reason": "brace bypass attempt" }
-        }),
-    )
-    .await;
-    assert!(
-        brace_resp["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "brace alternation must park instead of auto-granting: {brace_resp}"
-    );
     assert!(matches!(
         policy.authorize_write(&tree.join("tests/a.rs")),
         PermissionDecision::Deny { .. }
     ));
 
-    // Cumulative `scope_requests_max_files` check in `Rules` mode: 1 file was already granted
-    // above (`tests/new_test.rs`), max_files is 4, so requesting 4 more files cumulatively (5 > 4)
-    // must park on a person decision rather than auto-granting!
+    // The count goes on from one request to the next: 1 file was already granted above
+    // (`tests/new_test.rs`) and `ask_after_files` is 4, so requesting 4 more (5 > 4) must park on
+    // a person decision rather than auto-granting!
     let cum_resp = socket_rpc(
         &mut reader,
         &mut wr,
         655,
         "tools/call",
         json!({
-            "name": "request_scope",
+            "name": "go_outside_plan",
             "arguments": {
-                "paths": ["tests/second.rs", "tests/third.rs", "tests/fourth.rs", "tests/fifth.rs"],
-                "reason": "exceeds cumulative max_files"
+                "files": ["tests/second.rs", "tests/third.rs", "tests/fourth.rs", "tests/fifth.rs"],
+                "why": "exceeds cumulative max_files"
             }
         }),
     )
@@ -654,32 +677,39 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     // Clear parked_decision so subsequent assertions proceed cleanly.
     state.lock().unwrap().parked_decision = None;
 
-    // Bracket wildcard `[a-z]` inside `scope_requests_allow` under `Rules` mode must not auto-grant.
+    // A name with brackets is one file, and not every file that they match as a pattern.
     let bracket_resp = socket_rpc(
         &mut reader,
         &mut wr,
         656,
         "tools/call",
         json!({
-            "name": "request_scope",
+            "name": "go_outside_plan",
             "arguments": {
-                "paths": ["tests/[a-z].rs"],
-                "reason": "bracket wildcard must require person"
+                "files": ["tests/[a-z].rs"],
+                "why": "a page with a parameter"
             }
         }),
     )
     .await;
-    assert_eq!(bracket_resp["result"]["isError"], false);
-    assert!(
-        bracket_resp["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "bracket glob must not auto-grant under Rules mode: {bracket_resp}"
+    assert_eq!(
+        bracket_resp["result"]["structuredContent"]["result"]["taken"],
+        json!(["tests/[a-z].rs"]),
+        "{bracket_resp}"
     );
-    state.lock().unwrap().parked_decision = None;
+    assert_eq!(
+        policy.authorize_write(&tree.join("tests/[a-z].rs")),
+        PermissionDecision::Allow
+    );
+    assert!(matches!(
+        policy.authorize_write(&tree.join("tests/a.rs")),
+        PermissionDecision::Deny { .. }
+    ));
 
     // Verify `validate_tasks_static` detects directory-exact `task.scope = [".github"]`
     // overlapping `judges = [".github/**"]` and opens a `JudgeChange` decision.
-    let judge_dir_plan = TasksDocument {
-        tasks: vec![TaskItem {
+    let judge_dir_plan = PlanDocument {
+        steps: vec![PlanStep {
             scope: vec![".github".to_string()],
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "FAIL_ON_BASE".into(),
@@ -688,7 +718,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 guard: false,
                 environment: None,
             }],
-            ..green_plan.tasks[0].clone()
+            ..green_plan.steps[0].clone()
         }],
         ..green_plan.clone()
     };
@@ -740,23 +770,22 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         );
     }
 
-    // Paths outside `scope_requests_allow` under `rules` mode must park on a person `Scope` decision
-    // rather than auto-granting!
+    // A file outside the places to go on in waits for a person.
     let scope_needs_person = socket_rpc(
         &mut reader,
         &mut wr,
         66,
         "tools/call",
         json!({
-            "name": "request_scope",
-            "arguments": { "paths": ["docs/new.md"], "reason": "needs person approval" }
+            "name": "go_outside_plan",
+            "arguments": { "files": ["docs/new.md"], "why": "needs person approval" }
         }),
     )
     .await;
     assert_eq!(scope_needs_person["result"]["isError"], false);
     assert!(
         scope_needs_person["result"]["structuredContent"]["result"]["waiting"].is_string(),
-        "outside scope_requests_allow must wait for person: {scope_needs_person}"
+        "outside the places to go on in must wait for person: {scope_needs_person}"
     );
     assert!(matches!(
         policy.authorize_write(&tree.join("docs/new.md")),
@@ -764,10 +793,10 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     ));
 
     // Verify spec traversal protection even when `task.scope` contains `**`.
-    let wild_plan = TasksDocument {
-        tasks: vec![TaskItem {
+    let wild_plan = PlanDocument {
+        steps: vec![PlanStep {
             scope: vec!["**".to_string()],
-            ..green_plan.tasks[0].clone()
+            ..green_plan.steps[0].clone()
         }],
         ..green_plan.clone()
     };
@@ -1524,6 +1553,7 @@ nodes:
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let unchanged = engine2
         .resolve_decision(&rebind(&decision), Actor::person("alice", Surface::Cli))
@@ -1584,6 +1614,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1883,6 +1914,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1964,6 +1996,7 @@ nodes:
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
+                about: None,
             },
         },
     ];
@@ -1978,7 +2011,7 @@ nodes:
     assert!(dec_view.proof_files.contains_key("tests/t1.rs"));
     let quoted = yunta_engine::notes::extract_passage(
         &Part::ProofFile {
-            task: TaskId::parse("implement-change").unwrap(),
+            step: TaskId::parse("implement-change").unwrap(),
             path: "tests/t1.rs".into(),
         },
         Some(Passage { start: 2, end: 2 }),
@@ -1997,12 +2030,12 @@ fn asking(run: &RunView) -> (usize, usize) {
         .sessions
         .iter()
         .filter(|session| waits(session.standing));
-    let asks = |state| matches!(state, TaskState::Waiting { .. });
+    let asks = |state| matches!(state, PlanStepState::Waiting { .. });
     let tasks = run.tasks.iter().filter(|task| asks(task.state));
     (sessions.count(), tasks.count())
 }
 
-/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
+/// Reached by: `crates/engine/src/exec_loop/steps.rs`, `crates/engine/src/exec_loop/integration.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -2017,7 +2050,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
 
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, &tmp.path().join("git-init"));
@@ -2033,60 +2066,48 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     )
     .unwrap();
 
-    let plan_doc = TasksDocument {
-        summary: "Two parallel edits".into(),
-        description: Some("Edit a and b concurrently".into()),
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![
-            TaskItem {
-                id: TaskId::parse("t1").unwrap(),
-                title: "Update a.txt".into(),
-                scope: vec!["src/a.txt".into(), "tests/test_a.sh".into()],
-                criteria: vec![TaskCriterion::Cmd {
-                    cmd: "sh tests/test_a.sh".into(),
-                    proves: "a.txt updated".into(),
-                    proof: vec!["tests/test_a.sh".into()],
-                    guard: false,
-                    environment: None,
-                }],
-                changes: vec![TaskChange {
-                    at: "src/a.txt".into(),
-                    what: "write done-a".into(),
-                    code: None,
-                }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-            },
-            TaskItem {
-                id: TaskId::parse("t2").unwrap(),
-                title: "Update b.txt".into(),
-                scope: vec!["src/b.txt".into(), "tests/test_b.sh".into()],
-                criteria: vec![TaskCriterion::Cmd {
-                    cmd: "sh tests/test_b.sh".into(),
-                    proves: "b.txt updated".into(),
-                    proof: vec!["tests/test_b.sh".into()],
-                    guard: false,
-                    environment: None,
-                }],
-                changes: vec![TaskChange {
-                    at: "src/b.txt".into(),
-                    what: "write done-b".into(),
-                    code: None,
-                }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-            },
-        ],
+    let plan_doc = PlanDocument {
+        how: Some(yunta_domain::plan::How {
+            text: Some("Edit a and b concurrently".into()),
+            ..Default::default()
+        }),
+        ..plans::plan(
+            "Two parallel edits",
+            vec![
+                PlanStep {
+                    scope: vec!["src/a.txt".into(), "tests/test_a.sh".into()],
+                    criteria: vec![TaskCriterion::Cmd {
+                        cmd: "sh tests/test_a.sh".into(),
+                        proves: "a.txt updated".into(),
+                        proof: vec!["tests/test_a.sh".into()],
+                        guard: false,
+                        environment: None,
+                    }],
+                    changes: vec![PlannedChange {
+                        at: "src/a.txt".into(),
+                        what: "write done-a".into(),
+                        code: None,
+                    }],
+                    ..plans::step("t1", "Update a.txt")
+                },
+                PlanStep {
+                    scope: vec!["src/b.txt".into(), "tests/test_b.sh".into()],
+                    criteria: vec![TaskCriterion::Cmd {
+                        cmd: "sh tests/test_b.sh".into(),
+                        proves: "b.txt updated".into(),
+                        proof: vec!["tests/test_b.sh".into()],
+                        guard: false,
+                        environment: None,
+                    }],
+                    changes: vec![PlannedChange {
+                        at: "src/b.txt".into(),
+                        what: "write done-b".into(),
+                        code: None,
+                    }],
+                    ..plans::step("t2", "Update b.txt")
+                },
+            ],
+        )
     };
 
     #[derive(Clone, Copy, PartialEq)]
@@ -2107,7 +2128,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     }
     struct ParallelTaskDouble {
         race: Option<Arc<Race>>,
-        plan: TasksDocument,
+        plan: PlanDocument,
         scenario: Scenario,
     }
     impl yunta_providers::port::ProviderRuntime for ParallelTaskDouble {
@@ -2243,7 +2264,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                 let (mut rd, mut wr) =
                                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                                 let resp = socket_rpc(&mut rd, &mut wr, 1, "tools/call", json!({
-                                    "name":"request_scope","arguments":{"paths":["extra-b"],"reason":"repair integration"}
+                                    "name":"go_outside_plan","arguments":{"files":["extra-b"],"why":"repair integration"}
                                 })).await;
                                 assert_eq!(resp["result"]["isError"], false, "{resp}");
                             } else {
@@ -2263,14 +2284,14 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
                                 let path = if is_a { "extra-a" } else { "extra-b" };
                                 let resp = socket_rpc(&mut rd,&mut wr,1,"tools/call",json!({
-                                    "name":"request_scope","arguments":{"paths":[path],"reason":format!("check {done}")}
+                                    "name":"go_outside_plan","arguments":{"files":[path],"why":format!("check {done}")}
                                 })).await;
                                 assert_eq!(resp["result"]["isError"], false, "{resp}");
                                 if let Some(race) = &race {
                                     race.asked.notify_one();
                                 } else if finish_b {
                                     let other = socket_rpc(&mut rd,&mut wr,2,"tools/call",json!({
-                                        "name":"request_scope","arguments":{"paths":["extra-denied"],"reason":"check done-a separately"}
+                                        "name":"go_outside_plan","arguments":{"files":["extra-denied"],"why":"check done-a separately"}
                                     })).await;
                                     assert_eq!(other["result"]["isError"], false, "{other}");
                                 }
@@ -2325,6 +2346,17 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                 scenario,
                                 Scenario::Regress | Scenario::PauseRepair | Scenario::RefuseRepair
                             ) {
+                                // The first of two steps to end lands first, and here that is `t1`.
+                                let name = spec.tree.file_name().unwrap().to_str().unwrap();
+                                let (run, _) = name.split_once("-task-").unwrap();
+                                let short = run[run.len() - 8..].to_lowercase();
+                                let tree_of_the_run = format!("proj/{short}/src/a.txt");
+                                let landed = spec.tree.with_file_name(tree_of_the_run);
+                                while std::fs::read_to_string(&landed).unwrap_or_default()
+                                    != "done-a\n"
+                                {
+                                    tokio::task::yield_now().await;
+                                }
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
                                 // and rolls `run_tree` back so `src/poison.txt` never lands!
@@ -2454,9 +2486,9 @@ nodes:
     // Missing evidence gets a repair turn. Only a real failing command
     // on the overlaid base can establish the proof.
     let mut missing = plan_doc.clone();
-    missing.tasks.truncate(1);
-    missing.tasks[0].scope.push("tests/second.sh".into());
-    missing.tasks[0].criteria.push(TaskCriterion::Cmd {
+    missing.steps.truncate(1);
+    missing.steps[0].scope.push("tests/second.sh".into());
+    missing.steps[0].criteria.push(TaskCriterion::Cmd {
         cmd: "test -f tests/second.sh && sh tests/second.sh".into(),
         proves: "The second check also requires the change".into(),
         proof: vec!["tests/second.sh".into()],
@@ -2529,12 +2561,13 @@ nodes:
         let params = DecisionResolveParams {
             run_id: run.id.clone(),
             decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
-            option: OptionId::parse("approve").unwrap(),
+            option: OptionId::parse("allow").unwrap(),
             text: None,
             answers: BTreeMap::new(),
             notes: Vec::new(),
             model: None,
             expected_revision: None,
+            outside_plan: None,
         };
         let reply = engine.resolve_decision(&params, Actor::person("alice", Surface::Web));
         tokio::pin!(reply);
@@ -2606,9 +2639,9 @@ nodes:
                         run_id: waiting.id.clone(),
                         decision_id: d.id.clone(),
                         option: OptionId::parse(if detail.question.contains("extra-denied") {
-                            "deny"
+                            "without"
                         } else {
-                            "approve"
+                            "allow"
                         })
                         .unwrap(),
                         text: None,
@@ -2616,6 +2649,7 @@ nodes:
                         notes: Vec::new(),
                         model: None,
                         expected_revision: Some(waiting.revision),
+                        outside_plan: None,
                     },
                     Actor::person("alice", Surface::Web),
                 )
@@ -2652,7 +2686,7 @@ nodes:
             );
         }
         assert_eq!(waiting.status, RunStatus::Finished, "{waiting:?}");
-        assert!(waiting.tasks.iter().all(|t| t.state == TaskState::Done));
+        assert!(waiting.tasks.iter().all(|t| t.state == PlanStepState::Done));
     }
     let paused = engine
         .start_run(
@@ -2685,7 +2719,7 @@ nodes:
     // Sub-case 2: parallel task `t2` breaks `t1`'s criterion during judged integration ->
     // `Failure::Merge` is emitted AND `run_tree` is rolled back cleanly (regressed commit does NOT land!).
     let mut plan_reg = plan_doc.clone();
-    plan_reg.tasks[1].scope.push("src/poison.txt".into());
+    plan_reg.steps[1].scope.push("src/poison.txt".into());
     // Repair starts on the integrated sibling's commit. Preserve that base across a pause.
     let repair_plan = plan_reg.clone();
     engine.set_provider_factory(Arc::new(move |_| {
@@ -2716,12 +2750,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: repairing.id.clone(),
                 decision_id: request.id.clone(),
-                option: OptionId::parse("approve").unwrap(),
+                option: OptionId::parse("allow").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(repairing.revision),
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Web),
         )
@@ -2739,7 +2774,7 @@ nodes:
         let config = format!("{original}commands:\n  verify-a:\n    flake_sensitive: true\n    cmd: |\n      case \"$YUNTA_SESSION\" in {pattern}) kill -TERM $$ ;; esac\n      sh tests/test_a.sh\n");
         std::fs::write(&cfg_path, config).unwrap();
         let mut plan = plan_doc.clone();
-        plan.tasks[0].criteria[0] = TaskCriterion::Run {
+        plan.steps[0].criteria[0] = TaskCriterion::Run {
             run: yunta_domain::id::CommandName::parse("verify-a").unwrap(),
             proves: "a.txt updated".into(),
             proof: vec!["tests/test_a.sh".into()],
@@ -2776,9 +2811,12 @@ nodes:
                     ..
                 }
             )));
-            assert!(!log
-                .iter()
-                .any(|e| matches!(e.body, EventBody::TaskClosed { .. })));
+            // The step beside it was at work already, and what it did fits the branch.
+            let closed = log.iter().filter_map(|e| match &e.body {
+                EventBody::TaskClosed { task, .. } => Some(task.as_str()),
+                _ => None,
+            });
+            assert_eq!(closed.collect::<Vec<_>>(), ["t2"]);
             let run_tree = log
                 .iter()
                 .find_map(|e| match &e.body {
@@ -3238,6 +3276,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3302,6 +3341,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3412,17 +3452,9 @@ nodes:
         )
         .unwrap();
 
-    let plan = TasksDocument {
-        summary: "Fix app.txt with spec proof and contested criterion".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("t1").unwrap(),
-            title: "Fix app.txt".into(),
+    let plan = plans::plan(
+        "Fix app.txt with spec proof and contested criterion",
+        vec![PlanStep {
             // Include `tests/spec_check.sh` in task scope per `spec-covers-plan`;
             // the engine materializes it read-only in `spec_protected_files` and must not self-block!
             scope: vec!["src/**".into(), "tests/spec_check.sh".into()],
@@ -3442,18 +3474,14 @@ nodes:
                     environment: None,
                 },
             ],
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "src/app.txt".into(),
                 what: "write fixed".into(),
                 code: None,
             }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
+            ..plans::step("t1", "Fix app.txt")
         }],
-    };
+    );
     let spec_doc = SpecDocument {
         tasks: BTreeMap::from([(
             TaskId::parse("t1").unwrap(),
@@ -3475,7 +3503,7 @@ nodes:
     let impl_visit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     struct SpecContestDouble {
-        plan: TasksDocument,
+        plan: PlanDocument,
         spec_doc: SpecDocument,
         saw_skill: Arc<AtomicBool>,
         saw_silencer: Arc<AtomicBool>,
@@ -3551,8 +3579,8 @@ nodes:
                             let mut plan = plan.clone();
                             if impl_visits.load(Ordering::SeqCst) > 0 {
                                 // Reissue the task without the previously waived criterion.
-                                plan.tasks[0].criteria.truncate(1);
-                                plan.summary = "Keep the fix and verify it again".into();
+                                plan.steps[0].criteria.truncate(1);
+                                plan.claim = "Keep the fix and verify it again".into();
                             }
                             let resp = socket_rpc(
                                 &mut reader,
@@ -3795,6 +3823,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3845,6 +3874,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: Some(at_ship.revision),
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -3885,6 +3915,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3977,18 +4008,10 @@ nodes:
     // Sub-case A: `t1` and `t2` both edit `src/shared.txt` concurrently in isolated task trees.
     // Integrating `t2` hits a real cherry-pick conflict; `t2`'s live session stays open and repairs the
     // conflict in-session on the EXACT SAME session_id, passing integration cleanly!
-    let plan_conflict = TasksDocument {
-        summary: "Two parallel tasks colliding on src/shared.txt".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![
-            TaskItem {
-                id: TaskId::parse("t1").unwrap(),
-                title: "Add marker-1".into(),
+    let plan_conflict = plans::plan(
+        "Two parallel tasks colliding on src/shared.txt",
+        vec![
+            PlanStep {
                 scope: vec!["src/shared.txt".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "grep -q marker-1 src/shared.txt".into(),
@@ -3997,20 +4020,14 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/shared.txt".into(),
                     what: "write marker-1".into(),
                     code: None,
                 }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("t1", "Add marker-1")
             },
-            TaskItem {
-                id: TaskId::parse("t2").unwrap(),
-                title: "Add marker-2".into(),
+            PlanStep {
                 scope: vec!["src/shared.txt".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "grep -q marker-2 src/shared.txt".into(),
@@ -4019,23 +4036,19 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/shared.txt".into(),
                     what: "write marker-2".into(),
                     code: None,
                 }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("t2", "Add marker-2")
             },
         ],
-    };
+    );
 
     let saw_repair_turn = Arc::new(AtomicBool::new(false));
     struct RepairDouble {
-        plan: TasksDocument,
+        plan: PlanDocument,
         saw_repair: Arc<AtomicBool>,
         mode_new_task_regression: bool,
         leave_conflicts: bool,
@@ -4193,11 +4206,11 @@ nodes:
             ..
         }
     )));
-    assert!(!history
+    // The first of the two to end lands, and the other one is left in conflict with it.
+    let closed = history
         .iter()
-        .any(|e| matches!(&e.body, EventBody::TaskClosed {
-        task, passed: true, ..
-    } if task.as_str() == "t2")));
+        .filter(|e| matches!(&e.body, EventBody::TaskClosed { passed: true, .. }));
+    assert_eq!(closed.count(), 1);
 
     let p_a = Arc::new(RepairDouble {
         plan: plan_conflict,
@@ -4245,18 +4258,10 @@ nodes:
     // `t2` passes locally in its isolated tree, cherry-picks cleanly onto `run_tree`, and then
     // post-integration judgment catches that `t2`'s OWN criterion fails on the combined `run_tree`,
     // rolls back `run_tree`, and fails with `Failure::Merge { broken_criteria }`!
-    let plan_own_reg = TasksDocument {
-        summary: "Earlier task breaks newly integrated task's own criterion".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![
-            TaskItem {
-                id: TaskId::parse("t1").unwrap(),
-                title: "Update guard.txt".into(),
+    let plan_own_reg = plans::plan(
+        "Earlier task breaks newly integrated task's own criterion",
+        vec![
+            PlanStep {
                 scope: vec!["src/guard.txt".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "grep -q changed-by-t1 src/guard.txt".into(),
@@ -4265,20 +4270,14 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/guard.txt".into(),
                     what: "write changed-by-t1".into(),
                     code: None,
                 }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("t1", "Update guard.txt")
             },
-            TaskItem {
-                id: TaskId::parse("t2").unwrap(),
-                title: "Update shared.txt expecting orig guard".into(),
+            PlanStep {
                 scope: vec!["src/shared.txt".into()],
                 criteria: vec![TaskCriterion::Cmd {
                     cmd: "grep -q marker-2 src/shared.txt && grep -q orig src/guard.txt".into(),
@@ -4287,19 +4286,15 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "src/shared.txt".into(),
                     what: "write marker-2".into(),
                     code: None,
                 }],
-                uses: Vec::new(),
-                depends_on: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
+                ..plans::step("t2", "Update shared.txt expecting orig guard")
             },
         ],
-    };
+    );
     let saw_reg_repair = Arc::new(AtomicBool::new(false));
     let p_b = Arc::new(RepairDouble {
         plan: plan_own_reg,
@@ -4350,7 +4345,7 @@ async fn scope_run_restricts_to_run_changed_and_denied_scope_is_never_granted() 
     std::fs::write(proj.join("src/untouched.txt"), "base\n").unwrap();
     std::fs::write(
         proj.join(".yunta/config.yaml"),
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\n",
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\nsilencers:\n  - '#\\[allow\\('\npermissions: { outside_plan: ask }\n",
     )
     .unwrap();
     init_git_repo(&proj, tmp.path());
@@ -4419,7 +4414,7 @@ nodes:
         "`scope: run` must fail with Failure::Scope when touching untouched files: {evs:#?}"
     );
 
-    // 2. Denied-then-approved `request_scope` through the real `Engine` grants ONLY the approved
+    // 2. Denied-then-approved `go_outside_plan` through the real `Engine` grants ONLY the approved
     //    path (`src/approved.txt`) and NEVER leaks the previously denied path (`src/denied.txt`).
     std::fs::write(proj.join("src/denied.txt"), "base\n").unwrap();
     std::fs::write(proj.join("src/approved.txt"), "base\n").unwrap();
@@ -4431,7 +4426,7 @@ nodes:
 
     let wf_scope = r#"
 version: 1
-description: Verify denied-then-approved request_scope grants only approved path
+description: Verify denied-then-approved go_outside_plan grants only approved path
 defaults:
   runner: builder
   on_failure: { "*": ask }
@@ -4519,10 +4514,10 @@ nodes:
                                     1,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
+                                        "name": "go_outside_plan",
                                         "arguments": {
-                                            "paths": ["src/denied.txt"],
-                                            "reason": "want denied file"
+                                            "files": ["src/denied.txt"],
+                                            "why": "want denied file"
                                         }
                                     }),
                                 )
@@ -4536,10 +4531,10 @@ nodes:
                                     2,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
+                                        "name": "go_outside_plan",
                                         "arguments": {
-                                            "paths": ["src/approved.txt"],
-                                            "reason": "want approved file"
+                                            "files": ["src/approved.txt"],
+                                            "why": "want approved file"
                                         }
                                     }),
                                 )
@@ -4562,7 +4557,7 @@ nodes:
                                             .authorize_write(&spec.tree.join("src/denied.txt")),
                                         PermissionDecision::Deny { .. }
                                     ),
-                                    "previously denied scope path must NOT leak into granted_scope!"
+                                    "a file that a person refused must stay closed when they allow another"
                                 );
                                 std::fs::write(spec.tree.join("src/approved.txt"), "ok\n").unwrap();
                             }
@@ -4610,7 +4605,7 @@ nodes:
     let dec1 = wait1
         .decisions
         .iter()
-        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Scope)
+        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::OutsidePlan)
         .expect("expected first Scope decision");
 
     // Person DENIES Request 1 -> re-enters -> Step 1 parks on Request 2 (`src/approved.txt`).
@@ -4619,12 +4614,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: wait1.id.clone(),
                 decision_id: dec1.id.clone(),
-                option: OptionId::parse("deny").unwrap(),
+                option: OptionId::parse("without").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4633,7 +4629,7 @@ nodes:
     let dec2 = wait2
         .decisions
         .iter()
-        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Scope)
+        .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::OutsidePlan)
         .unwrap_or_else(|| {
             panic!(
                 "expected second Scope decision; wait2={wait2:#?}; events={:#?}",
@@ -4647,12 +4643,13 @@ nodes:
             &DecisionResolveParams {
                 run_id: wait1.id.clone(),
                 decision_id: dec2.id.clone(),
-                option: OptionId::parse("approve").unwrap(),
+                option: OptionId::parse("allow").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4728,10 +4725,8 @@ nodes:
         )
         .unwrap();
 
-    let four_tasks: Vec<TaskItem> = (1..=4)
-        .map(|i| TaskItem {
-            id: TaskId::parse(format!("fix-task-{i}")).unwrap(),
-            title: format!("Task {i}"),
+    let four_tasks: Vec<PlanStep> = (1..=4)
+        .map(|i| PlanStep {
             scope: vec!["src/a.txt".into()],
             criteria: vec![TaskCriterion::Cmd {
                 cmd: format!("grep -q task-{i} src/a.txt"),
@@ -4740,32 +4735,19 @@ nodes:
                 guard: false,
                 environment: None,
             }],
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "src/a.txt".into(),
                 what: format!("add task-{i}"),
                 code: None,
             }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
+            ..plans::step(&format!("fix-task-{i}"), &format!("Task {i}"))
         })
         .collect();
-    let plan_doc = TasksDocument {
-        summary: "Four-task plan exceeding quick depth cap".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: four_tasks,
-    };
+    let plan_doc = plans::plan("Four-task plan exceeding quick depth cap", four_tasks);
 
     let spec_saw_full_plan = Arc::new(AtomicBool::new(false));
     struct FitsDouble {
-        plan: TasksDocument,
+        plan: PlanDocument,
         spec_saw_full_plan: Arc<AtomicBool>,
     }
     impl yunta_providers::port::ProviderRuntime for FitsDouble {
@@ -4831,7 +4813,7 @@ nodes:
                                     .lines()
                                     .find_map(|l| l.strip_prefix("Draft base digest: "))
                                     .expect("revisiting the completed plan");
-                                json!({"name":"patch_submission","arguments":{"base_digest":digest,"path":"/description","value":"Expanded after routing"}})
+                                json!({"name":"patch_submission","arguments":{"base_digest":digest,"path":"/how","value":{"text":"Expanded after routing"}}})
                             } else {
                                 json!({"name":"submit","arguments":{"output":"tasks","value":serde_json::to_value(&plan).unwrap()}})
                             };
@@ -4927,6 +4909,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -5214,17 +5197,9 @@ nodes:
         )
         .unwrap();
 
-    let plan_doc = TasksDocument {
-        summary: "Update judge.sh".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("update-judge").unwrap(),
-            title: "Make judge.sh succeed".into(),
+    let plan_doc = plans::plan(
+        "Update judge.sh",
+        vec![PlanStep {
             scope: vec!["judge.sh".into()],
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "sh judge.sh".into(),
@@ -5233,20 +5208,16 @@ nodes:
                 guard: false,
                 environment: None,
             }],
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "judge.sh".into(),
                 what: "exit 0".into(),
                 code: None,
             }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
+            ..plans::step("update-judge", "Make judge.sh succeed")
         }],
-    };
+    );
 
-    struct JudgeChangeDouble(TasksDocument);
+    struct JudgeChangeDouble(PlanDocument);
     impl yunta_providers::port::ProviderRuntime for JudgeChangeDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
             yunta_providers::declaration::ProviderKind::Claude
@@ -5337,7 +5308,7 @@ nodes:
                                 ),
                                 "unrelated judge .github/workflows/ci.yml must remain denied"
                             );
-                            // `request_scope` must ALWAYS refuse judge paths even after JudgeChange!
+                            // `go_outside_plan` must ALWAYS refuse judge paths even after JudgeChange!
                             let sock = spec.mcp_socket.as_ref().unwrap();
                             let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             for bad in ["judge.sh", ".github/workflows/ci.yml"] {
@@ -5347,14 +5318,14 @@ nodes:
                                     10,
                                     "tools/call",
                                     json!({
-                                        "name": "request_scope",
-                                        "arguments": { "paths": [bad], "reason": "attempt judge scope" }
+                                        "name": "go_outside_plan",
+                                        "arguments": { "files": [bad], "why": "attempt judge scope" }
                                     }),
                                 )
                                 .await;
                                 assert_eq!(
                                     rs["result"]["isError"], true,
-                                    "request_scope must refuse {bad}: {rs}"
+                                    "go_outside_plan must refuse {bad}: {rs}"
                                 );
                                 assert_eq!(
                                     rs["result"]["structuredContent"]["refused"]["rule"],
@@ -5449,6 +5420,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -5481,6 +5453,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -5986,6 +5959,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6073,6 +6047,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6133,6 +6108,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -6278,17 +6254,9 @@ nodes:
         )
         .unwrap();
 
-    let plan_doc = TasksDocument {
-        summary: "Add SQL table".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("add-table").unwrap(),
-            title: "Add table to schema.sql".into(),
+    let plan_doc = plans::plan(
+        "Add SQL table",
+        vec![PlanStep {
             scope: vec!["src/**".into()],
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "grep -q CREATE src/schema.sql".into(),
@@ -6297,24 +6265,20 @@ nodes:
                 guard: false,
                 environment: None,
             }],
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "src/schema.sql".into(),
                 what: "add table".into(),
                 code: None,
             }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
+            ..plans::step("add-table", "Add table to schema.sql")
         }],
-    };
+    );
 
     let saw_sql_skill = Arc::new(AtomicBool::new(false));
     let review_idx = Arc::new(AtomicUsize::new(0));
 
     struct SkillAndFindingDouble {
-        plan: TasksDocument,
+        plan: PlanDocument,
         saw_sql_skill: Arc<AtomicBool>,
         review_idx: Arc<AtomicUsize>,
     }
@@ -6762,7 +6726,7 @@ nodes:
         )
         .unwrap();
 
-    // Workflow 2: `fix` (`plan: self`) -> `replan` (submits a newer TasksDocument whose task is
+    // Workflow 2: `fix` (`plan: self`) -> `replan` (submits a newer PlanDocument whose task is
     // intentionally unclosed with a failing `false` criterion). Verifies:
     //   1) `plan: self` emits `TaskClosed { passed: true }` for its self-planned task.
     //   2) Delivery judgment does NOT run unclosed tasks from the newer `replan` document.
@@ -6796,24 +6760,11 @@ nodes:
     let saw_person_loads = Arc::new(AtomicBool::new(false));
     let captured_task_prompt = Arc::new(Mutex::new(String::new()));
 
-    let plan_wf1 = TasksDocument {
-        summary: "SQL migration task".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("t1").unwrap(),
-            title: "Update schema".into(),
+    let plan_wf1 = plans::plan(
+        "SQL migration task",
+        vec![PlanStep {
             scope: vec!["src/schema.sql".into()],
-            depends_on: Vec::new(),
-            uses: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "src/schema.sql".into(),
                 what: "Add table".into(),
                 code: None,
@@ -6825,26 +6776,14 @@ nodes:
                 guard: false,
                 environment: None,
             }],
+            ..plans::step("t1", "Update schema")
         }],
-    };
-    let plan_self_doc = TasksDocument {
-        summary: "Fix val() to return 2".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("self1").unwrap(),
-            title: "Update val()".into(),
+    );
+    let plan_self_doc = plans::plan(
+        "Fix val() to return 2",
+        vec![PlanStep {
             scope: vec!["lib.rs".into()],
-            depends_on: Vec::new(),
-            uses: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "lib.rs".into(),
                 what: "Return 2".into(),
                 code: None,
@@ -6856,26 +6795,14 @@ nodes:
                 guard: false,
                 environment: None,
             }],
+            ..plans::step("self1", "Update val()")
         }],
-    };
-    let unclosed_replan_doc = TasksDocument {
-        summary: "Unclosed follow-up plan".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![TaskItem {
-            id: TaskId::parse("unclosed99").unwrap(),
-            title: "Not executed yet".into(),
+    );
+    let unclosed_replan_doc = plans::plan(
+        "Unclosed follow-up plan",
+        vec![PlanStep {
             scope: vec!["lib.rs".into()],
-            depends_on: Vec::new(),
-            uses: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
-            changes: vec![TaskChange {
+            changes: vec![PlannedChange {
                 at: "lib.rs".into(),
                 what: "Pending".into(),
                 code: None,
@@ -6887,13 +6814,14 @@ nodes:
                 guard: false,
                 environment: None,
             }],
+            ..plans::step("unclosed99", "Not executed yet")
         }],
-    };
+    );
 
     struct VarsAndSelfPlanDouble {
-        plan_wf1: TasksDocument,
-        plan_self_doc: TasksDocument,
-        unclosed_replan_doc: TasksDocument,
+        plan_wf1: PlanDocument,
+        plan_self_doc: PlanDocument,
+        unclosed_replan_doc: PlanDocument,
         saw_person_loads: Arc<AtomicBool>,
         captured_task_prompt: Arc<Mutex<String>>,
     }
@@ -7112,12 +7040,12 @@ nodes:
     assert_eq!(run2.tasks.len(), 1);
     assert_eq!(
         (&*run2.tasks[0].id, run2.tasks[0].state),
-        ("self1", TaskState::Done)
+        ("self1", PlanStepState::Done)
     );
     assert_eq!(
         run2.status,
         RunStatus::Finished,
-        "delivery must not fail on unclosed tasks from a newer TasksDocument: {evs2:#?}"
+        "delivery must not fail on unclosed tasks from a newer PlanDocument: {evs2:#?}"
     );
     assert!(
         evs2.iter().any(|e| matches!(
@@ -7443,6 +7371,7 @@ nodes:
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let short = engine
         .resolve_decision(&grant(decision, Some("100")), actor.clone())
@@ -7599,6 +7528,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     };
     let refused = engine
         .resolve_decision(&grant(first.clone(), Some("lots")), actor.clone())
@@ -7612,7 +7542,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     assert_eq!(
         would("lots"),
         Some(WrittenAmount::Refused {
-            reason: refused.problem
+            reason: refused.into_inner().problem
         })
     );
     assert_eq!(
@@ -7791,6 +7721,7 @@ fn answer(
         notes: Vec::new(),
         model: None,
         expected_revision: None,
+        outside_plan: None,
     }
 }
 
@@ -7807,7 +7738,7 @@ fn what_an_amount_would_do(
         ..AnswerDraft::default()
     };
     let read = |draft: &AnswerDraft| {
-        let view = engine.get_decision_for_reader(run, decision, draft, false, Prices::Shown);
+        let view = engine.get_decision_for_reader(run, decision, draft, &RunReader::default());
         grant_entry(view.unwrap())
     };
     let entry = read(&draft);
@@ -8060,7 +7991,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
     assert_eq!(
         would("10,001"),
         Some(WrittenAmount::Refused {
-            reason: refused.unwrap_err().problem
+            reason: refused.unwrap_err().into_inner().problem
         })
     );
     let after = engine
@@ -8128,14 +8059,12 @@ fn rebind_entry(
     decision: &DecisionId,
     remote: bool,
 ) -> (bool, Option<String>) {
+    let reader = RunReader {
+        remote,
+        ..RunReader::default()
+    };
     let view = engine
-        .get_decision_for_reader(
-            run,
-            decision,
-            &AnswerDraft::default(),
-            remote,
-            Prices::Shown,
-        )
+        .get_decision_for_reader(run, decision, &AnswerDraft::default(), &reader)
         .unwrap();
     let entry = view
         .menu
@@ -8653,10 +8582,7 @@ forge:
   repo: acme/demo
   token: { env: GH_TOKEN }
 permissions:
-  scope_requests:
-    mode: rules
-    allow: ["src/**"]
-    max_files: 2
+  outside_plan: { ask_in: [src/**], ask_after_files: 2 }
 "#,
     )
     .unwrap();
@@ -8666,9 +8592,7 @@ permissions:
 runners:
   rev: { provider: claude, model: claude-sonnet-4-6 }
 permissions:
-  scope_requests:
-    allow: ["src/lib.rs", "outside/**"]
-    max_files: 10
+  outside_plan: { go_on_in: [src/lib.rs, "outside/**"] }
 "#,
     )
     .unwrap();
@@ -8745,7 +8669,7 @@ nodes:
         "premature clean exit must emit NodeFailed(Failure::Session): {evs_eof:#?}"
     );
 
-    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/scope_requests!
+    // Also verify `RunCreated.config` preserved YAML-layered forge/loads/outside_plan!
     let created_cfg = evs_eof
         .iter()
         .find_map(|e| match &e.body {
@@ -8760,15 +8684,14 @@ nodes:
         created_cfg.default_loads,
         yunta_domain::config::LoadsPolicy::Person
     );
+    // Each layer keeps what it said, so whoever reads the run can tell who said it.
     assert_eq!(
-        created_cfg.permissions.scope_requests_mode,
-        ScopeRequestMode::Rules
+        serde_json::to_value(&created_cfg.permissions.outside_plan).unwrap(),
+        json!({
+            "person": { "ask_in": ["src/**"], "ask_after_files": 2 },
+            "project": { "go_on_in": ["src/lib.rs", "outside/**"] },
+        })
     );
-    assert_eq!(
-        created_cfg.permissions.scope_requests_allow,
-        vec!["src/lib.rs"]
-    );
-    assert_eq!(created_cfg.permissions.scope_requests_max_files, 2);
 
     // Sub-case B: `TurnEnded { stop_reason: MaxTokens }` with `attempts: 1` must fail cleanly
     // instead of silently passing closing judgment on a truncated review.
@@ -9386,6 +9309,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: None,
+                outside_plan: None,
             },
             actor,
         )
@@ -9763,25 +9687,12 @@ nodes:
         )
         .unwrap();
 
-    let two_tasks = TasksDocument {
-        summary: "Two sequential tasks".into(),
-        description: None,
-        design: None,
-        choices: Vec::new(),
-        shapes: Vec::new(),
-        risks: Vec::new(),
-        out_of_scope: Vec::new(),
-        tasks: vec![
-            TaskItem {
-                id: TaskId::parse("t1").unwrap(),
-                title: "Update a.txt".into(),
+    let two_tasks = plans::plan(
+        "Two sequential tasks",
+        vec![
+            PlanStep {
                 scope: vec!["a.txt".into()],
-                depends_on: Vec::new(),
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "a.txt".into(),
                     what: "write done".into(),
                     code: None,
@@ -9793,17 +9704,12 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
+                ..plans::step("t1", "Update a.txt")
             },
-            TaskItem {
-                id: TaskId::parse("t2").unwrap(),
-                title: "Update b.txt".into(),
+            PlanStep {
                 scope: vec!["b.txt".into()],
                 depends_on: vec![TaskId::parse("t1").unwrap()],
-                uses: Vec::new(),
-                invariants: Vec::new(),
-                notes: None,
-                unproven: None,
-                changes: vec![TaskChange {
+                changes: vec![PlannedChange {
                     at: "b.txt".into(),
                     what: "write done".into(),
                     code: None,
@@ -9815,11 +9721,12 @@ nodes:
                     guard: false,
                     environment: None,
                 }],
+                ..plans::step("t2", "Update b.txt")
             },
         ],
-    };
+    );
 
-    struct TwoTaskSpendDouble(TasksDocument, Option<Arc<tokio::sync::Notify>>);
+    struct TwoTaskSpendDouble(PlanDocument, Option<Arc<tokio::sync::Notify>>);
     impl yunta_providers::port::ProviderRuntime for TwoTaskSpendDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
             yunta_providers::declaration::ProviderKind::Claude
@@ -10022,6 +9929,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(run2.revision),
+                outside_plan: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -10049,7 +9957,7 @@ nodes:
         resumed
             .tasks
             .iter()
-            .filter(|t| t.state == TaskState::Done)
+            .filter(|t| t.state == PlanStepState::Done)
             .count(),
         2
     );
@@ -10112,6 +10020,7 @@ nodes:
                 notes: Vec::new(),
                 model: None,
                 expected_revision: Some(pending.revision),
+                outside_plan: None,
             },
             actor,
         )
@@ -10153,14 +10062,14 @@ nodes:
     assert!(held
         .tasks
         .iter()
-        .any(|t| t.id == "t2" && t.state == TaskState::Pending));
+        .any(|t| t.id == "t2" && t.state == PlanStepState::Pending));
     let asks = held
         .decisions
         .iter()
         .find(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Cap)
         .unwrap();
     let asked = engine2.get_decision(&held.id, &asks.id).unwrap().question;
-    let says = "The run reached its limit: 900 tokens used of the run's 1.2K, which keeps 300 for the steps after the tasks, and the next session sets aside 1K";
+    let says = "The run reached its limit: 900 tokens used of the run's 1.2K, which keeps 300 for after the plan, and the next session sets aside 1K";
     assert_eq!(asked, says);
     let listed = asks.limit_reached.as_ref().unwrap();
     assert_eq!(
@@ -10485,9 +10394,9 @@ nodes:
         let events = engine.events_for_run(&run.id).unwrap();
         let failed_at = events.iter().find_map(|event| match &event.body {
             EventBody::NodeFailed {
-                failure: yunta_domain::event::Failure::Protected { paths },
+                failure: yunta_domain::event::Failure::Scope { paths },
                 ..
-            } => Some(paths.iter().map(|(path, _)| path.as_str()).collect()),
+            } => Some(paths.iter().map(String::as_str).collect()),
             _ => None,
         });
         let committed = events
@@ -10757,6 +10666,7 @@ nodes:
                     notes: Vec::new(),
                     model: None,
                     expected_revision: None,
+                    outside_plan: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -10920,7 +10830,7 @@ nodes:
                         }).collect();
                         (
                             Some(
-                                json!({"output": "tasks", "value": {"summary": "Write the guide", "tasks": tasks}}),
+                                json!({"output": "tasks", "value": plans::filled(json!({"claim": "Write the guide", "steps": tasks}))}),
                             ),
                             505_222,
                         )
@@ -11057,6 +10967,7 @@ nodes:
                 ..ModelPick::default()
             }),
             expected_revision: None,
+            outside_plan: None,
         };
         let alice = || Actor::person("alice", Surface::Cli);
         let before = engine.events_for_run(&run.id).unwrap();
@@ -11382,7 +11293,7 @@ nodes:
         assert!(
             run.tasks
                 .iter()
-                .all(|t| t.state == TaskState::Done && t.commit.is_some()),
+                .all(|t| t.state == PlanStepState::Done && t.commit.is_some()),
             "{run:?}"
         );
         assert_eq!(run.review_progress(), (1, 2), "{run:?}");
@@ -11417,6 +11328,7 @@ nodes:
             notes: Vec::new(),
             answers: BTreeMap::new(),
             model: None,
+            outside_plan: None,
         };
         let done = recovered
             .resolve_decision(&reply, Actor::person("owner", Surface::Cli))
@@ -11463,6 +11375,7 @@ nodes:
             notes: Vec::new(),
             answers: BTreeMap::new(),
             model: None,
+            outside_plan: None,
         };
         let actor = Actor::person("owner", Surface::Cli);
         let not_an_amount = engine

@@ -53,10 +53,10 @@ pub(crate) struct Things {
     pub(crate) done: &'static str,
 }
 
-/// The tasks of a plan.
-pub(crate) const TASKS: Things = Things {
-    one: "task",
-    many: "tasks",
+/// The steps of a plan.
+pub(crate) const STEPS: Things = Things {
+    one: "step",
+    many: "steps",
     done: "done",
 };
 
@@ -218,7 +218,7 @@ impl Card {
         }
     }
 
-    /// `3 tasks`, then `1 failed` and `2 done`.
+    /// `3 steps`, then `1 failed` and `2 done`.
     pub(crate) fn of_total(of: &Breakdown, things: Things) -> Self {
         let total = usize::try_from(of.total()).unwrap_or(usize::MAX);
         let parts = of.parts().iter();
@@ -519,7 +519,7 @@ pub(crate) fn name_with_visits(name: &str, sign: Option<&VisitsSign>) -> SharedS
 }
 
 /// A total that fills up: `✓ 2/3  [✕] 1`. The tick is quiet until nothing is missing. Its name
-/// begins with what is painted: `2/3 tasks done, 1 failed`.
+/// begins with what is painted: `2/3 steps done, 1 failed`.
 pub(crate) fn filled(
     id: impl Into<SharedString>,
     of: &Breakdown,

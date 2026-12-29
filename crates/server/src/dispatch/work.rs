@@ -1017,7 +1017,7 @@ impl Dispatcher {
         match self.engine.get_run(id).map(|r| r.status) {
             Ok(RunStatus::Finished) => WorkStatus::Finished,
             Ok(RunStatus::Stopped) => WorkStatus::Stopped,
-            Ok(RunStatus::Running | RunStatus::Waiting) => WorkStatus::Running,
+            Ok(RunStatus::Running | RunStatus::Waiting | RunStatus::Held) => WorkStatus::Running,
             Ok(RunStatus::Closed) | Err(_) => WorkStatus::Closed,
         }
     }

@@ -1573,6 +1573,7 @@ runners:
             });
             let said = read.problems.iter().map(|problem| {
                 let r = problem.refusal();
+                let r = r.into_inner();
                 match r.fix {
                     Some(fix) => format!("{} {fix}", r.problem),
                     None => r.problem,
