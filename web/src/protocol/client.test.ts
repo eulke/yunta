@@ -10,7 +10,6 @@ import {
   isProtocolErrorShape,
   isReadOnlyRole,
   isUnauthenticatedError,
-  normalizeProtocolError,
   YuntaRpcError,
   YuntaWebClient,
 } from "./client";
@@ -312,20 +311,23 @@ describe("YuntaWebClient", () => {
       false,
     );
 
-    const direct = normalizeProtocolError(
-      {
-        code: "internal",
-        rule: "internal",
-        problem: "An internal daemon error occurred.",
-        fix: "Retry with fault ID.",
-        fault_id: "flt_abc",
-        retry_after_ms: 500,
-        data: { trace: false },
-      },
-      "unavailable",
-      "Fallback problem.",
-      500,
-    );
+    const client = new YuntaWebClient({
+      fetchImpl: async () =>
+        Response.json(
+          {
+            code: "internal",
+            rule: "internal",
+            problem: "An internal daemon error occurred.",
+            fix: "Retry with fault ID.",
+            fault_id: "flt_abc",
+            retry_after_ms: 500,
+            data: { trace: false },
+          },
+          { status: 500 },
+        ),
+    });
+    const direct: unknown = await client.call("daemon.status", {}).catch((error: unknown) => error);
+    if (!(direct instanceof YuntaRpcError)) throw new Error("Expected a structured daemon error");
     expect(direct.message).toBe("An internal daemon error occurred.");
     expect(direct.problem).toBe("An internal daemon error occurred.");
     expect(direct.fix).toBe("Retry with fault ID.");

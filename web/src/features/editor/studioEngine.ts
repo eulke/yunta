@@ -6,7 +6,7 @@ const unavailable: ProtocolError = {
   code: "unavailable",
   rule: "workflow_engine_unavailable",
   problem: "Workflow engine unavailable.",
-  fix: "You can still use the YAML editor. Retry to load the workflow map.",
+  fix: "Your YAML is still available. Retry to load the workflow map.",
 };
 
 export function useStudioEngine() {
@@ -14,6 +14,7 @@ export function useStudioEngine() {
     queryKey: ["studio-engine"],
     queryFn: loadDomainWasm,
     staleTime: Infinity,
+    networkMode: "always",
     retry: false,
   });
   return { data, error: isError ? unavailable : null, refetch };

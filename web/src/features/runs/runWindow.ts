@@ -18,7 +18,7 @@
 import { type Breakdown, breakdownOf, doneOf, type Noun, totalOf } from "../../lib/breakdown";
 import { formatRunnerChange, isLive, partKey, resumes, shortRunId } from "../../lib/format";
 import { marked, markedAs, type SCREEN_MARKS, wordOf } from "../../lib/marks";
-import { presentInline } from "../../lib/presentError";
+import { inlineText, presentInline } from "../../lib/presentError";
 import { counted } from "../../lib/words";
 import { hasMinimumRole } from "../../protocol/client";
 import {
@@ -118,7 +118,7 @@ import {
   type Writer,
 } from "../models/relay";
 import { capital } from "../models/words";
-import { isLostStartResponse, LOST_START_RESPONSE } from "../new-run/newRun";
+import { presentStartError } from "../new-run/newRun";
 import { startsAgain } from "./limitWords";
 import { closestLimit, limitToRaise } from "./runView";
 import { about, due, span } from "./timeWords";
@@ -5212,8 +5212,7 @@ export class RunWindow {
     const followUp = this.startsAFollowUp;
     this.followUpRefused ||= followUp;
     this.startsAFollowUp = false;
-    const line =
-      followUp && isLostStartResponse(error) ? LOST_START_RESPONSE : presentInline(error);
+    const line = followUp ? inlineText(presentStartError(error)) : presentInline(error);
     this.done = [bad(line)];
     return NOTHING;
   }

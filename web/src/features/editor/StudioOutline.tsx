@@ -100,7 +100,7 @@ export function StudioOutline({
             />
           ) : engine.error ? (
             <ErrorBanner error={engine.error} onRetry={() => void engine.refetch()} />
-          ) : engine.isLoading ? (
+          ) : !engine.data ? (
             <LoadingSkeleton label="Loading workflow map" rows={5} />
           ) : !graph?.nodes.length ? (
             <p role="status">

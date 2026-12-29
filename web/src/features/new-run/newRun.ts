@@ -335,21 +335,23 @@ export function wayOutLabel(wayOut: WayOut): string {
 /** What the daemon answered instead of what it was asked for. */
 export type DaemonError = ProtocolError;
 
-/** Lost-response headline and recovery guidance shown when `run.start` drops after transmission. */
-export const LOST_START_RESPONSE =
-  "Yunta lost the connection before confirming whether the run started. Check runs.";
-
-/**
- * Whether `error` represents a transport failure after `run.start` may have left the client,
- * where the daemon may already have started the run.
- */
-export function isLostStartResponse(error: DaemonError): boolean {
-  return (
-    error.code === "unavailable" &&
-    (error.rule === "daemon_disconnected" ||
-      error.rule === "request_timeout" ||
-      error.rule === "http_body")
-  );
+/** A failed start can still create a run if the reply is lost. */
+export function presentStartError(error: DaemonError): PresentedError {
+  const presented = presentError(error);
+  if (
+    (error.code === "unavailable" &&
+      (error.rule === "daemon_disconnected" ||
+        error.rule === "request_timeout" ||
+        error.rule === "http_body")) ||
+    (error.code === "internal" && error.rule === "invalid_rpc_response")
+  ) {
+    return {
+      problem: "Yunta lost the connection before confirming whether the run started.",
+      fix: "Check runs.",
+      technical: presented.technical,
+    };
+  }
+  return presented;
 }
 
 /** A run's request and workflow, to start another like it. */
@@ -2305,13 +2307,9 @@ export class NewRun {
         offer({ at: "elsewhere", action: { kind: "inspect_workflow", workflow: "" } });
       }
     }
-    if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
-      if (this.start.fromStart && isLostStartResponse(this.start.error)) {
-        say("Yunta lost the connection before confirming whether the run started.", "Check runs.");
-      } else {
-        const presented = presentError(this.start.error);
-        say(sentence(presented.problem), presented.fix ? sentence(presented.fix) : "");
-      }
+    const failure = this.failedError();
+    if (failure) {
+      say(sentence(failure.problem), failure.fix ? sentence(failure.fix) : "");
       offerHere({ kind: "try_again" });
     }
     const issues = this.issues().filter((issue) => this.fieldNamed(issue) === null);
@@ -2369,7 +2367,9 @@ export class NewRun {
    */
   failedError(): PresentedError | null {
     if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
-      return presentError(this.start.error);
+      return this.start.fromStart
+        ? presentStartError(this.start.error)
+        : presentError(this.start.error);
     }
     return null;
   }

@@ -1,5 +1,5 @@
-import { isProtocolErrorShape, YuntaRpcError } from "../protocol/client";
-import { PROTOCOL_ERROR_CODES, type ProtocolErrorCode } from "../protocol/generated";
+import { isProtocolErrorCode } from "../protocol/client";
+import type { ProtocolErrorCode } from "../protocol/generated";
 
 /**
  * Allowlisted diagnostic metadata extracted from an error for copyable technical details.
@@ -33,10 +33,6 @@ const DEFAULT_PROBLEM_BY_CODE: Readonly<Record<ProtocolErrorCode, string>> = {
   internal: "An internal daemon error occurred.",
 };
 
-function isProtocolErrorCode(value: unknown): value is ProtocolErrorCode {
-  return typeof value === "string" && (PROTOCOL_ERROR_CODES as readonly string[]).includes(value);
-}
-
 function nonEmptyTrimmed(value: unknown): string | undefined {
   if (typeof value !== "string") {
     return undefined;
@@ -45,96 +41,40 @@ function nonEmptyTrimmed(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function validRetryAfterMs(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function buildTechnical(
-  code: ProtocolErrorCode,
-  rule?: string,
-  faultId?: string,
-  retryAfterMs?: number,
-): TechnicalDetails {
-  return {
-    code,
-    ...(rule !== undefined ? { rule } : {}),
-    ...(faultId !== undefined ? { faultId } : {}),
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-  };
-}
-
-/**
- * Extracts a clean human headline, optional recovery guidance, and strictly allowlisted
- * technical metadata from `error`. Unknown `rule` values fall back by `ProtocolErrorCode`,
- * and `error.data` never enters `TechnicalDetails`.
- */
+/** Only the named diagnostic fields can reach the clipboard. */
 export function presentError(error: unknown): PresentedError {
-  if (error instanceof YuntaRpcError) {
-    const code = isProtocolErrorCode(error.code) ? error.code : "internal";
-    const problem = nonEmptyTrimmed(error.problem) ?? DEFAULT_PROBLEM_BY_CODE[code];
-    const fix = nonEmptyTrimmed(error.fix);
-    const rule = nonEmptyTrimmed(error.rule);
-    const faultId = nonEmptyTrimmed(error.faultId);
-    const retryAfterMs = validRetryAfterMs(error.retryAfterMs);
+  if (typeof error !== "object" || error === null) {
     return {
-      problem,
-      ...(fix !== undefined ? { fix } : {}),
-      technical: buildTechnical(code, rule, faultId, retryAfterMs),
+      problem: nonEmptyTrimmed(error) ?? DEFAULT_PROBLEM_BY_CODE.internal,
+      technical: { code: "internal" },
     };
   }
 
-  if (isProtocolErrorShape(error)) {
-    const raw = error as Record<string, unknown>;
-    const code = isProtocolErrorCode(raw.code) ? raw.code : "internal";
-    const problem = nonEmptyTrimmed(raw.problem) ?? DEFAULT_PROBLEM_BY_CODE[code];
-    const fix = nonEmptyTrimmed(raw.fix);
-    const rule = nonEmptyTrimmed(raw.rule);
-    const faultId = nonEmptyTrimmed(raw.faultId) ?? nonEmptyTrimmed(raw.fault_id);
-    const retryAfterMs =
-      validRetryAfterMs(raw.retryAfterMs) ?? validRetryAfterMs(raw.retry_after_ms);
-    return {
-      problem,
-      ...(fix !== undefined ? { fix } : {}),
-      technical: buildTechnical(code, rule, faultId, retryAfterMs),
-    };
-  }
-
-  if (error instanceof Error) {
-    const problem = nonEmptyTrimmed(error.message) ?? DEFAULT_PROBLEM_BY_CODE.internal;
-    return {
-      problem,
-      technical: buildTechnical("internal"),
-    };
-  }
-
-  if (typeof error === "string") {
-    const problem = nonEmptyTrimmed(error) ?? DEFAULT_PROBLEM_BY_CODE.internal;
-    return {
-      problem,
-      technical: buildTechnical("internal"),
-    };
-  }
-
-  if (typeof error === "object" && error !== null) {
-    const obj = error as Record<string, unknown>;
-    const code = isProtocolErrorCode(obj.code) ? obj.code : "internal";
-    const problem =
-      nonEmptyTrimmed(obj.problem) ?? nonEmptyTrimmed(obj.message) ?? DEFAULT_PROBLEM_BY_CODE[code];
-    const fix = nonEmptyTrimmed(obj.fix);
-    const rule = nonEmptyTrimmed(obj.rule);
-    const faultId = nonEmptyTrimmed(obj.faultId) ?? nonEmptyTrimmed(obj.fault_id);
-    const retryAfterMs =
-      validRetryAfterMs(obj.retryAfterMs) ?? validRetryAfterMs(obj.retry_after_ms);
-    return {
-      problem,
-      ...(fix !== undefined ? { fix } : {}),
-      technical: buildTechnical(code, rule, faultId, retryAfterMs),
-    };
-  }
-
+  const code = "code" in error && isProtocolErrorCode(error.code) ? error.code : "internal";
+  const headline =
+    "problem" in error ? error.problem : "message" in error ? error.message : undefined;
+  const fix = "fix" in error ? nonEmptyTrimmed(error.fix) : undefined;
+  const rule = "rule" in error ? nonEmptyTrimmed(error.rule) : undefined;
+  const faultId = nonEmptyTrimmed(
+    "faultId" in error ? error.faultId : "fault_id" in error ? error.fault_id : undefined,
+  );
+  const delay =
+    "retryAfterMs" in error
+      ? error.retryAfterMs
+      : "retry_after_ms" in error
+        ? error.retry_after_ms
+        : undefined;
   return {
-    problem: DEFAULT_PROBLEM_BY_CODE.internal,
-    technical: buildTechnical("internal"),
+    problem: nonEmptyTrimmed(headline) ?? DEFAULT_PROBLEM_BY_CODE[code],
+    ...(fix ? { fix } : {}),
+    technical: {
+      code,
+      ...(rule ? { rule } : {}),
+      ...(faultId ? { faultId } : {}),
+      ...(typeof delay === "number" && Number.isSafeInteger(delay) && delay >= 0
+        ? { retryAfterMs: delay }
+        : {}),
+    },
   };
 }
 
