@@ -230,7 +230,6 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
     cfg.run.judges = vec![".github/**".to_string()];
 
     let events_log: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_sink = Arc::clone(&events_log);
     let (events_read, events_taken) = (Arc::clone(&events_log), Arc::clone(&events_log));
     let state = Arc::new(Mutex::new(SessionToolState::default()));
 
@@ -313,11 +312,6 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             Vec::new(),
         )),
         rag_search: None,
-        append_event: Arc::new(move |body| {
-            let mut guard = events_sink.lock().unwrap();
-            guard.push(body);
-            Ok(guard.len() as u64)
-        }),
         next_decision_id: Arc::new(DecisionId::example),
         next_finding_id: {
             let ctr = Arc::new(AtomicUsize::new(1));
@@ -326,24 +320,29 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 yunta_domain::id::FindingId::from_parts(1_750_000_000_000, n)
             })
         },
+        has_base_checkout: true,
         eval_command: Arc::new(|cmd, _cmd_name, _target| {
-            if cmd.contains("NO_RESULT") {
-                return Ok(CommandEvalOutcome {
-                    passed: false,
-                    exit_code: None,
-                    distilled: "command timed out".to_string(),
+            Box::pin(async move {
+                if cmd.contains("NO_RESULT") {
+                    return Ok(CommandEvalOutcome {
+                        passed: false,
+                        exit_code: None,
+                        distilled: "command timed out".to_string(),
+                        output_digest: None,
+                    });
+                }
+                let passed = cmd.contains("PASS");
+                Ok(CommandEvalOutcome {
+                    passed,
+                    exit_code: Some(if passed { 0 } else { 1 }),
+                    distilled: if passed { "ok" } else { "failed" }.to_string(),
                     output_digest: None,
-                });
-            }
-            let passed = cmd.contains("PASS");
-            Ok(CommandEvalOutcome {
-                passed,
-                exit_code: Some(if passed { 0 } else { 1 }),
-                distilled: if passed { "ok" } else { "failed" }.to_string(),
-                output_digest: None,
+                })
             })
         }),
-        live_check: Arc::new(|_filter| Ok(json!({ "passed": true, "red": [] }))),
+        live_check: Arc::new(|_filter| {
+            Box::pin(async move { Ok(json!({ "passed": true, "red": [] })) })
+        }),
         list_findings: Arc::new(move |_include_closed| {
             vec![json!({
                 "id": foreign_fid_for_list,
@@ -352,7 +351,8 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             })]
         }),
         read_log: Arc::new(move || Ok(as_a_log(&events_read.lock().unwrap()))),
-        append_together: Arc::new(move |seen, places, bodies| {
+        append_together: Arc::new(move |log, places, bodies| {
+            let seen = log.last().map_or(0, |event| event.seq.get());
             let record = || {
                 let mut events = events_taken.lock().unwrap();
                 assert_eq!(events.len() as u64, seen, "one session writes this log");
@@ -360,7 +360,9 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 Ok(true)
             };
             let taken = policy_expand.let_into(places, record);
-            taken.map_err(|e| e.to_string())
+            taken
+                .map(|ok| ok.then_some(seen + 1))
+                .map_err(|e| e.to_string())
         }),
         changed_files: Arc::new(Vec::new),
         state: Arc::clone(&state),

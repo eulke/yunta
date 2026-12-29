@@ -1,16 +1,26 @@
 //! Stateful live-session [`RunToolHandler`] implementing every Yunta run tool.
+//!
+//! A call publishes related events in one checked append. A person can interrupt the turn in
+//! the log before the provider hears about it. If that write wins, the call reads the interrupt
+//! on retry and leaves the session unchanged.
+
+mod submission;
+
+pub use crate::exec_loop::closing::BaseChecks;
+use submission::PendingSubmission;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 use yunta_contract::tools::RunTool;
 use yunta_domain::config::Config;
 use yunta_domain::document::{
-    DocumentKind, FindingItem, FindingLocation, FindingsDocument, QuestionsDocument,
-    RecommendationDocument, SpecDocument, TaskCriterion,
+    DocumentKind, FindingItem, FindingLocation, QuestionsDocument, SpecDocument, TaskCriterion,
 };
 use yunta_domain::event::{DecisionKind, DecisionOption, Event, EventBody, NoteKey, TaskRef};
 use yunta_domain::id::{
@@ -31,32 +41,41 @@ use crate::owed_tests::Reviewer;
 use crate::tools::schemas::{
     AnswerTestToolParams, GoOutsidePlanToolParams, OutsideFileParam, TestFindingParam,
 };
-use crate::tools::validate::{
-    self, apply_submission_patch, find_outside_the_tests, read_as, validate_recommendation,
-    validate_spec_for_run, Mistakes, PlanAsked, PlanGoes,
-};
-use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
+use crate::tools::validate::{self, read_as, PlanGoes};
+use crate::tools::{KnowledgeRunToolHandler, RunToolHandler, ToolCall, ToolFuture};
 
-/// Callback supplied by the engine to run a confined base/proof/head/check command synchronously
-/// from inside a tool handler (such as `red-at-base`, `spec-red`, `finding-fails-now`, and `check`).
+/// A quarter of the observed three-minute MCP timeout leaves room for delivery and retries.
+const TOOL_WAIT: Duration = Duration::from_secs(45);
+
+/// Run one confined command on the checkout chosen by the criterion.
 pub type CommandCheckFn = Arc<
-    dyn Fn(&str, Option<&CommandName>, CommandEvalTarget) -> Result<CommandEvalOutcome, String>
+    dyn for<'a> Fn(
+            String,
+            Option<CommandName>,
+            CommandEvalTarget<'a>,
+        ) -> BoxFuture<'a, Result<CommandEvalOutcome, String>>
         + Send
         + Sync,
 >;
 
+struct CriterionCommand {
+    cmd: String,
+    name: Option<CommandName>,
+    guard: bool,
+}
+
 /// Target tree on which a criterion or check command should run.
-#[derive(Debug, Clone)]
-pub enum CommandEvalTarget {
+#[derive(Debug)]
+pub enum CommandEvalTarget<'a> {
     /// Clean tree at the run's base commit.
-    Base,
+    Base(&'a mut BaseChecks),
     /// Clean tree at base commit with `files` overlaid for proof-phase checks.
     ProofOverBase { files: Vec<(String, String)> },
     /// Current live session worktree.
     CurrentTree,
 }
 
-/// Outcome of a synchronous confined criterion check invoked by a run tool.
+/// Outcome of a confined criterion check invoked by a run tool.
 #[derive(Debug, Clone)]
 pub struct CommandEvalOutcome {
     pub passed: bool,
@@ -65,12 +84,9 @@ pub struct CommandEvalOutcome {
     pub output_digest: Option<Digest>,
 }
 
-/// Callback supplied by the engine to append an event to the run log from inside a tool call,
-/// returning the assigned event sequence number.
-pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<u64, String> + Send + Sync>;
-
 /// Callback supplied by the engine to run live closing judgment when the agent calls `check`.
-pub type LiveCheckFn = Arc<dyn Fn(Option<&str>) -> Result<Value, ToolRefusal> + Send + Sync>;
+pub type LiveCheckFn =
+    Arc<dyn Fn(Option<String>) -> BoxFuture<'static, Result<Value, ToolRefusal>> + Send + Sync>;
 
 /// Callback supplied by the engine to allocate deterministic decision ids.
 pub type NextDecisionIdFn = Arc<dyn Fn() -> DecisionId + Send + Sync>;
@@ -84,18 +100,21 @@ pub type ListFindingsFn = Arc<dyn Fn(bool) -> Vec<Value> + Send + Sync>;
 /// Callback supplied by the engine to read the log of the run.
 pub type ReadLogFn = Arc<dyn Fn() -> Result<Vec<Event>, String> + Send + Sync>;
 
-/// Callback supplied by the engine to append `batch` whole right after the event `seen`, and with it
-/// to let the session write `places`. `false`, with nothing written or let in, when the log moved.
+/// Append a batch after the log the tool read, opening the named paths with it. The first
+/// assigned sequence identifies the accepted document. None means another writer got there first.
 pub type AppendTogetherFn =
-    Arc<dyn Fn(u64, &[String], Vec<EventBody>) -> Result<bool, String> + Send + Sync>;
+    Arc<dyn Fn(&[Event], &[String], Vec<EventBody>) -> Result<Option<u64>, String> + Send + Sync>;
 
 /// Callback supplied by the engine to list the files that changed in the tree of the session since
 /// its visit began.
 pub type ChangedFilesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// Callback supplied by the engine to query a Control-Plane `kind: rag` source synchronously
-/// from inside `search_knowledge` (returns `Ok(Some(json))` when `source_id` is a RAG source).
-pub type RagSearchFn = Arc<dyn Fn(&str, &str) -> Result<Option<Value>, ToolRefusal> + Send + Sync>;
+/// The answer and the consultation a live call records when the source is a RAG source.
+pub type RagSearchFn = Arc<
+    dyn Fn(String, String) -> BoxFuture<'static, Result<Option<(Value, EventBody)>, ToolRefusal>>
+        + Send
+        + Sync,
+>;
 
 /// Carried person note presented to the session and tracked for `answer_note`.
 #[derive(Debug, Clone)]
@@ -133,7 +152,7 @@ pub struct SessionToolState {
     pub accepted_spec_digest: Option<Digest>,
     /// Sequence number of the `DocumentAccepted` event for `accepted_spec`.
     pub accepted_spec_origin: Option<u64>,
-    /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
+    /// Last accepted or rejected value. An unfinished check leaves the patch base alone.
     pub last_submission: Option<(String, Value)>,
     /// Immutable source of a draft imported from an earlier completed visit.
     pub published_draft: Option<Arc<PlanDraft>>,
@@ -235,9 +254,10 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub blobs: Arc<B>,
     pub knowledge: Option<KnowledgeRunToolHandler>,
     pub rag_search: Option<RagSearchFn>,
-    pub append_event: AppendEventFn,
     pub next_decision_id: NextDecisionIdFn,
     pub next_finding_id: NextFindingIdFn,
+    /// Without a commit to check out, plan commands run on the live files and cannot outlive a call.
+    pub has_base_checkout: bool,
     pub eval_command: CommandCheckFn,
     pub live_check: LiveCheckFn,
     pub list_findings: ListFindingsFn,
@@ -247,18 +267,25 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub state: Arc<Mutex<SessionToolState>>,
 }
 
-/// The [`RunToolHandler`] wired into every real agent/tasks session.
+fn recording_failed(error: String) -> ToolRefusal {
+    ToolRefusal {
+        rule: RuleId::Shape,
+        why: format!("engine could not record event: {error}"),
+        remedy: "retry the tool call".to_string(),
+    }
+}
+
+/// The [`RunToolHandler`] wired into every live agent session.
 pub struct SessionRunToolHandler<B: BlobStore + Send + Sync + 'static> {
     rt: SessionToolRuntime<B>,
-    submissions: yunta_blocking::Mutex<()>,
+    submission: tokio::sync::Mutex<Option<PendingSubmission>>,
 }
 
 impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
-    /// Creates a live [`SessionRunToolHandler`] from `rt`.
     pub fn new(rt: SessionToolRuntime<B>) -> Self {
         Self {
             rt,
-            submissions: yunta_blocking::Mutex::new(()),
+            submission: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -288,12 +315,62 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         ))
     }
 
-    fn emit(&self, body: EventBody) -> Result<u64, ToolRefusal> {
-        (self.rt.append_event)(body).map_err(|e| ToolRefusal {
-            rule: RuleId::Shape,
-            why: format!("engine could not record event: {e}"),
-            remedy: "retry the tool call".to_string(),
-        })
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, SessionToolState>, ToolRefusal> {
+        self.rt
+            .state
+            .lock()
+            .map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))
+    }
+
+    fn ensure_turn(&self, call: &ToolCall, log: &[Event]) -> Result<(), ToolRefusal> {
+        call.ensure_live()?;
+        let since = log
+            .iter()
+            .rev()
+            .take_while(|event| event.seq.get() > call.turn_start());
+        for event in since {
+            let ends_turn = match &event.body {
+                EventBody::RunStopped { .. }
+                | EventBody::EngineFault { .. }
+                | EventBody::RunFinished { .. }
+                | EventBody::RunClosed
+                | EventBody::RunResumed { .. } => true,
+                EventBody::MessageAccepted {
+                    session,
+                    interrupt: true,
+                    ..
+                }
+                | EventBody::TurnStarted { session, .. }
+                | EventBody::TurnFinished { session, .. }
+                | EventBody::SessionClosed { session, .. }
+                | EventBody::SessionLost { session, .. } => session == &self.rt.session_id,
+                _ => false,
+            };
+            if ends_turn {
+                return Err(super::gate::session_over());
+            }
+        }
+        Ok(())
+    }
+
+    fn append(
+        &self,
+        call: &ToolCall,
+        log: &[Event],
+        places: &[String],
+        bodies: Vec<EventBody>,
+    ) -> Result<Option<u64>, ToolRefusal> {
+        self.ensure_turn(call, log)?;
+        (self.rt.append_together)(log, places, bodies).map_err(recording_failed)
+    }
+
+    fn emit(&self, call: &ToolCall, batch: Vec<EventBody>) -> Result<u64, ToolRefusal> {
+        loop {
+            let log = (self.rt.read_log)().map_err(recording_failed)?;
+            if let Some(first) = self.append(call, &log, &[], batch.clone())? {
+                return Ok(first);
+            }
+        }
     }
 
     fn put_blob(&self, bytes: &[u8]) -> Result<Digest, ToolRefusal> {
@@ -364,498 +441,32 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }))
     }
 
-    fn handle_check(&self, args: &Value) -> Result<Value, ToolRefusal> {
-        let criterion = args.get("criterion").and_then(Value::as_str);
-        (self.rt.live_check)(criterion)
-    }
-
-    fn handle_submit(&self, args: &Value) -> Result<Value, ToolRefusal> {
-        let _submission = self
-            .submissions
-            .lock()
-            .map_err(|_| refusal(RuleId::Shape, Some("submission lock poisoned")))?;
-        let output_raw = args
-            .get("output")
+    async fn handle_check(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let criterion = args
+            .get("criterion")
             .and_then(Value::as_str)
-            .ok_or_else(|| refusal(RuleId::Shape, Some("`submit` requires string `output`")))?;
-        let value = args
-            .get("value")
-            .or_else(|| args.get("document"))
-            .cloned()
-            .ok_or_else(|| refusal(RuleId::Shape, Some("`submit` requires `value`")))?;
-        self.validate_and_accept_submission(output_raw, value)
-    }
-
-    fn handle_patch_submission(&self, args: &Value) -> Result<Value, ToolRefusal> {
-        let _submission = self
-            .submissions
-            .lock()
-            .map_err(|_| refusal(RuleId::Shape, Some("submission lock poisoned")))?;
-        let (last_output, last_val) = {
-            let guard = self
-                .rt
-                .state
-                .lock()
-                .map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))?;
-            if let Some(base) = args.get("base_digest").filter(|v| !v.is_null()) {
-                let draft = guard.published_draft.as_deref()
-                    .filter(|d| base.as_str() == Some(d.digest.as_str()))
-                    .ok_or_else(|| refusal(RuleId::Shape, Some(
-                        "draft base mismatch. Use the supplied base_digest only for the first edit of a completed plan"
-                    )))?;
-                (draft.output.clone(), draft.value.clone())
-            } else {
-                guard.last_submission.clone().ok_or_else(|| {
-                    refusal(
-                        RuleId::Shape,
-                        Some("submit a document or supply the base_digest of the prior plan"),
-                    )
-                })?
-            }
-        };
-        let output = args
-            .get("output")
-            .and_then(Value::as_str)
-            .unwrap_or(&last_output);
-        if output != last_output
-            || args.get("path").is_some_and(|v| !v.is_null())
-                && args.get("step_id").is_some_and(|v| !v.is_null())
-        {
-            return Err(refusal(
-                RuleId::Shape,
-                Some("edit the same output using exactly one of `path` and `step_id`"),
-            ));
-        }
-        let path = args.get("path").and_then(Value::as_str);
-        let step_id = args.get("step_id").and_then(Value::as_str);
-        let replacement = args
-            .get("value")
-            .cloned()
-            .ok_or_else(|| refusal(RuleId::Shape, Some("`patch_submission` requires `value`")))?;
-        let patched = apply_submission_patch(&last_val, path, step_id, replacement)?;
-        // One that only this patch keeps from being read would leave its author with no document to
-        // patch.
-        if let Err(refused) = self.has_its_shape(output, &patched) {
-            if self.has_its_shape(output, &last_val).is_ok() {
-                let why = format!("{}\nThe document stays as it was.", refused.why);
-                return Err(ToolRefusal { why, ..refused });
-            }
-        }
-        self.validate_and_accept_submission(output, patched)
-    }
-
-    /// Whether `value` reads as the document that `output` is.
-    fn has_its_shape(&self, output: &str, value: &Value) -> Result<(), ToolRefusal> {
-        let output = OutputName::parse(output).ok();
-        match output.and_then(|output| self.output_type(&output)) {
-            Some(OutputType::Document(kind)) => validate::has_the_shape_of(kind, value),
-            _ => Ok(()),
-        }
-    }
-
-    /// What this session declares that `output` is. A session that builds its own plan hands it in
-    /// as `tasks`, which it does not declare.
-    fn output_type(&self, output: &OutputName) -> Option<OutputType> {
-        let its_own = self.rt.plan_self && output.as_str() == "tasks";
-        let its_own = its_own.then_some(OutputType::Document(DocumentKind::Tasks));
-        self.rt.declared_outputs.get(output).cloned().or(its_own)
-    }
-
-    fn validate_and_accept_submission(
-        &self,
-        output_raw: &str,
-        value: Value,
-    ) -> Result<Value, ToolRefusal> {
-        // Cache for `patch_submission` even if validation rejects this attempt.
-        if let Ok(mut st) = self.rt.state.lock() {
-            if st
-                .published_draft
-                .as_ref()
-                .is_some_and(|draft| draft.output == output_raw)
-            {
-                st.published_draft = None;
-            }
-            st.last_submission = Some((output_raw.to_string(), value.clone()));
-        }
-
-        let out_name = OutputName::parse(output_raw)
-            .map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
-
-        let expected_type = self.output_type(&out_name).ok_or_else(|| {
-            refusal(
-                RuleId::Shape,
-                Some(&format!(
-                    "output `{output_raw}` is not declared on node `{}`",
-                    self.rt.node
-                )),
-            )
-        })?;
-
-        let raw_bytes =
-            serde_json::to_vec(&value).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
-        if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > self.rt.max_object_bytes {
-            return Err(refusal(
-                RuleId::ObjectSize,
-                Some(&format!(
-                    "submission size {} bytes exceeds `limits.object_size` ({} bytes)",
-                    raw_bytes.len(),
-                    self.rt.max_object_bytes
-                )),
-            ));
-        }
-
-        match expected_type {
-            OutputType::Document(DocumentKind::Tasks) => {
-                let doc: PlanDocument = read_as(&value)?;
-                let asked = PlanAsked {
-                    tree: &self.rt.tree,
-                    config: &self.rt.config.run,
-                    goes: self.rt.plan_goes,
-                    accepted_spec: self.rt.accepted_spec.as_ref(),
-                    allows_protected_proposal: &self.rt.allows_protected_proposal,
-                };
-                let mut wrong = Mistakes::default();
-                let judges = asked.find(&doc, &value, &mut wrong);
-                if let Some(level) = self.rt.effective_level {
-                    if self.rt.plan_self || self.rt.has_tasks_exec_node {
-                        find_outside_the_tests(level, &doc, &self.rt.config.run, &mut wrong);
-                    }
-                    wrong.unproven_at(level, &doc, self.rt.is_merge_repair);
-                }
-                wrong.refuse()?;
-                let goes_to_the_run = self.rt.plan_self && doc.has_a_stop();
-                if goes_to_the_run {
-                    self.refuse_work_before_the_plan()?;
-                }
-                self.validate_tasks_at_base(&doc)?;
-
-                // If scope touches configured `judges` paths not yet approved by a person,
-                // park on `DecisionKind::JudgeChange` BEFORE emitting `DocumentAccepted` so a denied
-                // plan never enters the durable log and a revised plan touching a new judge path
-                // opens a fresh approval decision.
-                let unapproved_judges: Vec<String> = judges
-                    .into_iter()
-                    .filter(|p| !self.rt.approved_judge_paths.contains(p.as_str()))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                if !unapproved_judges.is_empty() {
-                    let dec_id = (self.rt.next_decision_id)();
-                    let menu = vec![
-                        DecisionOption {
-                            id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
-                            label: format!(
-                                "{JUDGE_CHANGE_APPROVE_PREFIX}{}",
-                                unapproved_judges.join(", ")
-                            ),
-                            offered: true,
-                            withheld_reason: None,
-                            to: None,
-                        },
-                        DecisionOption {
-                            id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
-                            label: "Deny".to_string(),
-                            offered: true,
-                            withheld_reason: None,
-                            to: None,
-                        },
-                    ];
-                    self.emit(EventBody::DecisionOpened {
-                        decision: dec_id.clone(),
-                        decision_kind: DecisionKind::JudgeChange,
-                        node: self.rt.node.clone(),
-                        menu,
-                        commit: None,
-                        expires_at: None,
-                        parked_session: Some(self.rt.session_id.clone()),
-                        discarded_auto: None,
-                        allowed_approvers: None,
-                        about: self.step(),
-                    })?;
-                    if let Ok(mut st) = self.rt.state.lock() {
-                        st.parked_decision = Some(dec_id.clone());
-                    }
-                    return Ok(json!({
-                        "accepted": false,
-                        "output": output_raw,
-                        "waiting": dec_id.as_str(),
-                        "touched_judges": unapproved_judges,
-                        "instruction": "Plan scope touches configured judge files; end your turn now to await person approval."
-                    }));
-                }
-
-                let digest = self.put_blob(&raw_bytes)?;
-                let accepted_seq = self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Tasks,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-
-                let task_ids: Vec<&str> = doc.steps.iter().map(|t| t.id.as_str()).collect();
-                let output_summary = json!({
-                    "digest": digest.as_str(),
-                    "tasks": task_ids,
-                });
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_tasks = Some(doc);
-                    st.accepted_tasks_digest = Some(digest.clone());
-                    st.accepted_tasks_origin = (accepted_seq > 0).then_some(accepted_seq);
-                    st.accepted_outputs.insert(out_name, output_summary);
-                }
-                let mut reply = json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                    "waiting": Value::Null,
-                });
-                if let Some(reply) = reply.as_object_mut().filter(|_| goes_to_the_run) {
-                    let ends = "Something in the middle of this plan waits for a person or for a day, so the run builds it step by step from here. End your turn now and change no file.";
-                    reply.insert("instruction".to_owned(), json!(ends));
-                }
-                Ok(reply)
-            }
-            OutputType::Document(DocumentKind::Spec) => {
-                let doc: SpecDocument = read_as(&value)?;
-                let Some(plan) = &self.rt.accepted_plan else {
-                    return Err(refusal(
-                        RuleId::SpecCoversPlan,
-                        Some("no accepted `tasks` plan available to validate `spec` against"),
-                    ));
-                };
-                let doc = validate_spec_for_run(
-                    doc,
-                    plan,
-                    &self.rt.config.run,
-                    &self.rt.approved_judge_paths,
-                )?;
-                if let Some(level) = self.rt.effective_level {
-                    crate::tools::validate::validate_adoption_level_0_spec(
-                        level,
-                        &doc,
-                        &self.rt.config.run,
-                    )?;
-                }
-                self.validate_spec_red_at_base(&doc)?;
-
-                let digest = self.put_blob(&raw_bytes)?;
-                let accepted_seq = self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Spec,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_spec = Some(doc);
-                    st.accepted_spec_digest = Some(digest.clone());
-                    st.accepted_spec_origin = (accepted_seq > 0).then_some(accepted_seq);
-                    st.accepted_outputs.insert(out_name, json!(digest.as_str()));
-                }
-                Ok(json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                }))
-            }
-            OutputType::Document(DocumentKind::Recommendation) => {
-                let doc: RecommendationDocument = read_as(&value)?;
-                validate_recommendation(&doc, &self.rt.recommended_gate_menus, &self.rt.tree)?;
-                let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Recommendation,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-                if let Ok(mut st) = self.rt.state.lock() {
-                    let gates_map: BTreeMap<String, String> = doc
-                        .gates
-                        .iter()
-                        .map(|(g, r)| (g.as_str().to_string(), r.option.as_str().to_string()))
-                        .collect();
-                    st.accepted_outputs.insert(
-                        out_name,
-                        json!({
-                            "digest": digest.as_str(),
-                            "gates": gates_map,
-                        }),
-                    );
-                }
-                Ok(json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                }))
-            }
-            OutputType::Document(DocumentKind::Findings) => {
-                let mut doc: FindingsDocument = read_as(&value)?;
-                if self.independent_review() {
-                    for item in &mut doc.findings {
-                        item.id = (self.rt.next_finding_id)();
-                    }
-                }
-                let raw_bytes = serde_json::to_vec(&doc)
-                    .map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
-                for item in &doc.findings {
-                    if let Some(crit) = &item.proposed_criterion {
-                        self.validate_finding_criterion_fails_now(crit)?;
-                    }
-                }
-                let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Findings,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-                for item in &doc.findings {
-                    self.emit(EventBody::FindingPosted {
-                        id: item.id.clone(),
-                        node: self.rt.node.clone(),
-                        severity: item.severity,
-                        title: item.title.clone(),
-                        location: item.location.clone(),
-                    })?;
-                    if let Ok(mut st) = self.rt.state.lock() {
-                        st.posted_findings.insert(item.id.clone());
-                    }
-                }
-                let finding_ids: Vec<&str> = doc.findings.iter().map(|f| f.id.as_str()).collect();
-                let findings_summary = json!({
-                    "digest": digest.as_str(),
-                    "findings": finding_ids,
-                });
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, findings_summary);
-                }
-                Ok(json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                }))
-            }
-            OutputType::Document(DocumentKind::Questions) => {
-                let doc: QuestionsDocument = read_as(&value)?;
-                validate::validate_questions(&doc)?;
-                let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Questions,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, json!(digest.as_str()));
-                }
-                Ok(json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                }))
-            }
-            OutputType::Document(DocumentKind::Text) => {
-                let text = value.as_str().ok_or_else(|| {
-                    refusal(
-                        RuleId::Shape,
-                        Some("`text` document value must be a string"),
-                    )
-                })?;
-                let digest = self.put_blob(text.as_bytes())?;
-                self.emit(EventBody::DocumentAccepted {
-                    node: self.rt.node.clone(),
-                    visit: self.rt.visit,
-                    output: out_name.clone(),
-                    doc_kind: DocumentKind::Text,
-                    digest: digest.clone(),
-                    session: Some(self.rt.session_id.clone()),
-                    origin_seq: None,
-                })?;
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, json!(text));
-                }
-                Ok(json!({
-                    "accepted": true,
-                    "output": output_raw,
-                    "digest": digest.as_str(),
-                }))
-            }
-            OutputType::Text => {
-                if !value.is_string() {
-                    return Err(refusal(
-                        RuleId::Shape,
-                        Some(&format!("output `{output_raw}` expects a string")),
-                    ));
-                }
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, value);
-                }
-                Ok(json!({ "accepted": true, "output": output_raw }))
-            }
-            OutputType::Int => {
-                if !value.is_i64() && !value.is_u64() {
-                    return Err(refusal(
-                        RuleId::Shape,
-                        Some(&format!("output `{output_raw}` expects an integer")),
-                    ));
-                }
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, value);
-                }
-                Ok(json!({ "accepted": true, "output": output_raw }))
-            }
-            OutputType::Bool => {
-                if !value.is_boolean() {
-                    return Err(refusal(
-                        RuleId::Shape,
-                        Some(&format!("output `{output_raw}` expects a boolean")),
-                    ));
-                }
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, value);
-                }
-                Ok(json!({ "accepted": true, "output": output_raw }))
-            }
-            OutputType::Paths => {
-                let valid = value
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().all(Value::is_string));
-                if !valid {
-                    return Err(refusal(
-                        RuleId::Shape,
-                        Some(&format!(
-                            "output `{output_raw}` expects an array of path strings"
-                        )),
-                    ));
-                }
-                if let Ok(mut st) = self.rt.state.lock() {
-                    st.accepted_outputs.insert(out_name, value);
-                }
-                Ok(json!({ "accepted": true, "output": output_raw }))
-            }
+            .map(String::from);
+        match tokio::time::timeout(TOOL_WAIT, (self.rt.live_check)(criterion)).await {
+            Ok(res) => res,
+            Err(_) => Ok(json!({
+                "passed": false,
+                "incomplete": true,
+                "verdicts": [],
+                "instruction": "The live check ran out of time. Check one `criterion` or end your turn for full closing judgment."
+            })),
         }
     }
 
     fn resolve_criterion_cmd(
         &self,
         crit: &TaskCriterion,
-    ) -> Result<Option<(String, Option<CommandName>, bool)>, ToolRefusal> {
+    ) -> Result<Option<CriterionCommand>, ToolRefusal> {
         match crit {
-            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), None, *guard))),
+            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some(CriterionCommand {
+                cmd: cmd.clone(),
+                name: None,
+                guard: *guard,
+            })),
             TaskCriterion::Run { run, guard, .. } => {
                 let Some(def) = self.rt.config.run.commands.get(run) else {
                     return Err(refusal(
@@ -863,112 +474,26 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some(&format!("unknown configured command `{run}`")),
                     ));
                 };
-                Ok(Some((def.cmd.clone(), Some(run.clone()), *guard)))
+                Ok(Some(CriterionCommand {
+                    cmd: def.cmd.clone(),
+                    name: Some(run.clone()),
+                    guard: *guard,
+                }))
             }
             TaskCriterion::Gone { .. } => Ok(None),
         }
     }
 
-    fn validate_tasks_at_base(&self, doc: &PlanDocument) -> Result<(), ToolRefusal> {
-        for task in &doc.steps {
-            for crit in &task.criteria {
-                let Some((cmd, cmd_name, is_guard)) = self.resolve_criterion_cmd(crit)? else {
-                    continue;
-                };
-                let outcome =
-                    (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::Base)
-                        .map_err(|e| {
-                            if is_guard {
-                                refusal(RuleId::GuardGreenAtBase, Some(&e))
-                            } else {
-                                refusal(RuleId::RedAtBase, Some(&e))
-                            }
-                        })?;
-                if is_guard && !outcome.passed {
-                    let exit_label = outcome
-                        .exit_code
-                        .map_or_else(|| "no_result".to_string(), |c| format!("exit {c}"));
-                    return Err(refusal(
-                        RuleId::GuardGreenAtBase,
-                        Some(&format!(
-                            "guard `{cmd}` failed on base ({exit_label}): {}",
-                            outcome.distilled
-                        )),
-                    ));
-                }
-                if !is_guard {
-                    if outcome.exit_code.is_none() {
-                        return Err(refusal(
-                            RuleId::RedAtBase,
-                            Some(&format!(
-                                "criterion `{cmd}` produced no_result on base (timeout, signal, or refusal is not red): {}",
-                                outcome.distilled
-                            )),
-                        ));
-                    }
-                    if outcome.passed {
-                        return Err(refusal(
-                            RuleId::RedAtBase,
-                            Some(&format!(
-                                "non-guard criterion `{cmd}` already passed on base; tighten it so it fails on base"
-                            )),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_spec_red_at_base(&self, spec: &SpecDocument) -> Result<(), ToolRefusal> {
-        for (tid, tspec) in &spec.tasks {
-            let files: Vec<(String, String)> = tspec
-                .files
-                .iter()
-                .map(|f| (f.path.clone(), f.content.clone()))
-                .collect();
-            for test in &tspec.tests {
-                let outcome = (self.rt.eval_command)(
-                    &test.cmd,
-                    None,
-                    CommandEvalTarget::ProofOverBase {
-                        files: files.clone(),
-                    },
-                )
-                .map_err(|e| refusal(RuleId::SpecRed, Some(&e)))?;
-                if outcome.exit_code.is_none() {
-                    return Err(refusal(
-                        RuleId::SpecRed,
-                        Some(&format!(
-                            "spec test `{}` for step `{tid}` produced no_result on base (timeout, signal, or refusal is not red): {}",
-                            test.cmd, outcome.distilled
-                        )),
-                    ));
-                }
-                if outcome.passed {
-                    return Err(refusal(
-                        RuleId::SpecRed,
-                        Some(&format!(
-                            "spec test `{}` for step `{tid}` already passed on base",
-                            test.cmd
-                        )),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_finding_criterion_fails_now(
+    async fn validate_finding_criterion_fails_now(
         &self,
         crit: &TaskCriterion,
     ) -> Result<(), ToolRefusal> {
-        let Some((cmd, cmd_name, _)) = self.resolve_criterion_cmd(crit)? else {
+        let Some(CriterionCommand { cmd, name, .. }) = self.resolve_criterion_cmd(crit)? else {
             return Ok(());
         };
-        let outcome =
-            (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::CurrentTree)
-                .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
+        let outcome = (self.rt.eval_command)(cmd.clone(), name, CommandEvalTarget::CurrentTree)
+            .await
+            .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
         if outcome.exit_code.is_none() {
             return Err(refusal(
                 RuleId::FindingFailsNow,
@@ -989,46 +514,47 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         Ok(())
     }
 
-    fn handle_ask(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_ask(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let doc: QuestionsDocument = read_as(args)?;
         validate::validate_questions(&doc)?;
         let raw = serde_json::to_vec(&doc).unwrap_or_default();
-        let digest = self.put_blob(&raw)?;
-        let dec_id = (self.rt.next_decision_id)();
-        self.emit(EventBody::DocumentAccepted {
-            node: self.rt.node.clone(),
-            visit: self.rt.visit,
-            output: OutputName::parse("questions").unwrap_or_else(|_| OutputName::example()),
-            doc_kind: DocumentKind::Questions,
-            digest,
-            session: Some(self.rt.session_id.clone()),
-            origin_seq: None,
-        })?;
-        self.emit(EventBody::DecisionOpened {
-            decision: dec_id.clone(),
-            decision_kind: DecisionKind::Questions,
-            node: self.rt.node.clone(),
-            menu: vec![DecisionOption {
-                id: OptionId::parse("answer").unwrap_or_else(|_| OptionId::example()),
-                label: "Send answers".to_string(),
-                offered: true,
-                withheld_reason: None,
-                to: None,
-            }],
-            commit: None,
-            expires_at: None,
-            parked_session: Some(self.rt.session_id.clone()),
-            discarded_auto: None,
-            allowed_approvers: None,
-            about: self.step(),
-        })?;
-        if let Ok(mut st) = self.rt.state.lock() {
-            st.parked_decision = Some(dec_id.clone());
-        }
-        Ok(json!({
-            "waiting": dec_id.as_str(),
-            "instruction": "End your turn now; the person's answer will arrive on your next turn."
-        }))
+        call.commit(|| {
+            let digest = self.put_blob(&raw)?;
+            let dec_id = (self.rt.next_decision_id)();
+            self.emit(call, vec![EventBody::DocumentAccepted {
+                node: self.rt.node.clone(),
+                visit: self.rt.visit,
+                output: OutputName::parse("questions").unwrap_or_else(|_| OutputName::example()),
+                doc_kind: DocumentKind::Questions,
+                digest,
+                session: Some(self.rt.session_id.clone()),
+                origin_seq: None,
+            }, EventBody::DecisionOpened {
+                decision: dec_id.clone(),
+                decision_kind: DecisionKind::Questions,
+                node: self.rt.node.clone(),
+                menu: vec![DecisionOption {
+                    id: OptionId::parse("answer").unwrap_or_else(|_| OptionId::example()),
+                    label: "Send answers".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                }],
+                commit: None,
+                expires_at: None,
+                parked_session: Some(self.rt.session_id.clone()),
+                discarded_auto: None,
+                allowed_approvers: None,
+                about: self.step(),
+            }])?;
+            if let Ok(mut st) = self.rt.state.lock() {
+                st.parked_decision = Some(dec_id.clone());
+            }
+            Ok(json!({
+                "waiting": dec_id.as_str(),
+                "instruction": "End your turn now; the person's answer will arrive on your next turn."
+            }))
+        })
     }
 
     /// The step of a plan this session works on, which is all that what it asks holds.
@@ -1092,7 +618,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         Ok((files, why))
     }
 
-    fn handle_go_outside_plan(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_go_outside_plan(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let changed = std::cell::OnceCell::new();
         let is_changed = |path: &str| {
             let changed = changed.get_or_init(|| (self.rt.changed_files)());
@@ -1100,9 +626,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         };
         let (files, why) = self.asked_files(args, is_changed)?;
         let (own, own_at) = {
-            let state = self.rt.state.lock();
-            let state =
-                state.map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))?;
+            let state = self.state()?;
             (state.accepted_tasks.clone(), state.accepted_tasks_origin)
         };
         let outside = self.rt.outside.with_its_plan(own.as_ref());
@@ -1120,7 +644,6 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         // of the log it is written on.
         loop {
             let log = (self.rt.read_log)().map_err(failed)?;
-            let seen = log.last().map_or(0, |event| event.seq.get());
             let record = OutsideRecord::of(&log, &outside.asker);
             let outcome = outside.asks_for(&files, &record, is_changed)?;
             let opens: Vec<String> = outcome.taken.iter().flat_map(Taken::paths).collect();
@@ -1160,26 +683,32 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     waits = Some(question);
                 }
             }
-            if !batch.is_empty()
-                && !(self.rt.append_together)(seen, &opens, batch).map_err(failed)?
-            {
+            let committed = call.commit(|| {
+                if !batch.is_empty() && self.append(call, &log, &opens, batch)?.is_none() {
+                    return Ok(false);
+                }
+                if refused.is_none() {
+                    if let Some(ref question) = waits {
+                        if let Ok(mut state) = self.rt.state.lock() {
+                            state.parked_decision = Some(question.clone());
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+            if !committed {
                 continue;
             }
             if let Some(refused) = refused {
                 return Err(refused);
             }
             return Ok(match waits {
-                Some(question) => {
-                    if let Ok(mut state) = self.rt.state.lock() {
-                        state.parked_decision = Some(question.clone());
-                    }
-                    json!({
-                        "taken": opens,
-                        "waiting": question.as_str(),
-                        "instruction": "End your turn now. A person says whether you take these \
-                                        files, and your next turn brings the answer."
-                    })
-                }
+                Some(question) => json!({
+                    "taken": opens,
+                    "waiting": question.as_str(),
+                    "instruction": "End your turn now. A person says whether you take these \
+                                    files, and your next turn brings the answer."
+                }),
                 None if opens.is_empty() => {
                     json!({ "instruction": "Your plan names these files. Go on." })
                 }
@@ -1213,7 +742,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }
     }
 
-    fn handle_contest(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_contest(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let criterion = args
             .get("criterion")
             .and_then(Value::as_str)
@@ -1285,137 +814,140 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             ));
         }
         let contest_cap = self.rt.config.run.limits.contest_rounds;
-        if let Ok(mut st) = self.rt.state.lock() {
-            let used = self
+        call.commit(|| {
+            if let Ok(st) = self.rt.state.lock() {
+                let used = self
+                    .rt
+                    .contest_rounds_used
+                    .saturating_add(st.contest_rounds);
+                if used >= contest_cap {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!(
+                            "contest rounds cap reached (`limits.contest_rounds` = {contest_cap})"
+                        )),
+                    ));
+                }
+                if st.contested.contains(&criterion) {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some("This criterion already has a requested or accepted exception"),
+                    ));
+                }
+            }
+            let dec_id = (self.rt.next_decision_id)();
+            let (
+                bound_plan_digest,
+                bound_plan_origin,
+                bound_plan_session,
+                bound_spec_digest,
+                bound_spec_origin,
+                bound_spec_session,
+            ) = self
                 .rt
-                .contest_rounds_used
-                .saturating_add(st.contest_rounds);
-            if used >= contest_cap {
-                return Err(refusal(
-                    RuleId::Shape,
-                    Some(&format!(
-                        "contest rounds cap reached (`limits.contest_rounds` = {contest_cap})"
-                    )),
-                ));
-            }
-            if !st.contested.insert(criterion.clone()) {
-                return Err(refusal(
-                    RuleId::Shape,
-                    Some("This criterion already has a requested or accepted exception"),
-                ));
-            }
-            st.contest_rounds = st.contest_rounds.saturating_add(1);
-        }
-        let dec_id = (self.rt.next_decision_id)();
-        let (
-            bound_plan_digest,
-            bound_plan_origin,
-            bound_plan_session,
-            bound_spec_digest,
-            bound_spec_origin,
-            bound_spec_session,
-        ) = self
-            .rt
-            .state
-            .lock()
-            .ok()
-            .map(|st| {
-                let (pd, po, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
-                    (
-                        Some(d),
-                        st.accepted_tasks_origin,
-                        Some(self.rt.session_id.clone()),
-                    )
-                } else {
+                .state
+                .lock()
+                .ok()
+                .map(|st| {
+                    let (pd, po, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
+                        (
+                            Some(d),
+                            st.accepted_tasks_origin,
+                            Some(self.rt.session_id.clone()),
+                        )
+                    } else {
+                        (
+                            self.rt.accepted_plan_digest.clone(),
+                            self.rt.accepted_plan_origin,
+                            self.rt.accepted_plan_session.clone(),
+                        )
+                    };
+                    let (sd, so, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
+                        (
+                            Some(d),
+                            st.accepted_spec_origin,
+                            Some(self.rt.session_id.clone()),
+                        )
+                    } else {
+                        (
+                            self.rt.accepted_spec_digest.clone(),
+                            self.rt.accepted_spec_origin,
+                            self.rt.accepted_spec_session.clone(),
+                        )
+                    };
+                    (pd, po, ps, sd, so, ss)
+                })
+                .unwrap_or_else(|| {
                     (
                         self.rt.accepted_plan_digest.clone(),
                         self.rt.accepted_plan_origin,
                         self.rt.accepted_plan_session.clone(),
-                    )
-                };
-                let (sd, so, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
-                    (
-                        Some(d),
-                        st.accepted_spec_origin,
-                        Some(self.rt.session_id.clone()),
-                    )
-                } else {
-                    (
                         self.rt.accepted_spec_digest.clone(),
                         self.rt.accepted_spec_origin,
                         self.rt.accepted_spec_session.clone(),
                     )
-                };
-                (pd, po, ps, sd, so, ss)
-            })
-            .unwrap_or_else(|| {
-                (
-                    self.rt.accepted_plan_digest.clone(),
-                    self.rt.accepted_plan_origin,
-                    self.rt.accepted_plan_session.clone(),
-                    self.rt.accepted_spec_digest.clone(),
-                    self.rt.accepted_spec_origin,
-                    self.rt.accepted_spec_session.clone(),
-                )
-            });
-        self.emit(EventBody::CriterionContested {
-            decision: Some(dec_id.clone()),
-            node: self.rt.node.clone(),
-            task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
-            criterion,
-            reason,
-            plan_digest: bound_plan_digest,
-            plan_origin: bound_plan_origin,
-            plan_session: bound_plan_session,
-            spec_digest: bound_spec_digest,
-            spec_origin: bound_spec_origin,
-            spec_session: bound_spec_session,
-        })?;
-        self.emit(EventBody::DecisionOpened {
-            decision: dec_id.clone(),
-            decision_kind: DecisionKind::Contest,
-            node: self.rt.node.clone(),
-            menu: vec![
-                DecisionOption {
-                    id: OptionId::parse("approve_base").unwrap_or_else(|_| OptionId::example()),
-                    label: "Waive the base proof only".into(),
-                    offered: has_proof,
-                    withheld_reason: (!has_proof)
-                        .then(|| "no proof is due on the base commit".to_string()),
-                    to: None,
-                },
-                DecisionOption {
-                    id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
-                    label: "Waive this criterion at all stages".into(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                },
-                DecisionOption {
-                    id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
-                    label: "Keep all checks".into(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                },
-            ],
-            commit: None,
-            expires_at: None,
-            parked_session: Some(self.rt.session_id.clone()),
-            discarded_auto: None,
-            allowed_approvers: None,
-            about: self.step(),
-        })?;
-        if let Ok(mut st) = self.rt.state.lock() {
-            st.parked_decision = Some(dec_id.clone());
-        }
-        Ok(json!({
-            "waiting": dec_id.as_str(),
-            "instruction": "End your turn now; the person's decision on the contested criterion will arrive on your next turn."
-        }))
+                });
+            self.emit(call, vec![EventBody::CriterionContested {
+                decision: Some(dec_id.clone()),
+                node: self.rt.node.clone(),
+                task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
+                criterion: criterion.clone(),
+                reason,
+                plan_digest: bound_plan_digest,
+                plan_origin: bound_plan_origin,
+                plan_session: bound_plan_session,
+                spec_digest: bound_spec_digest,
+                spec_origin: bound_spec_origin,
+                spec_session: bound_spec_session,
+            }, EventBody::DecisionOpened {
+                decision: dec_id.clone(),
+                decision_kind: DecisionKind::Contest,
+                node: self.rt.node.clone(),
+                menu: vec![
+                    DecisionOption {
+                        id: OptionId::parse("approve_base")
+                            .unwrap_or_else(|_| OptionId::example()),
+                        label: "Waive the base proof only".into(),
+                        offered: has_proof,
+                        withheld_reason: (!has_proof)
+                            .then(|| "no proof is due on the base commit".to_string()),
+                        to: None,
+                    },
+                    DecisionOption {
+                        id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
+                        label: "Waive this criterion at all stages".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                    DecisionOption {
+                        id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
+                        label: "Keep all checks".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                ],
+                commit: None,
+                expires_at: None,
+                parked_session: Some(self.rt.session_id.clone()),
+                discarded_auto: None,
+                allowed_approvers: None,
+                about: self.step(),
+            }])?;
+            if let Ok(mut st) = self.rt.state.lock() {
+                st.contested.insert(criterion);
+                st.contest_rounds = st.contest_rounds.saturating_add(1);
+                st.parked_decision = Some(dec_id.clone());
+            }
+            Ok(json!({
+                "waiting": dec_id.as_str(),
+                "instruction": "End your turn now; the person's decision on the contested criterion will arrive on your next turn."
+            }))
+        })
     }
 
-    fn handle_request_reopen(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_request_reopen(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let gate = args
             .get("gate")
             .and_then(Value::as_str)
@@ -1456,40 +988,45 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             None => NodePath::from_node(&gid),
         };
         let allowed_approvers = self.rt.gate_approvers.get(gid.as_str()).cloned();
-        self.emit(EventBody::DecisionOpened {
-            decision: dec_id.clone(),
-            decision_kind: DecisionKind::Reopen,
-            node: gate_node,
-            menu: vec![
-                DecisionOption {
-                    id: target_opt,
-                    label: format!("{REOPEN_PREFIX}{to}`: {reason}"),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                },
-                DecisionOption {
-                    id: OptionId::parse("keep").unwrap_or_else(|_| OptionId::example()),
-                    label: "Keep current option".to_string(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                },
-            ],
-            commit: None,
-            expires_at: None,
-            parked_session: Some(self.rt.session_id.clone()),
-            discarded_auto: None,
-            allowed_approvers,
-            about: None,
-        })?;
-        if let Ok(mut st) = self.rt.state.lock() {
-            st.parked_decision = Some(dec_id.clone());
-        }
-        Ok(json!({
-            "waiting": dec_id.as_str(),
-            "instruction": "End your turn now; wait for the person's reopen decision."
-        }))
+        call.commit(|| {
+            self.emit(
+                call,
+                vec![EventBody::DecisionOpened {
+                    decision: dec_id.clone(),
+                    decision_kind: DecisionKind::Reopen,
+                    node: gate_node,
+                    menu: vec![
+                        DecisionOption {
+                            id: target_opt,
+                            label: format!("{REOPEN_PREFIX}{to}`: {reason}"),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        },
+                        DecisionOption {
+                            id: OptionId::parse("keep").unwrap_or_else(|_| OptionId::example()),
+                            label: "Keep current option".to_string(),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        },
+                    ],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(self.rt.session_id.clone()),
+                    discarded_auto: None,
+                    allowed_approvers,
+                    about: None,
+                }],
+            )?;
+            if let Ok(mut st) = self.rt.state.lock() {
+                st.parked_decision = Some(dec_id.clone());
+            }
+            Ok(json!({
+                "waiting": dec_id.as_str(),
+                "instruction": "End your turn now; wait for the person's reopen decision."
+            }))
+        })
     }
 
     // Independent roles only own identities minted in their sessions.
@@ -1501,7 +1038,11 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .map_or(true, |st| st.independent_review)
     }
 
-    fn handle_post_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    async fn handle_post_finding(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<Value, ToolRefusal> {
         let mut obj = args.clone();
         if self.independent_review() || obj.get("id").is_none() {
             let fid = (self.rt.next_finding_id)();
@@ -1570,26 +1111,31 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 }
             }
         }
-        for says in self.posts(&item)? {
-            self.emit(says)?;
-        }
-        if let Ok(mut st) = self.rt.state.lock() {
-            st.posted_findings.insert(item.id.clone());
-        }
-        Ok(json!({
-            "id": item.id.as_str(),
-            "severity": item.severity,
-            "posted": true,
-        }))
+        let (raw, says) = self.validate_and_prepare_post(&item).await?;
+        call.commit(|| {
+            self.put_blob(&raw)?;
+            self.emit(call, says)?;
+            if let Ok(mut st) = self.rt.state.lock() {
+                st.posted_findings.insert(item.id.clone());
+            }
+            Ok(json!({
+                "id": item.id.as_str(),
+                "severity": item.severity,
+                "posted": true,
+            }))
+        })
     }
 
-    /// What the log says once `item` is posted, which nothing refuses.
-    fn posts(&self, item: &FindingItem) -> Result<Vec<EventBody>, ToolRefusal> {
+    /// Validates `item`'s optional proposed criterion asynchronously and prepares its serialized
+    /// payload and events without writing anything yet.
+    async fn validate_and_prepare_post(
+        &self,
+        item: &FindingItem,
+    ) -> Result<(Vec<u8>, Vec<EventBody>), ToolRefusal> {
         if let Some(crit) = &item.proposed_criterion {
-            self.validate_finding_criterion_fails_now(crit)?;
+            self.validate_finding_criterion_fails_now(crit).await?;
         }
         let raw = serde_json::to_vec(item).unwrap_or_default();
-        self.put_blob(&raw)?;
         let mut says = vec![EventBody::FindingPosted {
             id: item.id.clone(),
             node: self.rt.node.clone(),
@@ -1603,7 +1149,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 detail: item.detail.clone(),
             });
         }
-        Ok(says)
+        Ok((raw, says))
     }
 
     fn is_finding_owned_by_node(&self, fid: &FindingId) -> bool {
@@ -1624,7 +1170,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         })
     }
 
-    fn handle_update_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_update_finding(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let id_str = args
             .get("id")
             .and_then(Value::as_str)
@@ -1644,14 +1190,19 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 )),
             ));
         }
-        self.emit(EventBody::FindingUpdated {
-            id: fid.clone(),
-            detail: detail.to_string(),
-        })?;
-        Ok(json!({ "id": fid.as_str(), "updated": true }))
+        call.commit(|| {
+            self.emit(
+                call,
+                vec![EventBody::FindingUpdated {
+                    id: fid.clone(),
+                    detail: detail.to_string(),
+                }],
+            )?;
+            Ok(json!({ "id": fid.as_str(), "updated": true }))
+        })
     }
 
-    fn handle_withdraw_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_withdraw_finding(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let id_str = args
             .get("id")
             .and_then(Value::as_str)
@@ -1679,11 +1230,16 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 )),
             ));
         }
-        self.emit(EventBody::FindingWithdrawn {
-            id: fid.clone(),
-            reason,
-        })?;
-        Ok(json!({ "id": fid.as_str(), "withdrawn": true }))
+        call.commit(|| {
+            self.emit(
+                call,
+                vec![EventBody::FindingWithdrawn {
+                    id: fid.clone(),
+                    reason,
+                }],
+            )?;
+            Ok(json!({ "id": fid.as_str(), "withdrawn": true }))
+        })
     }
 
     fn handle_findings(&self, args: &Value) -> Result<Value, ToolRefusal> {
@@ -1695,7 +1251,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         Ok(json!({ "findings": items }))
     }
 
-    fn handle_answer_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_answer_finding(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let id_str = args
             .get("id")
             .and_then(Value::as_str)
@@ -1714,19 +1270,24 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }
         let fid =
             FindingId::parse(id_str).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
-        let digest = self.put_blob(answer.as_bytes())?;
-        self.emit(EventBody::FindingAnswered {
-            id: fid.clone(),
-            session: self.rt.session_id.clone(),
-            answer: digest,
-        })?;
-        Ok(json!({
-            "id": fid.as_str(),
-            "answered": true,
-        }))
+        call.commit(|| {
+            let digest = self.put_blob(answer.as_bytes())?;
+            self.emit(
+                call,
+                vec![EventBody::FindingAnswered {
+                    id: fid.clone(),
+                    session: self.rt.session_id.clone(),
+                    answer: digest,
+                }],
+            )?;
+            Ok(json!({
+                "id": fid.as_str(),
+                "answered": true,
+            }))
+        })
     }
 
-    fn handle_answer_note(&self, args: &Value) -> Result<Value, ToolRefusal> {
+    fn handle_answer_note(&self, call: &ToolCall, args: &Value) -> Result<Value, ToolRefusal> {
         let answer = args
             .get("answer")
             .and_then(Value::as_str)
@@ -1766,30 +1327,35 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 Some("note index does not match any note carried by this session"),
             ));
         };
-        let digest = self.put_blob(answer.as_bytes())?;
-        self.emit(EventBody::NoteAnswered {
-            note: note.key.clone(),
-            session: self.rt.session_id.clone(),
-            task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
-            followed,
-            text: digest,
-        })?;
-        if let Ok(mut st) = self.rt.state.lock() {
-            st.answered_notes.insert(note.key.clone());
-        }
-        Ok(json!({
-            "note": note.index,
-            "part": note.part,
-            "followed": followed,
-            "answered": true,
-        }))
+        call.commit(|| {
+            let digest = self.put_blob(answer.as_bytes())?;
+            self.emit(
+                call,
+                vec![EventBody::NoteAnswered {
+                    note: note.key.clone(),
+                    session: self.rt.session_id.clone(),
+                    task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
+                    followed,
+                    text: digest,
+                }],
+            )?;
+            if let Ok(mut st) = self.rt.state.lock() {
+                st.answered_notes.insert(note.key.clone());
+            }
+            Ok(json!({
+                "note": note.index,
+                "part": note.part,
+                "followed": followed,
+                "answered": true,
+            }))
+        })
     }
 }
 
 impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     /// Takes what a review says of one test, with the finding of one that did not have to change,
     /// all in one append: nobody reads that it disagrees and finds nothing to mend.
-    fn handle_answer_test(&self, args: Value) -> Result<Value, ToolRefusal> {
+    async fn handle_answer_test(&self, call: &ToolCall, args: Value) -> Result<Value, ToolRefusal> {
         let shape = |why: &str| refusal(RuleId::Shape, Some(why));
         let said: AnswerTestToolParams = serde_json::from_value(args)
             .map_err(|e| shape(&format!("invalid `answer_test` payload: {e}")))?;
@@ -1825,7 +1391,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     if !self.is_finding_owned_by_node(&id) {
                         return Err(shape(&format!("you posted no finding `{}`", id.as_str())));
                     }
-                    Some((id, Vec::new(), None))
+                    Some((id, None, Vec::new(), None))
                 }
                 (false, Some(TestFindingParam::New(new))) => {
                     let item = FindingItem {
@@ -1839,7 +1405,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         },
                         proposed_criterion: new.proposed_criterion,
                     };
-                    Some((item.id.clone(), self.posts(&item)?, Some(item.detail)))
+                    let (raw, posts) = self.validate_and_prepare_post(&item).await?;
+                    Some((item.id.clone(), Some(raw), posts, Some(item.detail)))
                 }
             };
         let failed = |e: String| {
@@ -1850,20 +1417,19 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         };
         loop {
             let log = (self.rt.read_log)().map_err(failed)?;
-            let seen = log.last().map_or(0, |event| event.seq.get());
             let reviewer = Reviewer::of(&self.rt.session_id, &self.rt.node, &log);
             let known = reviewer.finding_about(test, &log);
             // Whoever disagreed about this test before says more of the same finding.
-            let (finding, mut batch) = match (&new, &known) {
-                (None, _) => (None, Vec::new()),
-                (Some((_, _, Some(detail))), Some(known)) => {
+            let (finding, raw_blob, mut batch) = match (&new, &known) {
+                (None, _) => (None, None, Vec::new()),
+                (Some((_, _, _, Some(detail))), Some(known)) => {
                     let more = EventBody::FindingUpdated {
                         id: known.clone(),
                         detail: detail.clone(),
                     };
-                    (Some(known.clone()), vec![more])
+                    (Some(known.clone()), None, vec![more])
                 }
-                (Some((id, posts, _)), _) => (Some(id.clone()), posts.clone()),
+                (Some((id, raw, posts, _)), _) => (Some(id.clone()), raw.as_deref(), posts.clone()),
             };
             batch.push(EventBody::TestAnswered {
                 node: self.rt.node.clone(),
@@ -1875,11 +1441,20 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 says: says.to_owned(),
                 finding: finding.clone(),
             });
-            if !(self.rt.append_together)(seen, &[], batch).map_err(failed)? {
+            let committed = call.commit(|| {
+                if let Some(raw) = raw_blob {
+                    self.put_blob(raw)?;
+                }
+                if self.append(call, &log, &[], batch)?.is_none() {
+                    return Ok(false);
+                }
+                if let (Some(id), Ok(mut st)) = (&finding, self.rt.state.lock()) {
+                    st.posted_findings.insert(id.clone());
+                }
+                Ok(true)
+            })?;
+            if !committed {
                 continue;
-            }
-            if let (Some(id), Ok(mut st)) = (&finding, self.rt.state.lock()) {
-                st.posted_findings.insert(id.clone());
             }
             let log = (self.rt.read_log)().map_err(failed)?;
             let left = reviewer.owes(&self.rt.owed_tests, &log);
@@ -1902,71 +1477,80 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
 }
 
 impl<B: BlobStore + Send + Sync + 'static> RunToolHandler for SessionRunToolHandler<B> {
-    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
-        match tool {
-            RunTool::Task => self.handle_task(&arguments),
-            RunTool::Check => self.handle_check(&arguments),
-            RunTool::Submit => self.handle_submit(&arguments),
-            RunTool::PatchSubmission => self.handle_patch_submission(&arguments),
-            RunTool::Ask => self.handle_ask(&arguments),
-            RunTool::GoOutsidePlan => self.handle_go_outside_plan(&arguments),
-            RunTool::Contest => self.handle_contest(&arguments),
-            RunTool::RequestReopen => self.handle_request_reopen(&arguments),
-            RunTool::PostFinding => self.handle_post_finding(&arguments),
-            RunTool::UpdateFinding => self.handle_update_finding(&arguments),
-            RunTool::WithdrawFinding => self.handle_withdraw_finding(&arguments),
-            RunTool::Findings => self.handle_findings(&arguments),
-            RunTool::AnswerFinding => self.handle_answer_finding(&arguments),
-            RunTool::AnswerNote => self.handle_answer_note(&arguments),
-            RunTool::AnswerTest => self.handle_answer_test(arguments),
-            RunTool::SearchKnowledge | RunTool::ReadKnowledge => {
-                let limit = self.rt.config.run.limits.knowledge_calls_per_session;
-                {
-                    let mut st = self.rt.state.lock().map_err(|_| {
-                        refusal(RuleId::Shape, Some("session tool state lock poisoned"))
-                    })?;
-                    if st.knowledge_calls >= limit {
-                        return Err(ToolRefusal {
-                            rule: RuleId::ToolNotOffered,
-                            why: format!(
-                                "session reached `limits.knowledge_calls_per_session` ({limit})"
-                            ),
-                            remedy: "proceed using the knowledge already retrieved in this session"
-                                .to_string(),
-                        });
-                    }
-                    st.knowledge_calls = st.knowledge_calls.saturating_add(1);
+    fn handle<'a>(&'a self, call: &'a ToolCall, tool: RunTool, arguments: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            match tool {
+                RunTool::Task => self.handle_task(&arguments),
+                RunTool::Check => self.handle_check(&arguments).await,
+                RunTool::Submit | RunTool::PatchSubmission => {
+                    self.submit(call, tool, arguments).await
                 }
-                if tool == RunTool::SearchKnowledge {
-                    if let (Some(rag_fn), Some(sid)) = (
-                        self.rt.rag_search.as_ref(),
-                        arguments.get("source_id").and_then(Value::as_str),
-                    ) {
-                        let query = arguments.get("query").and_then(Value::as_str).unwrap_or("");
-                        if let Some(rag_val) = rag_fn(sid, query)? {
-                            return Ok(rag_val);
+                RunTool::Ask => self.handle_ask(call, &arguments),
+                RunTool::GoOutsidePlan => self.handle_go_outside_plan(call, &arguments),
+                RunTool::Contest => self.handle_contest(call, &arguments),
+                RunTool::RequestReopen => self.handle_request_reopen(call, &arguments),
+                RunTool::PostFinding => self.handle_post_finding(call, &arguments).await,
+                RunTool::UpdateFinding => self.handle_update_finding(call, &arguments),
+                RunTool::WithdrawFinding => self.handle_withdraw_finding(call, &arguments),
+                RunTool::Findings => self.handle_findings(&arguments),
+                RunTool::AnswerFinding => self.handle_answer_finding(call, &arguments),
+                RunTool::AnswerNote => self.handle_answer_note(call, &arguments),
+                RunTool::AnswerTest => self.handle_answer_test(call, arguments).await,
+                RunTool::SearchKnowledge | RunTool::ReadKnowledge => {
+                    let limit = self.rt.config.run.limits.knowledge_calls_per_session;
+                    call.commit(|| {
+                        let mut st = self.state()?;
+                        if st.knowledge_calls >= limit {
+                            return Err(ToolRefusal {
+                                rule: RuleId::ToolNotOffered,
+                                why: format!(
+                                    "session reached `limits.knowledge_calls_per_session` ({limit})"
+                                ),
+                                remedy:
+                                    "proceed using the knowledge already retrieved in this session"
+                                        .to_string(),
+                            });
+                        }
+                        st.knowledge_calls = st.knowledge_calls.saturating_add(1);
+                        Ok(())
+                    })?;
+                    if tool == RunTool::SearchKnowledge {
+                        if let (Some(rag_fn), Some(sid)) = (
+                            self.rt.rag_search.as_ref(),
+                            arguments.get("source_id").and_then(Value::as_str),
+                        ) {
+                            let query =
+                                arguments.get("query").and_then(Value::as_str).unwrap_or("");
+                            if let Some((rag_val, consulted)) =
+                                rag_fn(sid.to_string(), query.to_string()).await?
+                            {
+                                call.commit(|| self.emit(call, vec![consulted]))?;
+                                return Ok(rag_val);
+                            }
                         }
                     }
+                    if let Some(kh) = &self.rt.knowledge {
+                        yunta_blocking::run(|| kh.lookup(tool, arguments))
+                    } else {
+                        Err(refusal(
+                            RuleId::ToolNotOffered,
+                            Some("no on-demand knowledge sources are enabled for this session"),
+                        ))
+                    }
                 }
-                if let Some(kh) = &self.rt.knowledge {
-                    kh.handle(tool, arguments)
-                } else {
-                    Err(refusal(
-                        RuleId::ToolNotOffered,
-                        Some("no on-demand knowledge sources are enabled for this session"),
-                    ))
-                }
+                RunTool::Read => Err(refusal(
+                    RuleId::Shape,
+                    Some("`read` is handled directly by RunToolServer"),
+                )),
             }
-            RunTool::Read => Err(refusal(
-                RuleId::Shape,
-                Some("`read` is handled directly by RunToolServer"),
-            )),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod cancellation;
     use std::path::Path;
 
     use super::*;
@@ -2058,22 +1642,22 @@ mod tests {
 
         /// A session of `outside` that asks in this run.
         fn session(&self, outside: Outside, tree: &Path) -> Asking {
-            let (append, read, take) = (self.clone(), self.clone(), self.clone());
+            let (read, take) = (self.clone(), self.clone());
             let handler = SessionRunToolHandler::new(SessionToolRuntime {
                 node: outside.asker.node.clone(),
                 outside,
-                append_event: Arc::new(move |body| Ok(append.append(body))),
                 read_log: Arc::new(move || Ok(read.log.lock().unwrap().clone())),
-                append_together: Arc::new(move |seen, places, bodies| {
+                append_together: Arc::new(move |log, places, bodies| {
+                    let seen = log.last().map_or(0, |e| e.seq.get());
                     let last = take.log.lock().unwrap().last().map_or(0, |e| e.seq.get());
                     if last != seen {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     for body in bodies {
                         take.append(body);
                     }
                     take.opened.lock().unwrap().extend(places.to_vec());
-                    Ok(true)
+                    Ok(Some(seen + 1))
                 }),
                 ..planner(tree)
             });
@@ -2081,6 +1665,29 @@ mod tests {
                 handler,
                 kept: self.clone(),
             }
+        }
+    }
+
+    /// Runs one tool invocation against `handler` in unit tests, supporting reentrant synchronous
+    /// callbacks (such as the overtaken-log test) without nesting Tokio runtimes.
+    fn call_tool<B: BlobStore + Send + Sync + 'static>(
+        handler: &SessionRunToolHandler<B>,
+        tool: RunTool,
+        args: Value,
+    ) -> Result<Value, ToolRefusal> {
+        let fut = async {
+            let call = crate::tools::ToolCall::open();
+            handler.handle(&call, tool, args).await
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            futures_util::FutureExt::now_or_never(Box::pin(fut))
+                .expect("reentrant unit test tool call must resolve synchronously")
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build unit test runtime")
+                .block_on(fut)
         }
     }
 
@@ -2105,7 +1712,7 @@ mod tests {
 
         fn calls(&self, files: Value) -> Result<Value, ToolRefusal> {
             let request = json!({ "files": files, "why": "the types are wrong" });
-            self.handler.handle(RunTool::GoOutsidePlan, request)
+            call_tool(&self.handler, RunTool::GoOutsidePlan, request)
         }
 
         fn takes(&self, file: &str) -> bool {
@@ -2285,11 +1892,11 @@ mod tests {
         let mut late = run.session(outside, tmp.path());
         let record = Arc::clone(&late.handler.rt.append_together);
         let overtaken = Mutex::new(Some(other));
-        late.handler.rt.append_together = Arc::new(move |seen, places, bodies| {
+        late.handler.rt.append_together = Arc::new(move |log, places, bodies| {
             if let Some(other) = overtaken.lock().unwrap().take() {
                 assert!(other.takes("src/first.rs"));
             }
-            record(seen, places, bodies)
+            record(log, places, bodies)
         });
 
         assert!(!late.takes("src/second.rs"), "two took the last place");
@@ -2431,7 +2038,7 @@ mod tests {
     fn a_review_that_does_not_agree_leaves_one_finding_with_its_answer() {
         let tmp = tempfile::tempdir().unwrap();
         let review = reviewing(tmp.path());
-        let answers = |args: Value| review.handler.handle(RunTool::AnswerTest, args);
+        let answers = |args: Value| call_tool(&review.handler, RunTool::AnswerTest, args);
         let finding =
             |detail: &str| json!({ "title": "A lost test", "severity": "major", "detail": detail });
 
@@ -2563,22 +2170,24 @@ mod tests {
             blobs: Arc::new(LocalBlobStore::open(tree.join("blobs")).unwrap()),
             knowledge: None,
             rag_search: None,
-            append_event: Arc::new(|_| Ok(1)),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
+            has_base_checkout: true,
             eval_command: Arc::new(|cmd, _, _| {
-                let passed = cmd == "true";
-                Ok(CommandEvalOutcome {
-                    passed,
-                    exit_code: Some(if passed { 0 } else { 1 }),
-                    distilled: if passed { "ok" } else { "red on base" }.to_string(),
-                    output_digest: None,
+                Box::pin(async move {
+                    let passed = cmd == "true";
+                    Ok(CommandEvalOutcome {
+                        passed,
+                        exit_code: Some(if passed { 0 } else { 1 }),
+                        distilled: if passed { "ok" } else { "red on base" }.to_string(),
+                        output_digest: None,
+                    })
                 })
             }),
-            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            live_check: Arc::new(|_| Box::pin(async move { Ok(json!({ "passed": true })) })),
             list_findings: Arc::new(|_| Vec::new()),
             read_log: Arc::new(|| Ok(Vec::new())),
-            append_together: Arc::new(|_, _, _| Ok(true)),
+            append_together: Arc::new(|_, _, _| Ok(Some(1))),
             changed_files: Arc::new(Vec::new),
             state: Arc::new(Mutex::new(SessionToolState::default())),
         }
@@ -2595,9 +2204,12 @@ mod tests {
             plan_goes,
             ..planner(tree)
         });
-        let refusal = handler
-            .handle(RunTool::Submit, json!({ "output": "tasks", "value": plan }))
-            .err()?;
+        let refusal = call_tool(
+            &handler,
+            RunTool::Submit,
+            json!({ "output": "tasks", "value": plan }),
+        )
+        .err()?;
         Some((
             refusal.rule,
             refusal.why.lines().map(str::to_owned).collect(),
@@ -2662,7 +2274,11 @@ mod tests {
             plan_goes: PlanGoes::StepByStep,
             ..planner(tmp.path())
         });
-        let refused = handler.handle(RunTool::Submit, json!({ "output": "tasks", "value": plan }));
+        let refused = call_tool(
+            &handler,
+            RunTool::Submit,
+            json!({ "output": "tasks", "value": plan }),
+        );
         let refused = refused.unwrap_err();
         assert_eq!(refused.rule, RuleId::PlanSays);
         assert_eq!(
@@ -2757,7 +2373,7 @@ mod tests {
         });
         let patches = |mut patch: Value, base: Option<&Digest>| {
             patch["base_digest"] = json!(base.map(Digest::as_str));
-            author.handle(RunTool::PatchSubmission, patch)
+            call_tool(&author, RunTool::PatchSubmission, patch)
         };
         let misfits = [
             (json!({ "path": "/", "value": null }), "the document"),
@@ -2797,15 +2413,19 @@ mod tests {
         let mut plan = json!(plans::plan("No delay lasts", vec![buildable("cap")]));
         plan["steps"][0]["takes"] = json!("short");
         plan["summary"] = json!("Limit the delay");
-        let sent = author.handle(RunTool::Submit, json!({ "output": "tasks", "value": plan }));
+        let sent = call_tool(
+            &author,
+            RunTool::Submit,
+            json!({ "output": "tasks", "value": plan }),
+        );
         assert_eq!(sent.unwrap_err().rule, RuleId::Shape);
 
         let first = json!({ "path": "/steps/0/takes", "value": "10m" });
-        let refused = author.handle(RunTool::PatchSubmission, first).unwrap_err();
+        let refused = call_tool(&author, RunTool::PatchSubmission, first).unwrap_err();
         assert!(!refused.why.contains("/steps/0/takes"), "{}", refused.why);
         assert!(!refused.why.contains("stays as it was"), "{}", refused.why);
         let second = json!({ "path": "/summary", "value": null });
-        let mended = author.handle(RunTool::PatchSubmission, second).unwrap();
+        let mended = call_tool(&author, RunTool::PatchSubmission, second).unwrap();
         assert_eq!(mended["accepted"], true);
     }
 
@@ -2904,13 +2524,17 @@ mod tests {
         plan: &PlanDocument,
     ) -> Result<Value, ToolRefusal> {
         let changed: Vec<String> = changed.iter().map(|&file| file.to_owned()).collect();
-        SessionRunToolHandler::new(SessionToolRuntime {
+        let handler = SessionRunToolHandler::new(SessionToolRuntime {
             plan_self: true,
             plan_goes: PlanGoes::StepByStep,
             changed_files: Arc::new(move || changed.clone()),
             ..planner(tree)
-        })
-        .handle(RunTool::Submit, json!({ "output": "tasks", "value": plan }))
+        });
+        call_tool(
+            &handler,
+            RunTool::Submit,
+            json!({ "output": "tasks", "value": plan }),
+        )
     }
 
     /// The run builds such a plan from here, on commits that must not carry what its author left
@@ -2947,49 +2571,48 @@ mod tests {
         };
         let handler = SessionRunToolHandler::new(rt);
         for tool in [RunTool::SearchKnowledge, RunTool::ReadKnowledge] {
-            let err = handler
-                .handle(tool, json!({ "query": "architecture" }))
+            let err = call_tool(&handler, tool, json!({ "query": "architecture" }))
                 .expect_err("knowledge_calls_per_session: 0 must refuse knowledge calls");
             assert_eq!(err.rule, RuleId::ToolNotOffered);
             assert!(err.why.contains("knowledge_calls_per_session"));
         }
 
         // Also verify `handle_ask` rejects duplicate IDs, empty Choice values, and bad `assumes`.
-        let dup_err = handler
-            .handle(
-                RunTool::Ask,
-                json!({
-                    "questions": [
-                        { "id": "q1", "text": "First?", "type": "bool" },
-                        { "id": "q1", "text": "Second?", "type": "bool" }
-                    ]
-                }),
-            )
-            .expect_err("duplicate question id must fail");
+        let dup_err = call_tool(
+            &handler,
+            RunTool::Ask,
+            json!({
+                "questions": [
+                    { "id": "q1", "text": "First?", "type": "bool" },
+                    { "id": "q1", "text": "Second?", "type": "bool" }
+                ]
+            }),
+        )
+        .expect_err("duplicate question id must fail");
         assert_eq!(dup_err.rule, RuleId::Shape);
 
-        let empty_choice_err = handler
-            .handle(
-                RunTool::Ask,
-                json!({
-                    "questions": [
-                        { "id": "q2", "text": "Pick one", "type": "choice", "values": [] }
-                    ]
-                }),
-            )
-            .expect_err("choice question with empty values must fail");
+        let empty_choice_err = call_tool(
+            &handler,
+            RunTool::Ask,
+            json!({
+                "questions": [
+                    { "id": "q2", "text": "Pick one", "type": "choice", "values": [] }
+                ]
+            }),
+        )
+        .expect_err("choice question with empty values must fail");
         assert_eq!(empty_choice_err.rule, RuleId::Shape);
 
-        let bad_assumes_err = handler
-            .handle(
-                RunTool::Ask,
-                json!({
-                    "questions": [
-                        { "id": "q3", "text": "Pick one", "type": "choice", "values": ["a", "b"], "assumes": "z" }
-                    ]
-                }),
-            )
-            .expect_err("invalid choice assumes must fail");
+        let bad_assumes_err = call_tool(
+            &handler,
+            RunTool::Ask,
+            json!({
+                "questions": [
+                    { "id": "q3", "text": "Pick one", "type": "choice", "values": ["a", "b"], "assumes": "z" }
+                ]
+            }),
+        )
+        .expect_err("invalid choice assumes must fail");
         assert_eq!(bad_assumes_err.rule, RuleId::Shape);
     }
 
@@ -3114,42 +2737,42 @@ mod tests {
             declared_outputs,
             plan_self: true,
             accepted_plan: Some(base_plan),
-            append_event: Arc::new(move |body| {
+            append_together: Arc::new(move |_, _, bodies| {
                 let assigned = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                emitted_c.lock().unwrap().push(body);
-                Ok(assigned)
+                emitted_c.lock().unwrap().extend(bodies);
+                Ok(Some(assigned))
             }),
             state: Arc::clone(&state),
             ..planner(tmp.path())
         };
         let handler = SessionRunToolHandler::new(rt);
 
-        handler
-            .handle(
-                RunTool::Submit,
-                json!({
-                    "output": "tasks",
-                    "value": tasks_payload
-                }),
-            )
-            .expect("submit tasks");
+        call_tool(
+            &handler,
+            RunTool::Submit,
+            json!({
+                "output": "tasks",
+                "value": tasks_payload
+            }),
+        )
+        .expect("submit tasks");
 
-        handler
-            .handle(
-                RunTool::Submit,
-                json!({
-                    "output": "spec",
-                    "value": {
-                        "tasks": {
-                            "edit": {
-                                "files": [{ "path": "tests/t.rs", "content": "// test" }],
-                                "tests": [{ "cmd": "false", "proves": "red on base" }]
-                            }
+        call_tool(
+            &handler,
+            RunTool::Submit,
+            json!({
+                "output": "spec",
+                "value": {
+                    "tasks": {
+                        "edit": {
+                            "files": [{ "path": "tests/t.rs", "content": "// test" }],
+                            "tests": [{ "cmd": "false", "proves": "red on base" }]
                         }
                     }
-                }),
-            )
-            .expect("submit spec");
+                }
+            }),
+        )
+        .expect("submit spec");
 
         {
             let st = state.lock().unwrap();
@@ -3165,15 +2788,15 @@ mod tests {
             );
         }
 
-        handler
-            .handle(
-                RunTool::Contest,
-                json!({
-                    "criterion": "task:edit:c1",
-                    "reason": "criterion needs waiver"
-                }),
-            )
-            .expect("contest criterion");
+        call_tool(
+            &handler,
+            RunTool::Contest,
+            json!({
+                "criterion": "task:edit:c1",
+                "reason": "criterion needs waiver"
+            }),
+        )
+        .expect("contest criterion");
 
         let events = emitted.lock().unwrap();
         let contested = events

@@ -149,6 +149,7 @@ impl Hands {
 struct Held {
     names: BTreeSet<&'static str>,
     there: BTreeSet<&'static str>,
+    refuses_interrupts: bool,
 }
 
 #[derive(Clone)]
@@ -185,6 +186,10 @@ impl Cast {
         self.held.send_modify(|held| {
             held.names.remove(name);
         });
+    }
+
+    pub fn refuse_interrupts(&self) {
+        self.held.send_modify(|held| held.refuses_interrupts = true);
     }
 
     /// Waits until the agent is held at `name`, with everything it did before on record.
@@ -418,7 +423,7 @@ impl ProviderRuntime for Actor {
             Ok(Session {
                 control: Arc::new(Strings {
                     turns: turns_in,
-                    interrupted,
+                    interrupted: (!held.borrow().refuses_interrupts).then_some(interrupted),
                 }),
                 events,
                 capabilities: CapabilitySet::default(),
@@ -483,7 +488,7 @@ async fn acts(
 
 struct Strings {
     turns: mpsc::Sender<Turn>,
-    interrupted: Arc<Notify>,
+    interrupted: Option<Arc<Notify>>,
 }
 
 impl SessionControl for Strings {
@@ -496,7 +501,10 @@ impl SessionControl for Strings {
 
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            self.interrupted.notify_one();
+            let Some(interrupted) = &self.interrupted else {
+                return Err(ProviderError::Protocol("cannot interrupt".into()));
+            };
+            interrupted.notify_one();
             Ok(())
         })
     }

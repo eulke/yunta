@@ -33,7 +33,9 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
-use crate::exec_loop::closing::{eval_criterion_command, task_check_specs, task_gone_specs};
+use crate::exec_loop::closing::{
+    eval_criterion_command, task_check_specs, task_gone_specs, BaseChecks,
+};
 use crate::exec_loop::cut::CutSession;
 use crate::exec_loop::integration::{verify_integrated_tasks_hold, IntegrationJudgment};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
@@ -730,6 +732,7 @@ pub(super) async fn work_on_step(
         });
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
+        let mut base_checks = BaseChecks::default();
         let proof_waivers = criterion_evidence(&fresh_events, checked, node).waived_proofs;
         for (crit_id, crit) in task_base_criteria(task, &proof_waivers) {
             let cmd = match crit {
@@ -750,7 +753,7 @@ pub(super) async fn work_on_step(
                     prior_base.unwrap_or(base_commit),
                     &command,
                     cmd_name.as_ref(),
-                    CommandEvalTarget::Base,
+                    CommandEvalTarget::Base(&mut base_checks),
                 )
                 .await;
                 match evaluation {
