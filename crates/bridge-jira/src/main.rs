@@ -1,5 +1,7 @@
 //! The program `yunta-bridge-jira`.
 
+mod discover;
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -92,7 +94,8 @@ struct Options {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    program::run(start(Options::parse())).await
+    use discover::Credentials;
+    yunta_bridge::managed::launch(start, Credentials::discover, Credentials::configure).await
 }
 
 async fn start(options: Options) -> Result<RunningBridge, NotStarted> {

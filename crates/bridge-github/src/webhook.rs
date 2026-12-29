@@ -54,6 +54,7 @@ async fn receive(State(github): State<Arc<GitHub>>, headers: HeaderMap, body: By
         let refused = Json(json!({ "error": "invalid_signature" }));
         return (StatusCode::UNAUTHORIZED, refused).into_response();
     }
+    yunta_bridge::managed::signed_delivery().await;
     let delivery = Some(header("x-github-delivery")).filter(|delivery| !delivery.is_empty());
     let done = github.handle(header("x-github-event"), delivery, &body);
     answer(done.await)
@@ -335,7 +336,7 @@ impl GitHub {
         let trigger = self.config.trigger_label.trim();
         let is_trigger = |label: &str| label.eq_ignore_ascii_case(trigger);
         let is_in = if trigger.is_empty() {
-            self.bridge.has_workspaces().await?
+            yunta_bridge::managed::is_running() || self.bridge.has_workspaces().await?
         } else {
             item.labels
                 .iter()

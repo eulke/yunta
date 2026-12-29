@@ -237,6 +237,7 @@ impl Jira {
         if matches!(auth, JiraAuth::Hmac) {
             validate_jira_hmac_timestamp(&event, headers, (self.now_ms)())?;
         }
+        yunta_bridge::managed::signed_delivery().await;
         let name = format!("event/{}", event.webhook_event_id);
         self.deliveries.handle(&name, self.dispatch(&event)).await
     }
@@ -277,7 +278,7 @@ impl Jira {
 
         let is_in = match is_triggered(config, &event.labels, event.status_name.as_deref()) {
             Some(triggered) => triggered,
-            None => self.bridge.has_workspaces().await?,
+            None => yunta_bridge::managed::is_running() || self.bridge.has_workspaces().await?,
         };
         if !is_in {
             return Ok(ignored("no_trigger"));

@@ -89,8 +89,8 @@ pub struct JiraBridgeConfig {
     pub expected_jwt_iss: Option<String>,
     /// Who the token of an event has to be for.
     pub expected_jwt_aud: Option<String>,
-    /// The label that brings an issue to Yunta. When it is empty and there is no status either, every
-    /// issue comes in on a server with workspaces, whose rules choose, and none on another.
+    /// The label that brings an issue to Yunta. Without a label or status, server rules choose
+    /// for a managed connector or a server with workspaces. Otherwise only commands ask for work.
     pub trigger_label: String,
     /// The status that brings an issue to Yunta.
     pub trigger_status: Option<String>,

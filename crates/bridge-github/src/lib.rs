@@ -50,8 +50,8 @@ pub struct GitHubBridgeConfig {
     pub webhook_secret: String,
     /// The login or the account id that writes the comments, whose own events are left out.
     pub bot_account: String,
-    /// The label that brings an issue to Yunta. When it is empty every issue comes in on a server
-    /// with workspaces, whose rules choose, and none on another.
+    /// The label that brings an issue to Yunta. An empty label leaves the choice to server rules
+    /// for a managed connector or a server with workspaces. Otherwise only commands ask for work.
     pub trigger_label: String,
     /// The only repository the bridge is for, or `None` for all those that send it their events.
     pub repository: Option<Repository>,
