@@ -291,6 +291,24 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn malformed_frames_explain_what_to_send_without_quoting_parser_diagnostics() {
+        for (frame, rule) in [
+            (r#"{"jsonrpc":"2.0","method":"ping","#, "malformed_json"),
+            (r#"{"jsonrpc":"2.0","private_field":1}"#, "invalid_frame"),
+            (
+                r#"{"jsonrpc":2,"method":"ping"}"#,
+                "invalid_jsonrpc_version",
+            ),
+        ] {
+            let error = parse_frame(frame.as_bytes()).unwrap_err();
+            assert_eq!(error.rule.as_deref(), Some(rule));
+            assert!(!error.problem.contains("line 1"), "{error}");
+            assert!(!error.problem.contains("private_field"), "{error}");
+            assert!(error.fix.is_some(), "{error}");
+        }
+    }
+
+    #[test]
     fn roundtrips_request_response_and_notification() {
         let req = RpcRequest::new(RpcId::Number(1), "daemon.status", json!({}));
         let bytes = serde_json::to_vec(&req).unwrap();

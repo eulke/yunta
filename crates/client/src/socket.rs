@@ -2262,6 +2262,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_daemon_that_only_sends_a_fix_can_still_refuse_the_protocol_version() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let (read, mut write) = server.into_split();
+        let peer = async move {
+            let request = BufReader::new(read)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "error": {
+                    "code": -32006, "message": "client protocol does not match server protocol",
+                    "data": {
+                        "code": "incompatible", "rule": "protocol_version",
+                        "fix": "client protocol does not match server protocol", "data": null
+                    }
+                }
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let connect = UnixSocketClient::connect_stream(
+            client,
+            "test",
+            "test",
+            yunta_protocol::views::RunViewSurface::Cli,
+        );
+        let (result, ()) = tokio::join!(connect, peer);
+        let error = result.err().expect("the daemon refuses the handshake");
+        assert_eq!(error.code, ErrorCode::Incompatible);
+        assert_eq!(error.rule.as_deref(), Some("protocol_version"));
+        assert!(error.fix.is_some());
+    }
+
+    #[tokio::test]
     async fn poisoned_client_locks_never_surface_lock_poisoned_prose() {
         let (client_stream, server_stream) = UnixStream::pair().expect("unix stream pair");
         let server_task = tokio::spawn(async move {

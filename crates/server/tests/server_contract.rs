@@ -600,6 +600,11 @@ async fn a_client_of_an_earlier_protocol_is_refused_at_initialize() {
             .unwrap_or_else(|| panic!("a client of protocol {earlier} is refused"));
         assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
         assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+        assert!(refused
+            .data
+            .fix
+            .as_deref()
+            .is_some_and(|fix| fix.contains("daemon")));
     }
     let current = disp
         .handle(initialize(PROTOCOL_VERSION), Surface::Cli)

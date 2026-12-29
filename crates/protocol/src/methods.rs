@@ -3468,6 +3468,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_examples_offered_for_an_invalid_note_are_valid_addresses() {
+        let error = parse_note_address("unknown").unwrap_err();
+        let fix = error.fix.as_deref().unwrap();
+        let examples = fix.split('`').skip(1).step_by(2).collect::<Vec<_>>();
+        assert!(!examples.is_empty());
+        for example in examples {
+            assert!(parse_note_address(example).is_ok(), "{example}");
+        }
+    }
+
+    #[test]
     fn a_queue_holds_what_is_still_to_merge_and_is_paused_while_all_of_it_is() {
         use MergeQueueItemState::{Evicted, Merged, Paused, Queued};
         let item = |state| MergeQueueItem {
