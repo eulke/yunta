@@ -1167,9 +1167,10 @@ async fn an_answer_that_wakes_a_run_at_rest_needs_a_place() {
     let refused = rpc(&fx.disp, "decision.resolve", answer.clone()).await;
     let refused = refused.expect_err("another run holds the place");
     assert_eq!(refused.rule.as_deref(), Some("parallel_runs"));
+    assert_eq!(refused.problem, "All parallel run slots are busy.");
     assert_eq!(
-        refused.problem,
-        "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
+        refused.fix.as_deref(),
+        Some("Wait for an active run to pause or finish, or raise `limits.parallel_runs`.")
     );
     assert_eq!(fx.engine.events_for_run(&run).unwrap(), before);
 

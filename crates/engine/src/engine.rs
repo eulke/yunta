@@ -437,27 +437,19 @@ impl LoadedConfigReport {
     /// Refuses a start fail-closed on any invalid layer (`config_invalid`) or uninitialized
     /// repository (`project_not_initialized`).
     pub fn check_for_start(&self, is_remote: bool) -> Result<(), ProtocolError> {
-        if let Some((scope, state)) = self.invalid_layers().into_iter().next() {
-            if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
-                let loc = match (sanitized.line, sanitized.column) {
-                    (Some(l), Some(c)) => format!(" at {l}:{c}"),
-                    (Some(l), None) => format!(" at line {l}"),
-                    _ => String::new(),
-                };
-                return Err(ProtocolError::refused(
-                    "config_invalid",
-                    format!(
-                        "{} config `{}`{loc} is invalid ({}): {}",
-                        sanitized.scope, sanitized.path, sanitized.rule, sanitized.message
-                    ),
-                ));
-            }
+        if let Some(layer) = self
+            .invalid_layers()
+            .into_iter()
+            .find_map(|(scope, state)| invalid_layer(scope, state))
+        {
+            return Err(crate::refusal::launch_refusal(layer, is_remote));
         }
         if !self.is_project_initialized() {
             return Err(ProtocolError::refused(
                 "project_not_initialized",
-                "repository has no `.yunta/config.yaml` and no configured runners; run `yunta init` first",
-            ));
+                "repository has no `.yunta/config.yaml` and no configured runners",
+            )
+            .with_fix("Run `yunta init` to configure runners and commands for this repository."));
         }
         if let Some(violation) = self
             .effective
@@ -546,8 +538,7 @@ pub fn sanitize_config_layer_error(
             scope: "server".to_string(),
             path: "<redacted>".to_string(),
             rule: "config_invalid".to_string(),
-            message: "server configuration layer is invalid; contact a server administrator"
-                .to_string(),
+            message: "server configuration layer is invalid".to_string(),
             fix: Some(
                 "contact a server administrator to repair the server configuration".to_string(),
             ),
@@ -5050,14 +5041,10 @@ impl Engine {
                         }
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let failure = store_err(err);
                         for done in waiters {
                             // best-effort: deliver commit failure to waiting caller.
-                            let _ = done.send(Err(ProtocolError::new(
-                                ErrorCode::Internal,
-                                Some("store"),
-                                msg.clone(),
-                            )));
+                            let _ = done.send(Err(failure.clone()));
                         }
                     }
                 }
@@ -21160,7 +21147,7 @@ pub fn workspace_error_to_protocol(err: WorkspaceError) -> ProtocolError {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("git_failed"),
-                format!("git operation `{args}` failed"),
+                "the Git command failed",
             )
             .with_fix("Check repository health and daemon logs, then retry.")
         }
@@ -21198,7 +21185,7 @@ pub fn forge_error_to_protocol(err: yunta_forge::port::ForgeError) -> ProtocolEr
             ProtocolError::conflict(
                 "forge_conflict",
                 serde_json::json!({}),
-                format!("forge rejected the change due to a conflict: {detail}"),
+                "the forge reported a conflict",
             )
             .with_fix("Sync with the remote pull request or branch state and retry.")
         }
@@ -21301,174 +21288,6 @@ pub fn compose_error_to_protocol(err: yunta_environments::ComposeError) -> Proto
     }
 }
 
-/// Converts a [`yunta_sandbox::confinement::SandboxError`] into an actionable [`ProtocolError`],
-/// preserving remediation guidance and logging low-level process/proxy errors.
-#[must_use]
-pub fn sandbox_error_to_protocol(err: yunta_sandbox::confinement::SandboxError) -> ProtocolError {
-    use yunta_sandbox::confinement::SandboxError;
-
-    match err {
-        SandboxError::Unavailable {
-            backend,
-            reason,
-            remediation,
-        } => {
-            tracing::warn!(backend, reason = %reason, "sandbox unavailable");
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("sandbox_unavailable"),
-                format!("sandbox `{backend}` is unavailable: {reason}"),
-            )
-            .with_fix(remediation)
-        }
-        SandboxError::HardlinkAlias { path, nlink } => {
-            tracing::warn!(path = %path.display(), nlink, "protected path has hard links");
-            ProtocolError::refused(
-                "sandbox_protected_path",
-                format!("protected path `{}` has {nlink} hard links", path.display()),
-            )
-            .with_fix("Remove hard-link aliases from protected files before running.")
-        }
-        SandboxError::ProtectedSymlinkEscape { path, detail } => {
-            tracing::warn!(path = %path.display(), error = %detail, "protected path symlink escape");
-            ProtocolError::refused(
-                "sandbox_protected_path",
-                format!(
-                    "protected path `{}` resolves through an unsafe symbolic link: {detail}",
-                    path.display()
-                ),
-            )
-            .with_fix(
-                "Replace the symlink with a regular file or directory copy, or move it outside the writable root.",
-            )
-        }
-        SandboxError::WildcardPath { list, path } => {
-            tracing::warn!(list, path = %path.display(), "sandbox wildcard path rejected");
-            ProtocolError::invalid(
-                "sandbox_invalid_path",
-                format!(
-                    "`{list}` entry `{}` contains a `*` wildcard",
-                    path.display()
-                ),
-            )
-            .with_fix("List each concrete path explicitly without wildcards.")
-        }
-        SandboxError::NotOfTheSystem { path } => {
-            tracing::warn!(path = %path.display(), "invalid permissions.system.allow path");
-            ProtocolError::invalid(
-                "sandbox_invalid_path",
-                format!(
-                    "`permissions.system.allow` names `{}`, which is neither a socket nor a device",
-                    path.display()
-                ),
-            )
-            .with_fix("Use `permissions.read.allow` to grant file read access instead.")
-        }
-        SandboxError::ReplaceableTemporaryNotSibling { target, temporary } => {
-            tracing::warn!(
-                target = %target.display(),
-                temporary = %temporary.display(),
-                "replaceable temporary path is not a sibling"
-            );
-            ProtocolError::invalid(
-                "sandbox_invalid_path",
-                format!(
-                    "replaceable file `{}` names temporary pattern `{}` outside its own directory",
-                    target.display(),
-                    temporary.display()
-                ),
-            )
-            .with_fix("Use a leaf filename glob in the target file's own directory.")
-        }
-        SandboxError::NestedWritableLink { path } => {
-            tracing::warn!(path = %path.display(), "nested writable symlink rejected");
-            ProtocolError::refused(
-                "sandbox_protected_path",
-                format!(
-                    "writable entry `{}` passes through a symbolic link inside another writable entry",
-                    path.display()
-                ),
-            )
-            .with_fix("Grant the symlink target path directly or remove the symbolic link.")
-        }
-        SandboxError::ReplaceableFileUnsupported { backend, target } => {
-            tracing::warn!(backend, target = %target.display(), "replaceable file unsupported");
-            ProtocolError::refused(
-                "sandbox_unsupported_rule",
-                format!(
-                    "{backend} cannot allow atomic sibling replacement for `{}`",
-                    target.display()
-                ),
-            )
-            .with_fix("Grant the file as writable instead.")
-        }
-        SandboxError::Proxy(detail) => {
-            tracing::error!(error = %detail, "sandbox proxy error");
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("sandbox_proxy"),
-                "sandbox network proxy failed to start",
-            )
-            .with_fix("Check daemon logs or run `yunta doctor`.")
-        }
-        SandboxError::Process(detail) => {
-            tracing::error!(error = %detail, "sandbox process error");
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("sandbox_process"),
-                "sandboxed process execution failed",
-            )
-            .with_fix("Check daemon logs or run `yunta doctor`.")
-        }
-        SandboxError::Io(io) => io_error_to_protocol(io),
-    }
-}
-
-/// Converts a [`yunta_providers::port::ProviderError`] into an actionable [`ProtocolError`],
-/// logging raw provider protocol failures rather than leaking driver internals.
-#[must_use]
-pub fn provider_error_to_protocol(err: yunta_providers::port::ProviderError) -> ProtocolError {
-    use yunta_providers::port::ProviderError;
-
-    match err {
-        ProviderError::NotSent(reason) => {
-            tracing::warn!(reason = %reason, "provider turn not sent");
-            ProtocolError::refused(
-                "provider_not_sent",
-                format!("provider turn was not sent: {reason}"),
-            )
-            .with_fix("Review the request or provider policy and try again.")
-        }
-        ProviderError::Sandbox(sandbox_err) => sandbox_error_to_protocol(sandbox_err),
-        ProviderError::Io(io) => io_error_to_protocol(io),
-        ProviderError::Protocol(detail) => {
-            tracing::error!(error = %detail, "provider protocol error");
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("provider_protocol"),
-                "the model provider returned an unexpected protocol response",
-            )
-            .with_fix("Retry the operation or check provider status and daemon logs.")
-        }
-        ProviderError::Closed => {
-            tracing::warn!("provider session already closed");
-            ProtocolError::new(
-                ErrorCode::Conflict,
-                Some("provider_session_closed"),
-                "the provider session is already closed",
-            )
-            .with_fix("Start a new turn or reopen the session.")
-        }
-        ProviderError::Unsupported(detail) => {
-            tracing::warn!(detail = %detail, "unsupported provider operation");
-            ProtocolError::invalid(
-                "provider_unsupported",
-                format!("provider does not support this operation: {detail}"),
-            )
-        }
-    }
-}
-
 /// Converts a [`yunta_domain::yaml::YamlError`] into an actionable [`ProtocolError`],
 /// preserving the diagnostic's line/column and `fix` guidance.
 #[must_use]
@@ -21565,10 +21384,11 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             "run_active",
             format!("run `{run}` is no longer eligible for deletion"),
         ),
-        StoreError::ParallelRuns => ProtocolError::refused(
-            "parallel_runs",
-            "wait for an active run to pause or finish, or raise `limits.parallel_runs`",
-        ),
+        StoreError::ParallelRuns => {
+            ProtocolError::refused("parallel_runs", "All parallel run slots are busy.").with_fix(
+                "Wait for an active run to pause or finish, or raise `limits.parallel_runs`.",
+            )
+        }
         StoreError::SchemaDrift { .. } => ProtocolError::new(
             ErrorCode::Unavailable,
             Some("store_schema_drift"),
@@ -24255,15 +24075,153 @@ nodes:
         assert_eq!(err.rule.as_deref(), Some("ordinary_key_checked"));
     }
 
+    /// A start gives the reader the repair they can use without revealing server paths.
+    /// Reached by: `crates/domain/src/launch.rs`, `crates/engine/src/refusal.rs`
     #[test]
-    fn dedicated_translators_hide_raw_internals_and_preserve_actionable_fixes() {
+    fn a_start_separates_configuration_problems_from_their_fixes() {
+        let mut report = LoadedConfigReport {
+            machine: ConfigLayerLoadState::Absent,
+            organization: ConfigLayerLoadState::Absent,
+            person: ConfigLayerLoadState::Absent,
+            project: ConfigLayerLoadState::Absent,
+            effective: Arc::default(),
+            revision: None,
+            project_raw_bytes: Arc::default(),
+        };
+        let missing = report.check_for_start(false).unwrap_err();
+        assert_eq!(missing.rule.as_deref(), Some("project_not_initialized"));
+        assert!(!missing.problem.contains("yunta init"));
+        assert!(missing.fix.as_deref().unwrap().contains("yunta init"));
+
+        report.person = ConfigLayerLoadState::Invalid {
+            path: "/private/config.yaml".into(),
+            rule: "bad_key".into(),
+            message: "unknown setting".into(),
+            fix: Some("Remove the setting from /private/config.yaml.".into()),
+            line: Some(4),
+            column: Some(2),
+            length: None,
+        };
+        let local = report.check_for_start(false).unwrap_err();
+        assert_eq!(local.rule.as_deref(), Some("config_invalid"));
+        assert!(local.problem.contains("4:2"));
+        assert_eq!(
+            local.fix.as_deref(),
+            Some("Remove the setting from /private/config.yaml.")
+        );
+        let remote = report.check_for_start(true).unwrap_err();
+        assert!(!serde_json::to_string(&remote).unwrap().contains("/private"));
+        assert!(!remote.problem.contains("administrator"));
+        assert!(remote.fix.as_deref().unwrap().contains("administrator"));
+    }
+
+    /// A pull request failure records the operation and leaves Git and HTTP diagnostics out of replay.
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/workspace/src/git.rs`, `crates/forge/src/port.rs`
+    #[tokio::test]
+    async fn pull_request_failures_keep_diagnostics_out_of_the_event_log() {
+        use yunta_domain::event::{Failure, ForgeAction};
+
+        for action in [ForgeAction::OpenPullRequest, ForgeAction::PushBranch] {
+            let (tmp, mut engine, _) = open_test_engine();
+            engine.forge = Arc::new(yunta_forge::port::UnconfiguredForge::new(
+                "private-diagnostic",
+            ));
+            if action == ForgeAction::PushBranch {
+                let missing = tmp.path().join("private-diagnostic.git");
+                engine
+                    .workspace()
+                    .git()
+                    .run(
+                        engine.project_root(),
+                        &["remote", "add", "origin", missing.to_str().unwrap()],
+                    )
+                    .unwrap();
+            }
+            std::fs::write(
+                engine.project_root().join(".yunta/config.yaml"),
+                "version: 1\n",
+            )
+            .unwrap();
+            engine
+                .workflows()
+                .save(
+                    "publish",
+                    &WorkflowPlace::Project,
+                    r#"version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  edit:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "echo changed > README.md"
+  pr: {kind: pull_request, after: [edit]}
+"#,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+            let run = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "publish".into(),
+                        ..Default::default()
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await
+                .unwrap();
+            let events = engine.events_for_run(&run.id).unwrap();
+            let failure = events.iter().find_map(|event| match &event.body {
+                EventBody::NodeFailed {
+                    failure:
+                        Failure::Forge {
+                            action,
+                            target,
+                            response,
+                            ..
+                        },
+                    ..
+                } => Some((*action, target.as_deref(), response)),
+                _ => None,
+            });
+            let (failed, target, response) = failure.expect("the pull request fails");
+            assert_eq!(failed, action);
+            if action == ForgeAction::PushBranch {
+                assert_eq!(target, engine.run_branch_name(&run.id).as_deref());
+            }
+            assert!(!response.is_empty());
+            assert!(!response.contains("private-diagnostic"), "{response}");
+        }
+    }
+
+    /// The caller can resolve a conflict without receiving the forge's response body.
+    /// Reached by: `crates/protocol/src/error.rs`
+    #[test]
+    fn forge_conflicts_keep_the_remote_response_out_of_the_protocol() {
+        let err = forge_error_to_protocol(yunta_forge::port::ForgeError::Conflict(
+            "HTTP 422: private response body".to_string(),
+        ));
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(err.rule.as_deref(), Some("forge_conflict"));
+        assert!(!serde_json::to_string(&err)
+            .unwrap()
+            .contains("private response body"));
+        assert!(err.fix.is_some());
+    }
+
+    /// Callers get the reason and the repair while daemon logs keep command and storage details.
+    /// Reached by: `crates/protocol/src/error.rs`
+    #[test]
+    fn protocol_errors_keep_fixes_and_hide_private_diagnostics() {
         let ws = workspace_error_to_protocol(WorkspaceError::GitFailed {
-            args: "status".to_string(),
+            args: "push --set-upstream -- origin private-refspec".to_string(),
             code: Some(128),
             stderr: "fatal: secret-internal-stderr".to_string(),
         });
         assert_eq!(ws.code, ErrorCode::Internal);
         assert_eq!(ws.rule.as_deref(), Some("git_failed"));
+        assert!(!ws.problem.contains("private-refspec"));
         assert!(!ws.problem.contains("secret-internal-stderr"));
         assert!(ws.fix.is_some());
 
@@ -24291,25 +24249,6 @@ nodes:
         assert_eq!(compose_policy.code, ErrorCode::Refused);
         assert_eq!(compose_policy.rule.as_deref(), Some("environment_policy"));
 
-        let sb = sandbox_error_to_protocol(yunta_sandbox::confinement::SandboxError::Unavailable {
-            backend: "bwrap",
-            reason: "user namespaces disabled".to_string(),
-            remediation: "Enable unprivileged user namespaces.".to_string(),
-        });
-        assert_eq!(sb.code, ErrorCode::Unavailable);
-        assert_eq!(sb.rule.as_deref(), Some("sandbox_unavailable"));
-        assert_eq!(
-            sb.fix.as_deref(),
-            Some("Enable unprivileged user namespaces.")
-        );
-
-        let prov = provider_error_to_protocol(yunta_providers::port::ProviderError::Protocol(
-            "raw jsonrpc frame trace".to_string(),
-        ));
-        assert_eq!(prov.code, ErrorCode::Unavailable);
-        assert_eq!(prov.rule.as_deref(), Some("provider_protocol"));
-        assert!(!prov.problem.contains("raw jsonrpc frame trace"));
-
         let yaml = yaml_error_to_protocol(yunta_domain::yaml::YamlError::at(
             "missing-key",
             yunta_domain::yaml::SourceSpan::default(),
@@ -24323,8 +24262,21 @@ nodes:
             Some("Add a `nodes:` section at the top level.")
         );
 
-        let io = io_error_to_protocol(std::io::Error::from_raw_os_error(13));
+        let io = io_error_to_protocol(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied (os error 13)",
+        ));
+        assert_eq!(io.code, ErrorCode::Forbidden);
         assert!(!io.problem.contains("os error"));
-        assert!(!io.fix.as_deref().unwrap_or_default().contains("os error"));
+        assert!(!io.fix.as_deref().unwrap().contains("os error"));
+
+        let store = store_error_to_protocol(yunta_store::traits::StoreError::Io(
+            std::io::Error::other("private storage diagnostic"),
+        ));
+        assert_eq!(store.rule.as_deref(), Some("store"));
+        assert!(!serde_json::to_string(&store)
+            .unwrap()
+            .contains("private storage diagnostic"));
+        assert!(store.fix.is_some());
     }
 }

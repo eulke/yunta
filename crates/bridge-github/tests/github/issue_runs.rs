@@ -632,7 +632,7 @@ async fn an_issue_is_not_left_out_while_the_daemon_does_not_answer() {
 /// Four runs at a time have a place. A label whose work finds none starts it when its delivery comes
 /// again and one of them is over. Whoever writes a command is told, and writes it again: what they
 /// were told is refused does not start later, whichever webhook brings the comment again.
-/// Reached by: `crates/bridge/src/work.rs`, `crates/engine/src/engine.rs`
+/// Reached by: `crates/bridge/src/work.rs`, `crates/engine/src/engine.rs`, `crates/render/src/plan.rs`
 #[tokio::test]
 async fn work_that_finds_no_place_starts_later() {
     let server = Server::with_rules(RULES).await;
@@ -660,7 +660,8 @@ async fn work_that_finds_no_place_starts_later() {
     assert_eq!(
         server.answer(1).await,
         "- `refused: /yunta run fix --project mobile`\n\
-         - `wait for an active run to pause or finish, or raise 'limits.parallel_runs'`"
+         - `All parallel run slots are busy.`\n\
+         - `fix: Wait for an active run to pause or finish, or raise 'limits.parallel_runs'.`"
     );
     assert_eq!(server.runs().len(), 0);
 

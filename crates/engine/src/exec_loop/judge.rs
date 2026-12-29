@@ -1789,8 +1789,10 @@ pub async fn execute_open_pull_request(
                         visit,
                         failure: Failure::Forge {
                             action: ForgeAction::PushBranch,
-                            target: Some(format!("{head_branch} to {remote}")),
-                            response: err.to_string(),
+                            target: Some(head_branch),
+                            response: crate::engine::workspace_error_to_protocol(err)
+                                .into_inner()
+                                .problem,
                             no_changes: false,
                         },
                     },
@@ -1872,7 +1874,9 @@ pub async fn execute_open_pull_request(
                     failure: Failure::Forge {
                         action: action_kind,
                         target: action_target,
-                        response: err.to_string(),
+                        response: crate::engine::forge_error_to_protocol(err)
+                            .into_inner()
+                            .problem,
                         no_changes: false,
                     },
                 },
