@@ -5999,7 +5999,11 @@ async fn json_usage_errors_separate_the_offending_input_from_the_fix() {
             "not-a-real-subcommand",
             "yunta",
         ),
-        (&["--json", "--no-such-option"], "--no-such-option", "yunta"),
+        (
+            &["--json", "--no-such-option"],
+            "--no-such-option",
+            "yunta --help",
+        ),
         (&["--json", "--color", "bad"], "--color", "never"),
         (&["--json", "run"], "WORKFLOW", "yunta run"),
     ] {

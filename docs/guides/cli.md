@@ -164,6 +164,8 @@ Sessions that go on with the same work have one row in the **Sessions** table, w
 
 ## Use a script
 
-Pass `--json` for protocol data or `--tsv` for tab-separated records. With `--json`, all commands print structured `ProtocolError` JSON on `stderr` when a request fails. Pass `--verbose` to include allowlisted technical details (`code`, `rule`, `fault_id`, `retry_after_ms`) on `stderr` without exposing private payload data. Redirecting standard output keeps the detailed stream view. Use `--no-tui` for a short terminal summary without opening a full-screen view. Inspect the [exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes) before treating a waiting run as a failure.
+Pass `--json` for protocol data or `--tsv` for tab-separated records. With `--json`, a failed request writes a `ProtocolError` to `stderr`. When a command or argument is invalid, Yunta exits with code `2` and sets `rule` to `cli_usage`. Read `problem` for what went wrong and `fix` for the command syntax or allowed values.
+
+For human-readable output, pass `--verbose` to include technical details (`code`, `rule`, `fault_id`, `retry_after_ms`) on `stderr`. Redirecting standard output keeps the detailed stream view. Use `--no-tui` for a short terminal summary without opening a full-screen view. Inspect the [exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes) before treating a waiting run as a failure.
 
 [Connect an MCP client](mcp.md) · [Set up a repository](configure.md)

@@ -210,6 +210,13 @@ impl CliOutput {
             exit_code,
         }
     }
+
+    fn json_error(error: &ProtocolError, exit_code: u8) -> Self {
+        let json = serde_json::to_string_pretty(error).unwrap_or_else(|_| {
+            json!({"code": "internal", "problem": "Yunta could not format the error."}).to_string()
+        });
+        Self::err(format!("{json}\n"), exit_code)
+    }
 }
 
 /// Execution context threaded through command handlers to avoid repeating
@@ -646,11 +653,41 @@ pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput
         return CliOutput::ok(err.render().ansi().to_string());
     }
     if json_mode {
-        let proto = ProtocolError::invalid("cli_usage", err.render().to_string().trim());
-        let pretty = serde_json::to_string_pretty(&proto).unwrap_or_else(|_| proto.to_string());
-        return CliOutput::err(format!("{pretty}\n"), code.max(2));
+        return CliOutput::json_error(&usage_error(err), code.max(2));
     }
     CliOutput::err(err.render().ansi().to_string(), code)
+}
+
+fn usage_error(err: &clap::Error) -> ProtocolError {
+    use clap::error::{ContextKind, ErrorKind};
+
+    let problem = if let Some(command) = err.get(ContextKind::InvalidSubcommand) {
+        format!("Unknown command `{command}`.")
+    } else if let Some(arg) = err.get(ContextKind::InvalidArg) {
+        match err.kind() {
+            ErrorKind::UnknownArgument => format!("Unexpected argument `{arg}`."),
+            ErrorKind::MissingRequiredArgument => format!("The command requires {arg}."),
+            ErrorKind::ArgumentConflict => format!("`{arg}` conflicts with another argument."),
+            _ => format!("Invalid value for `{arg}`."),
+        }
+    } else {
+        err.kind()
+            .as_str()
+            .unwrap_or("Invalid command line.")
+            .to_owned()
+    };
+    // clap can put a guessed replacement flag in the usage line.
+    let usage = err
+        .get(ContextKind::Usage)
+        .filter(|_| err.get(ContextKind::SuggestedArg).is_none());
+    let fix = if let Some(values) = err.get(ContextKind::ValidValue) {
+        format!("Choose one of {values}.")
+    } else if let Some(usage) = usage {
+        usage.to_string()
+    } else {
+        "Run `yunta --help` to see the available commands and options.".to_owned()
+    };
+    ProtocolError::invalid("cli_usage", problem).with_fix(fix)
 }
 
 /// Parses a `--note` address such as `step:global-flag` or
@@ -1726,8 +1763,7 @@ pub fn render_error_output_with_code(
     stream: StreamContext,
 ) -> CliOutput {
     if flags.json {
-        let pretty = serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string());
-        CliOutput::err(format!("{pretty}\n"), exit_code)
+        CliOutput::json_error(err, exit_code)
     } else {
         let mut doc = yunta_render::views::render_error(err);
         if flags.verbose {
