@@ -242,23 +242,26 @@ mod tests {
     }
 
     #[test]
-    fn io_err_classifies_permission_and_other_errors_without_os_error_numbers() {
-        let path = Path::new("/tmp/yunta-creds/credentials.json");
+    fn credential_errors_distinguish_denied_access_without_exposing_os_details() {
+        use std::io::{Error, ErrorKind};
 
-        let perm_raw = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let perm = io_err(path, &perm_raw);
-        assert_eq!(perm.code, ErrorCode::Forbidden);
-        assert_eq!(perm.rule.as_deref(), Some("credentials_io"));
-        assert!(!perm.problem.contains("os error"));
-        assert!(perm.problem.contains("permission denied"));
-        assert!(perm.fix.is_some());
-
-        let other_raw = std::io::Error::from_raw_os_error(5);
-        let other = io_err(path, &other_raw);
-        assert_eq!(other.code, ErrorCode::Internal);
-        assert_eq!(other.rule.as_deref(), Some("credentials_io"));
-        assert!(!other.problem.contains("os error"));
-        assert!(other.fix.is_some());
+        for (kind, code, description) in [
+            (
+                ErrorKind::PermissionDenied,
+                ErrorCode::Forbidden,
+                "permission denied",
+            ),
+            (ErrorKind::Other, ErrorCode::Internal, "I/O error"),
+        ] {
+            let source = Error::new(kind, "private diagnostic (os error 12345)");
+            let err = io_err(Path::new("credentials.json"), &source);
+            assert_eq!(err.code, code);
+            assert_eq!(err.rule.as_deref(), Some("credentials_io"));
+            assert!(err.problem.contains(description));
+            assert!(!err.problem.contains("os error"));
+            let fix = err.fix.as_deref().expect("credentials recovery advice");
+            assert!(!fix.contains("os error"));
+        }
     }
 
     #[test]

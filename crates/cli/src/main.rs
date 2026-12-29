@@ -825,10 +825,7 @@ async fn run_migrate_cmd(
     postgres_url: Option<String>,
     postgres_schema: Option<String>,
 ) -> ExitCode {
-    use serde_json::json;
     use yunta_domain::event::Surface;
-    use yunta_protocol::error::ErrorCode;
-    use yunta_protocol::methods::Method;
 
     let remote_target = resolve_remote_target(flags);
     let pg_dsn = postgres_url.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -903,6 +900,10 @@ async fn run_migrate_cmd(
     #[cfg(unix)]
     {
         if !offline {
+            use serde_json::json;
+            use yunta_protocol::error::ErrorCode;
+            use yunta_protocol::methods::Method;
+
             let socket = flags
                 .socket
                 .as_deref()
