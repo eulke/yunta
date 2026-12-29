@@ -3004,6 +3004,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_node_keeps_the_tests_owed_and_the_cause_of_an_infrastructure_failure() {
+        for failure in [
+            Failure::TestsOwed {
+                paths: vec!["tests/checkout.rs".into()],
+            },
+            Failure::Infra {
+                cause: InfraCause::RunnerMissing,
+                retries: 2,
+            },
+        ] {
+            let event = EventBody::NodeFailed {
+                node: NodePath::parse("review").unwrap(),
+                visit: 1,
+                failure,
+            };
+            let bytes = serde_json::to_vec(&event).unwrap();
+            assert_eq!(serde_json::from_slice::<EventBody>(&bytes).unwrap(), event);
+        }
+        assert!(serde_json::from_str::<Failure>(r#"{"kind":"infra","retries":2}"#).is_err());
+    }
+
+    #[test]
     fn historical_infra_and_forge_failures_deserialize_and_render_distinctly() {
         let historical_infra = serde_json::json!({
             "kind": "infra",
