@@ -1251,8 +1251,8 @@ impl RunWindow {
             _ => {
                 let follow_up = std::mem::take(&mut self.starts_a_follow_up);
                 self.follow_up_refused |= follow_up;
-                let line = if follow_up && crate::new_run::is_lost_start_response(&error) {
-                    crate::new_run::LOST_START_RESPONSE.to_owned()
+                let line = if follow_up {
+                    crate::new_run::present_start_error(&error).inline_text()
                 } else {
                     saying::present_inline(&error)
                 };

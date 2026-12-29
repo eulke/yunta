@@ -360,18 +360,24 @@ pub struct NewRun {
 /// Monotonic counter so each [`NewRun`] draft instance gets a distinct idempotency prefix.
 static NEXT_DRAFT_SEED: AtomicU64 = AtomicU64::new(1);
 
-/// Lost-response headline and recovery guidance shown when `run.start` drops after transmission.
-pub(crate) const LOST_START_RESPONSE: &str =
-    "Yunta lost the connection before confirming whether the run started. Check runs.";
-
-/// Whether `error` represents a transport failure after `run.start` may have left the client,
-/// where the daemon may already have started the run.
-pub(crate) fn is_lost_start_response(error: &ProtocolError) -> bool {
-    error.code == ErrorCode::Unavailable
+/// A start can create a run even when its reply is lost.
+pub(crate) fn present_start_error(error: &ProtocolError) -> PresentedError {
+    let mut presented = present_error(error);
+    if error.code == ErrorCode::Unavailable
         && matches!(
             error.rule.as_deref(),
-            Some(error_rule::DAEMON_DISCONNECTED | error_rule::REQUEST_TIMEOUT | "http_body")
+            Some(
+                error_rule::DAEMON_DISCONNECTED
+                    | error_rule::REQUEST_TIMEOUT
+                    | error_rule::HTTP_BODY
+            )
         )
+    {
+        presented.problem =
+            "Yunta lost the connection before confirming whether the run started.".into();
+        presented.fix = Some("Check runs.".into());
+    }
+    presented
 }
 
 /// What the screen starts.
@@ -2501,27 +2507,12 @@ impl NewRun {
                 }));
             }
         }
-        match &self.start {
-            Start::Failed {
-                run,
-                error,
-                from_start,
-            } if self.request().as_ref() == Some(run) => {
-                if *from_start && is_lost_start_response(error) {
-                    notice.say(
-                        "Yunta lost the connection before confirming whether the run started.",
-                        "Check runs.",
-                    );
-                } else {
-                    let presented = present_error(error);
-                    notice.say(
-                        sentence(&presented.problem),
-                        presented.fix.as_deref().map(sentence).unwrap_or_default(),
-                    );
-                }
-                notice.offer(WayOut::Here(Remedy::TryAgain));
-            }
-            _ => {}
+        if let Some(failure) = self.failed_error() {
+            notice.say(
+                sentence(&failure.problem),
+                failure.fix.as_deref().map(sentence).unwrap_or_default(),
+            );
+            notice.offer(WayOut::Here(Remedy::TryAgain));
         }
         let mut issues = self.issues();
         issues.retain(|issue| self.field_named(issue).is_none());
@@ -2588,9 +2579,15 @@ impl NewRun {
     #[must_use]
     pub fn failed_error(&self) -> Option<PresentedError> {
         match &self.start {
-            Start::Failed { run, error, .. } if self.request().as_ref() == Some(run) => {
-                Some(present_error(error))
-            }
+            Start::Failed {
+                run,
+                error,
+                from_start,
+            } if self.request().as_ref() == Some(run) => Some(if *from_start {
+                present_start_error(error)
+            } else {
+                present_error(error)
+            }),
             _ => None,
         }
     }

@@ -376,19 +376,16 @@ impl HttpClient {
             .await
             .map_err(|e| classify_reqwest_error(&self.base_url, &e))?;
 
-        if let Ok(RpcFrame::Response(rpc_resp)) = parse_frame(&resp_body) {
-            return ClientCore::unwrap_response(rpc_resp);
-        }
         if !(200..300).contains(&status) {
             return Err(map_http_status_error(status, Some(&headers), &resp_body));
         }
-        match parse_frame(&resp_body)? {
-            RpcFrame::Response(rpc_resp) => ClientCore::unwrap_response(rpc_resp),
-            _ => Err(ProtocolError::new(
-                ErrorCode::Internal,
-                Some("unexpected_frame"),
-                "Remote server returned an unexpected response frame.",
-            )),
+        match parse_frame(&resp_body) {
+            Ok(RpcFrame::Response(reply))
+                if reply.id == req.id || (reply.id == RpcId::Null && reply.error.is_some()) =>
+            {
+                ClientCore::unwrap_response(reply)
+            }
+            _ => Err(unreadable_response()),
         }
     }
 }
@@ -538,19 +535,24 @@ pub(crate) fn classify_reqwest_error(base_url: &str, err: &reqwest::Error) -> Pr
         .with_fix("Check server load and network connectivity before retrying.");
     }
     if err.is_body() || err.is_decode() {
-        return ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("http_body"),
-            format!("Failed to read response from server `{base_url}`."),
-        )
-        .with_fix("Retry the request.");
+        return unreadable_response();
     }
+    // A connection can close after the daemon reads the request but before any headers arrive.
     ProtocolError::new(
         ErrorCode::Unavailable,
-        Some(rule::SERVER_UNREACHABLE),
-        format!("Cannot reach server `{base_url}`."),
+        Some(rule::DAEMON_DISCONNECTED),
+        "The connection closed before the server replied.",
     )
-    .with_fix("Verify the server is running and reachable.")
+    .with_fix("Check whether the operation took effect before retrying.")
+}
+
+fn unreadable_response() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some(rule::HTTP_BODY),
+        "The server response could not be read.",
+    )
+    .with_fix("Check whether the operation took effect before retrying.")
 }
 
 pub(crate) fn parse_retry_after_ms(headers: &http::HeaderMap, now: jiff::Timestamp) -> Option<u64> {
